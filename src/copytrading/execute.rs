@@ -83,6 +83,10 @@ where
             reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
             return Ok(Some(ExecutionOutcome::Rejected(reason)));
         }
+        SizingOutcome::RejectedDetail(reason) => {
+            reject_pre_submit_intent(pool, claimed.intent_id, &reason).await?;
+            return Ok(Some(ExecutionOutcome::RejectedDetail(reason)));
+        }
     };
 
     let receipt = submitter
@@ -105,6 +109,7 @@ pub enum ExecutionOutcome {
     NeedsReconcile(&'static str),
     Expired,
     Rejected(&'static str),
+    RejectedDetail(String),
 }
 
 pub struct ClaimedIntent {
@@ -238,6 +243,7 @@ pub enum SizingOutcome {
     NeedsReconcile(&'static str),
     Expired,
     Rejected(&'static str),
+    RejectedDetail(String),
 }
 
 /// Sizes (or reuses an already-persisted decision for) one claimed intent.
@@ -519,7 +525,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                             ExecuteError::InvalidDecimal("leader_policy.size_ratio")
                         })?;
                         let original_target_qty = round_order_qty_down(event_size * ratio);
-                        if original_target_qty <= Decimal::ZERO {
+                        if policy.maker_only && original_target_qty <= Decimal::ZERO {
                             return Ok(SizingOutcome::Rejected(
                                 "size_ratio produced a non-positive target",
                             ));
@@ -547,18 +553,42 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                         } else {
                             original_target_qty
                         };
-                        // GTD signs shares, not a cent budget. Reserve the
-                        // ceiling of its worst-case cost; never derive shares
-                        // back from a truncated budget.
-                        let budget = ratio_buy_budget(target_qty, limit_price, policy.maker_only);
+                        let target_qty = if policy.maker_only {
+                            target_qty
+                        } else {
+                            // Cap exact spend before rounding; the legacy FAK
+                            // cap permits a fractional cent above the ceiling.
+                            let target = target_qty.min(round_order_qty_down(max_notional / limit_price));
+                            if (limit_price * Decimal::from(100)).fract() != Decimal::ZERO {
+                                return Ok(SizingOutcome::RejectedDetail(format!(
+                                    "size_ratio FAK requires a whole-cent price: target {target} sh at {limit_price}; signal not submitted"
+                                )));
+                            }
+                            let q = cent_exact_ratio_shares(target, limit_price);
+                            let cost = (q * limit_price).normalize();
+                            if q <= Decimal::ZERO || cost < Decimal::ONE {
+                                return Ok(SizingOutcome::RejectedDetail(format!(
+                                    "size_ratio target {target} sh rounds to {q} sh at price {limit_price}: {cost} USDC; requires positive shares and at least 1 USDC"
+                                )));
+                            }
+                            if q < target {
+                                eprintln!("intent {}: size_ratio {target} sh rounded to {q} sh for a cent-exact FAK at {limit_price}", claimed.intent_id);
+                            }
+                            q
+                        };
+                        // Maker-only retains its cent-ceiling reservation.
+                        // FAK uses the exact cost of the cent-aligned shares.
+                        let budget = if policy.maker_only {
+                            ratio_buy_budget(target_qty, limit_price, true)
+                        } else {
+                            (target_qty * limit_price).normalize()
+                        };
                         if budget > available_collateral {
                             return Ok(SizingOutcome::Rejected(
                                 "size_ratio buy budget exceeds available collateral",
                             ));
                         }
-                        if policy.maker_only {
-                            pinned_shares = Some(target_qty);
-                        }
+                        pinned_shares = Some(target_qty);
                         budget
                     } else {
                         match policy.max_order_shares.as_deref() {
@@ -844,6 +874,23 @@ fn round_order_qty_down(qty: Decimal) -> Decimal {
 /// GTD BUYs instead reserve the cent ceiling of their exact share cost.
 fn round_usdc_down(amount: Decimal) -> Decimal {
     amount.round_dp_with_strategy(2, RoundingStrategy::ToZero)
+}
+
+/// On the two-decimal share grid, q*p is whole cents exactly when
+/// q is a multiple of 1/gcd(price_cents, 100). Decimal remainders avoid
+/// float arithmetic and mantissa/scale conversions. Finer prices fail closed.
+fn cent_exact_ratio_shares(target: Decimal, price: Decimal) -> Decimal {
+    let mut a = price * Decimal::from(100);
+    if a <= Decimal::ZERO || a.fract() != Decimal::ZERO {
+        return Decimal::ZERO;
+    }
+    let mut b = Decimal::from(100);
+    while b != Decimal::ZERO {
+        let remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    ((target * a).floor() / a).normalize()
 }
 
 fn ratio_buy_budget(qty: Decimal, price: Decimal, maker_only: bool) -> Decimal {
@@ -2396,6 +2443,26 @@ mod tests {
         let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0));
         let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
         (db, intent, outcome)
+    }
+
+    #[tokio::test]
+    async fn ratio_fak_cent_exact_decisions_pass_construction() {
+        for (size, price, cap, qty, budget) in [
+            ("38.46", "0.53", "100", "7", "3.71"),
+            ("38.46", "0.50", "100", "7.68", "3.84"),
+            ("38.4", "0.50", "100", "7.68", "3.84"),
+            ("38.46", "0.25", "100", "7.68", "1.92"),
+            ("38.46", "0.20", "100", "7.65", "1.53"),
+            ("38.46", "0.53", "3", "5", "2.65"),
+        ] {
+            let (_, _, outcome) = size_ratio_buy(size, price, cap, false).await;
+            let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+            assert_eq!(decision.qty, qty.parse::<Decimal>().unwrap());
+            assert_eq!(decision.buy_budget, Some(budget.parse().unwrap()));
+            assert!(decision.buy_shares_exact);
+            assert!(decision.buy_budget.unwrap() <= cap.parse::<Decimal>().unwrap());
+            assert!(crate::copytrading::prepare::construction_amount(&decision).is_ok());
+        }
     }
 
     #[tokio::test]

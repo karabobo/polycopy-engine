@@ -646,6 +646,10 @@ where
             reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
             return Ok(OrchestrateOutcome::Rejected);
         }
+        SizingOutcome::RejectedDetail(reason) => {
+            reject_pre_submit_intent(pool, claimed.intent_id, &reason).await?;
+            return Ok(OrchestrateOutcome::Rejected);
+        }
     };
 
     let envelope = if decision.maker_only {
@@ -1143,6 +1147,10 @@ where
             reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
             return Ok(OrchestrateOutcome::Rejected);
         }
+        SizingOutcome::RejectedDetail(reason) => {
+            reject_pre_submit_intent(pool, claimed.intent_id, &reason).await?;
+            return Ok(OrchestrateOutcome::Rejected);
+        }
     };
     let envelope = match envelopes.prepare_post_only_gtd_buy(&decision, market.expires_at).await {
         Ok(envelope) => envelope,
@@ -1213,6 +1221,10 @@ where
         }
         SizingOutcome::Rejected(reason) => {
             reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
+            return Ok(RetryPreparation::Rejected);
+        }
+        SizingOutcome::RejectedDetail(reason) => {
+            reject_pre_submit_intent(pool, claimed.intent_id, &reason).await?;
             return Ok(RetryPreparation::Rejected);
         }
     };
