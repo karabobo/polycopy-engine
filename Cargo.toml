@@ -176,4 +176,4 @@ tokio = { version = "1", default-features = false, features = ["macros", "rt"], 
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"], optional = true }
 
 [dev-dependencies]
-tokio = { version = "1", default-features = false, features = ["macros", "rt", "rt-multi-thread"] }
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "rt-multi-thread", "test-util"] }
