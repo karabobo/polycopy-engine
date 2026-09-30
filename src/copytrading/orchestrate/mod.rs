@@ -157,6 +157,15 @@ pub fn live_execute_enabled(value: Option<&str>) -> bool {
 /// Builds a `PreparedOrderEnvelope` from a persisted decision. A live
 /// implementation signs once; tests inject a deterministic fake.
 pub trait EnvelopeFactory {
+    /// Advisory metadata only: errors cannot reject an intent, and this must
+    /// never sign an order or mutate the execution ledger.
+    fn warm_metadata<'a>(
+        &'a self,
+        _token_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn prepare(
         &self,
         decision: &SizedDecision,
@@ -658,7 +667,20 @@ where
         .await;
     }
 
-    let decision = match size_and_reserve(pool, balance_reader, &claimed).await? {
+    // Start advisory token lookups alongside sizing's strict collateral read.
+    // Sizing keeps its original gate order and remains the only decision writer.
+    let (sizing, _) = tokio::join!(
+        size_and_reserve(pool, balance_reader, &claimed),
+        async {
+            if claimed.side == super::execute::Side::Buy && claimed.existing_decision.is_none() {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    envelopes.warm_metadata(&claimed.token_id),
+                ).await;
+            }
+        },
+    );
+    let decision = match sizing? {
         SizingOutcome::Decision(decision) => decision,
         SizingOutcome::NeedsReconcile(reason) => {
             open_execute_case(pool, &claimed, reason).await?;
@@ -1781,6 +1803,13 @@ async fn mark_attempt_accepted(
 
 #[allow(clippy::manual_async_fn)]
 impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
+    fn warm_metadata<'a>(
+        &'a self,
+        token_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move { self.warm_token_metadata(token_id).await })
+    }
+
     fn prepare(
         &self,
         decision: &SizedDecision,

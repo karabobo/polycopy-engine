@@ -77,6 +77,89 @@ fn gtd_market_fixture(
         .build()
 }
 
+struct DelayedMetadataFactory {
+    venue: FakeVenue,
+    warmed: std::sync::atomic::AtomicBool,
+    started: std::sync::Arc<AtomicU64>,
+}
+
+impl EnvelopeFactory for DelayedMetadataFactory {
+    fn warm_metadata<'a>(&'a self, _: &'a str) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            self.warmed.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+
+    async fn prepare(&self, decision: &SizedDecision) -> Result<PreparedOrderEnvelope, String> {
+        assert!(self.warmed.load(Ordering::SeqCst));
+        self.venue.prepare(decision).await
+    }
+}
+
+struct DelayedCollateral(std::sync::Arc<AtomicU64>);
+
+#[async_trait]
+impl StrictTokenBalanceReader for DelayedCollateral {
+    async fn position_for_token_strict(&self, _: &OutcomeTokenId) -> Result<Decimal, StrictPositionError> {
+        Ok(Decimal::ZERO)
+    }
+}
+
+#[async_trait]
+impl StrictAccountBalanceReader for DelayedCollateral {
+    async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        Ok(Decimal::new(100, 0))
+    }
+    async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError> {
+        Ok(Decimal::new(100, 0))
+    }
+}
+
+#[tokio::test]
+async fn metadata_and_collateral_overlap_before_fak_preparation() {
+    let (db, id, _) = ratio_fak_fixture("38.46").await;
+    let venue = FakeVenue::succeeding(Decimal::ZERO);
+    let started = std::sync::Arc::new(AtomicU64::new(0));
+    let balance = DelayedCollateral(started.clone());
+    let factory = DelayedMetadataFactory {
+        venue: FakeVenue::succeeding(Decimal::ZERO),
+        warmed: std::sync::atomic::AtomicBool::new(false),
+        started: started.clone(),
+    };
+    // Pause only after database setup. Keep a runnable driver while SQLite's
+    // worker thread performs I/O, so automatic clock jumps cannot mask order.
+    tokio::time::pause();
+    let work = execute_one_intent(&db, &balance, &venue, &factory, &EmptyHistory, id, Utc::now());
+    tokio::pin!(work);
+    let start = tokio::time::Instant::now();
+    let mut advanced = false;
+    let watchdog = std::time::Instant::now();
+    loop {
+        assert!(watchdog.elapsed() < std::time::Duration::from_secs(10), "lookups did not overlap");
+        tokio::select! {
+            biased;
+            result = &mut work => {
+                assert!(matches!(result.unwrap(), OrchestrateOutcome::Filled { .. }));
+                break;
+            }
+            _ = tokio::task::yield_now() => {
+                if !advanced && started.load(Ordering::SeqCst) == 2 {
+                    // Tokio's timer wheel may round the deadline up by 1 ms.
+                    tokio::time::advance(std::time::Duration::from_millis(201)).await;
+                    advanced = true;
+                }
+            }
+        }
+    }
+    assert!(advanced);
+    assert_eq!(start.elapsed(), std::time::Duration::from_millis(201));
+}
+
 struct TestDb {
     pool: SqlitePool,
     path: std::path::PathBuf,
