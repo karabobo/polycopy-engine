@@ -1179,19 +1179,23 @@ where
 fn floor_to_valid_maker_price(
     leader_price: Decimal,
     tick_size: Decimal,
-    qty: Decimal,
+    _qty: Decimal,
 ) -> Result<Decimal, OrchestrateError> {
     if leader_price <= Decimal::ZERO || leader_price >= Decimal::ONE || tick_size <= Decimal::ZERO {
         return Err(OrchestrateError::Prepare("invalid leader price or market tick for GTD maker order".to_owned()));
     }
-    let mut price = (leader_price / tick_size).floor() * tick_size;
-    // The CLOB's maker USDC amount must remain cent-denominated. Keep moving
-    // down by valid ticks, never above the leader's price, until that is true.
-    while price > Decimal::ZERO && (price * qty).normalize().scale() > 2 {
-        price -= tick_size;
-    }
+    // Floor only on the market tick. The CLOB accepts a maker USDC amount
+    // with `tick_decimal_places + 2` decimals (e.g. 4 decimals for a 0.01
+    // tick), so a cent-aligned share count times the tick-aligned price is
+    // always representable. The previous implementation walked the price
+    // down tick-by-tick until `qty * price` had at most 2 decimal places,
+    // which over-tightened the maker price on non-integer share counts
+    // (e.g. 7.65 * 0.55 = 4.2075) and produced orders that rested far below
+    // the leader's own fill price, taking up reservation budget without
+    // realistic fill probability.
+    let price = (leader_price / tick_size).floor() * tick_size;
     if price <= Decimal::ZERO || price >= Decimal::ONE {
-        return Err(OrchestrateError::Prepare("no positive cent-valid maker price at or below leader price".to_owned()));
+        return Err(OrchestrateError::Prepare("no positive tick-aligned maker price at or below leader price".to_owned()));
     }
     Ok(price.normalize())
 }

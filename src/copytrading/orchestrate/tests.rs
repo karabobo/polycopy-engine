@@ -254,6 +254,7 @@ struct FakeVenue {
     // branch-by-branch (best_ask < limit_price, > limit_price, == limit_price).
     best_ask_override: Mutex<Option<Result<Decimal, String>>>,
     minimum_order_size_override: Mutex<Option<Decimal>>,
+    minimum_tick_size_override: Mutex<Option<Decimal>>,
 }
 
 impl FakeVenue {
@@ -280,6 +281,7 @@ impl FakeVenue {
             query_receipt_result: Mutex::new(None),
         best_ask_override: Mutex::new(None),
             minimum_order_size_override: Mutex::new(None),
+            minimum_tick_size_override: Mutex::new(None),
         }
     }
 
@@ -297,6 +299,7 @@ impl FakeVenue {
             query_receipt_result: Mutex::new(None),
         best_ask_override: Mutex::new(None),
             minimum_order_size_override: Mutex::new(None),
+            minimum_tick_size_override: Mutex::new(None),
         }
     }
 
@@ -319,6 +322,7 @@ impl FakeVenue {
             query_receipt_result: Mutex::new(None),
         best_ask_override: Mutex::new(None),
             minimum_order_size_override: Mutex::new(None),
+            minimum_tick_size_override: Mutex::new(None),
         }
     }
 
@@ -346,6 +350,7 @@ impl FakeVenue {
             size_matched_override: Mutex::new(None),
             best_ask_override: Mutex::new(None),
             minimum_order_size_override: Mutex::new(None),
+            minimum_tick_size_override: Mutex::new(None),
         }
     }
 
@@ -374,6 +379,7 @@ impl FakeVenue {
             size_matched_override: Mutex::new(None),
             best_ask_override: Mutex::new(None),
             minimum_order_size_override: Mutex::new(None),
+            minimum_tick_size_override: Mutex::new(None),
             query_receipt_result: Mutex::new(Some(Ok(Some(receipt)))),
         }
     }
@@ -403,6 +409,7 @@ impl FakeVenue {
             size_matched_override: Mutex::new(None),
             best_ask_override: Mutex::new(None),
             minimum_order_size_override: Mutex::new(None),
+            minimum_tick_size_override: Mutex::new(None),
             query_receipt_result: Mutex::new(Some(Err(detail.to_owned()))),
         }
     }
@@ -444,6 +451,14 @@ impl FakeVenue {
             .lock()
             .expect("minimum_order_size_override lock")
             .replace(minimum_order_size);
+        self
+    }
+
+    fn with_minimum_tick_size(&self, minimum_tick_size: Decimal) -> &Self {
+        self.minimum_tick_size_override
+            .lock()
+            .expect("minimum_tick_size_override lock")
+            .replace(minimum_tick_size);
         self
     }
 }
@@ -501,9 +516,14 @@ impl EnvelopeFactory for FakeVenue {
                 .lock()
                 .expect("minimum_order_size_override lock"))
             .unwrap_or(Decimal::new(5, 0));
+            let minimum_tick_size = (*self
+                .minimum_tick_size_override
+                .lock()
+                .expect("minimum_tick_size_override lock"))
+            .unwrap_or(Decimal::new(1, 2));
             Ok(GtdMarketSpec {
                 expires_at: Utc::now() + chrono::Duration::minutes(5),
-                tick_size: Decimal::new(1, 2),
+                tick_size: minimum_tick_size,
                 minimum_order_size,
             })
         })
@@ -4152,17 +4172,21 @@ async fn assert_ratio_fak_fallback(db: &TestDb, intent_id: i64) {
     assert!(gtd.buy_shares_exact);
 }
 
-async fn ratio_fak_fixture(size: &str) -> (TestDb, i64, PersistentRuntimeConfig) {
+async fn ratio_fak_fixture_with_price(size: &str, price: &str) -> (TestDb, i64, PersistentRuntimeConfig) {
     let db = TestDb::new().await;
     seed_account_and_schedule(&db).await;
     seed_leader(&db, 1).await;
     let id = seed_pending_buy(&db).await;
     set_ratio_retry_policy(&db, id, None).await;
-    sqlx::query("UPDATE leader_events SET size = ?, price = '0.53' WHERE id = (SELECT event_id FROM copy_intents WHERE id = ?)")
-        .bind(size).bind(id).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE leader_events SET size = ?, price = ? WHERE id = (SELECT event_id FROM copy_intents WHERE id = ?)")
+        .bind(size).bind(price).bind(id).execute(&db.pool).await.unwrap();
     let cfg = PersistentRuntimeConfig::from_values(1, true, "1", "10", "100", 86400, 1, 60).unwrap();
     init_config(&db, &cfg).await.unwrap();
     (db, id, cfg)
+}
+
+async fn ratio_fak_fixture(size: &str) -> (TestDb, i64, PersistentRuntimeConfig) {
+    ratio_fak_fixture_with_price(size, "0.53").await
 }
 
 #[tokio::test]
@@ -4215,6 +4239,57 @@ async fn ratio_fak_market_minimum_only_gates_maker_fallback() {
             assert_eq!(gtd.order_type, "GTD");
             assert_eq!(gtd.size.parse::<Decimal>().unwrap(), Decimal::new(5, 0));
         }
+    }
+}
+
+#[test]
+fn floor_to_valid_maker_price_does_not_push_below_tick_floor() {
+    // qty is not on the price's cent grid (7.65 is not a multiple of 0.05
+    // at 0.20 and not a multiple of 0.01 at any price). The legacy loop
+    // would walk the price down to 0.40 here. The new behavior must keep
+    // it at the leader-derived tick floor and let the CLOB's tick + 2-decimal
+    // maker amount absorb the non-cent-aligned cost.
+    for (leader_price, tick, qty) in [
+        ("0.55", "0.01", "7.65"),
+        ("0.55", "0.001", "7.65"),
+        ("0.50", "0.01", "7.65"),
+        ("0.50", "0.001", "7.65"),
+    ] {
+        let expected = (leader_price.parse::<Decimal>().unwrap() / tick.parse::<Decimal>().unwrap()).floor() * tick.parse::<Decimal>().unwrap();
+        let result = floor_to_valid_maker_price(leader_price.parse().unwrap(), tick.parse().unwrap(), qty.parse().unwrap()).unwrap();
+        assert_eq!(result, expected, "leader={leader_price} tick={tick} qty={qty}");
+    }
+}
+
+#[tokio::test]
+async fn ratio_fak_even_cent_price_fallback_keeps_tick_aligned_price() {
+    // 7.64 sh at 0.50 is the worst ratio-FAK case after cent_exact_ratio_shares
+    // floors the target to the cent grid: 7.64 * 0.50 = 3.82 (2 decimals).
+    // floor_to_valid_maker_price must NOT push the price below the tick floor;
+    // the CLOB's tick + 2-decimal maker amount absorbs the non-cent-aligned
+    // cost (e.g. 7.64 * 0.499 = 3.81236, which the maker path allows).
+    for tick_str in ["0.01", "0.001"] {
+        let tick: Decimal = tick_str.parse().unwrap();
+        let (db, id, cfg) = ratio_fak_fixture_with_price("38.2", "0.50").await;
+        let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
+        venue.with_minimum_order_size(Decimal::new(5, 0));
+        venue.with_minimum_tick_size(tick);
+        let outcome = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)),
+            &venue, &venue, &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        assert_eq!(outcome, OrchestrateOutcome::Resting);
+        let envelopes: Vec<(String, String)> = sqlx::query_as("SELECT status, envelope_json FROM order_attempts WHERE intent_id = ? ORDER BY attempt_number")
+            .bind(id).fetch_all(&db.pool).await.unwrap();
+        assert_eq!(envelopes.len(), 2);
+        let gtd: PreparedOrderEnvelope = serde_json::from_str(&envelopes[1].1).unwrap();
+        assert_eq!(gtd.order_type, "GTD");
+        let expected_qty = Decimal::new(764, 2);
+        let expected_price = (Decimal::new(50, 2) / tick).floor() * tick;
+        assert_eq!(gtd.size.parse::<Decimal>().unwrap(), expected_qty, "tick={tick}");
+        assert_eq!(gtd.price.parse::<Decimal>().unwrap(), expected_price, "tick={tick}");
+        assert!(gtd.post_only);
+        let cost: Decimal = (expected_qty * expected_price).normalize();
+        assert_eq!(gtd.buy_budget_usdc.as_ref().unwrap().parse::<Decimal>().unwrap(), cost);
+        assert!(cost <= Decimal::new(382, 2), "cost must stay at or below the original FAK reservation (7.64 * 0.50 = 3.82)");
     }
 }
 
