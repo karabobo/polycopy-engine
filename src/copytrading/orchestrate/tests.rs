@@ -254,6 +254,7 @@ struct FakeVenue {
     // branch-by-branch (best_ask < limit_price, > limit_price, == limit_price).
     best_ask_override: Mutex<Option<Result<Decimal, String>>>,
     minimum_order_size_override: Mutex<Option<Decimal>>,
+    minimum_tick_size_override: Mutex<Option<Decimal>>,
 }
 
 impl FakeVenue {
@@ -280,6 +281,7 @@ impl FakeVenue {
             query_receipt_result: Mutex::new(None),
         best_ask_override: Mutex::new(None),
             minimum_order_size_override: Mutex::new(None),
+            minimum_tick_size_override: Mutex::new(None),
         }
     }
 
@@ -297,6 +299,7 @@ impl FakeVenue {
             query_receipt_result: Mutex::new(None),
         best_ask_override: Mutex::new(None),
             minimum_order_size_override: Mutex::new(None),
+            minimum_tick_size_override: Mutex::new(None),
         }
     }
 
@@ -319,6 +322,7 @@ impl FakeVenue {
             query_receipt_result: Mutex::new(None),
         best_ask_override: Mutex::new(None),
             minimum_order_size_override: Mutex::new(None),
+            minimum_tick_size_override: Mutex::new(None),
         }
     }
 
@@ -346,6 +350,7 @@ impl FakeVenue {
             size_matched_override: Mutex::new(None),
             best_ask_override: Mutex::new(None),
             minimum_order_size_override: Mutex::new(None),
+            minimum_tick_size_override: Mutex::new(None),
         }
     }
 
@@ -374,6 +379,7 @@ impl FakeVenue {
             size_matched_override: Mutex::new(None),
             best_ask_override: Mutex::new(None),
             minimum_order_size_override: Mutex::new(None),
+            minimum_tick_size_override: Mutex::new(None),
             query_receipt_result: Mutex::new(Some(Ok(Some(receipt)))),
         }
     }
@@ -403,6 +409,7 @@ impl FakeVenue {
             size_matched_override: Mutex::new(None),
             best_ask_override: Mutex::new(None),
             minimum_order_size_override: Mutex::new(None),
+            minimum_tick_size_override: Mutex::new(None),
             query_receipt_result: Mutex::new(Some(Err(detail.to_owned()))),
         }
     }
@@ -444,6 +451,14 @@ impl FakeVenue {
             .lock()
             .expect("minimum_order_size_override lock")
             .replace(minimum_order_size);
+        self
+    }
+
+    fn with_minimum_tick_size(&self, minimum_tick_size: Decimal) -> &Self {
+        self.minimum_tick_size_override
+            .lock()
+            .expect("minimum_tick_size_override lock")
+            .replace(minimum_tick_size);
         self
     }
 }
@@ -501,9 +516,14 @@ impl EnvelopeFactory for FakeVenue {
                 .lock()
                 .expect("minimum_order_size_override lock"))
             .unwrap_or(Decimal::new(5, 0));
+            let minimum_tick_size = (*self
+                .minimum_tick_size_override
+                .lock()
+                .expect("minimum_tick_size_override lock"))
+            .unwrap_or(Decimal::new(1, 2));
             Ok(GtdMarketSpec {
                 expires_at: Utc::now() + chrono::Duration::minutes(5),
-                tick_size: Decimal::new(1, 2),
+                tick_size: minimum_tick_size,
                 minimum_order_size,
             })
         })
@@ -4108,7 +4128,10 @@ async fn set_ratio_retry_policy(db: &TestDb, intent_id: i64, flat_shares: Option
 }
 
 async fn assert_ratio_fak_fallback(db: &TestDb, intent_id: i64) {
-    let venue = FakeVenue::no_fak_then_fill(Decimal::new(15, 0));
+    // Fractional target: 38.46 * 0.2 -> 7.69 -> 7 shares at 0.53.
+    sqlx::query("UPDATE leader_events SET size = '38.46', price = '0.53' WHERE id = (SELECT event_id FROM copy_intents WHERE id = ?)")
+        .bind(intent_id).execute(&db.pool).await.unwrap();
+    let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
     let outcome = execute_one_intent(
         db,
         &FixedBalance(Decimal::new(100, 0)),
@@ -4127,7 +4150,7 @@ async fn assert_ratio_fak_fallback(db: &TestDb, intent_id: i64) {
             .fetch_one(&db.pool)
             .await
             .unwrap();
-    assert_eq!(planned_qty, "15");
+    assert_eq!(planned_qty.parse::<Decimal>().unwrap(), Decimal::new(7, 0));
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT status, envelope_json FROM order_attempts WHERE intent_id = ? ORDER BY attempt_number",
     ).bind(intent_id).fetch_all(&db.pool).await.unwrap();
@@ -4137,13 +4160,208 @@ async fn assert_ratio_fak_fallback(db: &TestDb, intent_id: i64) {
         "one rejected FAK followed by one resting GTD"
     );
     assert_eq!(rows[0].0, "rejected");
+    let fak: PreparedOrderEnvelope = serde_json::from_str(&rows[0].1).unwrap();
+    assert_eq!(fak.size.parse::<Decimal>().unwrap(), Decimal::new(7, 0));
+    assert_eq!(fak.buy_budget_usdc.unwrap().parse::<Decimal>().unwrap(), Decimal::new(371, 2));
     let gtd: PreparedOrderEnvelope = serde_json::from_str(&rows[1].1).unwrap();
     assert_eq!(gtd.order_type, "GTD");
     assert_eq!(
-        gtd.size, "15",
+        gtd.size, "7",
         "fallback must retain the persisted share decision"
     );
     assert!(gtd.buy_shares_exact);
+}
+
+async fn ratio_fak_fixture_with_price(size: &str, price: &str) -> (TestDb, i64, PersistentRuntimeConfig) {
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    let id = seed_pending_buy(&db).await;
+    set_ratio_retry_policy(&db, id, None).await;
+    sqlx::query("UPDATE leader_events SET size = ?, price = ? WHERE id = (SELECT event_id FROM copy_intents WHERE id = ?)")
+        .bind(size).bind(price).bind(id).execute(&db.pool).await.unwrap();
+    let cfg = PersistentRuntimeConfig::from_values(1, true, "1", "10", "100", 86400, 1, 60).unwrap();
+    init_config(&db, &cfg).await.unwrap();
+    (db, id, cfg)
+}
+
+async fn ratio_fak_fixture(size: &str) -> (TestDb, i64, PersistentRuntimeConfig) {
+    ratio_fak_fixture_with_price(size, "0.53").await
+}
+
+#[tokio::test]
+async fn ratio_fak_too_small_rejects_with_detail_before_any_attempt() {
+    for (size, target, rounded) in [("4", "0.8", "0"), ("9", "1.8", "1")] {
+        let (db, id, cfg) = ratio_fak_fixture(size).await;
+        let venue = FakeVenue::succeeding(Decimal::ZERO);
+        let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)),
+            &venue, &venue, &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        assert_eq!(result, OrchestrateOutcome::Rejected);
+        let (status, reason): (String, String) = sqlx::query_as("SELECT status, rejection_reason FROM copy_intents WHERE id = ?")
+            .bind(id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(status, "rejected");
+        assert!(reason.contains(&format!("target {target}")), "{reason}");
+        assert!(reason.contains(&format!("rounds to {rounded} sh")), "{reason}");
+        assert!(reason.contains("0.53"), "{reason}");
+        for table in ["order_attempts", "persistent_budget_reservations", "persistent_execution_fuse"] {
+            let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(&db.pool).await.unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
+        assert_eq!(venue.submit_count.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn ratio_fak_market_minimum_only_gates_maker_fallback() {
+    for (size, q, expected_attempts) in [("24", 4, 1), ("29", 5, 2)] {
+        let (db, id, cfg) = ratio_fak_fixture(size).await;
+        let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
+        venue.with_minimum_order_size(Decimal::new(5, 0));
+        let outcome = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)),
+            &venue, &venue, &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        let envelopes: Vec<String> = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ? ORDER BY attempt_number")
+            .bind(id).fetch_all(&db.pool).await.unwrap();
+        assert_eq!(envelopes.len(), expected_attempts);
+        assert_eq!(venue.submit_count.load(Ordering::SeqCst), expected_attempts as u64);
+        let first: PreparedOrderEnvelope = serde_json::from_str(&envelopes[0]).unwrap();
+        assert_eq!(first.order_type, "FAK");
+        assert_eq!(first.size.parse::<Decimal>().unwrap(), Decimal::new(q, 0));
+        if q == 4 {
+            assert_eq!(outcome, OrchestrateOutcome::Rejected);
+            let row: (String, String) = sqlx::query_as("SELECT status, rejection_reason FROM copy_intents WHERE id = ?")
+                .bind(id).fetch_one(&db.pool).await.unwrap();
+            assert_eq!(row.0, "rejected");
+            assert!(row.1.contains("size 4") && row.1.contains("minimum 5"), "{}", row.1);
+        } else {
+            assert_eq!(outcome, OrchestrateOutcome::Resting);
+            let gtd: PreparedOrderEnvelope = serde_json::from_str(&envelopes[1]).unwrap();
+            assert_eq!(gtd.order_type, "GTD");
+            assert_eq!(gtd.size.parse::<Decimal>().unwrap(), Decimal::new(5, 0));
+        }
+    }
+}
+
+#[test]
+fn floor_to_valid_maker_price_does_not_push_below_tick_floor() {
+    // 7.65 shares at 0.55 or 0.50 have a fractional-cent cost. The legacy
+    // loop would walk the price down to 0.40. The new behavior must keep
+    // it at the leader-derived tick floor and let the CLOB's tick + 2-decimal
+    // maker amount absorb the non-cent-aligned cost.
+    for (leader_price, tick, qty) in [
+        ("0.55", "0.01", "7.65"),
+        ("0.55", "0.001", "7.65"),
+        ("0.50", "0.01", "7.65"),
+        ("0.50", "0.001", "7.65"),
+    ] {
+        let expected = (leader_price.parse::<Decimal>().unwrap() / tick.parse::<Decimal>().unwrap()).floor() * tick.parse::<Decimal>().unwrap();
+        let result = floor_to_valid_maker_price(leader_price.parse().unwrap(), tick.parse().unwrap(), qty.parse().unwrap()).unwrap();
+        assert_eq!(result, expected, "leader={leader_price} tick={tick} qty={qty}");
+    }
+}
+
+#[tokio::test]
+async fn ratio_fak_even_cent_price_fallback_keeps_tick_aligned_price() {
+    // Zero-tolerance compatibility case: FAK and GTD use the same price.
+    // The separate tolerance regression covers fractional-cent GTD costs.
+    for tick_str in ["0.01", "0.001"] {
+        let tick: Decimal = tick_str.parse().unwrap();
+        let (db, id, cfg) = ratio_fak_fixture_with_price("38.2", "0.50").await;
+        let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
+        venue.with_minimum_order_size(Decimal::new(5, 0));
+        venue.with_minimum_tick_size(tick);
+        let outcome = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)),
+            &venue, &venue, &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        assert_eq!(outcome, OrchestrateOutcome::Resting);
+        let envelopes: Vec<(String, String)> = sqlx::query_as("SELECT status, envelope_json FROM order_attempts WHERE intent_id = ? ORDER BY attempt_number")
+            .bind(id).fetch_all(&db.pool).await.unwrap();
+        assert_eq!(envelopes.len(), 2);
+        let gtd: PreparedOrderEnvelope = serde_json::from_str(&envelopes[1].1).unwrap();
+        assert_eq!(gtd.order_type, "GTD");
+        let expected_qty = Decimal::new(764, 2);
+        let expected_price = (Decimal::new(50, 2) / tick).floor() * tick;
+        assert_eq!(gtd.size.parse::<Decimal>().unwrap(), expected_qty, "tick={tick}");
+        assert_eq!(gtd.price.parse::<Decimal>().unwrap(), expected_price, "tick={tick}");
+        assert!(gtd.post_only);
+        let cost: Decimal = (expected_qty * expected_price).normalize();
+        assert_eq!(gtd.buy_budget_usdc.as_ref().unwrap().parse::<Decimal>().unwrap(), cost);
+        assert!(cost <= Decimal::new(382, 2), "cost must stay at or below the original FAK reservation (7.64 * 0.50 = 3.82)");
+    }
+}
+
+#[tokio::test]
+async fn ratio_fak_tolerance_fallback_preserves_exact_gtd_cost() {
+    // The low-price case also proves that GTD does not inherit FAK's $1 minimum.
+    for (leader, tolerance, fak_price, qty, fak_budget, gtd_budget) in [
+        ("0.48", "0.02", "0.50", "7.64", "3.82", "3.6672"),
+        ("0.10", "0.10", "0.20", "7.6", "1.52", "0.76"),
+    ] {
+        for tick in ["0.01", "0.001"] {
+            let (db, id, cfg) = ratio_fak_fixture_with_price("38.2", leader).await;
+            let raw: String = sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE id = ?")
+                .bind(id).fetch_one(&db.pool).await.unwrap();
+            let mut policy: PolicySnapshot = serde_json::from_str(&raw).unwrap();
+            policy.price_tolerance_abs = Some(tolerance.to_owned());
+            sqlx::query("UPDATE copy_intents SET config_snapshot_json = ? WHERE id = ?")
+                .bind(serde_json::to_string(&policy).unwrap()).bind(id).execute(&db.pool).await.unwrap();
+            let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
+            venue.with_minimum_tick_size(tick.parse().unwrap());
+            let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)),
+                &venue, &venue, &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+            assert_eq!(result, OrchestrateOutcome::Resting, "leader={leader} tick={tick}");
+            let rows: Vec<String> = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ? ORDER BY attempt_number")
+                .bind(id).fetch_all(&db.pool).await.unwrap();
+            assert_eq!(rows.len(), 2);
+            let fak: PreparedOrderEnvelope = serde_json::from_str(&rows[0]).unwrap();
+            let gtd: PreparedOrderEnvelope = serde_json::from_str(&rows[1]).unwrap();
+            let decimal = |s: &str| s.parse::<Decimal>().unwrap();
+            assert_eq!(fak.order_type, "FAK");
+            assert_eq!(decimal(&fak.price), decimal(fak_price));
+            assert_eq!(decimal(&fak.size), decimal(qty));
+            let original = decimal(fak.buy_budget_usdc.as_ref().unwrap());
+            assert_eq!(original, decimal(fak_budget));
+            assert_eq!(gtd.order_type, "GTD");
+            assert!(gtd.post_only);
+            assert_eq!(decimal(&gtd.size), decimal(qty));
+            assert_eq!(decimal(&gtd.price), decimal(leader));
+            let cost = decimal(gtd.buy_budget_usdc.as_ref().unwrap());
+            assert_eq!(cost, decimal(gtd_budget));
+            assert!(cost <= original);
+            let persisted: String = sqlx::query_scalar("SELECT planned_notional_usdc FROM copy_intents WHERE id = ?")
+                .bind(id).fetch_one(&db.pool).await.unwrap();
+            assert_eq!(decimal(&persisted), cost);
+        }
+    }
+}
+
+#[tokio::test]
+async fn gtd_repricing_cannot_exceed_original_fak_reservation() {
+    let (db, id, _) = ratio_fak_fixture_with_price("38.2", "0.50").await;
+    let mut claimed = claim_or_resume_intent(&db, id).await.unwrap().unwrap();
+    claimed.existing_decision = Some((Decimal::new(764, 2), Decimal::new(50, 2), Decimal::new(382, 2)));
+    let result = reprice_fixed_share_buy_after_no_fak(&db, &FixedBalance(Decimal::new(100, 0)),
+        &claimed, Decimal::new(75, 2)).await.unwrap();
+    assert!(matches!(result, SizingOutcome::Rejected("GTD maker cost exceeds original FAK reservation")));
+}
+
+#[tokio::test]
+async fn ratio_fak_partial_fill_finalizes_only_filled_shares_without_gtd() {
+    let (db, id, cfg) = ratio_fak_fixture("38.46").await;
+    let venue = FakeVenue::succeeding(Decimal::ZERO);
+    *venue.submit_result.lock().unwrap() = Ok(OrderReceipt::from_fak_buy_shares(
+        Decimal::new(7, 0), Decimal::new(7, 0), Decimal::new(3, 0)).unwrap());
+    let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)),
+        &venue, &venue, &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+    assert_eq!(result, OrchestrateOutcome::Filled { filled_qty: Decimal::new(3, 0) });
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT status, accounted_filled_qty FROM order_attempts WHERE intent_id = ?")
+        .bind(id).fetch_all(&db.pool).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "finalized");
+    assert_eq!(rows[0].1.parse::<Decimal>().unwrap(), Decimal::new(3, 0));
+    let lot: String = sqlx::query_scalar("SELECT qty FROM position_lots WHERE account_id = 1 AND leader_id = 1 AND token_id = '123456'")
+        .fetch_one(&db.pool).await.unwrap();
+    assert_eq!(lot.parse::<Decimal>().unwrap(), Decimal::new(3, 0));
 }
 
 #[tokio::test]

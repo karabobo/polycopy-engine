@@ -1749,6 +1749,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ratio_fak_configuration_is_accepted_and_stored() {
+        let db = TestDb::new().await;
+        let mut config = config_with_one_leader("1");
+        config.leaders[0].policy.size_ratio = Some("0.2".to_owned());
+        config.leaders[0].policy.maker_only = false;
+        let summary = apply_trading_config(&db, &config, SIGNING_ADDRESS, &ConfigApplyOptions::default())
+            .await.unwrap();
+        let stored: (String, i64) = sqlx::query_as(
+            "SELECT size_ratio, maker_only FROM leader_policy WHERE leader_id = ?",
+        ).bind(summary.leaders[0].leader_id).fetch_one(&*db).await.unwrap();
+        assert_eq!(stored, ("0.2".to_owned(), 0));
+    }
+
+    #[tokio::test]
     async fn size_ratio_at_one_is_accepted_and_normalized_to_one() {
         // Boundary: 1.0 is exactly the upper bound and is allowed (inclusive).
         // The parser normalizes to the canonical decimal form ("1") so a
