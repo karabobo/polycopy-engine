@@ -181,6 +181,7 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
         // cent-denominated maker-side USDC budget. Fixed-share BUYs instead
         // pin the taker amount so a better venue price cannot create extra
         // shares. SELLs remain share-denominated limit FAKs.
+        let build_span = super::timing::span(super::timing::Stage::Build);
         let signable = match construction_amount(decision)? {
             ClobOrderAmount::BuyMakerUsdc(budget) => self
                 .client
@@ -217,13 +218,16 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
                 .map_err(PrepareError::OrderBuilding)?,
         };
 
+        drop(build_span);
         // Step 2: Sign exactly once (blueprint invariant #5 — never rebuild).
+        let sign_span = super::timing::span(super::timing::Stage::Sign);
         let signed_order = self
             .client
             .sign(self.signer, signable)
             .await
             .map_err(PrepareError::OrderSigning)?;
 
+        drop(sign_span);
         // Step 3: Compute the expected order ID offline (no venue call).
         // Resolve neg-risk + exchange addresses from the on-chain token id,
         // then delegate to the pure helper `compute_expected_taker_order_id`.
@@ -232,11 +236,13 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
             polymarket_client_sdk_v2::clob::types::OrderPayload::V1(p) => p.order.tokenId,
             _ => return Err(PrepareError::UnsupportedPayloadVersion),
         };
+        let negrisk_span = super::timing::span(super::timing::Stage::NegRisk);
         let neg_risk_resp = self
             .neg_risk_resolver
             .resolve(token_id_match)
             .await
             .map_err(PrepareError::NegRiskQuery)?;
+        drop(negrisk_span);
         let config = polymarket_client_sdk_v2::contract_config(
             polymarket_client_sdk_v2::POLYGON,
             neg_risk_resp.neg_risk,
@@ -283,6 +289,7 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
         }
         let token_id = U256::from_str(&decision.token_id)
             .map_err(|e| PrepareError::InvalidTokenId(e.to_string()))?;
+        let build_span = super::timing::span(super::timing::Stage::Build);
         let signable = self
             .client
             .limit_order()
@@ -296,11 +303,15 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
             .build()
             .await
             .map_err(PrepareError::OrderBuilding)?;
+        drop(build_span);
+        let sign_span = super::timing::span(super::timing::Stage::Sign);
         let signed_order = self
             .client
             .sign(self.signer, signable)
             .await
             .map_err(PrepareError::OrderSigning)?;
+        drop(sign_span);
+        let negrisk_span = super::timing::span(super::timing::Stage::NegRisk);
         let token_id_match = match &signed_order.payload {
             polymarket_client_sdk_v2::clob::types::OrderPayload::V2(p) => p.order.tokenId,
             polymarket_client_sdk_v2::clob::types::OrderPayload::V1(p) => p.order.tokenId,
@@ -316,6 +327,7 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
             neg_risk_resp.neg_risk,
         )
         .ok_or(PrepareError::MissingContractConfig)?;
+        drop(negrisk_span);
         let expected_taker_order_id = compute_expected_taker_order_id(
             &signed_order.payload,
             &ExchangeAddresses { v1: config.exchange, v2: config.exchange_v2 },

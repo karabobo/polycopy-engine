@@ -607,6 +607,29 @@ where
     H: StrictTradeHistoryReader,
     M: SubmitAttemptMarker,
 {
+    super::timing::instrument(pool, intent_id, execute_instrumented_intent(
+        pool, balance_reader, execution, envelopes, trade_history, marker, intent_id, now,
+    )).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_instrumented_intent<B, E, F, H, M>(
+    pool: &SqlitePool,
+    balance_reader: &B,
+    execution: &E,
+    envelopes: &F,
+    trade_history: &H,
+    marker: &M,
+    intent_id: i64,
+    now: DateTime<Utc>,
+) -> Result<OrchestrateOutcome, OrchestrateError>
+where
+    B: StrictAccountBalanceReader,
+    E: CopyExecution,
+    F: EnvelopeFactory,
+    H: StrictTradeHistoryReader,
+    M: SubmitAttemptMarker,
+{
     if token_has_open_reconciliation_lock(pool, intent_id).await? {
         return Ok(OrchestrateOutcome::Blocked(
             "account/token needs reconciliation",
@@ -616,6 +639,9 @@ where
     let Some(claimed) = claim_or_resume_intent(pool, intent_id).await? else {
         return Ok(OrchestrateOutcome::NotClaimed);
     };
+    if claimed.side == super::execute::Side::Buy {
+        super::timing::mark_buy();
+    }
 
     if let Some(attempt) = load_latest_attempt(pool, intent_id).await? {
         return walk_existing_attempt(
@@ -1371,7 +1397,12 @@ where
         }
         return Err(error);
     }
-    match execution.submit_exact_envelope(&attempt.envelope).await {
+    super::timing::submit_started();
+    let submit_span = super::timing::span(super::timing::Stage::Submit);
+    let reply = execution.submit_exact_envelope(&attempt.envelope).await;
+    drop(submit_span);
+    super::timing::submit_replied();
+    match reply {
         Ok(receipt) => {
             mark_attempt_accepted(pool, intent_id, attempt.id).await?;
             if attempt.envelope.order_type == "GTD" {

@@ -290,6 +290,11 @@ async fn apply_trade_once(
         return ProcessOutcome::DatabaseError(error.to_string());
     }
 
+    #[cfg(feature = "execute")]
+    if realtime_observed {
+        crate::copytrading::timing::observe(&canonical_event_key);
+    }
+
     ProcessOutcome::Ingested {
         leader_id,
         canonical_event_key,

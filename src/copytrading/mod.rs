@@ -19,6 +19,9 @@ pub mod setup;
 #[cfg(feature = "execute")]
 pub mod execute;
 
+#[cfg(feature = "execute")]
+pub(crate) mod timing;
+
 #[cfg(all(feature = "execute", feature = "intl_clob"))]
 pub mod prepare;
 
