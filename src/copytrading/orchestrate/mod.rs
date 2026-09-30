@@ -674,7 +674,7 @@ where
         async {
             if claimed.side == super::execute::Side::Buy && claimed.existing_decision.is_none() {
                 let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
+                    std::time::Duration::from_millis(500),
                     envelopes.warm_metadata(&claimed.token_id),
                 ).await;
             }

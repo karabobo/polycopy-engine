@@ -256,7 +256,7 @@ mod live {
                 }
             }
 
-            tokio::time::sleep(config.tick).await;
+            ingest_guard.wait_for_work(config.tick).await;
         }
     }
 

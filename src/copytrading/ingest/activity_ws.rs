@@ -250,10 +250,19 @@ pub async fn run_with_execution_gate(
     resolver: &AddressResolver,
     execution_gate: WsExecutionGate,
 ) -> ! {
+    run_with_wakeup(pool, resolver, execution_gate, None).await
+}
+
+pub(super) async fn run_with_wakeup(
+    pool: SqlitePool,
+    resolver: &AddressResolver,
+    execution_gate: WsExecutionGate,
+    wakeup: Option<std::sync::Arc<tokio::sync::Notify>>,
+) -> ! {
     let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
     execution_gate.mark_disconnected();
     loop {
-        match run_once(&pool, resolver, &mut reconnect_delay, &execution_gate).await {
+        match run_once(&pool, resolver, &mut reconnect_delay, &execution_gate, wakeup.as_deref()).await {
             Err(error) => {
                 execution_gate.mark_disconnected();
                 eprintln!("activity ws: {error}, reconnecting in {reconnect_delay:?}");
@@ -284,6 +293,7 @@ async fn run_once(
     resolver: &AddressResolver,
     reconnect_delay: &mut Duration,
     execution_gate: &WsExecutionGate,
+    wakeup: Option<&tokio::sync::Notify>,
 ) -> Result<std::convert::Infallible, ActivityWsError> {
     ensure_crypto_provider_installed();
 
@@ -346,6 +356,13 @@ async fn run_once(
                             // subscription is still delivering.
                             stream.observe_message(tokio::time::Instant::now());
                             let outcome = process_message(pool, resolver, &text).await;
+                            // apply_trade committed the ledger before returning Ingested.
+                            // No executable data crosses this wakeup channel.
+                            if matches!(&outcome, ProcessOutcome::Ingested { .. }) {
+                                if let Some(wakeup) = wakeup {
+                                    wakeup.notify_one();
+                                }
+                            }
                             if let ProcessOutcome::DatabaseError(_) = &outcome {
                                 eprintln!("activity ws: {outcome}");
                             }

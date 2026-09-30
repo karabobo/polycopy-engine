@@ -21,9 +21,15 @@ pub struct IngestSupervisor {
     realtime: tokio::task::JoinHandle<()>,
     audit: tokio::task::JoinHandle<()>,
     execution_gate: WsExecutionGate,
+    wakeup: Arc<tokio::sync::Notify>,
 }
 
 impl IngestSupervisor {
+    /// Notifications are coalesced hints; callers must reread the ledger.
+    pub async fn wait_for_work(&self, tick: Duration) {
+        wait_for_notification(&self.wakeup, tick).await;
+    }
+
     pub fn realtime_connected(&self) -> bool {
         !self.realtime.is_finished() && self.execution_gate.is_connected()
     }
@@ -32,6 +38,17 @@ impl IngestSupervisor {
         self.realtime.is_finished()
     }
 }
+
+async fn wait_for_notification(wakeup: &tokio::sync::Notify, tick: Duration) {
+    tokio::select! {
+        _ = wakeup.notified() => {},
+        _ = tokio::time::sleep(tick) => {},
+    }
+}
+
+#[cfg(test)]
+#[path = "wakeup_tests.rs"]
+mod wakeup_tests;
 
 impl Drop for IngestSupervisor {
     fn drop(&mut self) {
@@ -55,8 +72,10 @@ pub fn spawn_supervised_ingest(
     let ws_pool = pool.clone();
     let ws_resolver = resolver.clone();
     let ws_gate = execution_gate.clone();
+    let wakeup = Arc::new(tokio::sync::Notify::new());
+    let ws_wakeup = wakeup.clone();
     let realtime = tokio::spawn(async move {
-        activity_ws::run_with_execution_gate(ws_pool, ws_resolver.as_ref(), ws_gate).await;
+        activity_ws::run_with_wakeup(ws_pool, ws_resolver.as_ref(), ws_gate, Some(ws_wakeup)).await;
     });
     let audit = tokio::spawn(async move {
         run_audit_backfill(pool, resolver, backfill_client, backfill_every).await;
@@ -65,6 +84,7 @@ pub fn spawn_supervised_ingest(
         realtime,
         audit,
         execution_gate,
+        wakeup,
     })
 }
 
