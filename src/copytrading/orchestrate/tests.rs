@@ -4244,9 +4244,8 @@ async fn ratio_fak_market_minimum_only_gates_maker_fallback() {
 
 #[test]
 fn floor_to_valid_maker_price_does_not_push_below_tick_floor() {
-    // qty is not on the price's cent grid (7.65 is not a multiple of 0.05
-    // at 0.20 and not a multiple of 0.01 at any price). The legacy loop
-    // would walk the price down to 0.40 here. The new behavior must keep
+    // 7.65 shares at 0.55 or 0.50 have a fractional-cent cost. The legacy
+    // loop would walk the price down to 0.40. The new behavior must keep
     // it at the leader-derived tick floor and let the CLOB's tick + 2-decimal
     // maker amount absorb the non-cent-aligned cost.
     for (leader_price, tick, qty) in [
@@ -4263,11 +4262,8 @@ fn floor_to_valid_maker_price_does_not_push_below_tick_floor() {
 
 #[tokio::test]
 async fn ratio_fak_even_cent_price_fallback_keeps_tick_aligned_price() {
-    // 7.64 sh at 0.50 is the worst ratio-FAK case after cent_exact_ratio_shares
-    // floors the target to the cent grid: 7.64 * 0.50 = 3.82 (2 decimals).
-    // floor_to_valid_maker_price must NOT push the price below the tick floor;
-    // the CLOB's tick + 2-decimal maker amount absorbs the non-cent-aligned
-    // cost (e.g. 7.64 * 0.499 = 3.81236, which the maker path allows).
+    // Zero-tolerance compatibility case: FAK and GTD use the same price.
+    // The separate tolerance regression covers fractional-cent GTD costs.
     for tick_str in ["0.01", "0.001"] {
         let tick: Decimal = tick_str.parse().unwrap();
         let (db, id, cfg) = ratio_fak_fixture_with_price("38.2", "0.50").await;
@@ -4291,6 +4287,61 @@ async fn ratio_fak_even_cent_price_fallback_keeps_tick_aligned_price() {
         assert_eq!(gtd.buy_budget_usdc.as_ref().unwrap().parse::<Decimal>().unwrap(), cost);
         assert!(cost <= Decimal::new(382, 2), "cost must stay at or below the original FAK reservation (7.64 * 0.50 = 3.82)");
     }
+}
+
+#[tokio::test]
+async fn ratio_fak_tolerance_fallback_preserves_exact_gtd_cost() {
+    // The low-price case also proves that GTD does not inherit FAK's $1 minimum.
+    for (leader, tolerance, fak_price, qty, fak_budget, gtd_budget) in [
+        ("0.48", "0.02", "0.50", "7.64", "3.82", "3.6672"),
+        ("0.10", "0.10", "0.20", "7.6", "1.52", "0.76"),
+    ] {
+        for tick in ["0.01", "0.001"] {
+            let (db, id, cfg) = ratio_fak_fixture_with_price("38.2", leader).await;
+            let raw: String = sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE id = ?")
+                .bind(id).fetch_one(&db.pool).await.unwrap();
+            let mut policy: PolicySnapshot = serde_json::from_str(&raw).unwrap();
+            policy.price_tolerance_abs = Some(tolerance.to_owned());
+            sqlx::query("UPDATE copy_intents SET config_snapshot_json = ? WHERE id = ?")
+                .bind(serde_json::to_string(&policy).unwrap()).bind(id).execute(&db.pool).await.unwrap();
+            let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
+            venue.with_minimum_tick_size(tick.parse().unwrap());
+            let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)),
+                &venue, &venue, &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+            assert_eq!(result, OrchestrateOutcome::Resting, "leader={leader} tick={tick}");
+            let rows: Vec<String> = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ? ORDER BY attempt_number")
+                .bind(id).fetch_all(&db.pool).await.unwrap();
+            assert_eq!(rows.len(), 2);
+            let fak: PreparedOrderEnvelope = serde_json::from_str(&rows[0]).unwrap();
+            let gtd: PreparedOrderEnvelope = serde_json::from_str(&rows[1]).unwrap();
+            let decimal = |s: &str| s.parse::<Decimal>().unwrap();
+            assert_eq!(fak.order_type, "FAK");
+            assert_eq!(decimal(&fak.price), decimal(fak_price));
+            assert_eq!(decimal(&fak.size), decimal(qty));
+            let original = decimal(fak.buy_budget_usdc.as_ref().unwrap());
+            assert_eq!(original, decimal(fak_budget));
+            assert_eq!(gtd.order_type, "GTD");
+            assert!(gtd.post_only);
+            assert_eq!(decimal(&gtd.size), decimal(qty));
+            assert_eq!(decimal(&gtd.price), decimal(leader));
+            let cost = decimal(gtd.buy_budget_usdc.as_ref().unwrap());
+            assert_eq!(cost, decimal(gtd_budget));
+            assert!(cost <= original);
+            let persisted: String = sqlx::query_scalar("SELECT planned_notional_usdc FROM copy_intents WHERE id = ?")
+                .bind(id).fetch_one(&db.pool).await.unwrap();
+            assert_eq!(decimal(&persisted), cost);
+        }
+    }
+}
+
+#[tokio::test]
+async fn gtd_repricing_cannot_exceed_original_fak_reservation() {
+    let (db, id, _) = ratio_fak_fixture_with_price("38.2", "0.50").await;
+    let mut claimed = claim_or_resume_intent(&db, id).await.unwrap().unwrap();
+    claimed.existing_decision = Some((Decimal::new(764, 2), Decimal::new(50, 2), Decimal::new(382, 2)));
+    let result = reprice_fixed_share_buy_after_no_fak(&db, &FixedBalance(Decimal::new(100, 0)),
+        &claimed, Decimal::new(75, 2)).await.unwrap();
+    assert!(matches!(result, SizingOutcome::Rejected("GTD maker cost exceeds original FAK reservation")));
 }
 
 #[tokio::test]

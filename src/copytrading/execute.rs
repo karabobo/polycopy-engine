@@ -721,7 +721,7 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
             "no-FAK maker fallback requires a shares-pinned policy",
         ));
     }
-    let Some((qty, _, _)) = claimed.existing_decision else {
+    let Some((qty, _, original_fak_budget)) = claimed.existing_decision else {
         return Ok(SizingOutcome::NeedsReconcile(
             "no-FAK retry is missing its persisted fixed-share decision",
         ));
@@ -752,15 +752,16 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
             "fresh-book sweep limit is outside the CLOB open price interval",
         ));
     }
+    // This path prepares a GTD limit order, not an FAK market order.
+    // Tick-aligned price times two-decimal shares may cost fractional cents.
+    // Keep that exact cost; the caller checks the GTD market minimum shares.
     let budget = (qty * sweep_limit_price).normalize();
-    if budget <= Decimal::ZERO || budget.scale() > 2 {
-        return Ok(SizingOutcome::Rejected(
-            "fixed shares at fresh-book sweep limit cannot produce a cent maker amount",
-        ));
+    if budget <= Decimal::ZERO {
+        return Ok(SizingOutcome::Rejected("GTD maker cost must be positive"));
     }
-    if budget < Decimal::ONE {
+    if budget > original_fak_budget {
         return Ok(SizingOutcome::Rejected(
-            "fresh-book sweep buy notional is below the CLOB minimum of 1 USDC",
+            "GTD maker cost exceeds original FAK reservation",
         ));
     }
     let collateral = match balance_reader.collateral_balance_strict().await {
