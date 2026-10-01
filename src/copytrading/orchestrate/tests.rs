@@ -11,6 +11,8 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 
 use super::*;
+#[path = "latency_tests.rs"]
+mod latency_tests;
 
 #[path = "runner_tests.rs"]
 mod runner_tests;

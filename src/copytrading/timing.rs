@@ -27,6 +27,8 @@ tokio::task_local! {
 struct IntentTiming {
     buy: bool,
     balance: Duration,
+    market: Duration,
+    book: Duration,
     build: Duration,
     sign: Duration,
     negrisk: Duration,
@@ -36,7 +38,7 @@ struct IntentTiming {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Stage { Balance, Build, Sign, NegRisk, Submit }
+pub(crate) enum Stage { Balance, Market, Book, Build, Sign, NegRisk, Submit }
 
 pub(crate) struct Span { stage: Stage, start: Instant }
 
@@ -51,6 +53,8 @@ impl Drop for Span {
             let mut timing = cell.borrow_mut();
             match self.stage {
                 Stage::Balance => timing.balance += elapsed,
+                Stage::Market => timing.market += elapsed,
+                Stage::Book => timing.book += elapsed,
                 Stage::Build => timing.build += elapsed,
                 Stage::Sign => timing.sign += elapsed,
                 Stage::NegRisk => timing.negrisk += elapsed,
@@ -79,8 +83,8 @@ impl IntentTiming {
             .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
             .unwrap_or_else(|| "none".to_owned());
         format!(
-            "intent {intent_id} timing: tick_wait={tick_wait} balance={} build={} sign={} negrisk={} submit_rtt={} total={} submit_at={} reply_at={} unit=ms",
-            self.balance.as_millis(), self.build.as_millis(), self.sign.as_millis(),
+            "intent {intent_id} timing: tick_wait={tick_wait} balance={} market={} book={} build={} sign={} negrisk={} submit_rtt={} total={} submit_at={} reply_at={} unit=ms",
+            self.balance.as_millis(), self.market.as_millis(), self.book.as_millis(), self.build.as_millis(), self.sign.as_millis(),
             self.negrisk.as_millis(), self.submit_rtt.as_millis(), total.as_millis(),
             wall(self.submit_at), wall(self.reply_at),
         )
@@ -112,11 +116,30 @@ pub(crate) async fn instrument<T>(pool: &sqlx::SqlitePool, intent_id: i64, work:
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn market_and_book_delays_are_named_in_the_timing_line() {
+        CURRENT.scope(RefCell::new(IntentTiming::default()), async {
+            let start = Instant::now();
+            for stage in [Stage::Market, Stage::Book] {
+                let guard = span(stage);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                drop(guard);
+            }
+            CURRENT.with(|cell| {
+                let timing = cell.borrow();
+                assert_eq!(timing.market + timing.book, start.elapsed());
+                let line = timing.line(1, start.elapsed(), None);
+                assert!(line.contains("market=200 book=200"));
+                assert!(line.contains("total=400"));
+            });
+        }).await;
+    }
+
     #[test]
     fn timing_line_contains_all_stages_and_separate_wall_clocks() {
         let timing = IntentTiming::default();
         let line = timing.line(7, Duration::from_millis(23), Some(Duration::from_millis(12)));
-        for field in ["intent 7 timing:", "tick_wait=", "balance=", "build=", "sign=", "negrisk=", "submit_rtt=", "submit_at=none", "reply_at=none", "total=23"] {
+        for field in ["intent 7 timing:", "tick_wait=", "balance=", "market=", "book=", "build=", "sign=", "negrisk=", "submit_rtt=", "submit_at=none", "reply_at=none", "total=23"] {
             assert!(line.contains(field), "{field}: {line}");
         }
     }

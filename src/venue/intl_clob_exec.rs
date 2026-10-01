@@ -45,6 +45,7 @@ pub struct IntlClobCopyAdapter {
     client: Client<Authenticated<Normal>>,
     read: IntlClobReadAdapter,
     signer: PrivateKeySigner,
+    markets: std::sync::Arc<tokio::sync::Mutex<HashMap<String, (tokio::time::Instant, polymarket_client_sdk_v2::clob::types::response::MarketResponse)>>>,
 }
 
 impl IntlClobCopyAdapter {
@@ -124,6 +125,7 @@ impl IntlClobCopyAdapter {
             client,
             read,
             signer,
+            markets: Default::default(),
         })
     }
 
@@ -144,6 +146,29 @@ impl IntlClobCopyAdapter {
             self.client.fee_rate_bps(token).await.map_err(|error| error.to_string())?;
         }
         Ok(())
+    }
+
+    /// Cache raw responses only. Expiry of the signed order is derived later.
+    pub async fn cached_market(&self, condition: &str) -> Result<polymarket_client_sdk_v2::clob::types::response::MarketResponse, String> {
+        let mut markets = self.markets.lock().await;
+        let now = chrono::Utc::now();
+        markets.retain(|_, (fetched, market)| fetched.elapsed() < std::time::Duration::from_secs(60)
+            && market.end_date_iso.is_none_or(|end| end > now));
+        if let Some((_, market)) = markets.get(condition) { return Ok(market.clone()); }
+        // Never hold the cache lock over HTTP: a slow advisory warmer must
+        // not serialize unrelated execution lookups behind its request.
+        drop(markets);
+        let market = self.client.market(condition).await.map_err(|error| format!("market end lookup failed: {error}"))?;
+        if market.end_date_iso.is_none_or(|end| end > chrono::Utc::now()) {
+            let mut markets = self.markets.lock().await;
+            if markets.len() >= 256 {
+                if let Some(oldest) = markets.iter().min_by_key(|(_, (time, _))| *time).map(|(key, _)| key.clone()) {
+                    markets.remove(&oldest);
+                }
+            }
+            markets.insert(condition.to_owned(), (tokio::time::Instant::now(), market.clone()));
+        }
+        Ok(market)
     }
 
     pub fn read_adapter(&self) -> &IntlClobReadAdapter {
