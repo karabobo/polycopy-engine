@@ -73,7 +73,7 @@ async fn warmed_signing_client_builds_and_signs_without_network_calls() {
                 else if path.starts_with("/markets/") { serde_json::json!({
                     "enable_order_book":true,"active":true,"closed":false,"archived":false,"accepting_orders":true,
                     "minimum_order_size":"5","minimum_tick_size":"0.01","question":"test","description":"test","market_slug":"test",
-                    "end_date_iso":"2099-01-01T00:00:00Z","seconds_delay":0,"maker_base_fee":"0","taker_base_fee":"0",
+                    "end_date_iso":chrono::Utc::now().date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc().to_rfc3339(),"seconds_delay":0,"maker_base_fee":"0","taker_base_fee":"0",
                     "notifications_enabled":false,"neg_risk":false,"icon":"","image":"","rewards":{"rates":null,"min_size":0,"max_spread":0},"is_50_50_outcome":false
                 }) }
                 else { panic!("unexpected venue request: {path}") };
@@ -96,18 +96,27 @@ async fn warmed_signing_client_builds_and_signs_without_network_calls() {
         let second = adapter.clone().market_spec_for_gtd(&condition).await.unwrap();
         assert!(second.expires_at > first.expires_at, "derive expiry from current time, not cached spec");
         assert_eq!(calls.load(Ordering::SeqCst), warmed_count, "warmer and both preparations share the market cache");
+        let market = adapter.cached_market(&condition).await.unwrap();
+        assert!(market.end_date_iso.unwrap() <= chrono::Utc::now());
+        assert!(market.accepting_orders && !market.closed);
+        assert_eq!(calls.load(Ordering::SeqCst), warmed_count, "stale midnight end_date_iso must not disable caching");
         {
             let mut markets = adapter.markets.lock().await;
-            markets.get_mut(&condition).unwrap().1.end_date_iso = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
+            markets.get_mut(&condition).unwrap().0 = tokio::time::Instant::now() - std::time::Duration::from_secs(60);
         }
         adapter.market_spec_for_gtd(&condition).await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), warmed_count + 1, "past-end response is never served from cache");
-        {
-            let mut markets = adapter.markets.lock().await;
-            markets.get_mut(&condition).unwrap().0 = tokio::time::Instant::now() - std::time::Duration::from_secs(61);
+        assert_eq!(calls.load(Ordering::SeqCst), warmed_count + 1, "TTL must expire at 60 seconds");
+        for (closed, accepting_orders) in [(true, true), (false, false)] {
+            {
+                let mut markets = adapter.markets.lock().await;
+                let market = &mut markets.get_mut(&condition).unwrap().1;
+                market.closed = closed;
+                market.accepting_orders = accepting_orders;
+            }
+            let error = adapter.market_spec_for_gtd(&condition).await.unwrap_err();
+            assert!(error.contains("closed or not accepting orders"), "{error}");
+            assert_eq!(calls.load(Ordering::SeqCst), warmed_count + 1, "cached responses must still pass through derive validation");
         }
-        adapter.market_spec_for_gtd(&condition).await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), warmed_count + 2, "TTL must expire");
         adapter.warm_token_metadata("123456").await.unwrap();
         let before = calls.load(Ordering::SeqCst);
         assert!(before > 0);
