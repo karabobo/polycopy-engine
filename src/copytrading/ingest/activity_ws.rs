@@ -250,7 +250,7 @@ pub async fn run_with_execution_gate(
     resolver: &AddressResolver,
     execution_gate: WsExecutionGate,
 ) -> ! {
-    run_with_wakeup(pool, resolver, execution_gate, None).await
+    run_with_wakeup(pool, resolver, execution_gate, None, None).await
 }
 
 pub(super) async fn run_with_wakeup(
@@ -258,11 +258,12 @@ pub(super) async fn run_with_wakeup(
     resolver: &AddressResolver,
     execution_gate: WsExecutionGate,
     wakeup: Option<std::sync::Arc<tokio::sync::Notify>>,
+    prefetch: Option<tokio::sync::mpsc::Sender<String>>,
 ) -> ! {
     let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
     execution_gate.mark_disconnected();
     loop {
-        match run_once(&pool, resolver, &mut reconnect_delay, &execution_gate, wakeup.as_deref()).await {
+        match run_once(&pool, resolver, &mut reconnect_delay, &execution_gate, wakeup.as_deref(), prefetch.as_ref()).await {
             Err(error) => {
                 execution_gate.mark_disconnected();
                 eprintln!("activity ws: {error}, reconnecting in {reconnect_delay:?}");
@@ -294,6 +295,7 @@ async fn run_once(
     reconnect_delay: &mut Duration,
     execution_gate: &WsExecutionGate,
     wakeup: Option<&tokio::sync::Notify>,
+    prefetch: Option<&tokio::sync::mpsc::Sender<String>>,
 ) -> Result<std::convert::Infallible, ActivityWsError> {
     ensure_crypto_provider_installed();
 
@@ -361,6 +363,10 @@ async fn run_once(
                             if matches!(&outcome, ProcessOutcome::Ingested { .. }) {
                                 if let Some(wakeup) = wakeup {
                                     wakeup.notify_one();
+                                }
+                                if let (Some(sender), ParseResult::Trade(trade)) = (prefetch, normalize::parse(&text)) {
+                                    // Bounded, nonblocking advisory hint, not executable work.
+                                    let _ = sender.try_send(trade.token_id);
                                 }
                             }
                             if let ProcessOutcome::DatabaseError(_) = &outcome {

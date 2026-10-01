@@ -703,7 +703,6 @@ where
     let envelope = if decision.maker_only {
         match prepare_maker_only_envelope(envelopes, &claimed.condition_id, &decision, claimed.leader_price, now).await {
             Ok(maker) => {
-                record_maker_book_best_effort(pool, intent_id, &maker).await;
                 let attempt_number = next_attempt_number(pool, intent_id).await?;
                 load_or_prepare_attempt(pool, intent_id, attempt_number, &maker.envelope)
                     .await?;
@@ -719,7 +718,9 @@ where
                     &attempt.envelope,
                 )
                 .await?;
-                return submit_prepared(pool, execution, marker, intent_id, attempt, now).await;
+                let outcome = submit_prepared(pool, execution, marker, intent_id, attempt, now).await;
+                record_maker_book_best_effort(pool, intent_id, &maker).await;
+                return outcome;
             }
             Err(MakerOnlyError::Expired) => {
                 cancel_expired_intent(pool, claimed.intent_id).await?;

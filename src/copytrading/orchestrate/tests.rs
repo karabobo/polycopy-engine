@@ -11,6 +11,9 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 
 use super::*;
+
+#[path = "runner_tests.rs"]
+mod runner_tests;
 use crate::copytrading::persistent::{
     init_config, PersistentRuntimeConfig, PersistentSubmitMarker,
 };
@@ -158,6 +161,45 @@ async fn metadata_and_collateral_overlap_before_fak_preparation() {
     }
     assert!(advanced);
     assert_eq!(start.elapsed(), std::time::Duration::from_millis(201));
+}
+
+struct UnavailablePrefetch {
+    venue: FakeVenue,
+    timeout: bool,
+    normal_preparations: AtomicU64,
+}
+
+impl EnvelopeFactory for UnavailablePrefetch {
+    fn warm_metadata<'a>(&'a self, _: &'a str) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            if self.timeout {
+                std::future::pending::<()>().await;
+            }
+            Err("advisory metadata unavailable".to_owned())
+        })
+    }
+
+    async fn prepare(&self, decision: &SizedDecision) -> Result<PreparedOrderEnvelope, String> {
+        self.normal_preparations.fetch_add(1, Ordering::SeqCst);
+        self.venue.prepare(decision).await
+    }
+}
+
+#[tokio::test]
+async fn prefetch_error_or_timeout_still_uses_normal_preparation() {
+    for timeout in [false, true] {
+        let (db, id, _) = ratio_fak_fixture("38.46").await;
+        let venue = FakeVenue::succeeding(Decimal::ZERO);
+        let factory = UnavailablePrefetch {
+            venue: FakeVenue::succeeding(Decimal::ZERO), timeout,
+            normal_preparations: AtomicU64::new(0),
+        };
+        let outcome = execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)),
+            &venue, &factory, &EmptyHistory, id, Utc::now()).await.unwrap();
+        assert!(matches!(outcome, OrchestrateOutcome::Filled { .. }));
+        assert_eq!(factory.normal_preparations.load(Ordering::SeqCst), 1);
+        assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
+    }
 }
 
 struct TestDb {
@@ -1899,6 +1941,42 @@ async fn maker_snapshot_records_decision_fields_and_failure_is_nonblocking() {
             assert!(DateTime::parse_from_rfc3339(time).is_ok());
         }
     }
+}
+
+#[tokio::test]
+async fn successful_maker_submit_survives_diagnostic_write_failure() {
+    let (db, id, cfg) = ratio_fak_fixture("38.46").await;
+    set_maker_only_policy(&db, id).await;
+    // Record that diagnostics ran after acceptance, then fail the insert.
+    // RAISE(FAIL) preserves earlier trigger statements, unlike RAISE(ABORT).
+    sqlx::raw_sql("CREATE TABLE diagnostic_probe (accepted INTEGER);
+        CREATE TRIGGER fail_book_diagnostic BEFORE INSERT ON intent_book_snapshots
+        BEGIN
+          INSERT INTO diagnostic_probe SELECT COUNT(*) FROM order_attempts
+            WHERE intent_id = NEW.intent_id AND status = 'accepted';
+          SELECT RAISE(FAIL, 'injected diagnostic failure');
+        END;")
+        .execute(&db.pool).await.unwrap();
+    let venue = FakeVenue::succeeding(Decimal::new(5, 0));
+    let outcome = execute_one_intent_with_marker(
+        &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
+        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now(),
+    ).await.unwrap();
+    assert_eq!(outcome, OrchestrateOutcome::Resting);
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
+    let accepted: i64 = sqlx::query_scalar("SELECT accepted FROM diagnostic_probe")
+        .fetch_one(&db.pool).await.unwrap();
+    assert_eq!(accepted, 1, "diagnostic must run only after successful submit");
+    let state: (String, String) = sqlx::query_as(
+        "SELECT a.status, i.status FROM order_attempts a JOIN copy_intents i ON i.id = a.intent_id WHERE i.id = ?"
+    ).bind(id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(state, ("accepted".to_owned(), "in_progress".to_owned()));
+    for table in ["reconciliation_cases", "persistent_execution_fuse", "intent_book_snapshots"] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(count, 0, "{table}");
+    }
+    assert!(!gtd_poll_requires_fuse(&outcome));
 }
 
 #[tokio::test]

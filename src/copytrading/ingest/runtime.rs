@@ -67,6 +67,15 @@ pub fn spawn_supervised_ingest(
     resolver: Arc<AddressResolver>,
     backfill_every: Duration,
 ) -> Result<IngestSupervisor, Box<dyn Error>> {
+    spawn_supervised_ingest_with_prefetch(pool, resolver, backfill_every, None)
+}
+
+pub fn spawn_supervised_ingest_with_prefetch(
+    pool: SqlitePool,
+    resolver: Arc<AddressResolver>,
+    backfill_every: Duration,
+    prefetch: Option<tokio::sync::mpsc::Sender<String>>,
+) -> Result<IngestSupervisor, Box<dyn Error>> {
     let backfill_client = polymarket_client_sdk_v2::data::Client::new(DATA_API_HOST)?;
     let execution_gate = WsExecutionGate::default();
     let ws_pool = pool.clone();
@@ -75,7 +84,7 @@ pub fn spawn_supervised_ingest(
     let wakeup = Arc::new(tokio::sync::Notify::new());
     let ws_wakeup = wakeup.clone();
     let realtime = tokio::spawn(async move {
-        activity_ws::run_with_wakeup(ws_pool, ws_resolver.as_ref(), ws_gate, Some(ws_wakeup)).await;
+        activity_ws::run_with_wakeup(ws_pool, ws_resolver.as_ref(), ws_gate, Some(ws_wakeup), prefetch).await;
     });
     let audit = tokio::spawn(async move {
         run_audit_backfill(pool, resolver, backfill_client, backfill_every).await;

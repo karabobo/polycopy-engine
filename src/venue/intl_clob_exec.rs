@@ -592,6 +592,10 @@ impl std::error::Error for CopyAdapterError {
 }
 
 #[cfg(test)]
+#[path = "metadata_cache_tests.rs"]
+mod metadata_cache_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rust_decimal::Decimal as RustDecimal;
