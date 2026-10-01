@@ -468,12 +468,22 @@ where
 /// edit can't accidentally drop the best-ask fetch from one path and not
 /// the other. The caller owns the post-failure `reject_pre_submit_intent`
 /// call so the same intent-state guarantee applies on both code paths.
+async fn prefetch_maker_book<F: EnvelopeFactory>(pool: &SqlitePool, envelopes: &F, claimed: &ClaimedIntent) -> Option<Result<BookObservation, String>> {
+    if claimed.side != super::execute::Side::Buy { return None; }
+    // Advisory read only: sizing remains authoritative for policy errors and gates.
+    let policy = super::execute::load_policy_snapshot(pool, claimed.intent_id).await.ok()?;
+    if !policy.maker_only { return None; }
+    let _span = super::timing::span(super::timing::Stage::Book);
+    Some(envelopes.fetch_best_ask_for_maker_only(&claimed.token_id, claimed.leader_price).await)
+}
+
 async fn prepare_maker_only_envelope<F>(
     envelopes: &F,
     condition_id: &str,
     decision: &SizedDecision,
     leader_price: Decimal,
     now: DateTime<Utc>,
+    prefetched_book: Option<Result<BookObservation, String>>,
 ) -> Result<MakerOnlyEnvelope, MakerOnlyError>
 where
     F: EnvelopeFactory,
@@ -483,10 +493,12 @@ where
             "maker-only GTD requires a positive share quantity with at most two decimals".to_owned(),
         ));
     }
+    let market_span = super::timing::span(super::timing::Stage::Market);
     let market = envelopes
         .market_spec_for_gtd(condition_id)
         .await
         .map_err(MakerOnlyError::MarketSpec)?;
+    drop(market_span);
     if market.expires_at <= now {
         return Err(MakerOnlyError::Expired);
     }
@@ -496,10 +508,13 @@ where
             decision.qty, market.minimum_order_size,
         )));
     }
-    let book = envelopes
-        .fetch_best_ask_for_maker_only(&decision.token_id, leader_price)
-        .await
-        .map_err(MakerOnlyError::BestAsk)?;
+    let book = match prefetched_book {
+        Some(result) => result,
+        None => {
+            let _span = super::timing::span(super::timing::Stage::Book);
+            envelopes.fetch_best_ask_for_maker_only(&decision.token_id, leader_price).await
+        }
+    }.map_err(MakerOnlyError::BestAsk)?;
     let best_ask = book.best_ask.ok_or_else(|| MakerOnlyError::BestAsk("order book has no asks".to_owned()))?;
     // Per docs/maker-only-post-only-crosses-book-bug.md Fix section:
     // venue evidence (5/5 attempts for intent 721) confirms a post-only BUY
@@ -669,8 +684,9 @@ where
 
     // Start advisory token lookups alongside sizing's strict collateral read.
     // Sizing keeps its original gate order and remains the only decision writer.
-    let (sizing, _) = tokio::join!(
+    let (sizing, book, _) = tokio::join!(
         size_and_reserve(pool, balance_reader, &claimed),
+        prefetch_maker_book(pool, envelopes, &claimed),
         async {
             if claimed.side == super::execute::Side::Buy && claimed.existing_decision.is_none() {
                 let _ = tokio::time::timeout(
@@ -701,7 +717,7 @@ where
     };
 
     let envelope = if decision.maker_only {
-        match prepare_maker_only_envelope(envelopes, &claimed.condition_id, &decision, claimed.leader_price, now).await {
+        match prepare_maker_only_envelope(envelopes, &claimed.condition_id, &decision, claimed.leader_price, now, book).await {
             Ok(maker) => {
                 let attempt_number = next_attempt_number(pool, intent_id).await?;
                 load_or_prepare_attempt(pool, intent_id, attempt_number, &maker.envelope)
@@ -1034,6 +1050,19 @@ enum RetryPreparation {
     Rejected,
 }
 
+/// Only an explicitly rejected post-only crossing can request an early round.
+/// The next round still reclaims the intent and runs every normal execution gate.
+pub async fn immediate_crossing_retry(pool: &SqlitePool, intent_id: i64) -> Result<bool, OrchestrateError> {
+    let Some(attempt) = load_latest_attempt(pool, intent_id).await? else { return Ok(false); };
+    if attempt.envelope.order_type != "GTD" || attempt.status != "rejected" { return Ok(false); }
+    if permitted_recovery_action(&attempt.status, true, attempts_in_window(pool, intent_id).await?) != RecoveryAction::MayPrepareNewAttempt { return Ok(false); }
+    let eligible: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM order_attempts a JOIN copy_intents i ON i.id = a.intent_id WHERE a.id = ? AND i.status = 'in_progress' AND a.failure_detail LIKE '%post-only%' AND a.failure_detail LIKE '%order crosses book%' AND (i.decision_deadline_at IS NULL OR i.decision_deadline_at > ?))"
+    ).bind(attempt.id).bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .fetch_one(pool).await.map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+    Ok(eligible != 0)
+}
+
 async fn is_explicit_no_fak_rejection(
     pool: &SqlitePool,
     attempt_id: i64,
@@ -1260,7 +1289,11 @@ where
     B: StrictAccountBalanceReader,
     F: EnvelopeFactory,
 {
-    let decision = match size_and_reserve(pool, balance_reader, claimed).await? {
+    let (sizing, book) = tokio::join!(
+        size_and_reserve(pool, balance_reader, claimed),
+        prefetch_maker_book(pool, envelopes, claimed),
+    );
+    let decision = match sizing? {
         SizingOutcome::Decision(decision) => decision,
         SizingOutcome::NeedsReconcile(reason) => {
             open_execute_case(pool, claimed, reason).await?;
@@ -1289,7 +1322,7 @@ where
         // condition or, worse, race the deadline by the few hundred
         // microseconds between resume and prepare. The fresh-path check
         // stands; this resume path inherits it.
-        match prepare_maker_only_envelope(envelopes, &claimed.condition_id, &decision, claimed.leader_price, now).await {
+        match prepare_maker_only_envelope(envelopes, &claimed.condition_id, &decision, claimed.leader_price, now, book).await {
             Ok(maker) => {
                 record_maker_book_best_effort(pool, claimed.intent_id, &maker).await;
                 let attempt_number = next_attempt_number(pool, claimed.intent_id).await?;
@@ -1862,13 +1895,8 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
         &'a self,
         condition_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<GtdMarketSpec, String>> + Send + 'a>> {
-        let client = self.client().clone();
-        let condition_id = condition_id.to_owned();
         Box::pin(async move {
-            let market = client
-                .market(&condition_id)
-                .await
-                .map_err(|error| format!("market end lookup failed: {error}"))?;
+            let market = self.cached_market(condition_id).await?;
             derive_gtd_market_spec(&market, Utc::now())
         })
     }

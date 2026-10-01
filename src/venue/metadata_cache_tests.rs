@@ -2,6 +2,45 @@ use super::*;
 use std::{io::{Read, Write}, net::TcpListener, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
 use crate::copytrading::orchestrate::EnvelopeFactory;
 
+fn read_request_headers(reader: &mut impl Read) -> std::io::Result<Vec<u8>> {
+    let mut headers = Vec::new();
+    let mut chunk = [0; 1024];
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "incomplete HTTP headers"));
+        }
+        headers.extend_from_slice(&chunk[..n]);
+        if headers.len() > 8192 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "HTTP headers exceed test limit"));
+        }
+        if headers.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+            return Ok(headers);
+        }
+    }
+}
+
+#[test]
+fn request_headers_allow_fragmented_reads_and_reject_incomplete_requests() {
+    struct Fragmented(std::io::Cursor<Vec<u8>>);
+    impl Read for Fragmented {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            let n = output.len().min(3);
+            self.0.read(&mut output[..n])
+        }
+    }
+    let request = b"GET /version HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let mut fragmented = Fragmented(std::io::Cursor::new(request.to_vec()));
+    assert_eq!(read_request_headers(&mut fragmented).unwrap(), request);
+    let error = read_request_headers(&mut &b"GET /version HTTP/1.1\r\n"[..]).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    let error = read_request_headers(&mut &vec![b'x'; 8193][..]).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+}
+
 #[tokio::test]
 async fn warmed_signing_client_builds_and_signs_without_network_calls() {
     // Local counting HTTP venue; never contacts Polymarket or submits orders.
@@ -17,13 +56,12 @@ async fn warmed_signing_client_builds_and_signs_without_network_calls() {
             let Ok((mut stream, _)) = listener.accept() else {
                 std::thread::sleep(std::time::Duration::from_millis(1)); continue;
             };
+            // macOS may inherit O_NONBLOCK from the listener. Wait for the
+            // request instead of dropping a connection whose data is in flight.
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
-            let mut bytes = [0; 8192];
-            let n = match stream.read(&mut bytes) {
-                Ok(0) | Err(_) => continue,
-                Ok(n) => n,
-            };
-            let request = String::from_utf8_lossy(&bytes[..n]);
+            let bytes = read_request_headers(&mut stream).expect("complete HTTP request headers");
+            let request = String::from_utf8_lossy(&bytes);
             let path = request.split_whitespace().nth(1).unwrap();
             count.fetch_add(1, Ordering::SeqCst);
             let condition = format!("0x{}", "11".repeat(32));
@@ -32,6 +70,12 @@ async fn warmed_signing_client_builds_and_signs_without_network_calls() {
                 else if path.starts_with("/version") { serde_json::json!({"version":2}) }
                 else if path.starts_with("/markets-by-token") { serde_json::json!({"condition_id":condition,"primary_token_id":"123456","secondary_token_id":"654321"}) }
                 else if path.starts_with("/clob-markets") { serde_json::json!({"c":condition,"t":[{"t":"123456","o":"Yes"},{"t":"654321","o":"No"}],"mts":"0.01","mos":"5","nr":false,"fd":{"r":0,"e":0,"to":false}}) }
+                else if path.starts_with("/markets/") { serde_json::json!({
+                    "enable_order_book":true,"active":true,"closed":false,"archived":false,"accepting_orders":true,
+                    "minimum_order_size":"5","minimum_tick_size":"0.01","question":"test","description":"test","market_slug":"test",
+                    "end_date_iso":chrono::Utc::now().date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc().to_rfc3339(),"seconds_delay":0,"maker_base_fee":"0","taker_base_fee":"0",
+                    "notifications_enabled":false,"neg_risk":false,"icon":"","image":"","rewards":{"rates":null,"min_size":0,"max_spread":0},"is_50_50_outcome":false
+                }) }
                 else { panic!("unexpected venue request: {path}") };
             let body = body.to_string();
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
@@ -42,8 +86,37 @@ async fn warmed_signing_client_builds_and_signs_without_network_calls() {
     let credentials = Credentials::new(Default::default(), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(), "test".to_owned());
     let client = Client::new(&host, Config::default()).unwrap()
         .authentication_builder(&signer).credentials(credentials).authenticate().await.unwrap();
-    let adapter = IntlClobCopyAdapter { read: IntlClobReadAdapter::new(client.clone()), client, signer };
+    let adapter = IntlClobCopyAdapter { read: IntlClobReadAdapter::new(client.clone()), client, signer, markets: Default::default() };
     let result = async {
+        let condition = format!("0x{}", "11".repeat(32));
+        crate::copytrading::metadata_warmer::warm_discovered_market(&adapter, &serde_json::json!({"conditionId":condition})).await;
+        let warmed_count = calls.load(Ordering::SeqCst);
+        let first = adapter.market_spec_for_gtd(&condition).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let second = adapter.clone().market_spec_for_gtd(&condition).await.unwrap();
+        assert!(second.expires_at > first.expires_at, "derive expiry from current time, not cached spec");
+        assert_eq!(calls.load(Ordering::SeqCst), warmed_count, "warmer and both preparations share the market cache");
+        let market = adapter.cached_market(&condition).await.unwrap();
+        assert!(market.end_date_iso.unwrap() <= chrono::Utc::now());
+        assert!(market.accepting_orders && !market.closed);
+        assert_eq!(calls.load(Ordering::SeqCst), warmed_count, "stale midnight end_date_iso must not disable caching");
+        {
+            let mut markets = adapter.markets.lock().await;
+            markets.get_mut(&condition).unwrap().0 = tokio::time::Instant::now() - std::time::Duration::from_secs(60);
+        }
+        adapter.market_spec_for_gtd(&condition).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), warmed_count + 1, "TTL must expire at 60 seconds");
+        for (closed, accepting_orders) in [(true, true), (false, false)] {
+            {
+                let mut markets = adapter.markets.lock().await;
+                let market = &mut markets.get_mut(&condition).unwrap().1;
+                market.closed = closed;
+                market.accepting_orders = accepting_orders;
+            }
+            let error = adapter.market_spec_for_gtd(&condition).await.unwrap_err();
+            assert!(error.contains("closed or not accepting orders"), "{error}");
+            assert_eq!(calls.load(Ordering::SeqCst), warmed_count + 1, "cached responses must still pass through derive validation");
+        }
         adapter.warm_token_metadata("123456").await.unwrap();
         let before = calls.load(Ordering::SeqCst);
         assert!(before > 0);

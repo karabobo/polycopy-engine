@@ -4,6 +4,7 @@ use sqlx::SqlitePool;
 use crate::venue::intl_clob_exec::IntlClobCopyAdapter;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
+const RECENT_WINDOWS_SQL: &str = "SELECT o.payload FROM leader_events e INDEXED BY leader_events_occurred_at JOIN leader_event_observations o ON e.id = o.leader_event_id JOIN leader_config l ON l.id = e.leader_id WHERE l.enabled = 1 AND e.occurred_at >= ? ORDER BY e.occurred_at DESC LIMIT 1000";
 
 /// Bounded queue. Dropping a hint is safe: execution performs normal lookups.
 pub fn spawn_ingest_warmer(adapter: IntlClobCopyAdapter) -> (tokio::sync::mpsc::Sender<String>, tokio::task::JoinHandle<()>) {
@@ -56,9 +57,10 @@ pub fn spawn_window_warmer(pool: SqlitePool, adapter: IntlClobCopyAdapter) -> to
 
 async fn recent_windows(pool: &SqlitePool, now: i64) -> Result<BTreeSet<String>, String> {
     // Read-only observations of enabled leaders. Never create executable work.
-    let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT o.payload FROM leader_event_observations o JOIN leader_events e ON e.id = o.leader_event_id JOIN leader_config l ON l.id = e.leader_id WHERE l.enabled = 1 AND julianday(e.observed_at) >= julianday('now', '-1 day') ORDER BY e.id DESC LIMIT 1000"
-    ).fetch_all(pool).await.map_err(|e| e.to_string())?;
+    let cutoff = chrono::DateTime::from_timestamp(now - 86400, 0)
+        .ok_or_else(|| "invalid warmer cutoff".to_owned())?
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let rows: Vec<String> = sqlx::query_scalar(RECENT_WINDOWS_SQL).bind(cutoff).fetch_all(pool).await.map_err(|e| e.to_string())?;
     let mut slugs = BTreeSet::new();
     for raw in rows {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
@@ -83,6 +85,7 @@ async fn warm_windows(pool: &SqlitePool, adapter: &IntlClobCopyAdapter, http: &r
         };
         for market in markets {
             if market.get("slug").and_then(|v| v.as_str()) != Some(&slug) { continue; }
+            warm_discovered_market(adapter, &market).await;
             let tokens = match market.get("clobTokenIds") {
                 Some(serde_json::Value::String(raw)) => serde_json::from_str::<Vec<String>>(raw).unwrap_or_default(),
                 Some(serde_json::Value::Array(values)) => values.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
@@ -92,6 +95,16 @@ async fn warm_windows(pool: &SqlitePool, adapter: &IntlClobCopyAdapter, http: &r
         }
     }
     Ok(())
+}
+
+pub(crate) async fn warm_discovered_market(adapter: &IntlClobCopyAdapter, market: &serde_json::Value) {
+    if let Some(condition) = market.get("conditionId").and_then(|v| v.as_str()) {
+        match tokio::time::timeout(TIMEOUT, adapter.cached_market(condition)).await {
+            Ok(Ok(_)) => {},
+            Ok(Err(error)) => eprintln!("market prefetch failed: {error}"),
+            Err(_) => eprintln!("market prefetch timed out"),
+        }
+    }
 }
 
 async fn discover_market(http: &reqwest::Client, slug: &str) -> Result<Vec<serde_json::Value>, reqwest::Error> {
@@ -108,15 +121,19 @@ mod tests {
         let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
             .connect("sqlite::memory:").await.unwrap();
         sqlx::raw_sql("CREATE TABLE leader_config(id INTEGER, enabled INTEGER);
-            CREATE TABLE leader_events(id INTEGER, leader_id INTEGER, observed_at TEXT);
+            CREATE TABLE leader_events(id INTEGER, leader_id INTEGER, occurred_at TEXT);
+            CREATE INDEX leader_events_occurred_at ON leader_events(occurred_at);
             CREATE TABLE leader_event_observations(leader_event_id INTEGER, payload TEXT);
             INSERT INTO leader_config VALUES (1,1),(2,0);
-            INSERT INTO leader_events VALUES (1,1,datetime('now')),(2,2,datetime('now')),(3,1,datetime('now','-2 day'));
+            INSERT INTO leader_events VALUES (1,1,'1970-01-01T00:20:00.000Z'),(2,2,'1970-01-01T00:20:00.000Z'),(3,1,'1969-12-29T00:00:00.000Z');
             INSERT INTO leader_event_observations VALUES
             (1,'{\"payload\":{\"slug\":\"btc-updown-5m-900\"}}'),
             (2,'{\"slug\":\"eth-updown-5m-900\"}'),
             (3,'{\"slug\":\"sol-updown-15m-900\"}');")
             .execute(&pool).await.unwrap();
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!("EXPLAIN QUERY PLAN {RECENT_WINDOWS_SQL}"))
+            .bind("1969-12-31T00:20:50.000Z").fetch_all(&pool).await.unwrap();
+        assert!(plan.iter().any(|row| row.3.contains("USING INDEX leader_events_occurred_at (occurred_at>?)")), "{plan:?}");
         let before: i64 = sqlx::query_scalar("SELECT total_changes()")
             .fetch_one(&pool).await.unwrap();
         sqlx::query("PRAGMA query_only = ON").execute(&pool).await.unwrap();

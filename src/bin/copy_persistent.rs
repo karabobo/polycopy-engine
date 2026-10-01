@@ -154,6 +154,7 @@ mod live {
             // Await every operation before starting the next: hot work no
             // longer waits for resting orders, and account/token writes can
             // never interleave. Polls do not consume the hot work slot.
+            let mut immediate_retry = false;
             for (is_poll, intent_id) in hot_then_polls(work_ids, poll_ids) {
                 let outcome = if is_poll {
                     poll_with_fuse(&pool, &adapter, config.account_id, intent_id, Utc::now()).await
@@ -165,6 +166,10 @@ mod live {
                 };
                 if is_poll && matches!(outcome, Err(OrchestrateError::Persistent(PersistentError::FuseOpen))) {
                     return Err(RunnerError::Persistent(PersistentError::FuseOpen));
+                }
+                if !is_poll && matches!(outcome, Ok(OrchestrateOutcome::Rejected)) {
+                    immediate_retry |= polycopy_engine::copytrading::orchestrate::immediate_crossing_retry(&pool, intent_id)
+                        .await.map_err(|error| RunnerError::Other(error.to_string()))?;
                 }
                 match outcome {
                     Ok(OrchestrateOutcome::Filled { filled_qty }) => {
@@ -266,7 +271,9 @@ mod live {
                 }
             }
 
-            ingest_guard.wait_for_work(config.tick).await;
+            polycopy_engine::copytrading::runner_batch::wait_unless_retry(
+                immediate_retry, ingest_guard.wait_for_work(config.tick),
+            ).await;
         }
     }
 

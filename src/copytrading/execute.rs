@@ -1017,7 +1017,7 @@ fn defensively_cap_below_one(price: Decimal) -> Result<Decimal, &'static str> {
     }
 }
 
-async fn load_policy_snapshot(
+pub(super) async fn load_policy_snapshot(
     pool: &SqlitePool,
     intent_id: i64,
 ) -> Result<PolicySnapshot, ExecuteError> {
