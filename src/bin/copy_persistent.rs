@@ -12,8 +12,9 @@ mod live {
     use polycopy_engine::{
         copytrading::{
             assert_persistent_startup_clear, ensure_fuse_clear, execute_one_intent_with_marker,
-            gtd_poll_requires_fuse, ingest::{spawn_supervised_ingest, AddressResolver},
-            list_runnable_intents_by_phase, poll_accepted_gtd_intent, pause_persistent_fuse,
+            ingest::{spawn_supervised_ingest_with_prefetch, AddressResolver},
+            list_runnable_intents_by_phase, pause_persistent_fuse,
+            runner_batch::{hot_then_polls, poll_with_fuse},
             verify_schedule_compatible_with_pending_work, OrchestrateError, OrchestrateOutcome,
             PersistentError, PersistentRuntimeConfig, PersistentSubmitMarker, EXIT_CONFIG,
             EXIT_LOCK_COLLISION,
@@ -25,6 +26,14 @@ mod live {
     use sqlx::SqlitePool;
 
     const DB_PATH_ENV: &str = "POLYCOPY_DB_PATH";
+
+    struct WarmerGuard(tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>);
+    impl Drop for WarmerGuard {
+        fn drop(&mut self) {
+            self.0.abort();
+            self.1.abort();
+        }
+    }
 
     pub async fn run() -> Result<(), RunnerError> {
         let db_path = env::var(DB_PATH_ENV).map_err(|_| {
@@ -67,7 +76,10 @@ mod live {
             .reload_from_db(&pool)
             .await
             .map_err(|error| RunnerError::Other(error.to_string()))?;
-        let ingest_guard = spawn_supervised_ingest(pool.clone(), resolver, config.backfill_every)
+        let (prefetch, ingest_warmer) = polycopy_engine::copytrading::metadata_warmer::spawn_ingest_warmer(adapter.clone());
+        let window_warmer = polycopy_engine::copytrading::metadata_warmer::spawn_window_warmer(pool.clone(), adapter.clone());
+        let _warmer_guard = WarmerGuard(ingest_warmer, window_warmer);
+        let ingest_guard = spawn_supervised_ingest_with_prefetch(pool.clone(), resolver, config.backfill_every, Some(prefetch))
             .map_err(|error| RunnerError::Other(error.to_string()))?;
         let marker = PersistentSubmitMarker { config: &config };
 
@@ -139,20 +151,19 @@ mod live {
             // rather than once per intent. Rebuilt on the next tick so the
             // figure never outlives the batch it was taken for.
             let collateral = TickCollateralCache::new(adapter.read_adapter());
-            for (is_poll, intent_id) in poll_ids.into_iter().map(|id| (true, id))
-                .chain(work_ids.into_iter().map(|id| (false, id)))
-            {
+            // Await every operation before starting the next: hot work no
+            // longer waits for resting orders, and account/token writes can
+            // never interleave. Polls do not consume the hot work slot.
+            for (is_poll, intent_id) in hot_then_polls(work_ids, poll_ids) {
                 let outcome = if is_poll {
-                    poll_accepted_gtd_intent(&pool, &adapter, intent_id, Utc::now()).await
+                    poll_with_fuse(&pool, &adapter, config.account_id, intent_id, Utc::now()).await
                 } else {
                     execute_one_intent_with_marker(
                         &pool, &collateral, &adapter, &adapter, adapter.read_adapter(),
                         &marker, intent_id, Utc::now(),
                     ).await
                 };
-                if is_poll && outcome.as_ref().is_ok_and(gtd_poll_requires_fuse) {
-                    let reason = format!("GTD poll intent {intent_id} requires reconciliation: {outcome:?}");
-                    open_runtime_fuse(&pool, config.account_id, &reason).await?;
+                if is_poll && matches!(outcome, Err(OrchestrateError::Persistent(PersistentError::FuseOpen))) {
                     return Err(RunnerError::Persistent(PersistentError::FuseOpen));
                 }
                 match outcome {
@@ -255,7 +266,7 @@ mod live {
                 }
             }
 
-            tokio::time::sleep(config.tick).await;
+            ingest_guard.wait_for_work(config.tick).await;
         }
     }
 
@@ -267,6 +278,36 @@ mod live {
         pause_persistent_fuse(pool, account_id, reason, "copy_persistent")
             .await
             .map_err(RunnerError::Persistent)
+    }
+
+    #[cfg(test)]
+    mod scheduling_tests {
+        use super::*;
+        use std::time::Duration;
+
+        #[tokio::test(start_paused = true)]
+        async fn new_submit_precedes_three_polls_and_all_complete_serially() {
+            let start = tokio::time::Instant::now();
+            let mut completed = Vec::new();
+            // All four operations may refer to the same account/token. The
+            // production loop awaits each operation rather than spawning it.
+            for (poll, id) in hot_then_polls(vec![4], vec![1, 2, 3]) {
+                if !poll {
+                    assert_eq!(start.elapsed(), Duration::ZERO);
+                    assert!(completed.is_empty());
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                completed.push((poll, id));
+            }
+            assert_eq!(completed, vec![(false, 4), (true, 1), (true, 2), (true, 3)]);
+            assert_eq!(start.elapsed(), Duration::from_millis(800));
+        }
+
+        #[test]
+        fn polls_run_even_without_hot_work() {
+            assert_eq!(hot_then_polls(vec![], vec![1, 2, 3]).collect::<Vec<_>>(),
+                vec![(true, 1), (true, 2), (true, 3)]);
+        }
     }
 
     async fn retry_local_busy<T, E, F, Fut>(operation: &str, mut work: F) -> Result<T, E>

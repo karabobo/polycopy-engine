@@ -157,6 +157,15 @@ pub fn live_execute_enabled(value: Option<&str>) -> bool {
 /// Builds a `PreparedOrderEnvelope` from a persisted decision. A live
 /// implementation signs once; tests inject a deterministic fake.
 pub trait EnvelopeFactory {
+    /// Advisory metadata only: errors cannot reject an intent, and this must
+    /// never sign an order or mutate the execution ledger.
+    fn warm_metadata<'a>(
+        &'a self,
+        _token_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn prepare(
         &self,
         decision: &SizedDecision,
@@ -607,6 +616,29 @@ where
     H: StrictTradeHistoryReader,
     M: SubmitAttemptMarker,
 {
+    super::timing::instrument(pool, intent_id, execute_instrumented_intent(
+        pool, balance_reader, execution, envelopes, trade_history, marker, intent_id, now,
+    )).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_instrumented_intent<B, E, F, H, M>(
+    pool: &SqlitePool,
+    balance_reader: &B,
+    execution: &E,
+    envelopes: &F,
+    trade_history: &H,
+    marker: &M,
+    intent_id: i64,
+    now: DateTime<Utc>,
+) -> Result<OrchestrateOutcome, OrchestrateError>
+where
+    B: StrictAccountBalanceReader,
+    E: CopyExecution,
+    F: EnvelopeFactory,
+    H: StrictTradeHistoryReader,
+    M: SubmitAttemptMarker,
+{
     if token_has_open_reconciliation_lock(pool, intent_id).await? {
         return Ok(OrchestrateOutcome::Blocked(
             "account/token needs reconciliation",
@@ -616,6 +648,9 @@ where
     let Some(claimed) = claim_or_resume_intent(pool, intent_id).await? else {
         return Ok(OrchestrateOutcome::NotClaimed);
     };
+    if claimed.side == super::execute::Side::Buy {
+        super::timing::mark_buy();
+    }
 
     if let Some(attempt) = load_latest_attempt(pool, intent_id).await? {
         return walk_existing_attempt(
@@ -632,7 +667,20 @@ where
         .await;
     }
 
-    let decision = match size_and_reserve(pool, balance_reader, &claimed).await? {
+    // Start advisory token lookups alongside sizing's strict collateral read.
+    // Sizing keeps its original gate order and remains the only decision writer.
+    let (sizing, _) = tokio::join!(
+        size_and_reserve(pool, balance_reader, &claimed),
+        async {
+            if claimed.side == super::execute::Side::Buy && claimed.existing_decision.is_none() {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    envelopes.warm_metadata(&claimed.token_id),
+                ).await;
+            }
+        },
+    );
+    let decision = match sizing? {
         SizingOutcome::Decision(decision) => decision,
         SizingOutcome::NeedsReconcile(reason) => {
             open_execute_case(pool, &claimed, reason).await?;
@@ -655,7 +703,6 @@ where
     let envelope = if decision.maker_only {
         match prepare_maker_only_envelope(envelopes, &claimed.condition_id, &decision, claimed.leader_price, now).await {
             Ok(maker) => {
-                record_maker_book_best_effort(pool, intent_id, &maker).await;
                 let attempt_number = next_attempt_number(pool, intent_id).await?;
                 load_or_prepare_attempt(pool, intent_id, attempt_number, &maker.envelope)
                     .await?;
@@ -671,7 +718,9 @@ where
                     &attempt.envelope,
                 )
                 .await?;
-                return submit_prepared(pool, execution, marker, intent_id, attempt, now).await;
+                let outcome = submit_prepared(pool, execution, marker, intent_id, attempt, now).await;
+                record_maker_book_best_effort(pool, intent_id, &maker).await;
+                return outcome;
             }
             Err(MakerOnlyError::Expired) => {
                 cancel_expired_intent(pool, claimed.intent_id).await?;
@@ -1371,7 +1420,12 @@ where
         }
         return Err(error);
     }
-    match execution.submit_exact_envelope(&attempt.envelope).await {
+    super::timing::submit_started();
+    let submit_span = super::timing::span(super::timing::Stage::Submit);
+    let reply = execution.submit_exact_envelope(&attempt.envelope).await;
+    drop(submit_span);
+    super::timing::submit_replied();
+    match reply {
         Ok(receipt) => {
             mark_attempt_accepted(pool, intent_id, attempt.id).await?;
             if attempt.envelope.order_type == "GTD" {
@@ -1750,6 +1804,13 @@ async fn mark_attempt_accepted(
 
 #[allow(clippy::manual_async_fn)]
 impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
+    fn warm_metadata<'a>(
+        &'a self,
+        token_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move { self.warm_token_metadata(token_id).await })
+    }
+
     fn prepare(
         &self,
         decision: &SizedDecision,

@@ -127,6 +127,25 @@ impl IntlClobCopyAdapter {
         })
     }
 
+    /// Populate the signing client's own metadata caches; never builds or signs.
+    pub async fn warm_token_metadata(&self, token_id: &str) -> Result<(), String> {
+        let token = token_id.parse::<polymarket_client_sdk_v2::types::U256>()
+            .map_err(|error| error.to_string())?;
+        let (tick, risk, fee, version) = tokio::join!(
+            self.client.tick_size(token),
+            self.client.neg_risk(token),
+            self.client.fee_exponent(token),
+            self.client.version(),
+        );
+        tick.map_err(|error| error.to_string())?;
+        risk.map_err(|error| error.to_string())?;
+        fee.map_err(|error| error.to_string())?;
+        if version.map_err(|error| error.to_string())? == 1 {
+            self.client.fee_rate_bps(token).await.map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     pub fn read_adapter(&self) -> &IntlClobReadAdapter {
         &self.read
     }
@@ -571,6 +590,10 @@ impl std::error::Error for CopyAdapterError {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "metadata_cache_tests.rs"]
+mod metadata_cache_tests;
 
 #[cfg(test)]
 mod tests {

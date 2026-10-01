@@ -451,6 +451,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                     return Ok(SizingOutcome::Rejected(reason));
                 }
             };
+            let balance_span = super::timing::span(super::timing::Stage::Balance);
             let strict_collateral = match balance_reader.collateral_balance_strict().await {
                 Ok(balance) => balance,
                 Err(_) => {
@@ -467,6 +468,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                     ))
                 }
             };
+            drop(balance_span);
             let other_buy_notional = sum_other_active_buy_reservation_notional(
                 pool,
                 claimed.account_id,
@@ -764,6 +766,7 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
             "GTD maker cost exceeds original FAK reservation",
         ));
     }
+    let balance_span = super::timing::span(super::timing::Stage::Balance);
     let collateral = match balance_reader.collateral_balance_strict().await {
         Ok(value) => value,
         Err(_) => {
@@ -780,6 +783,7 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
             ))
         }
     };
+    drop(balance_span);
     let other_reserved = sum_other_active_buy_reservation_notional(
         pool,
         claimed.account_id,

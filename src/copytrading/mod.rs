@@ -19,6 +19,15 @@ pub mod setup;
 #[cfg(feature = "execute")]
 pub mod execute;
 
+#[cfg(feature = "execute")]
+pub(crate) mod timing;
+
+#[cfg(feature = "copy_run")]
+pub mod metadata_warmer;
+
+#[cfg(feature = "execute")]
+pub mod runner_batch;
+
 #[cfg(all(feature = "execute", feature = "intl_clob"))]
 pub mod prepare;
 

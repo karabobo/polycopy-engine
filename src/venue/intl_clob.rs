@@ -110,6 +110,11 @@ pub trait StrictAccountBalanceReader: StrictTokenBalanceReader {
     /// contract is approved.  Missing or malformed allowance data is a hard
     /// error, not an implicit unlimited allowance.
     async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError>;
+
+    /// A fresh snapshot. Venue adapters can obtain both values in one request.
+    async fn collateral_snapshot_strict(&self) -> Result<(Decimal, Decimal), StrictCollateralError> {
+        Ok((self.collateral_balance_strict().await?, self.collateral_allowance_strict().await?))
+    }
 }
 
 /// Strict authenticated account-trade history. A failure is never an empty
@@ -432,6 +437,16 @@ impl StrictTokenBalanceReader for IntlClobReadAdapter {
 
 #[async_trait]
 impl StrictAccountBalanceReader for IntlClobReadAdapter {
+    async fn collateral_snapshot_strict(&self) -> Result<(Decimal, Decimal), StrictCollateralError> {
+        let request = BalanceAllowanceRequest::builder()
+            .asset_type(AssetType::Collateral)
+            .build();
+        let response = self.client.balance_allowance(request).await
+            .map_err(|source| StrictCollateralError::Query { source })?;
+        let balance = from_clob_atomic_units(response.balance);
+        Ok((balance, collateral_allowance_from_response(response)?))
+    }
+
     async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
         let request = BalanceAllowanceRequest::builder()
             .asset_type(AssetType::Collateral)
@@ -734,8 +749,7 @@ mod tests {
 /// they differ by token and change as this account trades.
 pub struct TickCollateralCache<'a, B> {
     inner: &'a B,
-    balance: tokio::sync::Mutex<Option<Decimal>>,
-    allowance: tokio::sync::Mutex<Option<Decimal>>,
+    snapshot: tokio::sync::Mutex<Option<(Decimal, Decimal)>>,
 }
 
 impl<'a, B> TickCollateralCache<'a, B> {
@@ -744,8 +758,7 @@ impl<'a, B> TickCollateralCache<'a, B> {
     pub fn new(inner: &'a B) -> Self {
         Self {
             inner,
-            balance: tokio::sync::Mutex::new(None),
-            allowance: tokio::sync::Mutex::new(None),
+            snapshot: tokio::sync::Mutex::new(None),
         }
     }
 }
@@ -763,23 +776,21 @@ impl<B: StrictTokenBalanceReader> StrictTokenBalanceReader for TickCollateralCac
 #[async_trait]
 impl<B: StrictAccountBalanceReader> StrictAccountBalanceReader for TickCollateralCache<'_, B> {
     async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
-        let mut slot = self.balance.lock().await;
-        if let Some(cached) = *slot {
-            return Ok(cached);
-        }
-        let value = self.inner.collateral_balance_strict().await?;
-        *slot = Some(value);
-        Ok(value)
+        self.collateral_snapshot_strict().await.map(|(balance, _)| balance)
     }
 
     async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError> {
-        let mut slot = self.allowance.lock().await;
+        self.collateral_snapshot_strict().await.map(|(_, allowance)| allowance)
+    }
+
+    async fn collateral_snapshot_strict(&self) -> Result<(Decimal, Decimal), StrictCollateralError> {
+        let mut slot = self.snapshot.lock().await;
         if let Some(cached) = *slot {
             return Ok(cached);
         }
-        let value = self.inner.collateral_allowance_strict().await?;
-        *slot = Some(value);
-        Ok(value)
+        let snapshot = self.inner.collateral_snapshot_strict().await?;
+        *slot = Some(snapshot);
+        Ok(snapshot)
     }
 }
 
@@ -833,10 +844,8 @@ mod tick_collateral_cache_tests {
         }
     }
 
-    /// The point of the cache: a burst of intents inside one tick costs two
-    /// venue round-trips, not two per intent. Eight signals arriving in five
-    /// seconds used to take eight seconds to work through and miss a
-    /// three-second deadline.
+    /// Readers without a combined endpoint retain compatibility through the
+    /// default snapshot implementation; each field is read once per tick.
     #[tokio::test]
     async fn a_tick_pays_for_each_collateral_read_once_however_many_intents() {
         let reader = CountingReader::new();
@@ -858,6 +867,60 @@ mod tick_collateral_cache_tests {
 
         assert_eq!(reader.balance_calls.load(Ordering::SeqCst), 1);
         assert_eq!(reader.allowance_calls.load(Ordering::SeqCst), 1);
+    }
+
+    struct SnapshotReader {
+        calls: AtomicUsize,
+        fail_first: bool,
+    }
+
+    #[async_trait]
+    impl StrictTokenBalanceReader for SnapshotReader {
+        async fn position_for_token_strict(&self, _: &OutcomeTokenId) -> Result<Decimal, StrictPositionError> {
+            panic!("collateral must not query token positions")
+        }
+    }
+
+    #[async_trait]
+    impl StrictAccountBalanceReader for SnapshotReader {
+        async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
+            panic!("cache must use the combined endpoint")
+        }
+
+        async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError> {
+            panic!("cache must use the combined endpoint")
+        }
+
+        async fn collateral_snapshot_strict(&self) -> Result<(Decimal, Decimal), StrictCollateralError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_first && call == 0 {
+                return Err(StrictCollateralError::MissingAllowance);
+            }
+            Ok((Decimal::new(100, 0), Decimal::ZERO))
+        }
+    }
+
+    #[tokio::test]
+    async fn combined_snapshot_is_one_call_and_preserves_zero_allowance() {
+        let reader = SnapshotReader { calls: AtomicUsize::new(0), fail_first: false };
+        for expected_calls in 1..=2 {
+            let cache = TickCollateralCache::new(&reader);
+            for _ in 0..3 {
+                assert_eq!(cache.collateral_balance_strict().await.unwrap(), Decimal::new(100, 0));
+                assert_eq!(cache.collateral_allowance_strict().await.unwrap(), Decimal::ZERO);
+            }
+            assert_eq!(reader.calls.load(Ordering::SeqCst), expected_calls);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_combined_snapshot_never_populates_either_slot() {
+        let reader = SnapshotReader { calls: AtomicUsize::new(0), fail_first: true };
+        let cache = TickCollateralCache::new(&reader);
+        assert!(cache.collateral_balance_strict().await.is_err());
+        assert_eq!(cache.collateral_allowance_strict().await.unwrap(), Decimal::ZERO);
+        assert_eq!(cache.collateral_balance_strict().await.unwrap(), Decimal::new(100, 0));
+        assert_eq!(reader.calls.load(Ordering::SeqCst), 2);
     }
 
     /// Positions differ by token and move as this account trades, so they
