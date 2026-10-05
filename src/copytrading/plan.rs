@@ -245,12 +245,15 @@ async fn load_execution_schedule(pool: &SqlitePool) -> Result<ExecutionSchedule,
 /// at planning time, from the `lane_count` active then
 /// (`plan_next_batch_with_limit` above). If the operator later changes
 /// `lane_count` or `shard_scheme_version` while an old intent is still
-/// `pending`/`in_progress`/`partially_filled`/`needs_reconcile`, that
+/// `pending`/`in_progress`/`needs_reconcile`, that
 /// intent's `shard_id` no longer means what a lane worker under the new
 /// scheme would assume -- two lanes could both believe they own it, or none
 /// could. `completed`/`rejected`/`cancelled`/`dead_letter` intents are
 /// exempt: a terminal intent's shard assignment can no longer be acted on
 /// by anything, so a stale value there is inert, not a hazard.
+/// `partially_filled` is exempt for the same reason: finalization writes it
+/// once and nothing claims or resumes it, so its shard can no longer be acted
+/// on either.
 ///
 /// This is a read-only check with no side effects; a caller (the process
 /// startup sequence, not this function) decides what "refuse to run" means.
@@ -261,7 +264,7 @@ pub async fn verify_schedule_compatible_with_pending_work(
 
     let mismatched: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM copy_intents \
-         WHERE status IN ('pending', 'in_progress', 'partially_filled', 'needs_reconcile') \
+         WHERE status IN ('pending', 'in_progress', 'needs_reconcile') \
            AND (shard_scheme_version != ? OR lane_count != ?)",
     )
     .bind(schedule.shard_scheme_version)
@@ -1153,6 +1156,32 @@ mod tests {
         verify_schedule_compatible_with_pending_work(&db)
             .await
             .expect("a terminal intent's stale shard stamp is inert, not a hazard");
+    }
+
+    #[tokio::test]
+    async fn allows_starting_when_the_only_unfinished_looking_intent_is_a_terminal_partial_fill() {
+        let db = TestDb::new().await;
+        seed_account_and_leader(&db).await;
+        seed_policy(&db, 3600, "1").await;
+        insert_event(&db, "5", &chrono::Utc::now().to_rfc3339()).await;
+        plan_next_batch(&db, 1)
+            .await
+            .expect("planning must succeed");
+
+        // Finalization writes this status once, and nothing claims or resumes
+        // it, so its stamped shard can no longer be acted on.
+        sqlx::query("UPDATE copy_intents SET status = 'partially_filled'")
+            .execute(&*db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE execution_schedule SET lane_count = 4 WHERE id = 1")
+            .execute(&*db)
+            .await
+            .unwrap();
+
+        verify_schedule_compatible_with_pending_work(&db)
+            .await
+            .expect("a terminal partial fill's stale shard stamp is inert, not a hazard");
     }
 
     #[tokio::test]
