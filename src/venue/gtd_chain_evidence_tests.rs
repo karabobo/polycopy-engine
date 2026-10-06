@@ -90,3 +90,146 @@ async fn insufficient_finality_refuses_zero_before_log_queries() {
     assert!(result.unwrap_err().contains("finality"));
     assert!(!fake.calls.lock().unwrap().iter().any(|(_,m,_)|m=="eth_getLogs"));
 }
+
+// ---- positive-fill collection (`prove_fills`) ----
+
+fn order_hash() -> String { format!("0x{}", "c".repeat(64)) }
+fn maker_address() -> String { format!("0x{}", "b".repeat(40)) }
+fn word_hex(value: u128) -> String { format!("{value:064x}") }
+
+/// One synthetic OrderFilled log. The token word carries the whole 256-bit
+/// value, exactly as the venue emits it.
+fn fill_log(address: &str, token: u128, usdc: u128, shares: u128, tx: &str, index: u64, side: u128) -> Value {
+    let data = format!("0x{}{}{}{}{}{}{}", word_hex(side), word_hex(token), word_hex(usdc),
+        word_hex(shares), word_hex(0), word_hex(0), word_hex(0));
+    json!({
+        "removed": false, "address": address, "blockNumber": "0xb",
+        "blockHash": format!("0x{}", "a".repeat(64)),
+        "transactionHash": tx, "logIndex": format!("0x{index:x}"),
+        "topics": [TOPIC, order_hash(), format!("0x{:0>64}", &maker_address()[2..]),
+            format!("0x{}", "e".repeat(64))],
+        "data": data,
+    })
+}
+
+fn fill_receipt(log: &Value, status: &str, contains: bool) -> Value {
+    let logs = if contains {
+        json!([{"logIndex": log["logIndex"], "transactionHash": log["transactionHash"]}])
+    } else { json!([]) };
+    json!({"status": status, "blockHash": log["blockHash"], "logs": logs})
+}
+
+#[derive(Default)]
+struct FillRpc {
+    logs: Vec<Value>,
+    status: &'static str,
+    contains: bool,
+    disagree: bool,
+    head: u64,
+    calls: Mutex<Vec<(String,String,Value)>>,
+}
+#[async_trait::async_trait]
+impl RpcTransport for FillRpc {
+    async fn call(&self, url: &str, method: &str, params: Value) -> Result<Value,String> {
+        self.calls.lock().unwrap().push((url.to_owned(),method.to_owned(),params.clone()));
+        let result = match method {
+            "eth_blockNumber" => json!(format!("0x{:x}", self.head)),
+            "eth_getBlockByNumber" => {
+                let n = u64::from_str_radix(params[0].as_str().unwrap().trim_start_matches("0x"),16).unwrap();
+                json!({"number":format!("0x{n:x}"),"hash":format!("0x{}", "a".repeat(64)),
+                    "timestamp":format!("0x{:x}", n*10)})
+            }
+            "eth_getLogs" => {
+                let address = params[0]["address"].as_str().unwrap();
+                if self.disagree && url == "https://rpc-b" { json!([]) }
+                else {
+                    // A real node filters by the queried address; returning the
+                    // same logs for every exchange would let a fixture pass a
+                    // check it should fail.
+                    let matching = self.logs.iter()
+                        .filter(|log| log["address"].as_str()
+                            .is_some_and(|value| value.eq_ignore_ascii_case(address)))
+                        .cloned().collect::<Vec<_>>();
+                    json!(matching)
+                }
+            }
+            "eth_getTransactionReceipt" => {
+                let tx = params[0].as_str().unwrap();
+                let log = self.logs.iter()
+                    .find(|log| log["transactionHash"].as_str() == Some(tx))
+                    .ok_or_else(|| "unexpected receipt query".to_owned())?;
+                fill_receipt(log, self.status, self.contains)
+            }
+            other => panic!("unexpected RPC method {other}"),
+        };
+        Ok(json!({"jsonrpc":"2.0","id":1,"result":result}))
+    }
+}
+
+fn filled_rpc() -> FillRpc {
+    FillRpc {
+        logs: vec![
+            fill_log(EXCHANGES[0], 123456, 3_240_000, 6_000_000, &format!("0x{}", "1".repeat(64)), 0, 0),
+            fill_log(EXCHANGES[0], 123456, 108_000, 200_000, &format!("0x{}", "2".repeat(64)), 1, 0),
+        ],
+        status: "0x1", contains: true, disagree: false, head: 256,
+        calls: Mutex::new(Vec::new()),
+    }
+}
+
+async fn fill_scan(fake: FillRpc) -> (Result<FillProof,String>, Arc<FillRpc>) {
+    let fake = Arc::new(fake);
+    let rpc = Rpc { transport: fake.clone(), endpoints: vec!["https://rpc-a".into(),"https://rpc-b".into()] };
+    let outcome = rpc.prove_fills(FillScanRequest {
+        order_hash:&order_hash(), maker:&maker_address(), token:"123456", start:10, end:11,
+        submitted:Utc.timestamp_opt(100,0).unwrap(), settled:Utc.timestamp_opt(110,0).unwrap(),
+        limit_price:Decimal::new(54,2),
+    }).await;
+    (outcome, fake)
+}
+
+#[tokio::test]
+async fn positive_fill_sums_exact_amounts_from_agreeing_nodes() {
+    let (result,_) = fill_scan(filled_rpc()).await;
+    let proof = result.expect("two agreeing nodes with successful receipts must yield a fill proof");
+    assert_eq!(proof.fills().len(), 2);
+    assert_eq!(proof.shares(), Decimal::new(62, 1));
+    assert_eq!(proof.usdc(), Decimal::new(3348, 3));
+    assert_eq!(proof.order_hash(), order_hash());
+    assert_eq!(proof.maker(), maker_address());
+}
+
+#[tokio::test]
+async fn every_incomplete_or_contradictory_fill_scan_refuses() {
+    let cases: Vec<(&str, FillRpc)> = vec![
+        ("zero logs", FillRpc { logs: vec![], ..filled_rpc() }),
+        ("nodes disagree", FillRpc { disagree: true, ..filled_rpc() }),
+        ("reverted receipt", FillRpc { status: "0x0", ..filled_rpc() }),
+        ("receipt without the log", FillRpc { contains: false, ..filled_rpc() }),
+        ("insufficient finality", FillRpc { head: 12, ..filled_rpc() }),
+        ("fill worse than the limit",
+            FillRpc { logs: vec![fill_log(EXCHANGES[0],123456,3_300_000,6_000_000,
+                &format!("0x{}","1".repeat(64)),0,0)], ..filled_rpc() }),
+        ("a SELL", FillRpc { logs: vec![fill_log(EXCHANGES[0],123456,3_240_000,6_000_000,
+            &format!("0x{}","1".repeat(64)),0,1)], ..filled_rpc() }),
+    ];
+    for (label, fake) in cases {
+        let (result,_) = fill_scan(fake).await;
+        assert!(result.is_err(), "{label} must refuse, not become a fill");
+    }
+}
+
+#[tokio::test]
+async fn a_fill_for_another_maker_is_refused() {
+    let mut fake = filled_rpc();
+    fake.logs = vec![fill_log(EXCHANGES[0],123456,3_240_000,6_000_000,&format!("0x{}","1".repeat(64)),0,0)];
+    fake.logs[0]["topics"][2] = json!(format!("0x{}", "9".repeat(64)));
+    let (result,_) = fill_scan(fake).await;
+    assert!(result.unwrap_err().contains("this order and maker"));
+}
+
+#[tokio::test]
+async fn a_single_endpoint_can_never_produce_a_fill_proof() {
+    assert!(Rpc::new(vec!["https://rpc-a".into()]).is_err());
+    assert!(Rpc::new(vec!["https://rpc-a".into(),"https://rpc-a".into()]).is_err());
+}

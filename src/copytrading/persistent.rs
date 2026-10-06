@@ -1159,6 +1159,154 @@ pub async fn resolve_chain_proven_gtd_no_fill(
     }
 }
 
+/// Repairs one attempt that an operator closed as a no-fill while the chain
+/// proves it actually filled. This is the inverse of
+/// `resolve_chain_proven_gtd_no_fill` and mirrors its shape.
+///
+/// It writes only values the existing CHECK constraints already permit, so no
+/// migration is needed, and it deliberately never touches `position_lots`: the
+/// market has settled and redeemed, so a present-day lot would mislead later
+/// SELL copies against the leader. The retracted no-fill stays on the record --
+/// the original cases are left exactly as they are, and the new case keeps the
+/// original text -- so the mistake and its correction are readable together.
+pub async fn resolve_chain_proven_gtd_historical_fill(
+    pool: &SqlitePool,
+    account_id: i64,
+    attempt_id: i64,
+    operator_reason: &str,
+    expected_submission: &str,
+    expected_expiry: &str,
+    evidence: &crate::venue::gtd_chain_evidence::FillProof,
+) -> Result<i64, PersistentError> {
+    let operator_reason = non_empty(operator_reason, "reason")?;
+    let evidence_detail = non_empty(evidence.detail(), "chain_evidence")?;
+    let filled_shares = evidence.shares();
+    let spent_usdc = evidence.usdc();
+    if filled_shares <= Decimal::ZERO || spent_usdc <= Decimal::ZERO {
+        return Err(PersistentError::UnresolvedRecovery);
+    }
+    let mut conn = pool.acquire().await.map_err(db_err)?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await.map_err(db_err)?;
+    let result: Result<i64, PersistentError> = async {
+        type HistoricalFillRow = (
+            i64,String,String,String,String,Option<String>,String,String,String,String,Option<String>,
+        );
+        let row: Option<HistoricalFillRow> = sqlx::query_as(
+            "SELECT ci.id, ci.status, oa.status, oa.envelope_json, oa.venue_order_id, \
+                    oa.submission_started_at, ci.token_id, a.funder_address, \
+                    oa.accounted_filled_qty, ci.side, oa.failure_detail \
+             FROM order_attempts oa JOIN copy_intents ci ON ci.id = oa.intent_id \
+             JOIN accounts a ON a.id = ci.account_id WHERE oa.id = ? AND ci.account_id = ?")
+            .bind(attempt_id).bind(account_id).fetch_optional(&mut *conn).await.map_err(db_err)?;
+        let (intent_id,intent_status,attempt_status,envelope_json,hash,submission,token,funder,
+             accounted,side,failure_detail) = row.ok_or(PersistentError::UnresolvedRecovery)?;
+        let envelope: crate::copytrading::PreparedOrderEnvelope = serde_json::from_str(&envelope_json)
+            .map_err(|_|PersistentError::UnresolvedRecovery)?;
+        let no_fill_text = failure_detail.unwrap_or_default();
+        if intent_status != "rejected" || attempt_status != "rejected" || side != "BUY"
+            || envelope.order_type != "GTD" || !envelope.post_only
+            || envelope.token_id != token || envelope.expected_taker_order_id != hash
+            || hash != evidence.order_hash() || !funder.eq_ignore_ascii_case(evidence.maker())
+            || token != evidence.token() || submission.as_deref() != Some(expected_submission)
+            || envelope.expires_at.as_deref() != Some(expected_expiry)
+            || accounted.parse::<Decimal>().ok() != Some(Decimal::ZERO)
+            || !no_fill_text.starts_with("operator confirmed no fill") {
+            return Err(PersistentError::UnresolvedRecovery);
+        }
+        // Only the latest attempt may be corrected: an earlier attempt's
+        // outcome is not what the intent's terminal state was decided from.
+        let latest: i64 = sqlx::query_scalar(
+            "SELECT MAX(attempt_number) FROM order_attempts WHERE intent_id = ?")
+            .bind(intent_id).fetch_one(&mut *conn).await.map_err(db_err)?;
+        let this_attempt: i64 = sqlx::query_scalar(
+            "SELECT attempt_number FROM order_attempts WHERE id = ?")
+            .bind(attempt_id).fetch_one(&mut *conn).await.map_err(db_err)?;
+        if latest != this_attempt {
+            return Err(PersistentError::UnresolvedRecovery);
+        }
+        // A GTD can still fill until its signed expiry; the same rule the
+        // recovered-fill path enforces.
+        require_gtd_expiry_settled(
+            envelope.expires_at.as_deref(),
+            submission.as_deref().ok_or(PersistentError::UnresolvedRecovery)?,
+            Utc::now(),
+        )?;
+        let reservation_id: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM persistent_budget_reservations WHERE order_attempt_id = ? \
+             AND account_id = ? AND state = 'released_operator_no_fill' ORDER BY id")
+            .bind(attempt_id).bind(account_id).fetch_optional(&mut *conn).await.map_err(db_err)?;
+        let Some(reservation_id) = reservation_id else {
+            return Err(PersistentError::UnresolvedRecovery);
+        };
+        let requested: Decimal = envelope.size.parse()
+            .map_err(|_|PersistentError::UnresolvedRecovery)?;
+        if filled_shares > requested {
+            return Err(PersistentError::UnresolvedRecovery);
+        }
+        let receipt = crate::venue::OrderReceipt::from_expired_gtd_shares(requested, filled_shares)
+            .map_err(|_|PersistentError::UnresolvedRecovery)?;
+        if receipt.filled_qty() != filled_shares {
+            return Err(PersistentError::UnresolvedRecovery);
+        }
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis,true);
+        let tx_hashes = evidence.tx_hashes().join(",");
+        let correction = format!(
+            "historical correction: chain-proven exact-hash maker fills of {filled_shares} shares for {spent_usdc} USDC; transactions={tx_hashes}; prior operator no-fill retracted; operator reason: {operator_reason}; {evidence_detail}");
+        let receipt_json = format!(
+            "{{\"requested\":\"{}\",\"accepted\":\"{}\",\"filled\":\"{}\",\"remaining\":\"{}\",\"historical_correction\":true}}",
+            receipt.requested_qty(), receipt.accepted_qty(), receipt.filled_qty(), receipt.remaining_qty());
+        // Attempt: terminal and fully accounted, inside the existing CHECK.
+        // No lot is written, so only the recorded history moves.
+        let attempt = sqlx::query(
+            "UPDATE order_attempts SET status = 'finalized', filled_qty = ?, accepted_qty = ?, \
+             remaining_qty = ?, accounted_filled_qty = ?, receipt_json = ?, failure_detail = ?, \
+             updated_at = ? WHERE id = ? AND status = 'rejected' AND accounted_filled_qty = '0'")
+            .bind(receipt.filled_qty().to_string())
+            .bind(receipt.accepted_qty().to_string())
+            .bind(receipt.remaining_qty().to_string())
+            .bind(receipt.filled_qty().to_string())
+            .bind(&receipt_json).bind(&correction).bind(&now).bind(attempt_id)
+            .execute(&mut *conn).await.map_err(db_err)?;
+        // Intent: the same terminal state normal finalization would write.
+        let intent_terminal = if receipt.remaining_qty() > Decimal::ZERO
+            { "partially_filled" } else { "completed" };
+        let intent = sqlx::query(
+            "UPDATE copy_intents SET status = ?, rejection_reason = ?, reserved_qty = '0', \
+             updated_at = ? WHERE id = ? AND status = 'rejected'")
+            .bind(intent_terminal).bind(&correction).bind(&now).bind(intent_id)
+            .execute(&mut *conn).await.map_err(db_err)?;
+        // Reservation: the real spend returns to the counted state, so a
+        // reader that sums `reserved` sees the money that actually left. Its
+        // reserved_at is historical, so it sits outside every rolling window.
+        let reservation = sqlx::query(
+            "UPDATE persistent_budget_reservations SET amount_usdc = ?, state = 'reserved', \
+             release_reason = ?, released_at = NULL WHERE id = ? AND order_attempt_id = ? \
+             AND account_id = ? AND state = 'released_operator_no_fill'")
+            .bind(spent_usdc.to_string()).bind(&correction)
+            .bind(reservation_id).bind(attempt_id).bind(account_id)
+            .execute(&mut *conn).await.map_err(db_err)?;
+        if [attempt.rows_affected(),intent.rows_affected(),reservation.rows_affected()] != [1,1,1] {
+            return Err(PersistentError::UnresolvedRecovery);
+        }
+        // One new, already-resolved case carries the evidence summary. The
+        // original cases are untouched, so the wrong no-fill and the proof
+        // that retracts it are both on the record.
+        let case_id: i64 = sqlx::query_scalar(
+            "INSERT INTO reconciliation_cases (account_id, token_id, intent_id, order_attempt_id, \
+             case_type, detail, opened_at, resolved_at, resolution) \
+             VALUES (?, ?, ?, ?, 'unknown_submission', ?, ?, ?, ?) RETURNING id")
+            .bind(account_id).bind(&token).bind(intent_id).bind(attempt_id)
+            .bind(format!("original operator no-fill: {no_fill_text}"))
+            .bind(&now).bind(&now).bind(&correction)
+            .fetch_one(&mut *conn).await.map_err(db_err)?;
+        Ok(case_id)
+    }.await;
+    match result {
+        Ok(case_id) => {sqlx::query("COMMIT").execute(&mut *conn).await.map_err(db_err)?;Ok(case_id)}
+        Err(error) => {let _=sqlx::query("ROLLBACK").execute(&mut *conn).await;Err(error)}
+    }
+}
+
 pub async fn resolve_operator_confirmed_no_fill(
     pool: &SqlitePool,
     account_id: i64,
@@ -1292,6 +1440,77 @@ pub async fn resolve_operator_confirmed_no_fill(
     result
 }
 
+/// The settlement margin a GTD must clear before any recovery path may treat
+/// its history as final.
+pub const GTD_SETTLEMENT_MARGIN_MINUTES: i64 = 30;
+
+fn parse_gtd_time(raw: &str) -> Result<DateTime<Utc>, PersistentError> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|value| value.with_timezone(&Utc))
+        .map_err(|_| PersistentError::Config("missing or invalid persisted GTD time".to_owned()))
+}
+
+/// The one expiry rule for a settled GTD order.
+///
+/// The recovered-fill path and the chain no-fill command both call this so the
+/// two rules cannot drift apart. A GTD can still fill until its signed expiry,
+/// so before the settlement margin a fill discovered now cannot be the last
+/// one: shares that arrive afterwards would never be accounted and the
+/// reservation would understate the spend. Refusing here is what keeps that
+/// error class out of the ledger.
+pub fn require_gtd_expiry_settled(
+    envelope_expires_at: Option<&str>,
+    submission_started_at: &str,
+    now: DateTime<Utc>,
+) -> Result<(DateTime<Utc>, DateTime<Utc>), PersistentError> {
+    let expires = parse_gtd_time(
+        envelope_expires_at
+            .ok_or_else(|| PersistentError::Config("GTD has no signed expiry".to_owned()))?,
+    )?;
+    let submitted = parse_gtd_time(submission_started_at)?;
+    let settled = expires
+        .checked_add_signed(chrono::Duration::minutes(GTD_SETTLEMENT_MARGIN_MINUTES))
+        .ok_or_else(|| PersistentError::Config("invalid expiry margin".to_owned()))?;
+    if submitted > expires || now < settled {
+        return Err(PersistentError::Config(
+            "GTD expiry plus settlement margin has not elapsed".to_owned(),
+        ));
+    }
+    Ok((submitted, expires))
+}
+
+/// Read-only application of the same rule `recovered-fill` enforces inside its
+/// transaction, so the command can refuse with a clear message before it
+/// performs any authenticated history lookup. A non-GTD envelope is unaffected.
+pub async fn require_recovered_fill_expiry_settled(
+    pool: &SqlitePool,
+    account_id: i64,
+    attempt_id: i64,
+) -> Result<(), PersistentError> {
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT oa.envelope_json, oa.submission_started_at FROM order_attempts oa \
+         JOIN copy_intents ci ON ci.id = oa.intent_id \
+         WHERE oa.id = ? AND ci.account_id = ?",
+    )
+    .bind(attempt_id)
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?;
+    let Some((envelope_json, submission_started_at)) = row else {
+        return Err(PersistentError::UnresolvedRecovery);
+    };
+    let envelope: crate::copytrading::reconcile::PreparedOrderEnvelope =
+        serde_json::from_str(&envelope_json).map_err(|_| PersistentError::UnresolvedRecovery)?;
+    if envelope.order_type != "GTD" {
+        return Ok(());
+    }
+    let submitted = submission_started_at.as_deref().ok_or_else(|| {
+        PersistentError::Config("GTD attempt has no recorded submission time".to_owned())
+    })?;
+    require_gtd_expiry_settled(envelope.expires_at.as_deref(), submitted, Utc::now()).map(|_| ())
+}
+
 /// Accounts a venue fill that was misclassified as a local pre-boundary
 /// failure. The caller must have just completed a strict authenticated
 /// trade-history lookup that recovered this attempt's exact envelope and
@@ -1313,8 +1532,8 @@ pub async fn restore_reservation_and_finalize_recovered_fill(
         .map_err(db_err)?;
 
     let result: Result<i64, PersistentError> = async {
-        let row: Option<(i64, String, String, String)> = sqlx::query_as(
-            "SELECT ci.id, ci.status, oa.status, oa.envelope_json \
+        let row: Option<(i64, String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT ci.id, ci.status, oa.status, oa.envelope_json, oa.submission_started_at \
              FROM order_attempts oa \
              JOIN copy_intents ci ON ci.id = oa.intent_id \
              WHERE oa.id = ? AND ci.account_id = ?",
@@ -1324,7 +1543,9 @@ pub async fn restore_reservation_and_finalize_recovered_fill(
         .fetch_optional(&mut *conn)
         .await
         .map_err(db_err)?;
-        let Some((intent_id, intent_status, attempt_status, envelope_json)) = row else {
+        let Some((intent_id, intent_status, attempt_status, envelope_json, submission_started_at)) =
+            row
+        else {
             eprintln!("recovered-fill recovery failed: attempt/account row was not found");
             return Err(PersistentError::UnresolvedRecovery);
         };
@@ -1337,6 +1558,22 @@ pub async fn restore_reservation_and_finalize_recovered_fill(
                 eprintln!("recovered-fill recovery failed: persisted envelope is invalid: {error}");
                 PersistentError::UnresolvedRecovery
             })?;
+        // This function owns the transaction, so the expiry rule is enforced
+        // here rather than only at the command's edge: a future caller cannot
+        // finalize a GTD from history while it can still fill.
+        if envelope.order_type == "GTD" {
+            let submitted = submission_started_at.as_deref().ok_or_else(|| {
+                eprintln!(
+                    "recovered-fill recovery failed: GTD attempt has no recorded submission time"
+                );
+                PersistentError::UnresolvedRecovery
+            })?;
+            require_gtd_expiry_settled(envelope.expires_at.as_deref(), submitted, Utc::now())
+                .map_err(|error| {
+                    eprintln!("recovered-fill recovery failed: {error}");
+                    PersistentError::UnresolvedRecovery
+                })?;
+        }
         let receipt = if envelope.order_type == "GTD" {
             let requested = envelope.size.parse().map_err(|_| PersistentError::UnresolvedRecovery)?;
             crate::venue::OrderReceipt::from_expired_gtd_shares(requested, filled_qty)
@@ -3217,6 +3454,10 @@ mod tests {
         let db = TestDb::new().await;
         seed_base(&db).await;
         let now = Utc::now();
+        // A settled GTD: submitted no later than its expiry, with the
+        // settlement margin already elapsed.
+        let submitted = now - chrono::Duration::minutes(90);
+        let expires = now - chrono::Duration::minutes(60);
         let (intent_id, attempt_id) = seed_attempt(
             &db, "gtd-539-partial", "13", now + chrono::Duration::seconds(60),
         ).await;
@@ -3228,13 +3469,14 @@ mod tests {
         envelope.post_only = true;
         envelope.buy_shares_exact = true;
         envelope.price = "0.15".to_owned();
+        envelope.expires_at = Some(expires.to_rfc3339_opts(SecondsFormat::Millis, true));
         sqlx::query("UPDATE copy_intents SET planned_notional_usdc = '2' WHERE id = ?")
             .bind(intent_id).execute(&db.pool).await.unwrap();
         sqlx::query("UPDATE order_attempts SET envelope_json = ? WHERE id = ?")
             .bind(serde_json::to_string(&envelope).unwrap()).bind(attempt_id)
             .execute(&db.pool).await.unwrap();
         let config = PersistentRuntimeConfig::from_values(1, true, "1", "5", "50", 86_400, 1, 60).unwrap();
-        reserve_budget_and_mark_submitting(&db, &config, intent_id, attempt_id, now)
+        reserve_budget_and_mark_submitting(&db, &config, intent_id, attempt_id, submitted)
             .await.expect("reserve");
         sqlx::query("UPDATE order_attempts SET status = 'uncertain' WHERE id = ?")
             .bind(attempt_id).execute(&db.pool).await.unwrap();
@@ -3284,6 +3526,8 @@ mod tests {
         let db = TestDb::new().await;
         seed_base(&db).await;
         let now = Utc::now();
+        let submitted = now - chrono::Duration::minutes(90);
+        let expires = now - chrono::Duration::minutes(60);
         let (intent_id, attempt_id) = seed_attempt(
             &db, "gtd-strict-query-only", "1", now + chrono::Duration::seconds(60),
         ).await;
@@ -3295,10 +3539,11 @@ mod tests {
         envelope.post_only = true;
         envelope.buy_shares_exact = true;
         envelope.price = "0.50".to_owned();
+        envelope.expires_at = Some(expires.to_rfc3339_opts(SecondsFormat::Millis, true));
         sqlx::query("UPDATE order_attempts SET envelope_json = ? WHERE id = ?")
             .bind(serde_json::to_string(&envelope).unwrap()).bind(attempt_id)
             .execute(&db.pool).await.unwrap();
-        reserve_budget_and_mark_submitting(&db, &cfg(), intent_id, attempt_id, now)
+        reserve_budget_and_mark_submitting(&db, &cfg(), intent_id, attempt_id, submitted)
             .await.expect("reserve");
         sqlx::query("UPDATE order_attempts SET status = 'uncertain' WHERE id = ?")
             .bind(attempt_id).execute(&db.pool).await.unwrap();
@@ -3317,6 +3562,314 @@ mod tests {
         ).bind(intent_id).fetch_one(&db.pool).await.unwrap();
         assert_eq!(open, 0);
         assert_startup_clear(&db, 1).await.expect("no stale strict-query case");
+    }
+
+    // ---- historical wrong no-fill correction (Part B) ----
+    //
+    // All identifiers below are synthetic: this repository is public and must
+    // never carry a real funder, order hash or transaction hash.
+
+    const HIST_ORDER_HASH: &str =
+        "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const HIST_FUNDER: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn hist_proof() -> crate::venue::gtd_chain_evidence::FillProof {
+        use crate::venue::gtd_chain_evidence::{ChainFill, FillProof};
+        FillProof::fixture(HIST_ORDER_HASH, HIST_FUNDER, "123456", vec![
+            ChainFill { tx_hash: format!("0x{}", "1".repeat(64)), log_index: 0,
+                shares_atomic: 6_000_000, usdc_atomic: 3_240_000 },
+            ChainFill { tx_hash: format!("0x{}", "2".repeat(64)), log_index: 1,
+                shares_atomic: 200_000, usdc_atomic: 108_000 },
+        ])
+    }
+
+    /// Seeds the 723 shape: a GTD BUY that an operator closed as a no-fill while
+    /// the chain proves it filled, with two already-resolved cases.
+    async fn seed_operator_no_fill_gtd(db: &SqlitePool, margin_passed: bool) -> (i64, i64) {
+        seed_base(db).await;
+        let now = Utc::now();
+        let submitted = now - chrono::Duration::days(40);
+        let expires = if margin_passed {
+            submitted + chrono::Duration::minutes(3)
+        } else {
+            now + chrono::Duration::minutes(5)
+        };
+        let (intent_id, attempt_id) = seed_attempt(
+            db, "hist-wrong-no-fill", "6.20", now + chrono::Duration::seconds(3600),
+        ).await;
+        let mut envelope: PreparedOrderEnvelope = serde_json::from_str(
+            &sqlx::query_scalar::<_, String>("SELECT envelope_json FROM order_attempts WHERE id = ?")
+                .bind(attempt_id).fetch_one(db).await.unwrap(),
+        ).unwrap();
+        envelope.order_type = "GTD".to_owned();
+        envelope.post_only = true;
+        envelope.price = "0.54".to_owned();
+        envelope.size = "6.20".to_owned();
+        envelope.expires_at = Some(expires.to_rfc3339_opts(SecondsFormat::Millis, true));
+        envelope.expected_taker_order_id = HIST_ORDER_HASH.to_owned();
+        sqlx::query("UPDATE order_attempts SET envelope_json = ?, venue_order_id = ? WHERE id = ?")
+            .bind(serde_json::to_string(&envelope).unwrap()).bind(HIST_ORDER_HASH).bind(attempt_id)
+            .execute(db).await.unwrap();
+        let config =
+            PersistentRuntimeConfig::from_values(1, true, "1", "10", "50", 86_400, 1, 60).unwrap();
+        reserve_budget_and_mark_submitting(db, &config, intent_id, attempt_id, submitted)
+            .await.expect("reserve");
+        let no_fill = "operator confirmed no fill after fresh authenticated exact-envelope \
+                       trade-history lookup: token-filtered history found nothing";
+        sqlx::query("UPDATE order_attempts SET status = 'rejected', failure_detail = ?, \
+                     accounted_filled_qty = '0' WHERE id = ?")
+            .bind(no_fill).bind(attempt_id).execute(db).await.unwrap();
+        sqlx::query("UPDATE copy_intents SET status = 'rejected', rejection_reason = ? WHERE id = ?")
+            .bind(no_fill).bind(intent_id).execute(db).await.unwrap();
+        sqlx::query("UPDATE persistent_budget_reservations SET state = 'released_operator_no_fill', \
+                     release_reason = ?, released_at = ? WHERE order_attempt_id = ?")
+            .bind(no_fill).bind(now.to_rfc3339_opts(SecondsFormat::Millis, true)).bind(attempt_id)
+            .execute(db).await.unwrap();
+        for case_type in ["strict_query_failure", "unknown_submission"] {
+            sqlx::query("INSERT INTO reconciliation_cases (account_id, token_id, intent_id, \
+                         order_attempt_id, case_type, resolved_at, resolution) \
+                         VALUES (1, '123456', ?, ?, ?, ?, 'operator confirmed no fill')")
+                .bind(intent_id).bind(attempt_id).bind(case_type)
+                .bind(now.to_rfc3339_opts(SecondsFormat::Millis, true))
+                .execute(db).await.unwrap();
+        }
+        (intent_id, attempt_id)
+    }
+
+    /// The persisted submission/expiry pair the command forwards as the
+    /// evidence-binding arguments, so a row that changed between evidence
+    /// collection and apply is refused.
+    async fn hist_expected(db: &SqlitePool, attempt_id: i64) -> (String, String) {
+        let (envelope_json, submitted): (String, String) = sqlx::query_as(
+            "SELECT envelope_json, submission_started_at FROM order_attempts WHERE id = ?")
+            .bind(attempt_id).fetch_one(db).await.unwrap();
+        let envelope: PreparedOrderEnvelope = serde_json::from_str(&envelope_json).unwrap();
+        (submitted, envelope.expires_at.expect("GTD envelope carries an expiry"))
+    }
+
+    #[tokio::test]
+    async fn gtd_recovery_before_the_settlement_margin_is_refused_and_changes_nothing() {
+        let db = TestDb::new().await;
+        seed_base(&db).await;
+        // Not yet settled: the same shapes the old tests used would now refuse.
+        let (intent_id, attempt_id) = seed_attempt(
+            &db, "gtd-not-settled", "1", Utc::now() + chrono::Duration::seconds(60),
+        ).await;
+        let mut envelope: PreparedOrderEnvelope = serde_json::from_str(
+            &sqlx::query_scalar::<_, String>("SELECT envelope_json FROM order_attempts WHERE id = ?")
+                .bind(attempt_id).fetch_one(&db.pool).await.unwrap(),
+        ).unwrap();
+        envelope.order_type = "GTD".to_owned();
+        envelope.price = "0.50".to_owned();
+        envelope.expires_at =
+            Some((Utc::now() + chrono::Duration::minutes(5)).to_rfc3339_opts(SecondsFormat::Millis, true));
+        sqlx::query("UPDATE order_attempts SET envelope_json = ? WHERE id = ?")
+            .bind(serde_json::to_string(&envelope).unwrap()).bind(attempt_id)
+            .execute(&db.pool).await.unwrap();
+        reserve_budget_and_mark_submitting(&db, &cfg(), intent_id, attempt_id, Utc::now())
+            .await.expect("reserve");
+        sqlx::query("UPDATE order_attempts SET status = 'uncertain' WHERE id = ?")
+            .bind(attempt_id).execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE copy_intents SET status = 'needs_reconcile' WHERE id = ?")
+            .bind(intent_id).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO reconciliation_cases (account_id, token_id, intent_id, \
+                     order_attempt_id, case_type) VALUES (1, '123456', ?, ?, 'unknown_submission')")
+            .bind(intent_id).bind(attempt_id).execute(&db.pool).await.unwrap();
+        let before: (String,String,i64) = sqlx::query_as(
+            "SELECT oa.status, r.state, (SELECT COUNT(*) FROM reconciliation_cases \
+             WHERE intent_id = ? AND resolved_at IS NULL) FROM order_attempts oa \
+             JOIN persistent_budget_reservations r ON r.order_attempt_id = oa.id WHERE oa.id = ?")
+            .bind(intent_id).bind(attempt_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(
+            restore_reservation_and_finalize_recovered_fill(
+                &db, 1, attempt_id, Decimal::ONE, Decimal::new(50, 2)).await,
+            Err(PersistentError::UnresolvedRecovery),
+            "a GTD that can still fill must never be finalized from history"
+        );
+        let after: (String,String,i64) = sqlx::query_as(
+            "SELECT oa.status, r.state, (SELECT COUNT(*) FROM reconciliation_cases \
+             WHERE intent_id = ? AND resolved_at IS NULL) FROM order_attempts oa \
+             JOIN persistent_budget_reservations r ON r.order_attempt_id = oa.id WHERE oa.id = ?")
+            .bind(intent_id).bind(attempt_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(before, after, "a refused recovery must leave every row unchanged");
+    }
+
+    #[tokio::test]
+    async fn gtd_recovery_refuses_a_missing_or_inconsistent_expiry() {
+        let db = TestDb::new().await;
+        seed_base(&db).await;
+        let now = Utc::now();
+        let (intent_id, attempt_id) = seed_attempt(
+            &db, "gtd-no-expiry", "1", now + chrono::Duration::seconds(60),
+        ).await;
+        reserve_budget_and_mark_submitting(&db, &cfg(), intent_id, attempt_id, now - chrono::Duration::minutes(90))
+            .await.expect("reserve");
+        sqlx::query("UPDATE order_attempts SET status = 'uncertain' WHERE id = ?")
+            .bind(attempt_id).execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE copy_intents SET status = 'needs_reconcile' WHERE id = ?")
+            .bind(intent_id).execute(&db.pool).await.unwrap();
+        // The seeded envelope is FAK with no expiry; claim it is GTD without one.
+        let mut envelope: PreparedOrderEnvelope = serde_json::from_str(
+            &sqlx::query_scalar::<_, String>("SELECT envelope_json FROM order_attempts WHERE id = ?")
+                .bind(attempt_id).fetch_one(&db.pool).await.unwrap(),
+        ).unwrap();
+        envelope.order_type = "GTD".to_owned();
+        envelope.expires_at = None;
+        sqlx::query("UPDATE order_attempts SET envelope_json = ? WHERE id = ?")
+            .bind(serde_json::to_string(&envelope).unwrap()).bind(attempt_id)
+            .execute(&db.pool).await.unwrap();
+        assert!(restore_reservation_and_finalize_recovered_fill(
+            &db, 1, attempt_id, Decimal::ONE, Decimal::new(50, 2)).await.is_err(),
+            "a GTD with no signed expiry must be refused");
+        // Submission after the expiry is equally unusable.
+        envelope.expires_at =
+            Some((now - chrono::Duration::minutes(120)).to_rfc3339_opts(SecondsFormat::Millis, true));
+        sqlx::query("UPDATE order_attempts SET envelope_json = ? WHERE id = ?")
+            .bind(serde_json::to_string(&envelope).unwrap()).bind(attempt_id)
+            .execute(&db.pool).await.unwrap();
+        assert!(restore_reservation_and_finalize_recovered_fill(
+            &db, 1, attempt_id, Decimal::ONE, Decimal::new(50, 2)).await.is_err(),
+            "a submission recorded after the expiry must be refused");
+    }
+
+    #[tokio::test]
+    async fn fak_recovery_is_unaffected_by_the_expiry_guard() {
+        let db = TestDb::new().await;
+        seed_base(&db).await;
+        let now = Utc::now();
+        let (intent_id, attempt_id) = seed_attempt(
+            &db, "fak-unaffected", "1", now + chrono::Duration::seconds(60),
+        ).await;
+        reserve_budget_and_mark_submitting(&db, &cfg(), intent_id, attempt_id, now)
+            .await.expect("reserve");
+        sqlx::query("UPDATE order_attempts SET status = 'uncertain' WHERE id = ?")
+            .bind(attempt_id).execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE copy_intents SET status = 'needs_reconcile' WHERE id = ?")
+            .bind(intent_id).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO reconciliation_cases (account_id, token_id, intent_id, \
+                     order_attempt_id, case_type) VALUES (1, '123456', ?, ?, 'unknown_submission')")
+            .bind(intent_id).bind(attempt_id).execute(&db.pool).await.unwrap();
+        restore_reservation_and_finalize_recovered_fill(
+            &db, 1, attempt_id, Decimal::ONE, Decimal::new(50, 2)).await
+            .expect("a FAK envelope carries no expiry and must keep recovering");
+    }
+
+    #[tokio::test]
+    async fn historical_fill_correction_records_the_fill_without_a_lot() {
+        let db = TestDb::new().await;
+        let (intent_id, attempt_id) = seed_operator_no_fill_gtd(&db, true).await;
+        let cases_before: Vec<(i64,String,String)> = sqlx::query_as(
+            "SELECT id, case_type, resolution FROM reconciliation_cases WHERE intent_id = ? ORDER BY id")
+            .bind(intent_id).fetch_all(&db.pool).await.unwrap();
+        let (submitted, expires) = hist_expected(&db, attempt_id).await;
+        let case_id = resolve_chain_proven_gtd_historical_fill(
+            &db, 1, attempt_id, "chain evidence reviewed", &submitted, &expires, &hist_proof())
+            .await.expect("a chain-proven fill must correct the wrong no-fill");
+        let (attempt_status, filled, accounted, remaining): (String,String,String,String) =
+            sqlx::query_as("SELECT status, filled_qty, accounted_filled_qty, remaining_qty \
+                            FROM order_attempts WHERE id = ?")
+                .bind(attempt_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(attempt_status, "finalized");
+        assert_eq!(filled.parse::<Decimal>().unwrap(), Decimal::new(62, 1));
+        assert_eq!(accounted.parse::<Decimal>().unwrap(), Decimal::new(62, 1));
+        assert_eq!(remaining.parse::<Decimal>().unwrap(), Decimal::ZERO);
+        let detail: String = sqlx::query_scalar("SELECT failure_detail FROM order_attempts WHERE id = ?")
+            .bind(attempt_id).fetch_one(&db.pool).await.unwrap();
+        assert!(detail.contains("historical correction"), "{detail}");
+        assert!(
+            detail.contains(&format!("0x{}", "1".repeat(64))),
+            "every fill transaction must be recorded in the correction: {detail}"
+        );
+        let intent_status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ?")
+            .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(intent_status, "completed");
+        let (amount, state): (String,String) = sqlx::query_as(
+            "SELECT amount_usdc, state FROM persistent_budget_reservations WHERE order_attempt_id = ?")
+            .bind(attempt_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(amount.parse::<Decimal>().unwrap(), Decimal::new(3348, 3));
+        assert_eq!(state, "reserved");
+        // The market settled and redeemed: no present-day lot may appear.
+        let lots: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM position_lots WHERE account_id = 1 AND token_id = '123456'")
+            .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(lots, 0, "a settled market must never gain a tradable lot");
+        // One new resolved case; the original two stay exactly as they were.
+        let cases_after: Vec<(i64,String,String)> = sqlx::query_as(
+            "SELECT id, case_type, resolution FROM reconciliation_cases WHERE intent_id = ? AND id != ? ORDER BY id")
+            .bind(intent_id).bind(case_id).fetch_all(&db.pool).await.unwrap();
+        assert_eq!(cases_after, cases_before, "the original cases must be left untouched");
+        let new_case: (String, Option<String>, String) = sqlx::query_as(
+            "SELECT case_type, resolved_at, resolution FROM reconciliation_cases WHERE id = ?")
+            .bind(case_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(new_case.0, "unknown_submission");
+        assert!(new_case.1.is_some(), "the correction case is recorded already resolved");
+        assert!(new_case.2.contains("historical correction"), "{}", new_case.2);
+        assert_startup_clear(&db, 1).await.expect("startup checks stay clear");
+        // The spend is real, but this row is far outside the current window.
+        let within = rolling_reserved_total(&db, 1, Duration::from_secs(86_400), Utc::now())
+            .await.unwrap();
+        assert_eq!(within, Decimal::ZERO, "old spend must not fill today's window");
+        let long = rolling_reserved_total(
+            &db, 1, Duration::from_secs(60 * 60 * 24 * 60), Utc::now()).await.unwrap();
+        assert_eq!(long, Decimal::new(3348, 3), "the spend is still on the record");
+    }
+
+    #[tokio::test]
+    async fn historical_fill_correction_is_idempotent_and_refuses_each_precondition() {
+        let db = TestDb::new().await;
+        let (intent_id, attempt_id) = seed_operator_no_fill_gtd(&db, true).await;
+        let (submitted, expires) = hist_expected(&db, attempt_id).await;
+        resolve_chain_proven_gtd_historical_fill(
+            &db, 1, attempt_id, "first", &submitted, &expires, &hist_proof()).await.expect("first correction");
+        let snapshot = |db: SqlitePool| async move {
+            let attempt: (String, Option<String>) = sqlx::query_as(
+                "SELECT status, accounted_filled_qty FROM order_attempts WHERE id = ?")
+                .bind(attempt_id).fetch_one(&db).await.unwrap();
+            let cases: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ?")
+                .bind(intent_id).fetch_one(&db).await.unwrap();
+            (attempt, cases)
+        };
+        let before = snapshot(db.pool.clone()).await;
+        assert!(resolve_chain_proven_gtd_historical_fill(
+            &db, 1, attempt_id, "again", &submitted, &expires, &hist_proof()).await.is_err(),
+            "a corrected attempt must refuse a second correction");
+        assert_eq!(snapshot(db.pool.clone()).await, before, "a refused repeat changes nothing");
+
+        // The expiry margin alone gates the correction.
+        let db2 = TestDb::new().await;
+        let (_, attempt2) = seed_operator_no_fill_gtd(&db2, false).await;
+        let (submitted2, expires2) = hist_expected(&db2, attempt2).await;
+        assert!(resolve_chain_proven_gtd_historical_fill(
+            &db2, 1, attempt2, "too early", &submitted2, &expires2, &hist_proof()).await.is_err(),
+            "a GTD that can still fill must not be corrected");
+        let cases2: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM reconciliation_cases").fetch_one(&db2.pool).await.unwrap();
+        assert_eq!(cases2, 2, "a refused correction must add no case");
+
+        // A reservation that is not an operator no-fill cannot be corrected.
+        let db3 = TestDb::new().await;
+        let (_, attempt3) = seed_operator_no_fill_gtd(&db3, true).await;
+        let (submitted3, expires3) = hist_expected(&db3, attempt3).await;
+        sqlx::query("UPDATE persistent_budget_reservations SET state = 'reserved' \
+                     WHERE order_attempt_id = ?")
+            .bind(attempt3).execute(&db3.pool).await.unwrap();
+        assert!(resolve_chain_proven_gtd_historical_fill(
+            &db3, 1, attempt3, "wrong state", &submitted3, &expires3, &hist_proof()).await.is_err());
+
+        // A non-latest attempt is not what the intent's state was decided from.
+        let db4 = TestDb::new().await;
+        let (intent4, attempt4) = seed_operator_no_fill_gtd(&db4, true).await;
+        let (submitted4, expires4) = hist_expected(&db4, attempt4).await;
+        sqlx::query("UPDATE order_attempts SET attempt_number = 1 WHERE id = ?")
+            .bind(attempt4).execute(&db4.pool).await.unwrap();
+        sqlx::query("INSERT INTO order_attempts (intent_id, attempt_number, envelope_json, status, \
+                     requested_qty, accounted_filled_qty) SELECT intent_id, 2, envelope_json, \
+                     'rejected', requested_qty, '0' FROM order_attempts WHERE id = ?")
+            .bind(attempt4).execute(&db4.pool).await.unwrap();
+        assert!(resolve_chain_proven_gtd_historical_fill(
+            &db4, 1, attempt4, "not latest", &submitted4, &expires4, &hist_proof()).await.is_err());
+        let _ = intent4;
     }
 
     #[test]
