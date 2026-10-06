@@ -1126,10 +1126,16 @@ async fn sum_other_active_buy_reservation_notional(
     account_id: i64,
     exclude_intent_id: i64,
 ) -> Result<Decimal, ExecuteError> {
+    // A finalized partial fill is terminal, not outstanding. `partially_filled`
+    // is written exactly once, by finalization, and always on the same
+    // statement that zeroes `reserved_qty`; nothing claims or resumes it. Its
+    // real spend is already carried by the budget reservation at the executed
+    // principal, so counting the whole planned notional here would subtract
+    // collateral for an order that can never draw again.
     let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT reserved_qty, planned_price, planned_notional_usdc FROM copy_intents \
          WHERE account_id = ? AND id != ? AND side = 'BUY' \
-         AND status IN ('in_progress', 'partially_filled')",
+         AND status = 'in_progress'",
     )
     .bind(account_id)
     .bind(exclude_intent_id)
@@ -1169,10 +1175,13 @@ async fn sum_other_active_reservations(
     token_id: &str,
     exclude_intent_id: i64,
 ) -> Result<Decimal, ExecuteError> {
+    // Terminal partial fills hold nothing to protect: finalization zeroes
+    // `reserved_qty` on the same statement that writes the status, so only
+    // genuinely in-flight work can still commit shares to this token.
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT reserved_qty FROM copy_intents \
          WHERE account_id = ? AND token_id = ? AND id != ? \
-         AND status IN ('in_progress', 'partially_filled')",
+         AND status = 'in_progress'",
     )
     .bind(account_id)
     .bind(token_id)
@@ -3079,6 +3088,46 @@ mod tests {
             ExecutionOutcome::Filled {
                 filled_qty: Decimal::new(7, 0)
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_terminal_partial_fill_does_not_consume_collateral_headroom() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+
+        // A finished order that only partly filled. Finalization writes this
+        // status exactly once, on the same statement that zeroes
+        // `reserved_qty`; its real spend is carried by the budget ledger at
+        // the executed principal. It is therefore not an outstanding
+        // commitment and must not subtract collateral from what follows.
+        let settled = seed_pending_intent(&db, 1, "999999", "BUY", "10", "0.50").await;
+        sqlx::query(
+            "UPDATE copy_intents SET status = 'partially_filled', reserved_qty = '0', \
+             planned_notional_usdc = '5' WHERE id = ?",
+        )
+        .bind(settled)
+        .execute(&*db)
+        .await
+        .unwrap();
+
+        let fresh = seed_pending_intent(&db, 1, "123456", "BUY", "20", "0.50").await;
+        let balance_reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::new(6, 0));
+        let claimed = claim_or_resume_intent(&db, fresh).await.unwrap().unwrap();
+
+        let SizingOutcome::Decision(decision) = size_and_reserve(&db, &balance_reader, &claimed)
+            .await
+            .unwrap()
+        else {
+            panic!("a fresh buy must size against the full confirmed collateral");
+        };
+
+        assert_eq!(
+            decision.qty,
+            Decimal::new(12, 0),
+            "all 6 USDC of confirmed collateral must stay spendable: a terminal \
+             partial fill is not an outstanding commitment"
         );
     }
 }
