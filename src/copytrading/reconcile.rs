@@ -1592,15 +1592,15 @@ mod tests {
     }
 
     #[test]
-    fn real_shaped_cross_asset_gtd_maker_fill_recovers_both_legs_with_atomic_price_artifact() {
+    fn cross_asset_gtd_maker_fill_recovers_both_legs_with_atomic_price_artifact() {
         let mut envelope = gtd_envelope(42);
         envelope.price = "0.15".to_owned();
-        envelope.token_id = "88379266858581983724620216486869396586386703700860788817204804649727697143663".to_owned();
-        let complementary = OutcomeTokenId::from_str("59185946453350915872147526116839805183207497498426155593345395240699262395188").unwrap();
+        envelope.token_id = "11111111111111111111111111111111111111111111111111111111111111111111111111111".to_owned();
+        let complementary = OutcomeTokenId::from_str("22222222222222222222222222222222222222222222222222222222222222222222222222222").unwrap();
         let own = OutcomeTokenId::from_str(&envelope.token_id).unwrap();
         let make_trade = |id: &str, amount: Decimal, price: Decimal| {
             let mut trade = maker_role_trade(id, AccountTradeSide::Buy,
-                vec![maker_fill("0xbb326e00133c00438a831435ac162265e7da7b38dcf19ad8bbb80730bae9574c", amount, price)], 29);
+                vec![maker_fill("0xabababababababababababababababababababababababababababababababab", amount, price)], 29);
             trade.token_id = complementary.clone();
             trade.side = AccountTradeSide::Buy;
             trade.match_time = Utc.with_ymd_and_hms(2026, 9, 1, 12, 0, 5).single().unwrap();
@@ -1612,12 +1612,12 @@ mod tests {
             make_trade("leg-2", Decimal::new(10_623_526, 6), Decimal::from_str("0.1500000094130706").unwrap()),
         ];
         let expected = TradeHistoryLookup::Recovered {
-            order_id: OrderId("0xbb326e00133c00438a831435ac162265e7da7b38dcf19ad8bbb80730bae9574c".to_owned()),
+            order_id: OrderId("0xabababababababababababababababababababababababababababababababab".to_owned()),
             filled_qty: Decimal::new(12_993_526, 6),
             maker_notional_usdc: Decimal::new(1_949_029, 6),
         };
         assert_eq!(recover_gtd_maker_order_from_trades(&envelope,
-            "0xbb326e00133c00438a831435ac162265e7da7b38dcf19ad8bbb80730bae9574c",
+            "0xabababababababababababababababababababababababababababababababab",
             trade_history_window(), &trades), Ok(expected));
     }
 
