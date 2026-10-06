@@ -9,6 +9,10 @@
 mod gtd_chain_no_fill;
 
 #[cfg(feature = "execute")]
+#[path = "persistent_control/gtd_chain_historical_fill.rs"]
+mod gtd_chain_historical_fill;
+
+#[cfg(feature = "execute")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     use std::process;
@@ -18,6 +22,7 @@ async fn main() {
         inspect_uncertain_attempt_for_operator, mark_attempt_gtd_lookup_failed, open_and_migrate,
         open_reconciliation_case, pause_persistent_fuse, persistent_fuse_status,
         reconfigure_persistent_config, release_definitive_rejection,
+        require_recovered_fill_expiry_settled,
         resolve_exhausted_fak_no_match,
         resolve_exhausted_maker_only_crossing,
         resolve_no_virtual_lot_sell_case,
@@ -39,7 +44,7 @@ async fn main() {
         })?;
         let command = std::env::args().nth(1).ok_or_else(|| {
             polycopy_engine::copytrading::PersistentError::Config(
-                "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>"
+                "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>"
                     .to_owned(),
             )
         })?;
@@ -313,6 +318,16 @@ async fn main() {
                     "invalid attempt id".to_owned()))?;
                 gtd_chain_no_fill::run(&pool,account_id,attempt_id).await?;
             }
+            "reconcile-gtd-chain-historical-fill" => {
+                let _lock = EngineLock::acquire_for_database(&db_path).map_err(|error| {
+                    polycopy_engine::copytrading::PersistentError::Config(format!(
+                        "cannot correct a historical no-fill while an engine owns the database: {error}"
+                    ))
+                })?;
+                let account_id=account_id_from_env()?;
+                let (attempt_id,reason,apply)=historical_fill_arguments()?;
+                gtd_chain_historical_fill::run(&pool,account_id,attempt_id,&reason,apply).await?;
+            }
             "reconcile-uncertain" => {
                 let _lock = EngineLock::acquire_for_database(&db_path).map_err(|error| {
                     polycopy_engine::copytrading::PersistentError::Config(format!(
@@ -393,7 +408,7 @@ async fn main() {
                         );
                         } else {
                             println!(
-                                "uncertain attempt inspected: account_id={account_id} attempt_id={attempt_id} no exact match in token-filtered CLOB history; this is NOT proof of no fill for a GTD maker order. An unknown-submission case was opened and the intent remains blocked. Review independent order-hash evidence before any human no-fill confirmation; do not resume on this result."
+                                "uncertain attempt inspected: account_id={account_id} attempt_id={attempt_id} no exact order-hash match in the complete unfiltered authenticated trade-history window; this is NOT proof of no fill for a GTD maker order. An unknown-submission case was opened and the intent remains blocked. Review independent order-hash evidence before any human no-fill confirmation; do not resume on this result."
                             );
                         }
                     }
@@ -431,6 +446,16 @@ async fn main() {
                         polycopy_engine::copytrading::PersistentError::Config(
                             "invalid attempt id".to_owned(),
                         )
+                    })?;
+                // Refuse before any authenticated lookup: a GTD can still fill
+                // until its signed expiry, so history read before the
+                // settlement margin cannot be treated as final.
+                require_recovered_fill_expiry_settled(&pool, account_id, attempt_id)
+                    .await
+                    .map_err(|error| {
+                        polycopy_engine::copytrading::PersistentError::Config(format!(
+                            "refusing to finalize this attempt from recovered history: {error}"
+                        ))
                     })?;
                 let adapter = IntlClobCopyAdapter::from_env().await.map_err(|error| {
                     polycopy_engine::copytrading::PersistentError::Config(format!(
@@ -643,7 +668,7 @@ async fn main() {
             }
             _ => {
                 return Err(polycopy_engine::copytrading::PersistentError::Config(
-                    "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>"
+                    "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>"
                         .to_owned(),
                 ));
             }
@@ -717,6 +742,56 @@ fn reconcile_uncertain_arguments(
                 .to_owned(),
         )),
     }
+}
+
+/// `reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]`.
+/// `--reason` is mandatory: an unattributed ledger correction is not auditable.
+/// Without `--apply` the command only prints what it would change.
+fn historical_fill_arguments(
+) -> Result<(i64, String, bool), polycopy_engine::copytrading::PersistentError> {
+    let args = std::env::args().skip(2).collect::<Vec<_>>();
+    let attempt_id = args
+        .first()
+        .ok_or_else(|| {
+            polycopy_engine::copytrading::PersistentError::Config(
+                "reconcile-gtd-chain-historical-fill requires an attempt id".to_owned(),
+            )
+        })?
+        .parse()
+        .map_err(|_| {
+            polycopy_engine::copytrading::PersistentError::Config("invalid attempt id".to_owned())
+        })?;
+    let mut reason_parts: Vec<String> = Vec::new();
+    let mut apply = false;
+    let mut index = 1;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--apply" => {
+                apply = true;
+                index += 1;
+            }
+            "--reason" => {
+                index += 1;
+                while index < args.len() && args[index] != "--apply" {
+                    reason_parts.push(args[index].clone());
+                    index += 1;
+                }
+            }
+            _ => {
+                return Err(polycopy_engine::copytrading::PersistentError::Config(
+                    "reconcile-gtd-chain-historical-fill accepts only --reason <text> and --apply"
+                        .to_owned(),
+                ))
+            }
+        }
+    }
+    let reason = reason_parts.join(" ");
+    if reason.trim().is_empty() {
+        return Err(polycopy_engine::copytrading::PersistentError::Config(
+            "--reason <text> is required so the correction is attributed".to_owned(),
+        ));
+    }
+    Ok((attempt_id, reason, apply))
 }
 
 #[cfg(not(feature = "execute"))]

@@ -1,5 +1,6 @@
-//! Strict, read-only Polygon GTD no-fill evidence. No RPC error is a zero result.
+//! Strict, read-only Polygon GTD evidence. No RPC error is a zero result.
 use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 
@@ -27,6 +28,17 @@ fn hash(value: &Value) -> Result<String, String> {
         return Err(invalid("invalid block hash"));
     }
     Ok(text.to_ascii_lowercase())
+}
+/// Reads the 64-hex-character event word at `index` as an atomic amount. The
+/// high half must be zero: a wider value cannot be represented exactly and is
+/// refused rather than truncated.
+fn word(data: &str, index: usize) -> Result<u128, String> {
+    let start = 2 + index * 64;
+    let text = &data[start..start + 64];
+    if !text[..32].bytes().all(|c| c == b'0') {
+        return Err(invalid("event amount word exceeds 128 bits"));
+    }
+    u128::from_str_radix(text, 16).map_err(|_| invalid("invalid event amount word"))
 }
 
 #[derive(Debug)]
@@ -56,6 +68,67 @@ pub struct ScanRequest<'a> {
     pub end: u64,
     pub submitted: DateTime<Utc>,
     pub settled: DateTime<Utc>,
+}
+
+/// One confirmed maker fill of the exact order hash, in atomic units.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ChainFill {
+    pub tx_hash: String,
+    pub log_index: u64,
+    pub shares_atomic: u128,
+    pub usdc_atomic: u128,
+}
+
+/// Positive-fill evidence. Only a completed multi-endpoint scan can build one,
+/// so a caller can never fabricate a fill from an empty or partial read.
+#[derive(Debug)]
+pub struct FillProof {
+    order_hash: String,
+    maker: String,
+    token: String,
+    fills: Vec<ChainFill>,
+    detail: String,
+}
+impl FillProof {
+    #[cfg(test)]
+    pub(crate) fn fixture(order_hash: &str, maker: &str, token: &str, fills: Vec<ChainFill>) -> Self {
+        Self { order_hash: order_hash.to_owned(), maker: maker.to_owned(), token: token.to_owned(),
+            detail: format!("test-only two-node scan; fills={}", fills.len()), fills }
+    }
+    pub fn order_hash(&self) -> &str { &self.order_hash }
+    pub fn maker(&self) -> &str { &self.maker }
+    pub fn token(&self) -> &str { &self.token }
+    pub fn fills(&self) -> &[ChainFill] { &self.fills }
+    pub fn detail(&self) -> &str { &self.detail }
+    /// Total recovered shares as an exact 6-decimal value.
+    pub fn shares(&self) -> Decimal {
+        Decimal::from(self.fills.iter().map(|fill| fill.shares_atomic).sum::<u128>()) / Decimal::from(1_000_000u64)
+    }
+    /// Total recovered maker principal as an exact 6-decimal value.
+    pub fn usdc(&self) -> Decimal {
+        Decimal::from(self.fills.iter().map(|fill| fill.usdc_atomic).sum::<u128>()) / Decimal::from(1_000_000u64)
+    }
+    /// Transaction hashes in scan order, for the audit record.
+    pub fn tx_hashes(&self) -> Vec<String> {
+        self.fills.iter().map(|fill| fill.tx_hash.clone()).collect()
+    }
+}
+
+/// Boundary blocks plus the exact-hash fill set one endpoint reported, kept as
+/// a whole so two nodes are compared on evidence, not on counts.
+type FillSnapshot = (Vec<(String, u64)>, Vec<ChainFill>);
+
+/// A fill scan additionally needs the signed limit, because a recovered fill
+/// may never be worse than the price the order actually carried.
+pub struct FillScanRequest<'a> {
+    pub order_hash: &'a str,
+    pub maker: &'a str,
+    pub token: &'a str,
+    pub start: u64,
+    pub end: u64,
+    pub submitted: DateTime<Utc>,
+    pub settled: DateTime<Utc>,
+    pub limit_price: Decimal,
 }
 
 type BoundarySnapshot = (Vec<(String, u64)>, Vec<Vec<String>>);
@@ -203,5 +276,140 @@ impl Rpc {
             canonical=Some(snapshot);
         }
         Ok(ZeroProof { order_hash: order_hash.to_owned(), maker: maker.to_owned(), token: token.to_owned(), detail: format!("two-node exact-hash zero; range={start}..={end}; boundary hashes={:?}",canonical.unwrap().0.iter().map(|b|&b.0).collect::<Vec<_>>()) })
+    }
+
+    /// A log only counts once its own transaction succeeded and the receipt
+    /// actually contains that log at that index. A mined-but-reverted fill is
+    /// not a fill, and a log a node returns without its receipt cannot be
+    /// confirmed.
+    async fn require_successful_receipt(
+        &self,
+        url: &str,
+        tx: &str,
+        log: &Value,
+        log_index: u64,
+    ) -> Result<(), String> {
+        let receipt = self.call(url, "eth_getTransactionReceipt", json!([tx])).await?;
+        if receipt.is_null() {
+            return Err(invalid("fill transaction has no receipt"));
+        }
+        if receipt["status"].as_str() != Some("0x1") {
+            return Err(invalid("fill transaction did not succeed"));
+        }
+        if hash(&receipt["blockHash"])? != hash(&log["blockHash"])? {
+            return Err(invalid("fill log block hash disagrees with its receipt"));
+        }
+        let logs = receipt["logs"].as_array().ok_or_else(|| invalid("receipt logs missing"))?;
+        let contained = logs.iter().any(|entry| {
+            entry["logIndex"].as_str()
+                .and_then(|value| u64::from_str_radix(value.trim_start_matches("0x"), 16).ok())
+                == Some(log_index)
+                && entry["transactionHash"].as_str().is_some_and(|value| value.eq_ignore_ascii_case(tx))
+        });
+        if !contained {
+            return Err(invalid("receipt does not contain the matching fill log"));
+        }
+        Ok(())
+    }
+
+    /// Collects every confirmed `OrderFilled` log for the exact order hash and
+    /// maker over a bounded window. Requires finality, agreement between every
+    /// endpoint on the fill set, successful receipts that contain the log, and
+    /// a price no worse than the signed limit. Zero logs is an error: absence
+    /// is never a fill.
+    pub async fn prove_fills(&self, request: FillScanRequest<'_>) -> Result<FillProof, String> {
+        let FillScanRequest {
+            order_hash, maker, token, start, end, submitted, settled, limit_price,
+        } = request;
+        if start == 0 || end < start || end - start >= MAX_BLOCKS || Utc::now() < settled
+            || submitted.timestamp() < 0 || settled.timestamp() < submitted.timestamp()
+            || limit_price <= Decimal::ZERO
+            || order_hash.len()!=66 || !order_hash.starts_with("0x") || !order_hash[2..].bytes().all(|c|c.is_ascii_hexdigit())
+            || maker.len()!=42 || !maker.starts_with("0x") || !maker[2..].bytes().all(|c|c.is_ascii_hexdigit())
+            || token.parse::<alloy::primitives::U256>().is_err() {
+            return Err(invalid("invalid order, maker, token, limit, or bounded mature window"));
+        }
+        let maker_topic = format!("0x{:0>64}", &maker[2..]);
+        let token_atomic = token.parse::<alloy::primitives::U256>()
+            .map_err(|_| invalid("invalid persisted token"))?;
+        let mut canonical: Option<FillSnapshot> = None;
+        for url in &self.endpoints {
+            let head=hex_number(&self.call(url,"eth_blockNumber",json!([])).await?)?;
+            if head < end.saturating_add(FINALITY) {return Err(invalid("insufficient finality"));}
+            let blocks=vec![self.block(url,start-1).await?,self.block(url,start).await?,
+                self.block(url,end).await?,self.block(url,end+1).await?];
+            if blocks[0].1 >= submitted.timestamp() as u64
+                || blocks[2].1 < settled.timestamp() as u64 {
+                return Err(invalid("scan does not cover submission through settlement"));
+            }
+            let mut fills: Vec<ChainFill> = Vec::new();
+            for first in (start..=end).step_by(100) {
+                let last=(first+99).min(end);
+                for exchange in EXCHANGES.iter() {
+                    let logs=self.call(url,"eth_getLogs",json!([{ "address":exchange,
+                        "fromBlock":format!("0x{first:x}"),"toBlock":format!("0x{last:x}"),
+                        "topics":[TOPIC,order_hash] }])).await?;
+                    let logs=logs.as_array().ok_or_else(||invalid("RPC logs not an array"))?;
+                    for log in logs {
+                        if log["removed"]==true || log["address"].as_str().is_none_or(|s|!s.eq_ignore_ascii_case(exchange))
+                            || hex_number(&log["blockNumber"])? < first || hex_number(&log["blockNumber"])? > last
+                            || log["topics"][0].as_str().is_none_or(|s|!s.eq_ignore_ascii_case(TOPIC)) {
+                            return Err(invalid("malformed or out-of-window OrderFilled log"));
+                        }
+                        let topics=log["topics"].as_array().ok_or("malformed event topics")?;
+                        if topics.len()!=4
+                            || topics[1].as_str().is_none_or(|s|!s.eq_ignore_ascii_case(order_hash))
+                            || topics[2].as_str().is_none_or(|s|!s.eq_ignore_ascii_case(&maker_topic)) {
+                            return Err(invalid("exact-hash log does not belong to this order and maker"));
+                        }
+                        let data=log["data"].as_str().ok_or("missing event data")?;
+                        if data.len()!=450 || !data.starts_with("0x") || !data[2..].bytes().all(|c|c.is_ascii_hexdigit()) {
+                            return Err(invalid("malformed OrderFilled event data"));
+                        }
+                        let side=word(data,0)?;
+                        let event_token=alloy::primitives::U256::from_str_radix(&data[66..130],16)
+                            .map_err(|_|invalid("invalid event token"))?;
+                        let usdc_atomic=word(data,2)?;
+                        let shares_atomic=word(data,3)?;
+                        if side!=0 || event_token!=token_atomic {
+                            return Err(invalid("exact-hash event is not a BUY of this token"));
+                        }
+                        if shares_atomic==0 || usdc_atomic==0 {
+                            return Err(invalid("exact-hash event has a non-positive amount"));
+                        }
+                        // Never accept a fill worse than the signed limit; one
+                        // atomic USDC unit absorbs venue rounding, matching the
+                        // authenticated-history tolerance.
+                        if Decimal::from(usdc_atomic) > Decimal::from(shares_atomic)*limit_price + Decimal::ONE {
+                            return Err(invalid("exact-hash fill is worse than the signed limit"));
+                        }
+                        let tx=hash(&log["transactionHash"])?;
+                        let index_in_block=hex_number(&log["logIndex"])?;
+                        self.require_successful_receipt(url,&tx,log,index_in_block).await?;
+                        fills.push(ChainFill { tx_hash:tx, log_index:index_in_block,
+                            shares_atomic, usdc_atomic });
+                    }
+                }
+            }
+            fills.sort();
+            if fills.windows(2).any(|pair| pair[0]==pair[1]) {
+                return Err(invalid("duplicate OrderFilled log in one RPC response"));
+            }
+            let snapshot=(blocks,fills);
+            if canonical.as_ref().is_some_and(|prior| prior!=&snapshot) {
+                return Err(invalid("RPC nodes disagree on boundary blocks or exact-hash fills"));
+            }
+            canonical=Some(snapshot);
+        }
+        let (_,fills)=canonical.expect("every scanned endpoint contributed a snapshot");
+        if fills.is_empty() {
+            return Err(invalid("no exact-hash OrderFilled logs; absence is never a fill"));
+        }
+        let total_shares: u128 = fills.iter().map(|fill| fill.shares_atomic).sum();
+        let total_usdc: u128 = fills.iter().map(|fill| fill.usdc_atomic).sum();
+        Ok(FillProof { order_hash: order_hash.to_owned(), maker: maker.to_owned(),
+            token: token.to_owned(),
+            detail: format!("two-node exact-hash fills; range={start}..={end}; logs={}; shares_atomic={total_shares}; usdc_atomic={total_usdc}",fills.len()),
+            fills })
     }
 }
