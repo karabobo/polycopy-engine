@@ -1946,6 +1946,28 @@ async fn maker_snapshot_records_decision_fields_and_failure_is_nonblocking() {
 }
 
 #[tokio::test]
+async fn maker_floor_enforce_rejects_before_signing() {
+    let (db, id, cfg) = ratio_fak_fixture("38.46").await;
+    set_maker_only_policy(&db, id).await;
+    sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.maker_floor_below_leader', '0.015', '$.maker_floor_mode', 'enforce') WHERE id = ?")
+        .bind(id).execute(&db.pool).await.unwrap();
+    let venue = FakeVenue::succeeding(Decimal::new(5, 0));
+    let outcome = execute_one_intent_with_marker(
+        &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
+        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now(),
+    ).await.unwrap();
+    assert_eq!(outcome, OrchestrateOutcome::Rejected);
+    assert_eq!(venue.prepare_count.load(Ordering::SeqCst), 0);
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst), 0);
+    let state: (String, String) = sqlx::query_as("SELECT status, reserved_qty FROM copy_intents WHERE id = ?")
+        .bind(id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(state, ("rejected".to_owned(), "0".to_owned()));
+    let verdict: String = sqlx::query_scalar("SELECT floor_verdict FROM intent_book_snapshots WHERE intent_id = ?")
+        .bind(id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(verdict, "skipped");
+}
+
+#[tokio::test]
 async fn successful_maker_submit_survives_diagnostic_write_failure() {
     let (db, id, cfg) = ratio_fak_fixture("38.46").await;
     set_maker_only_policy(&db, id).await;
