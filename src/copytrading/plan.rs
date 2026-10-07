@@ -333,7 +333,7 @@ async fn evaluate_event(
     let policy = sqlx::query_as::<_, PolicySnapshot>(
         "SELECT max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
                 tick_size, min_price, max_price, max_order_notional, max_order_shares, balance_within_market, min_leader_trade_size, \
-                price_tolerance_abs, allow_repeated_market_direction, size_ratio, maker_only \
+                price_tolerance_abs, allow_repeated_market_direction, size_ratio, maker_only, maker_floor_below_leader, maker_floor_mode \
          FROM leader_policy WHERE leader_id = ?",
     )
     .bind(event.leader_id)
@@ -458,6 +458,10 @@ pub struct PolicySnapshot {
     /// redesign handoff Part 3.
     #[serde(default)]
     pub maker_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_floor_below_leader: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_floor_mode: Option<String>,
 }
 
 fn shard_for(account_id: i64, token_id: &str, lane_count: i64) -> i64 {

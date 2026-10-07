@@ -864,6 +864,8 @@ async fn seed_pending_buy_with_event_key(db: &TestDb, event_key: &str) -> i64 {
     allow_repeated_market_direction: false,
     size_ratio: None,
         maker_only: false,
+        maker_floor_below_leader: None,
+        maker_floor_mode: None,
 };
     sqlx::query_scalar(
         "INSERT INTO copy_intents \
@@ -896,6 +898,8 @@ async fn set_fixed_share_policy_with_max_price(
         tick_size: "0.01".to_owned(),
         min_price: "0.01".to_owned(),
         max_price: max_price.to_owned(),
+        maker_floor_below_leader: None,
+        maker_floor_mode: None,
         max_order_notional: "100000".to_owned(),
         max_order_shares: Some("5".to_owned()),
         balance_within_market: false,
@@ -942,6 +946,8 @@ async fn seed_pending_sell_with_event_key(db: &TestDb, event_key: &str) -> i64 {
     allow_repeated_market_direction: false,
     size_ratio: None,
         maker_only: false,
+        maker_floor_below_leader: None,
+        maker_floor_mode: None,
 };
     sqlx::query_scalar(
         "INSERT INTO copy_intents \
@@ -997,6 +1003,8 @@ async fn set_maker_only_policy(db: &TestDb, intent_id: i64) {
         allow_repeated_market_direction: false,
         size_ratio: None,
         maker_only: true,
+        maker_floor_below_leader: None,
+        maker_floor_mode: None,
     };
     sqlx::query("UPDATE copy_intents SET config_snapshot_json = ? WHERE id = ?")
         .bind(serde_json::to_string(&snapshot).unwrap())

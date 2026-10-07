@@ -50,7 +50,7 @@ const RUNTIME_KEYS: [&str; 5] = [
     "backfill_every_seconds",
 ];
 const LEADER_KEYS: [&str; 5] = ["label", "display_name", "enabled", "addresses", "policy"];
-const POLICY_KEYS: [&str; 16] = [
+const POLICY_KEYS: [&str; 18] = [
     "max_signal_age_seconds",
     "decision_window_seconds",
     "price_tolerance_bps",
@@ -67,6 +67,8 @@ const POLICY_KEYS: [&str; 16] = [
     "size_ratio",
     "allow_repeated_market_direction",
     "maker_only",
+    "maker_floor_below_leader",
+    "maker_floor_mode",
 ];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -144,7 +146,11 @@ pub fn parse_unified(text: &str) -> Result<UnifiedConfig, String> {
             }
         }
     }
-    serde_json::from_value(value).map_err(|error| format!("配置内容不完整或类型不对:{error}"))
+    let config: UnifiedConfig = serde_json::from_value(value).map_err(|error| format!("配置内容不完整或类型不对:{error}"))?;
+    for leader in &config.leaders {
+        crate::copytrading::setup::validate_maker_floor(&leader.policy).map_err(|error| error.to_string())?;
+    }
+    Ok(config)
 }
 
 impl UnifiedConfig {
@@ -425,6 +431,14 @@ pub fn describe_changes(
             changes.push(change(Level::Warn, format!("{name}:不再跟踪钱包 {}", removed.join("、"))));
         }
         if let (Some(old_policy), Some(new_policy)) = (&old.policy, &leader.policy) {
+            for (field, previous, current) in [
+                ("maker_floor_below_leader", old_policy.maker_floor_below_leader.as_deref(), new_policy.maker_floor_below_leader.as_deref()),
+                ("maker_floor_mode", old_policy.maker_floor_mode.as_deref(), new_policy.maker_floor_mode.as_deref()),
+            ] {
+                if previous != current {
+                    changes.push(change(Level::Ok, format!("{name}:{field} {} → {}", previous.unwrap_or("null"), current.unwrap_or("null"))));
+                }
+            }
             let old_rows = leader_field_rows(old_policy);
             for row in leader_field_rows(new_policy) {
                 if let Some(previous) = old_rows.iter().find(|r| r.name == row.name) {
