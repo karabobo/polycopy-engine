@@ -459,6 +459,8 @@ REASON_TEXT = {
         "金额低于交易所 1 USDC 下单门槛",
     "signal age exceeds policy":
         "信号过期(超过 max_signal_age_seconds)",
+    "maker-only price floor: best ask fell below the leader price":
+        "卖一价已跌到 leader 成交价下方,挂单价低于下限,未挂单",
     "leader sell arrived before this account's own fill was visible on the venue":
         "本账户的买入尚未在场馆可见,leader 卖出先到",
 }

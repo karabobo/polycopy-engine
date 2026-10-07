@@ -213,6 +213,31 @@ pub fn leader_field_rows(policy: &LivePolicy) -> Vec<FieldRow> {
         Active,
     ));
 
+    rows.push(match (&policy.maker_floor_below_leader, policy.maker_floor_mode.as_deref()) {
+        (Some(max), Some("enforce")) => row(
+            "挂单价下限",
+            format!("{}(生效)", decimal(max).map_or_else(|| max.clone(), |m| m.normalize().to_string())),
+            "挂单价比 leader 成交价低超过这个值就不挂,穿价重试也一样",
+            Active,
+        ),
+        (Some(max), _) => row(
+            "挂单价下限",
+            format!("{}(影子:只记录,照常挂单)", decimal(max).map_or_else(|| max.clone(), |m| m.normalize().to_string())),
+            "影子模式不拦单,只在日志和盘口快照里标记本应跳过的单",
+            Inactive,
+        ),
+        (None, _) => row(
+            "挂单价下限",
+            "未设置",
+            if policy.maker_only {
+                "卖一价跌到 leader 价以下时照样挂单"
+            } else {
+                "只对只挂 maker 单的 leader 有意义"
+            },
+            Inactive,
+        ),
+    });
+
     rows.push(row(
         "允许同方向连续加仓",
         yes_no(policy.allow_repeated_market_direction),
@@ -355,6 +380,23 @@ mod tests {
             strategy_summary(&ratio_maker()),
             "按 leader 份数的 20% 下单,单笔不超过 10 USDC;只挂 maker 单(不吃单)"
         );
+    }
+
+    #[test]
+    fn maker_floor_row_names_the_mode() {
+        let mut policy = ratio_maker();
+        let unset = leader_field_rows(&policy);
+        assert_eq!(find(&unset, "挂单价下限").value, "未设置");
+        assert_eq!(find(&unset, "挂单价下限").effect, Effect::Inactive);
+        policy.maker_floor_below_leader = Some("0.015".into());
+        policy.maker_floor_mode = Some("enforce".into());
+        let enforce = leader_field_rows(&policy);
+        assert_eq!(find(&enforce, "挂单价下限").value, "0.015(生效)");
+        assert_eq!(find(&enforce, "挂单价下限").effect, Effect::Active);
+        policy.maker_floor_mode = Some("shadow".into());
+        let shadow = leader_field_rows(&policy);
+        assert!(find(&shadow, "挂单价下限").value.contains("影子"));
+        assert_eq!(find(&shadow, "挂单价下限").effect, Effect::Inactive);
     }
 
     #[test]

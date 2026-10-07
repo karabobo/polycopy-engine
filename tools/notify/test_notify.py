@@ -78,6 +78,14 @@ class ReasonText(unittest.TestCase):
             notify._reason("computed buy notional is below the CLOB minimum of 1 USDC"),
             "金额低于交易所 1 USDC 下单门槛",
         )
+        self.assertEqual(
+            notify._reason(
+                "maker-only price floor: best ask fell below the leader price "
+                "(leader=0.5472 maker=0.53 gap=0.0172 max=0.015)"
+            ),
+            "卖一价已跌到 leader 成交价下方,挂单价低于下限,未挂单 "
+            "(leader=0.5472 maker=0.53 gap=0.0172 max=0.015)",
+        )
         self.assertEqual(notify._reason("something new"), "something new")
 
     def test_only_the_account_rolling_refusal_is_suppressed(self):

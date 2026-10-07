@@ -149,6 +149,15 @@ pub fn parse_unified(text: &str) -> Result<UnifiedConfig, String> {
     let config: UnifiedConfig = serde_json::from_value(value).map_err(|error| format!("配置内容不完整或类型不对:{error}"))?;
     for leader in &config.leaders {
         crate::copytrading::setup::validate_maker_floor(&leader.policy).map_err(|error| error.to_string())?;
+        // The engine treats a floor with no mode as shadow, which still posts
+        // every order. The owner chose enforce-only; make the panel say which
+        // mode is meant instead of falling into shadow silently.
+        if leader.policy.maker_floor_below_leader.is_some() && leader.policy.maker_floor_mode.is_none() {
+            return Err(format!(
+                "leader {}:设置了 maker_floor_below_leader,请同时写明 \"maker_floor_mode\": \"enforce\"",
+                leader.label
+            ));
+        }
     }
     Ok(config)
 }
@@ -431,14 +440,6 @@ pub fn describe_changes(
             changes.push(change(Level::Warn, format!("{name}:不再跟踪钱包 {}", removed.join("、"))));
         }
         if let (Some(old_policy), Some(new_policy)) = (&old.policy, &leader.policy) {
-            for (field, previous, current) in [
-                ("maker_floor_below_leader", old_policy.maker_floor_below_leader.as_deref(), new_policy.maker_floor_below_leader.as_deref()),
-                ("maker_floor_mode", old_policy.maker_floor_mode.as_deref(), new_policy.maker_floor_mode.as_deref()),
-            ] {
-                if previous != current {
-                    changes.push(change(Level::Ok, format!("{name}:{field} {} → {}", previous.unwrap_or("null"), current.unwrap_or("null"))));
-                }
-            }
             let old_rows = leader_field_rows(old_policy);
             for row in leader_field_rows(new_policy) {
                 if let Some(previous) = old_rows.iter().find(|r| r.name == row.name) {
@@ -704,8 +705,18 @@ mod tests {
         assert_eq!(config.leaders[0].policy.maker_floor_mode.as_deref(), Some("shadow"));
         let changes = describe_changes(&before, &after, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
         let text = format!("{changes:?}");
-        assert!(text.contains("maker_floor_below_leader"));
-        assert!(text.contains("maker_floor_mode"));
+        assert!(text.contains("挂单价下限 未设置 → 0.015(影子:只记录,照常挂单)"), "{text}");
+    }
+
+    #[test]
+    fn maker_floor_without_an_explicit_mode_is_refused_by_the_panel() {
+        let mut config: Value = serde_json::from_str(&seed_json()).unwrap();
+        config["leaders"][0]["policy"]["maker_only"] = serde_json::json!(true);
+        config["leaders"][0]["policy"]["maker_floor_below_leader"] = serde_json::json!("0.015");
+        let error = parse_unified(&config.to_string()).unwrap_err();
+        assert!(error.contains("\"maker_floor_mode\": \"enforce\""), "{error}");
+        config["leaders"][0]["policy"]["maker_floor_mode"] = serde_json::json!("enforce");
+        assert!(parse_unified(&config.to_string()).is_ok());
     }
 
     #[test]
