@@ -977,6 +977,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn maker_floor_is_snapshotted_and_legacy_json_is_unchanged() {
+        let db = TestDb::new().await;
+        seed_account_and_leader(&db).await;
+        seed_policy(&db, 3600, "1").await;
+        sqlx::query("UPDATE leader_policy SET maker_only = 1, maker_floor_below_leader = '0.015', maker_floor_mode = 'shadow'")
+            .execute(&*db).await.unwrap();
+        insert_event(&db, "5", &chrono::Utc::now().to_rfc3339()).await;
+        plan_next_batch(&db, 1).await.unwrap();
+        sqlx::query("UPDATE leader_policy SET maker_floor_mode = 'enforce'").execute(&*db).await.unwrap();
+        let raw: String = sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents LIMIT 1").fetch_one(&*db).await.unwrap();
+        let policy: PolicySnapshot = serde_json::from_str(&raw).unwrap();
+        assert_eq!(policy.maker_floor_below_leader.as_deref(), Some("0.015"));
+        assert_eq!(policy.maker_floor_mode.as_deref(), Some("shadow"));
+        let mut legacy: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        legacy.as_object_mut().unwrap().remove("maker_floor_below_leader");
+        legacy.as_object_mut().unwrap().remove("maker_floor_mode");
+        let policy: PolicySnapshot = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(policy.maker_floor_below_leader.is_none());
+        assert_eq!(serde_json::to_value(policy).unwrap(), legacy);
+    }
+
+    #[tokio::test]
     async fn replaying_the_same_batch_creates_no_second_intent_and_the_cursor_does_not_regress() {
         let db = TestDb::new().await;
         seed_account_and_leader(&db).await;

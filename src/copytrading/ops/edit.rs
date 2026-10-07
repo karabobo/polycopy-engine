@@ -674,6 +674,41 @@ mod tests {
     }
 
     #[test]
+    fn maker_floor_unified_parser_rejects_invalid_values() {
+        for value in [serde_json::json!("bad"), serde_json::json!("-0.001"), serde_json::json!("0.101"), serde_json::json!("0.0001"), serde_json::json!(0.015)] {
+            let mut config: Value = serde_json::from_str(&seed_json()).unwrap();
+            config["leaders"][0]["policy"]["maker_floor_below_leader"] = value;
+            assert!(parse_unified(&config.to_string()).is_err());
+        }
+        let mut config: Value = serde_json::from_str(&seed_json()).unwrap();
+        config["leaders"][0]["policy"]["maker_floor_mode"] = serde_json::json!("typo");
+        assert!(parse_unified(&config.to_string()).is_err());
+        config["leaders"][0]["policy"]["maker_floor_mode"] = serde_json::json!("shadow");
+        config["leaders"][0]["policy"]["maker_floor_below_leader"] = serde_json::json!("0.015");
+        config["leaders"][0]["policy"]["maker_only"] = serde_json::json!(false);
+        assert!(parse_unified(&config.to_string()).is_err());
+        config["leaders"][0]["policy"]["maker_only"] = serde_json::json!(true);
+        assert!(parse_unified(&config.to_string()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn maker_floor_panel_export_and_preview_preserve_policy() {
+        let (db, _) = seeded().await;
+        let before = load_live_config(&db.pool).await.unwrap();
+        sqlx::query("UPDATE leader_policy SET maker_floor_below_leader = '0.015', maker_floor_mode = 'shadow', maker_only = 1")
+            .execute(&db.pool).await.unwrap();
+        let after = load_live_config(&db.pool).await.unwrap();
+        let exported = export_unified_json(&after, &BTreeMap::new()).unwrap();
+        let config = parse_unified(&exported).unwrap();
+        assert_eq!(config.leaders[0].policy.maker_floor_below_leader.as_deref(), Some("0.015"));
+        assert_eq!(config.leaders[0].policy.maker_floor_mode.as_deref(), Some("shadow"));
+        let changes = describe_changes(&before, &after, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
+        let text = format!("{changes:?}");
+        assert!(text.contains("maker_floor_below_leader"));
+        assert!(text.contains("maker_floor_mode"));
+    }
+
+    #[test]
     fn misspelt_or_unknown_fields_are_rejected_not_ignored() {
         let text = seed_json().replace("\"size_ratio\"", "\"size_ratoi\"");
         let error = parse_unified(&text).unwrap_err();

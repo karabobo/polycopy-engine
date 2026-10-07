@@ -331,6 +331,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn maker_floor_migration_upgrades_a_copy_of_schema_0020_with_nulls() {
+        let path = unique_temp_db_path();
+        let copy = unique_temp_db_path();
+        let pool = open(&path).await.unwrap();
+        let migrations = sqlx::migrate!("./migrations");
+        let mut old = sqlx::migrate!("./migrations");
+        old.migrations = std::borrow::Cow::Owned(migrations.iter().filter(|m| m.version <= 20).cloned().collect());
+        old.run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO leader_config (id, label) VALUES (1, 'migration-test')").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO leader_policy (leader_id, max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, tick_size, min_price, max_price, max_order_notional, min_leader_trade_size) VALUES (1, 30, 20, 0, '0.01', '0.01', '0.99', '1', '0')")
+            .execute(&pool).await.unwrap();
+        sqlx::query("VACUUM INTO ?").bind(copy.to_str().unwrap()).execute(&pool).await.unwrap();
+        let upgraded = open_and_migrate(&copy).await.unwrap();
+        let row: (Option<String>, Option<String>) = sqlx::query_as("SELECT maker_floor_below_leader, maker_floor_mode FROM leader_policy").fetch_one(&upgraded).await.unwrap();
+        assert_eq!(row, (None, None));
+        let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations").fetch_one(&pool).await.unwrap();
+        assert_eq!(version, 20, "source remains untouched");
+        let columns: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('intent_book_snapshots') WHERE name IN ('floor_max', 'floor_verdict') AND dflt_value IS NULL")
+            .fetch_one(&upgraded).await.unwrap();
+        assert_eq!(columns, 2);
+        upgraded.close().await;
+        pool.close().await;
+        for db in [path, copy] {
+            let _ = fs::remove_file(&db);
+            let _ = fs::remove_file(format!("{}-shm", db.display()));
+            let _ = fs::remove_file(format!("{}-wal", db.display()));
+        }
+    }
+
+    #[tokio::test]
     async fn migrating_twice_is_idempotent() {
         let path = unique_temp_db_path();
         open_and_migrate(&path).await.expect("first migration run");

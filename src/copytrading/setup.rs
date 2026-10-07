@@ -1074,6 +1074,44 @@ mod tests {
         assert_eq!(stored_notional, "1");
     }
 
+    #[tokio::test]
+    async fn maker_floor_config_validates_before_apply_and_preserves_defaults() {
+        let db = TestDb::new().await;
+        let mut config = config_with_one_leader("1");
+        let options = ConfigApplyOptions::default();
+        apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
+        let unchanged = apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
+        assert_eq!(unchanged.leaders[0].change, ChangeKind::Unchanged);
+        let old: (Option<String>, Option<String>) = sqlx::query_as("SELECT maker_floor_below_leader, maker_floor_mode FROM leader_policy")
+            .fetch_one(&*db).await.unwrap();
+        assert_eq!(old, (None, None));
+        for raw in ["no", "-0.001", "0.101", "0.0001", "0.0150"] {
+            config.leaders[0].policy.maker_only = true;
+            config.leaders[0].policy.maker_floor_below_leader = Some(raw.into());
+            assert!(apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.is_err(), "{raw}");
+            let maker: bool = sqlx::query_scalar("SELECT maker_only FROM leader_policy").fetch_one(&*db).await.unwrap();
+            assert!(!maker, "invalid config must not partially apply");
+        }
+        config.leaders[0].policy.maker_floor_below_leader = Some("0.015".into());
+        config.leaders[0].policy.maker_only = false;
+        assert!(apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.is_err());
+        config.leaders[0].policy.maker_only = true;
+        config.leaders[0].policy.maker_floor_mode = Some("typo".into());
+        assert!(apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.is_err());
+        config.leaders[0].policy.maker_floor_mode = None;
+        apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
+        let stored: (String, String) = sqlx::query_as("SELECT maker_floor_below_leader, maker_floor_mode FROM leader_policy").fetch_one(&*db).await.unwrap();
+        assert_eq!(stored, ("0.015".into(), "shadow".into()));
+        config.leaders[0].policy.maker_floor_mode = Some("enforce".into());
+        apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
+        let mode: String = sqlx::query_scalar("SELECT maker_floor_mode FROM leader_policy").fetch_one(&*db).await.unwrap();
+        assert_eq!(mode, "enforce");
+        for raw in ["0", "0.1", "0.100"] {
+            config.leaders[0].policy.maker_floor_below_leader = Some(raw.into());
+            assert!(normalize_policy(&config.leaders[0].policy, "test", &options).is_ok());
+        }
+    }
+
     #[test]
     fn a_flat_price_tolerance_is_accepted_and_bounded() {
         let options = ConfigApplyOptions::default();
