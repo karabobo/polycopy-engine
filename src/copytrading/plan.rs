@@ -333,7 +333,7 @@ async fn evaluate_event(
     let policy = sqlx::query_as::<_, PolicySnapshot>(
         "SELECT max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
                 tick_size, min_price, max_price, max_order_notional, max_order_shares, balance_within_market, min_leader_trade_size, \
-                price_tolerance_abs, allow_repeated_market_direction, size_ratio, maker_only \
+                price_tolerance_abs, allow_repeated_market_direction, size_ratio, maker_only, maker_floor_below_leader, maker_floor_mode \
          FROM leader_policy WHERE leader_id = ?",
     )
     .bind(event.leader_id)
@@ -458,6 +458,10 @@ pub struct PolicySnapshot {
     /// redesign handoff Part 3.
     #[serde(default)]
     pub maker_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_floor_below_leader: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_floor_mode: Option<String>,
 }
 
 fn shard_for(account_id: i64, token_id: &str, lane_count: i64) -> i64 {
@@ -970,6 +974,28 @@ mod tests {
         assert_eq!(snapshot.price_tolerance_bps, 100);
         assert_eq!(snapshot.max_order_notional, "1000");
         assert_eq!(snapshot.max_order_shares.as_deref(), Some("10"));
+    }
+
+    #[tokio::test]
+    async fn maker_floor_is_snapshotted_and_legacy_json_is_unchanged() {
+        let db = TestDb::new().await;
+        seed_account_and_leader(&db).await;
+        seed_policy(&db, 3600, "1").await;
+        sqlx::query("UPDATE leader_policy SET maker_only = 1, maker_floor_below_leader = '0.015', maker_floor_mode = 'shadow'")
+            .execute(&*db).await.unwrap();
+        insert_event(&db, "5", &chrono::Utc::now().to_rfc3339()).await;
+        plan_next_batch(&db, 1).await.unwrap();
+        sqlx::query("UPDATE leader_policy SET maker_floor_mode = 'enforce'").execute(&*db).await.unwrap();
+        let raw: String = sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents LIMIT 1").fetch_one(&*db).await.unwrap();
+        let policy: PolicySnapshot = serde_json::from_str(&raw).unwrap();
+        assert_eq!(policy.maker_floor_below_leader.as_deref(), Some("0.015"));
+        assert_eq!(policy.maker_floor_mode.as_deref(), Some("shadow"));
+        let mut legacy: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        legacy.as_object_mut().unwrap().remove("maker_floor_below_leader");
+        legacy.as_object_mut().unwrap().remove("maker_floor_mode");
+        let policy: PolicySnapshot = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(policy.maker_floor_below_leader.is_none());
+        assert_eq!(serde_json::to_value(policy).unwrap(), legacy);
     }
 
     #[tokio::test]

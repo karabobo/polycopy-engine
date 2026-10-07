@@ -468,26 +468,31 @@ where
 /// edit can't accidentally drop the best-ask fetch from one path and not
 /// the other. The caller owns the post-failure `reject_pre_submit_intent`
 /// call so the same intent-state guarantee applies on both code paths.
-async fn prefetch_maker_book<F: EnvelopeFactory>(pool: &SqlitePool, envelopes: &F, claimed: &ClaimedIntent) -> Option<Result<BookObservation, String>> {
+type PrefetchedMakerBook = (super::plan::PolicySnapshot, Result<BookObservation, String>);
+
+async fn prefetch_maker_book<F: EnvelopeFactory>(pool: &SqlitePool, envelopes: &F, claimed: &ClaimedIntent) -> Option<PrefetchedMakerBook> {
     if claimed.side != super::execute::Side::Buy { return None; }
     // Advisory read only: sizing remains authoritative for policy errors and gates.
     let policy = super::execute::load_policy_snapshot(pool, claimed.intent_id).await.ok()?;
     if !policy.maker_only { return None; }
     let _span = super::timing::span(super::timing::Stage::Book);
-    Some(envelopes.fetch_best_ask_for_maker_only(&claimed.token_id, claimed.leader_price).await)
+    let book = envelopes.fetch_best_ask_for_maker_only(&claimed.token_id, claimed.leader_price).await;
+    Some((policy, book))
 }
 
 async fn prepare_maker_only_envelope<F>(
     envelopes: &F,
-    condition_id: &str,
+    pool: &SqlitePool,
+    claimed: &ClaimedIntent,
     decision: &SizedDecision,
-    leader_price: Decimal,
     now: DateTime<Utc>,
-    prefetched_book: Option<Result<BookObservation, String>>,
+    prefetched_book: Option<PrefetchedMakerBook>,
 ) -> Result<MakerOnlyEnvelope, MakerOnlyError>
 where
     F: EnvelopeFactory,
 {
+    let condition_id = &claimed.condition_id;
+    let leader_price = claimed.leader_price;
     if decision.qty <= Decimal::ZERO || decision.qty.normalize().scale() > 2 {
         return Err(MakerOnlyError::Prepare(
             "maker-only GTD requires a positive share quantity with at most two decimals".to_owned(),
@@ -508,13 +513,16 @@ where
             decision.qty, market.minimum_order_size,
         )));
     }
-    let book = match prefetched_book {
+    let (policy, book) = match prefetched_book {
         Some(result) => result,
         None => {
+            let policy = super::execute::load_policy_snapshot(pool, claimed.intent_id).await
+                .map_err(|error| MakerOnlyError::Prepare(error.to_string()))?;
             let _span = super::timing::span(super::timing::Stage::Book);
-            envelopes.fetch_best_ask_for_maker_only(&decision.token_id, leader_price).await
+            (policy, envelopes.fetch_best_ask_for_maker_only(&decision.token_id, leader_price).await)
         }
-    }.map_err(MakerOnlyError::BestAsk)?;
+    };
+    let book = book.map_err(MakerOnlyError::BestAsk)?;
     let best_ask = book.best_ask.ok_or_else(|| MakerOnlyError::BestAsk("order book has no asks".to_owned()))?;
     // Per docs/maker-only-post-only-crosses-book-bug.md Fix section:
     // venue evidence (5/5 attempts for intent 721) confirms a post-only BUY
@@ -539,6 +547,22 @@ where
             "maker-only GTD cost exceeds persisted buy budget".to_owned(),
         ));
     }
+    let floor_max = policy.maker_floor_below_leader.as_deref()
+        .map(str::parse::<Decimal>).transpose()
+        .map_err(|error| MakerOnlyError::Prepare(format!("invalid maker floor snapshot: {error}")))?;
+    let gap = leader_price - maker_price;
+    let floor_verdict = floor_max.map(|max| {
+        if gap <= max { "pass" }
+        else if policy.maker_floor_mode.as_deref() == Some("enforce") { "skipped" }
+        else { "would_skip" }
+    });
+    let observation = MakerBookSnapshot {
+        book, leader_price, limit_price: decision.limit_price, maker_price,
+        floor_max, floor_verdict,
+    };
+    if floor_verdict == Some("skipped") {
+        return Err(MakerOnlyError::BelowLeaderFloor(Box::new(observation)));
+    }
     let mut priced_decision = decision.clone();
     priced_decision.limit_price = maker_price;
     priced_decision.buy_budget = Some(exact_cost);
@@ -548,21 +572,18 @@ where
         .map_err(MakerOnlyError::Prepare)?;
     Ok(MakerOnlyEnvelope {
         envelope,
-        book,
-        leader_price,
-        limit_price: decision.limit_price,
-        maker_price,
+        observation,
         market_expires_at: market.expires_at,
     })
 }
 
-async fn record_maker_book_best_effort(pool: &SqlitePool, intent_id: i64, maker: &MakerOnlyEnvelope) {
+async fn record_maker_book_best_effort(pool: &SqlitePool, intent_id: i64, maker: &MakerBookSnapshot) {
     let book = &maker.book;
     let Some(best_ask) = book.best_ask else { return };
     let result = sqlx::query(
         "INSERT INTO intent_book_snapshots (intent_id, fetched_at, best_bid, best_ask, ask_size_at_best, \
          ask_size_leader_0, ask_size_leader_2, ask_size_leader_4, ask_size_leader_6, ask_size_leader_10, \
-         leader_price, limit_price, maker_price) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         leader_price, limit_price, maker_price, floor_max, floor_verdict) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(intent_id)
     .bind(book.fetched_at.to_rfc3339())
@@ -576,7 +597,9 @@ async fn record_maker_book_best_effort(pool: &SqlitePool, intent_id: i64, maker:
     .bind(book.ask_size_within_leader[4].to_string())
     .bind(maker.leader_price.to_string())
     .bind(maker.limit_price.to_string())
-    .bind(maker.maker_price.to_string());
+    .bind(maker.maker_price.to_string())
+    .bind(maker.floor_max.map(|max| max.to_string()))
+    .bind(maker.floor_verdict);
     // Observation must not hold a time-sensitive order decision behind a
     // busy database. Cancelling this optional insert never cancels execution.
     match tokio::time::timeout(std::time::Duration::from_millis(50), result.execute(pool)).await {
@@ -592,12 +615,36 @@ async fn record_maker_book_best_effort(pool: &SqlitePool, intent_id: i64, maker:
 /// same value from a second market lookup).
 struct MakerOnlyEnvelope {
     envelope: PreparedOrderEnvelope,
+    observation: MakerBookSnapshot,
+    #[allow(dead_code)]
+    market_expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug)]
+struct MakerBookSnapshot {
     book: BookObservation,
     leader_price: Decimal,
     limit_price: Decimal,
     maker_price: Decimal,
-    #[allow(dead_code)]
-    market_expires_at: DateTime<Utc>,
+    floor_max: Option<Decimal>,
+    floor_verdict: Option<&'static str>,
+}
+
+impl MakerBookSnapshot {
+    fn log_shadow(&self, intent_id: i64, attempt: i64) {
+        if self.floor_verdict == Some("would_skip") {
+            eprintln!("maker floor shadow: intent {} attempt {} leader={} maker={} best_ask={} gap={} max={} would_skip=true",
+                intent_id, attempt, self.leader_price, self.maker_price,
+                self.book.best_ask.expect("priced book has ask"), self.leader_price - self.maker_price,
+                self.floor_max.expect("floor verdict requires max"));
+        }
+    }
+
+    fn rejection_reason(&self) -> String {
+        format!("maker-only price floor: best ask fell below the leader price (leader={} maker={} gap={} max={})",
+            self.leader_price, self.maker_price, self.leader_price - self.maker_price,
+            self.floor_max.expect("floor rejection requires max"))
+    }
 }
 
 /// Why a maker-only preparation failed. Every variant maps to a distinct
@@ -607,6 +654,7 @@ struct MakerOnlyEnvelope {
 /// classification in one place keeps the caller's control flow simple.
 #[derive(Debug)]
 enum MakerOnlyError {
+    BelowLeaderFloor(Box<MakerBookSnapshot>),
     MarketSpec(String),
     BestAsk(String),
     Prepare(String),
@@ -717,9 +765,15 @@ where
     };
 
     let envelope = if decision.maker_only {
-        match prepare_maker_only_envelope(envelopes, &claimed.condition_id, &decision, claimed.leader_price, now, book).await {
+        match prepare_maker_only_envelope(envelopes, pool, &claimed, &decision, now, book).await {
+            Err(MakerOnlyError::BelowLeaderFloor(observation)) => {
+                reject_pre_submit_intent(pool, intent_id, &observation.rejection_reason()).await?;
+                record_maker_book_best_effort(pool, intent_id, &observation).await;
+                return Ok(OrchestrateOutcome::Rejected);
+            }
             Ok(maker) => {
                 let attempt_number = next_attempt_number(pool, intent_id).await?;
+                maker.observation.log_shadow(intent_id, attempt_number);
                 load_or_prepare_attempt(pool, intent_id, attempt_number, &maker.envelope)
                     .await?;
                 let attempt = load_latest_attempt(pool, intent_id).await?.ok_or_else(|| {
@@ -735,7 +789,7 @@ where
                 )
                 .await?;
                 let outcome = submit_prepared(pool, execution, marker, intent_id, attempt, now).await;
-                record_maker_book_best_effort(pool, intent_id, &maker).await;
+                record_maker_book_best_effort(pool, intent_id, &maker.observation).await;
                 return outcome;
             }
             Err(MakerOnlyError::Expired) => {
@@ -1322,10 +1376,16 @@ where
         // condition or, worse, race the deadline by the few hundred
         // microseconds between resume and prepare. The fresh-path check
         // stands; this resume path inherits it.
-        match prepare_maker_only_envelope(envelopes, &claimed.condition_id, &decision, claimed.leader_price, now, book).await {
+        match prepare_maker_only_envelope(envelopes, pool, claimed, &decision, now, book).await {
+            Err(MakerOnlyError::BelowLeaderFloor(observation)) => {
+                reject_pre_submit_intent(pool, claimed.intent_id, &observation.rejection_reason()).await?;
+                record_maker_book_best_effort(pool, claimed.intent_id, &observation).await;
+                return Ok(RetryPreparation::Rejected);
+            }
             Ok(maker) => {
-                record_maker_book_best_effort(pool, claimed.intent_id, &maker).await;
+                record_maker_book_best_effort(pool, claimed.intent_id, &maker.observation).await;
                 let attempt_number = next_attempt_number(pool, claimed.intent_id).await?;
+                maker.observation.log_shadow(claimed.intent_id, attempt_number);
                 load_or_prepare_attempt(
                     pool,
                     claimed.intent_id,

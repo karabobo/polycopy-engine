@@ -1960,6 +1960,8 @@ mod tests {
         allow_repeated_market_direction: false,
         size_ratio: None,
         maker_only: false,
+        maker_floor_below_leader: None,
+        maker_floor_mode: None,
 };
         let snapshot_json = serde_json::to_string(&snapshot).unwrap();
 
@@ -2355,6 +2357,8 @@ mod tests {
                 allow_repeated_market_direction: false,
                 size_ratio: None,
                 maker_only: false,
+                maker_floor_below_leader: None,
+                maker_floor_mode: None,
             };
             sqlx::query("UPDATE copy_intents SET config_snapshot_json = ? WHERE id = ?")
                 .bind(serde_json::to_string(&snapshot).unwrap())
@@ -2409,6 +2413,8 @@ mod tests {
             allow_repeated_market_direction: false,
             size_ratio: Some("0.2".to_owned()),
             maker_only: false,
+            maker_floor_below_leader: None,
+            maker_floor_mode: None,
         };
         sqlx::query("UPDATE copy_intents SET config_snapshot_json = ? WHERE id = ?")
             .bind(serde_json::to_string(&snapshot).unwrap())
@@ -2579,6 +2585,8 @@ mod tests {
             // 2.0 is "size up," which is not what this policy means.
             size_ratio: Some("2.0".to_owned()),
             maker_only: false,
+            maker_floor_below_leader: None,
+            maker_floor_mode: None,
         };
         sqlx::query("UPDATE copy_intents SET config_snapshot_json = ? WHERE id = ?")
             .bind(serde_json::to_string(&snapshot).unwrap())
@@ -2612,6 +2620,8 @@ mod tests {
             max_price: "0.99".to_owned(),
             max_order_notional: "100000".to_owned(),
             max_order_shares: Some("10".to_owned()),
+            maker_floor_below_leader: None,
+            maker_floor_mode: None,
             balance_within_market: false,
             min_leader_trade_size: "0".to_owned(),
         allow_repeated_market_direction: false,
@@ -2659,6 +2669,8 @@ mod tests {
         assert_eq!(lot_qty(&db, 1, "up-token").await, Decimal::new(50, 0));
 
         let balanced_policy = PolicySnapshot {
+            maker_floor_below_leader: None,
+            maker_floor_mode: None,
             max_signal_age_seconds: 3600,
             decision_window_seconds: 300,
             price_tolerance_bps: 0,
@@ -3011,6 +3023,8 @@ mod tests {
             max_price: "0.99".to_owned(),
             max_order_notional: "1".to_owned(),
             max_order_shares: None,
+            maker_floor_below_leader: None,
+            maker_floor_mode: None,
             balance_within_market: false,
             min_leader_trade_size: "0".to_owned(),
         allow_repeated_market_direction: false,

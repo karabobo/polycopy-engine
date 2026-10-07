@@ -157,6 +157,10 @@ pub struct LeaderPolicyInput {
     /// existing leader on the FAK-first path exactly as before.
     #[serde(default)]
     pub maker_only: bool,
+    #[serde(default)]
+    pub maker_floor_below_leader: Option<String>,
+    #[serde(default)]
+    pub maker_floor_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -537,8 +541,8 @@ async fn insert_policy(
          (leader_id, max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
           tick_size, min_price, max_price, max_order_notional, min_leader_trade_size, \
           rolling_budget_usdc, budget_window_seconds, max_order_shares, balance_within_market, \
-          price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(leader_id)
     .bind(policy.max_signal_age_seconds)
@@ -557,6 +561,8 @@ async fn insert_policy(
     .bind(&policy.size_ratio)
     .bind(policy.allow_repeated_market_direction)
     .bind(policy.maker_only)
+    .bind(&policy.maker_floor_below_leader)
+    .bind(&policy.maker_floor_mode)
     .execute(&mut **tx)
     .await
     .map_err(ConfigError::Database)?;
@@ -585,6 +591,8 @@ struct StoredPolicy {
     size_ratio: Option<String>,
     allow_repeated_market_direction: bool,
     maker_only: bool,
+    maker_floor_below_leader: Option<String>,
+    maker_floor_mode: Option<String>,
 }
 
 async fn update_policy_if_changed(
@@ -596,7 +604,7 @@ async fn update_policy_if_changed(
         "SELECT max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
          tick_size, min_price, max_price, max_order_notional, min_leader_trade_size, \
          rolling_budget_usdc, budget_window_seconds, max_order_shares, balance_within_market, \
-         price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only \
+         price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode \
          FROM leader_policy WHERE leader_id = ?",
     )
     .bind(leader_id)
@@ -621,6 +629,8 @@ async fn update_policy_if_changed(
         size_ratio: policy.size_ratio.clone(),
         allow_repeated_market_direction: policy.allow_repeated_market_direction,
         maker_only: policy.maker_only,
+        maker_floor_below_leader: policy.maker_floor_below_leader.clone(),
+        maker_floor_mode: policy.maker_floor_mode.clone(),
     };
     if current.as_ref() == Some(&desired) {
         return Ok(false);
@@ -633,7 +643,7 @@ async fn update_policy_if_changed(
              max_order_notional = ?, min_leader_trade_size = ?, \
              rolling_budget_usdc = ?, budget_window_seconds = ?, max_order_shares = ?, \
              balance_within_market = ?, price_tolerance_abs = ?, \
-             size_ratio = ?, allow_repeated_market_direction = ?, maker_only = ?, \
+             size_ratio = ?, allow_repeated_market_direction = ?, maker_only = ?, maker_floor_below_leader = ?, maker_floor_mode = ?, \
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE leader_id = ?",
         )
         .bind(policy.max_signal_age_seconds)
@@ -652,6 +662,8 @@ async fn update_policy_if_changed(
         .bind(&policy.size_ratio)
         .bind(policy.allow_repeated_market_direction)
         .bind(policy.maker_only)
+        .bind(&policy.maker_floor_below_leader)
+        .bind(&policy.maker_floor_mode)
         .bind(leader_id)
         .execute(&mut **tx)
         .await
@@ -679,6 +691,8 @@ struct NormalizedPolicy {
     size_ratio: Option<String>,
     allow_repeated_market_direction: bool,
     maker_only: bool,
+    maker_floor_below_leader: Option<String>,
+    maker_floor_mode: Option<String>,
 }
 
 /// A flat tolerance is a licence to cross the spread, not a target price --
@@ -779,6 +793,16 @@ fn normalize_policy(
         Some(raw) => Some(parse_size_ratio(raw, "size_ratio")?),
     };
 
+    validate_maker_floor(policy)?;
+    let maker_floor_below_leader = policy.maker_floor_below_leader.as_deref()
+        .map(|raw| raw.parse::<Decimal>().expect("validated floor").normalize().to_string());
+    // Keep legacy rows NULL so applying an unchanged legacy config is a no-op.
+    let maker_floor_mode = if maker_floor_below_leader.is_some() {
+        Some(policy.maker_floor_mode.as_deref().unwrap_or("shadow").to_owned())
+    } else {
+        policy.maker_floor_mode.clone()
+    };
+
     Ok(NormalizedPolicy {
         max_signal_age_seconds: policy.max_signal_age_seconds,
         decision_window_seconds: policy.decision_window_seconds,
@@ -796,7 +820,22 @@ fn normalize_policy(
         size_ratio,
         allow_repeated_market_direction: policy.allow_repeated_market_direction,
         maker_only: policy.maker_only,
+        maker_floor_below_leader,
+        maker_floor_mode,
     })
+}
+
+pub(crate) fn validate_maker_floor(policy: &LeaderPolicyInput) -> Result<(), ConfigError> {
+    if policy.maker_floor_mode.as_deref().is_some_and(|mode| !matches!(mode, "shadow" | "enforce")) {
+        return Err(ConfigError::InvalidPolicyField("maker_floor_mode"));
+    }
+    if let Some(raw) = &policy.maker_floor_below_leader {
+        let value: Decimal = raw.parse().map_err(|_| ConfigError::InvalidPolicyField("maker_floor_below_leader"))?;
+        if !policy.maker_only || value < Decimal::ZERO || value > MAX_PRICE_TOLERANCE_ABS || value.scale() > 3 {
+            return Err(ConfigError::InvalidPolicyField("maker_floor_below_leader"));
+        }
+    }
+    Ok(())
 }
 
 fn parse_positive_decimal(value: &str, field: &'static str) -> Result<Decimal, ConfigError> {
@@ -984,6 +1023,8 @@ mod tests {
             size_ratio: None,
             allow_repeated_market_direction: false,
             maker_only: false,
+            maker_floor_below_leader: None,
+            maker_floor_mode: None,
         }
     }
 
@@ -1031,6 +1072,44 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(stored_notional, "1");
+    }
+
+    #[tokio::test]
+    async fn maker_floor_config_validates_before_apply_and_preserves_defaults() {
+        let db = TestDb::new().await;
+        let mut config = config_with_one_leader("1");
+        let options = ConfigApplyOptions::default();
+        apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
+        let unchanged = apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
+        assert_eq!(unchanged.leaders[0].change, ChangeKind::Unchanged);
+        let old: (Option<String>, Option<String>) = sqlx::query_as("SELECT maker_floor_below_leader, maker_floor_mode FROM leader_policy")
+            .fetch_one(&*db).await.unwrap();
+        assert_eq!(old, (None, None));
+        for raw in ["no", "-0.001", "0.101", "0.0001", "0.0150"] {
+            config.leaders[0].policy.maker_only = true;
+            config.leaders[0].policy.maker_floor_below_leader = Some(raw.into());
+            assert!(apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.is_err(), "{raw}");
+            let maker: bool = sqlx::query_scalar("SELECT maker_only FROM leader_policy").fetch_one(&*db).await.unwrap();
+            assert!(!maker, "invalid config must not partially apply");
+        }
+        config.leaders[0].policy.maker_floor_below_leader = Some("0.015".into());
+        config.leaders[0].policy.maker_only = false;
+        assert!(apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.is_err());
+        config.leaders[0].policy.maker_only = true;
+        config.leaders[0].policy.maker_floor_mode = Some("typo".into());
+        assert!(apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.is_err());
+        config.leaders[0].policy.maker_floor_mode = None;
+        apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
+        let stored: (String, String) = sqlx::query_as("SELECT maker_floor_below_leader, maker_floor_mode FROM leader_policy").fetch_one(&*db).await.unwrap();
+        assert_eq!(stored, ("0.015".into(), "shadow".into()));
+        config.leaders[0].policy.maker_floor_mode = Some("enforce".into());
+        apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
+        let mode: String = sqlx::query_scalar("SELECT maker_floor_mode FROM leader_policy").fetch_one(&*db).await.unwrap();
+        assert_eq!(mode, "enforce");
+        for raw in ["0", "0.1", "0.100"] {
+            config.leaders[0].policy.maker_floor_below_leader = Some(raw.into());
+            assert!(normalize_policy(&config.leaders[0].policy, "test", &options).is_ok());
+        }
     }
 
     #[test]

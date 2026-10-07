@@ -355,6 +355,8 @@ mod tests {
             size_ratio: Some("0.2".into()),
             allow_repeated_market_direction: true,
             maker_only: true,
+            maker_floor_below_leader: None,
+            maker_floor_mode: None,
         }
     }
 

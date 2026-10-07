@@ -45,6 +45,8 @@ pub struct LivePolicy {
     pub size_ratio: Option<String>,
     pub allow_repeated_market_direction: bool,
     pub maker_only: bool,
+    pub maker_floor_below_leader: Option<String>,
+    pub maker_floor_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,7 +152,7 @@ pub async fn load_live_config(pool: &SqlitePool) -> Result<LiveConfig, sqlx::Err
             "SELECT max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
              tick_size, min_price, max_price, max_order_notional, min_leader_trade_size, \
              rolling_budget_usdc, budget_window_seconds, max_order_shares, balance_within_market, \
-             price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only \
+             price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode \
              FROM leader_policy WHERE leader_id = ?",
         )
         .bind(id)
@@ -219,6 +221,10 @@ struct LeaderOut<'a> {
 struct PolicyOut<'a> {
     size_ratio: Option<&'a str>,
     maker_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    maker_floor_below_leader: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    maker_floor_mode: Option<&'a str>,
     allow_repeated_market_direction: bool,
     max_order_notional: &'a str,
     max_order_shares: Option<&'a str>,
@@ -271,6 +277,8 @@ pub fn export_unified_json(
             policy: PolicyOut {
                 size_ratio: policy.size_ratio.as_deref(),
                 maker_only: policy.maker_only,
+                maker_floor_below_leader: policy.maker_floor_below_leader.as_deref(),
+                maker_floor_mode: policy.maker_floor_mode.as_deref(),
                 allow_repeated_market_direction: policy.allow_repeated_market_direction,
                 max_order_notional: &policy.max_order_notional,
                 max_order_shares: policy.max_order_shares.as_deref(),
@@ -365,6 +373,8 @@ mod tests {
             size_ratio: Some("0.2".to_owned()),
             allow_repeated_market_direction: true,
             maker_only: true,
+            maker_floor_below_leader: None,
+            maker_floor_mode: None,
         }
     }
 
