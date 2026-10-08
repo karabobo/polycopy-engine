@@ -461,6 +461,10 @@ REASON_TEXT = {
         "信号过期(超过 max_signal_age_seconds)",
     "maker-only price floor: best ask fell below the leader price":
         "卖一价已跌到 leader 成交价下方,挂单价低于下限,未挂单",
+    "unexpected repeated no-FAK rejection after maker fallback selection":
+        "吃单未成交、转挂单后又出现一次吃单未成交(异常路径,已修复),未跟上",
+    "no positive tick-aligned maker price below the best ask":
+        "卖一价太低,算不出有效的挂单价,未挂单",
     "leader sell arrived before this account's own fill was visible on the venue":
         "本账户的买入尚未在场馆可见,leader 卖出先到",
 }

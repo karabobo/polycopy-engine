@@ -86,6 +86,14 @@ class ReasonText(unittest.TestCase):
             "卖一价已跌到 leader 成交价下方,挂单价低于下限,未挂单 "
             "(leader=0.5472 maker=0.53 gap=0.0172 max=0.015)",
         )
+        self.assertTrue(
+            notify._reason("unexpected repeated no-FAK rejection after maker fallback selection")
+            .startswith("吃单未成交、转挂单后")
+        )
+        self.assertEqual(
+            notify._reason("no positive tick-aligned maker price below the best ask"),
+            "卖一价太低,算不出有效的挂单价,未挂单",
+        )
         self.assertEqual(notify._reason("something new"), "something new")
 
     def test_only_the_account_rolling_refusal_is_suppressed(self):
