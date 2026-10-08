@@ -17,6 +17,9 @@ pub struct OrderReceipt {
     accepted_qty: Decimal,
     filled_qty: Decimal,
     remaining_qty: Decimal,
+    /// Confirmed BUY principal, excluding platform fees. Never inferred from
+    /// the limit price or the requested budget.
+    executed_principal: Option<Decimal>,
 }
 
 impl OrderReceipt {
@@ -42,6 +45,7 @@ impl OrderReceipt {
             accepted_qty,
             filled_qty,
             remaining_qty,
+            executed_principal: None,
         })
     }
 
@@ -129,6 +133,17 @@ impl OrderReceipt {
             filled_shares,
             requested_shares - filled_shares,
         )
+    }
+
+    pub fn with_executed_principal(mut self, principal: Decimal) -> Result<Self, ReceiptError> {
+        validate_nonnegative("executed_principal", principal)?;
+        validate_no_fill_on_zero_request("filled_qty", principal, self.filled_qty)?;
+        self.executed_principal = Some(principal);
+        Ok(self)
+    }
+
+    pub fn executed_principal(&self) -> Option<Decimal> {
+        self.executed_principal
     }
 
     pub fn requested_qty(&self) -> Decimal {

@@ -115,6 +115,9 @@ impl StrictTokenBalanceReader for DelayedCollateral {
 
 #[async_trait]
 impl StrictAccountBalanceReader for DelayedCollateral {
+    async fn taker_fees(&self, _: &str) -> Result<crate::venue::fees::TakerFees, String> {
+        Ok(crate::venue::fees::TakerFees { rate: Decimal::ZERO, exponent: 1 })
+    }
     async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
         self.0.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -293,6 +296,9 @@ impl StrictTokenBalanceReader for FixedBalance {
 
 #[async_trait]
 impl StrictAccountBalanceReader for FixedBalance {
+    async fn taker_fees(&self, _: &str) -> Result<crate::venue::fees::TakerFees, String> {
+        Ok(crate::venue::fees::TakerFees { rate: Decimal::ZERO, exponent: 1 })
+    }
     async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
         Ok(Decimal::new(100, 0))
     }
@@ -780,7 +786,7 @@ impl CopyExecution for FakeVenue {
             .clone();
         async move {
             match override_value {
-                Some(result) => result,
+                Some(result) => result.map(|receipt| receipt.map(|receipt| fake_principal(receipt, _envelope))),
                 None => Ok(None),
             }
         }
@@ -804,8 +810,16 @@ impl CopyExecution for FakeVenue {
                     .expect("submit result lock")
                     .clone()
             });
-        async move { result }
+        async move { result.map(|receipt| fake_principal(receipt, envelope)) }
     }
+}
+
+// Legacy fake fills execute at the envelope price unless a test explicitly
+// supplies actual principal (price improvement / partial-fill regressions).
+fn fake_principal(receipt: OrderReceipt, envelope: &PreparedOrderEnvelope) -> OrderReceipt {
+    if envelope.side != "BUY" || receipt.executed_principal().is_some() { return receipt; }
+    let principal = receipt.filled_qty() * envelope.price.parse::<Decimal>().unwrap();
+    receipt.with_executed_principal(principal).unwrap()
 }
 
 async fn seed_account_and_schedule(db: &TestDb) {
@@ -4828,6 +4842,113 @@ async fn ratio_fak_tolerance_fallback_preserves_exact_gtd_cost() {
             assert_eq!(decimal(&persisted), cost);
         }
     }
+}
+
+struct MetadataFeeBalance(bool);
+
+#[async_trait]
+impl StrictTokenBalanceReader for MetadataFeeBalance {
+    async fn position_for_token_strict(&self, _: &OutcomeTokenId) -> Result<Decimal, StrictPositionError> { Ok(Decimal::ZERO) }
+}
+
+#[async_trait]
+impl StrictAccountBalanceReader for MetadataFeeBalance {
+    async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> { Ok(Decimal::new(100, 0)) }
+    async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError> { Ok(Decimal::new(100, 0)) }
+    async fn taker_fees(&self, _: &str) -> Result<crate::venue::fees::TakerFees, String> {
+        if self.0 { Err("metadata lookup failed".into()) }
+        else { Ok(crate::venue::fees::TakerFees { rate: Decimal::ZERO, exponent: 0 }) }
+    }
+}
+
+#[tokio::test]
+async fn fee_metadata_failure_rejects_before_signing_but_fee_free_market_proceeds() {
+    for failed in [true, false] {
+        let (db, id, cfg) = ratio_fak_fixture_with_price("1500", "0.01").await;
+        let venue = FakeVenue::succeeding(Decimal::ZERO);
+        *venue.submit_result.lock().unwrap() = Ok(OrderReceipt::from_fak_buy_budget(
+            Decimal::new(3, 0), Decimal::new(3, 0), Decimal::new(300, 0)).unwrap()
+            .with_executed_principal(Decimal::new(3, 0)).unwrap());
+        let outcome = execute_one_intent_with_marker(&db, &MetadataFeeBalance(failed), &venue, &venue,
+            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        if failed {
+            assert_eq!(outcome, OrchestrateOutcome::Rejected);
+            assert_eq!(venue.prepare_count.load(Ordering::SeqCst), 0);
+            assert_eq!(venue.submit_count.load(Ordering::SeqCst), 0);
+            let reason: String = sqlx::query_scalar("SELECT rejection_reason FROM copy_intents WHERE id = ?")
+                .bind(id).fetch_one(&db.pool).await.unwrap();
+            assert!(reason.contains("taker fee parameters unavailable"));
+        } else {
+            assert_eq!(outcome, OrchestrateOutcome::Filled { filled_qty: Decimal::new(300, 0) });
+            assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
+            let amount: String = sqlx::query_scalar("SELECT amount_usdc FROM persistent_budget_reservations")
+                .fetch_one(&db.pool).await.unwrap();
+            assert_eq!(amount.parse::<Decimal>().unwrap(), Decimal::new(3, 0));
+        }
+    }
+}
+
+struct FeeBalance;
+
+#[async_trait]
+impl StrictTokenBalanceReader for FeeBalance {
+    async fn position_for_token_strict(&self, _: &OutcomeTokenId) -> Result<Decimal, StrictPositionError> { Ok(Decimal::ZERO) }
+}
+
+#[async_trait]
+impl StrictAccountBalanceReader for FeeBalance {
+    async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> { Ok(Decimal::new(100, 0)) }
+    async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError> { Ok(Decimal::new(100, 0)) }
+    async fn taker_fees(&self, _: &str) -> Result<crate::venue::fees::TakerFees, String> {
+        Ok(crate::venue::fees::TakerFees { rate: Decimal::new(7, 2), exponent: 1 })
+    }
+}
+
+#[tokio::test]
+async fn ratio_fak_usdc_receipt_credits_venue_shares_and_retains_actual_fee() {
+    for (shares, actual_cost) in [(300, "3.2079"), (150, "3.2058"), (600, "3.20895")] {
+        let (db, id, cfg) = ratio_fak_fixture_with_price("1500", "0.01").await;
+        sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.price_tolerance_abs', '0.01') WHERE id = ?")
+            .bind(id).execute(&db.pool).await.unwrap();
+        let venue = FakeVenue::succeeding(Decimal::ZERO);
+        *venue.submit_result.lock().unwrap() = Ok(OrderReceipt::from_fak_buy_budget(
+            Decimal::new(3, 0), Decimal::new(3, 0), Decimal::from(shares)).unwrap()
+            .with_executed_principal(Decimal::new(3, 0)).unwrap());
+        let result = execute_one_intent_with_marker(&db, &FeeBalance, &venue, &venue,
+            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        assert_eq!(result, OrchestrateOutcome::Filled { filled_qty: Decimal::from(shares) });
+        let lot: String = sqlx::query_scalar("SELECT qty FROM position_lots WHERE account_id = 1 AND leader_id = 1 AND token_id = '123456'")
+            .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(lot.parse::<Decimal>().unwrap(), Decimal::from(shares));
+        let raw: String = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
+            .bind(id).fetch_one(&db.pool).await.unwrap();
+        let envelope: PreparedOrderEnvelope = serde_json::from_str(&raw).unwrap();
+        assert!(!envelope.buy_shares_exact);
+        assert_eq!(envelope.buy_budget_usdc.as_deref(), Some("3"));
+        assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
+        let reserved: String = sqlx::query_scalar("SELECT amount_usdc FROM persistent_budget_reservations WHERE order_attempt_id = (SELECT id FROM order_attempts WHERE intent_id = ?)")
+            .bind(id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(reserved.parse::<Decimal>().unwrap(), actual_cost.parse::<Decimal>().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn ratio_fak_fallback_gtd_can_cost_less_than_one_usdc() {
+    let (db, id, cfg) = ratio_fak_fixture_with_price("100", "0.10").await;
+    let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
+    *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(5, 2)));
+    let outcome = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
+        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+    assert_eq!(outcome, OrchestrateOutcome::Resting);
+    let rows: Vec<String> = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ? ORDER BY attempt_number")
+        .bind(id).fetch_all(&db.pool).await.unwrap();
+    let fak: PreparedOrderEnvelope = serde_json::from_str(&rows[0]).unwrap();
+    let gtd: PreparedOrderEnvelope = serde_json::from_str(&rows[1]).unwrap();
+    assert_eq!(fak.buy_budget_usdc.as_deref(), Some("2"));
+    assert_eq!(gtd.order_type, "GTD");
+    assert_eq!(gtd.size, fak.size);
+    assert_eq!(gtd.buy_budget_usdc.as_deref(), Some("0.8"));
+    assert!(gtd.post_only);
 }
 
 #[tokio::test]

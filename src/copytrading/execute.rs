@@ -320,6 +320,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         .parse()
         .map_err(|_| ExecuteError::InvalidDecimal("leader_policy.max_price"))?;
 
+    let mut available_for_fees = Decimal::ZERO;
     let (qty, limit_price, buy_budget) = match claimed.side {
         Side::Sell => {
             let lot = load_position_lot(
@@ -478,6 +479,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             .await?;
             let available_collateral =
                 (strict_collateral.min(strict_allowance) - other_buy_notional).max(Decimal::ZERO);
+            available_for_fees = available_collateral;
             // A marketable BUY is denominated by the CLOB maker-side USDC
             // amount. Round that budget down to cents *before* signing;
             // rounding shares and price independently leaves a maker amount
@@ -649,6 +651,28 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     };
 
     let planned_notional = buy_budget.unwrap_or(qty * limit_price);
+    let fees = if claimed.side == Side::Buy && !policy.maker_only {
+        match balance_reader.taker_fees(&claimed.token_id).await {
+            Ok(fees) => Some(fees),
+            Err(detail) => return Ok(SizingOutcome::RejectedDetail(format!("taker fee parameters unavailable: {detail}"))),
+        }
+    } else { None };
+    let planned_fee = match fees {
+        Some(fees) => match fees.maximum_for_budget(planned_notional, tick_size) {
+            Ok(fee) => fee,
+            Err(reason) => return Ok(SizingOutcome::Rejected(reason)),
+        },
+        None => Decimal::ZERO,
+    };
+    if fees.is_some() {
+        let max: Decimal = policy.max_order_notional.parse().map_err(|_| ExecuteError::InvalidDecimal("max_order_notional"))?;
+        if planned_fee > Decimal::ZERO && planned_notional + planned_fee > max {
+            return Ok(SizingOutcome::RejectedDetail(format!("account per-order notional exceeded: requested={} cap={max}", planned_notional + planned_fee)));
+        }
+        if planned_notional + planned_fee > available_for_fees {
+            return Ok(SizingOutcome::Rejected("size_ratio buy budget exceeds available collateral"));
+        }
+    }
     // The CLOB refuses a marketable BUY below one USDC. This check is against
     // the exact cent-denominated maker budget that will be signed, never an
     // independently rounded shares-times-price estimate.
@@ -665,6 +689,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     let updated = sqlx::query(
         "UPDATE copy_intents SET planned_qty = ?, planned_price = ?, tick_size = ?, \
          time_in_force = 'FAK', reserved_qty = ?, planned_notional_usdc = ?, \
+         taker_fee_rate = ?, taker_fee_exponent = ?, planned_fee_usdc = ?, \
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
          WHERE id = ? AND status = 'in_progress'",
     )
@@ -673,6 +698,9 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     .bind(policy.tick_size.clone())
     .bind(qty.to_string())
     .bind(planned_notional.to_string())
+    .bind(fees.map(|fee| fee.rate.to_string()))
+    .bind(fees.map(|fee| i64::from(fee.exponent)))
+    .bind(planned_fee.to_string())
     .bind(claimed.intent_id)
     .execute(&mut *tx)
     .await
@@ -807,7 +835,7 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
 
     let updated = sqlx::query(
         "UPDATE copy_intents SET planned_qty = ?, planned_price = ?, reserved_qty = ?, \
-         planned_notional_usdc = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+         planned_notional_usdc = ?, planned_fee_usdc = '0', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
          WHERE id = ? AND status = 'in_progress'",
     )
     .bind(qty.to_string())
@@ -1141,8 +1169,9 @@ async fn sum_other_active_buy_reservation_notional(
     // real spend is already carried by the budget reservation at the executed
     // principal, so counting the whole planned notional here would subtract
     // collateral for an order that can never draw again.
-    let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT reserved_qty, planned_price, planned_notional_usdc FROM copy_intents \
+    type BuyReservationRow = (String, Option<String>, Option<String>, Option<String>);
+    let rows: Vec<BuyReservationRow> = sqlx::query_as(
+        "SELECT reserved_qty, planned_price, planned_notional_usdc, planned_fee_usdc FROM copy_intents \
          WHERE account_id = ? AND id != ? AND side = 'BUY' \
          AND status = 'in_progress'",
     )
@@ -1153,7 +1182,9 @@ async fn sum_other_active_buy_reservation_notional(
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
 
     let mut total = Decimal::ZERO;
-    for (reserved_qty, planned_price, planned_notional) in rows {
+    for (reserved_qty, planned_price, planned_notional, fee) in rows {
+        total += fee.as_deref().unwrap_or("0").parse::<Decimal>()
+            .map_err(|_| ExecuteError::InvalidDecimal("planned_fee_usdc"))?;
         let reserved_qty = reserved_qty
             .parse::<Decimal>()
             .map_err(|_| ExecuteError::InvalidDecimal("copy_intents.reserved_qty"))?;
@@ -1549,6 +1580,25 @@ pub(crate) async fn finalize_receipt_with_conn(
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
 
+    let fee_policy: (Option<String>, Option<i64>, String) = sqlx::query_as(
+        "SELECT i.taker_fee_rate, i.taker_fee_exponent, COALESCE(json_extract(a.envelope_json, '$.order_type'), '') FROM copy_intents i JOIN order_attempts a ON a.intent_id = i.id WHERE i.id = ? AND a.id = ?"
+    ).bind(intent_id).bind(attempt_id).fetch_one(&mut *conn).await
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    if let (Some(rate), Some(exponent), "FAK") = (fee_policy.0, fee_policy.1, fee_policy.2.as_str()) {
+        let principal = receipt.executed_principal().ok_or(ExecuteError::InvalidDecimal("FAK receipt actual principal unavailable"))?;
+        let fees = crate::venue::fees::TakerFees {
+            rate: rate.parse().map_err(|_| ExecuteError::InvalidDecimal("taker_fee_rate"))?,
+            exponent: exponent.try_into().map_err(|_| ExecuteError::InvalidDecimal("taker_fee_exponent"))?,
+        };
+        let fee = if receipt.filled_qty() == Decimal::ZERO { Decimal::ZERO } else {
+            fees.fee(receipt.filled_qty(), principal / receipt.filled_qty())
+                .map_err(ExecuteError::InvalidDecimal)?
+        };
+        sqlx::query("UPDATE persistent_budget_reservations SET amount_usdc = ? WHERE order_attempt_id = ? AND state = 'reserved'")
+            .bind((principal + fee).normalize().to_string()).bind(attempt_id).execute(&mut *conn).await
+            .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    }
+
     let intent_status = if receipt.remaining_qty() > Decimal::ZERO && delta > Decimal::ZERO {
         "partially_filled"
     } else {
@@ -1845,6 +1895,9 @@ mod tests {
 
     #[async_trait]
     impl StrictAccountBalanceReader for FixedBalanceReader {
+        async fn taker_fees(&self, _: &str) -> Result<crate::venue::fees::TakerFees, String> {
+            Ok(crate::venue::fees::TakerFees { rate: Decimal::ZERO, exponent: 1 })
+        }
         async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
             Ok(self.collateral)
         }

@@ -102,6 +102,11 @@ pub trait StrictTokenBalanceReader: Send + Sync {
 /// neither a missing token nor a venue error may be inferred from the other.
 #[async_trait]
 pub trait StrictAccountBalanceReader: StrictTokenBalanceReader {
+    /// Required for FAK BUY sizing. A missing metadata source is not fee-free.
+    async fn taker_fees(&self, _token_id: &str) -> Result<crate::venue::fees::TakerFees, String> {
+        Err("taker fee parameters unavailable".into())
+    }
+
     async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError>;
 
     /// Conservative usable collateral allowance.  The venue returns one or
@@ -437,6 +442,12 @@ impl StrictTokenBalanceReader for IntlClobReadAdapter {
 
 #[async_trait]
 impl StrictAccountBalanceReader for IntlClobReadAdapter {
+    async fn taker_fees(&self, token_id: &str) -> Result<crate::venue::fees::TakerFees, String> {
+        let token = token_id.parse().map_err(|error| format!("invalid fee token: {error}"))?;
+        let fee = self.client.fee_info(token).await.map_err(|error| error.to_string())?;
+        Ok(crate::venue::fees::TakerFees { rate: fee.rate, exponent: fee.exponent })
+    }
+
     async fn collateral_snapshot_strict(&self) -> Result<(Decimal, Decimal), StrictCollateralError> {
         let request = BalanceAllowanceRequest::builder()
             .asset_type(AssetType::Collateral)
@@ -775,6 +786,10 @@ impl<B: StrictTokenBalanceReader> StrictTokenBalanceReader for TickCollateralCac
 
 #[async_trait]
 impl<B: StrictAccountBalanceReader> StrictAccountBalanceReader for TickCollateralCache<'_, B> {
+    async fn taker_fees(&self, token_id: &str) -> Result<crate::venue::fees::TakerFees, String> {
+        self.inner.taker_fees(token_id).await
+    }
+
     async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
         self.collateral_snapshot_strict().await.map(|(balance, _)| balance)
     }

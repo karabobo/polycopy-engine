@@ -572,11 +572,14 @@ pub async fn reserve_budget_and_mark_submitting(
         if row.3 != "in_progress" {
             return Err(PersistentError::InvalidAttemptTransition);
         }
+        let fee: Option<String> = sqlx::query_scalar("SELECT planned_fee_usdc FROM copy_intents WHERE id = ?")
+            .bind(intent_id).fetch_one(&mut *conn).await.map_err(db_err)?;
+        let fee: Decimal = fee.as_deref().unwrap_or("0").parse().map_err(|_| PersistentError::MalformedBudgetState)?;
         let amount = row
             .2
             .ok_or(PersistentError::MalformedBudgetState)?
             .parse::<Decimal>()
-            .map_err(|_| PersistentError::MalformedBudgetState)?;
+            .map_err(|_| PersistentError::MalformedBudgetState)? + fee;
         // The per-order ceiling bounds how much new exposure one signal may
         // open, so it applies to buys only. A sell closes a position that
         // already exists: it cannot lose more than is already at risk, and
