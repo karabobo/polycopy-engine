@@ -575,11 +575,12 @@ pub async fn reserve_budget_and_mark_submitting(
         let fee: Option<String> = sqlx::query_scalar("SELECT planned_fee_usdc FROM copy_intents WHERE id = ?")
             .bind(intent_id).fetch_one(&mut *conn).await.map_err(db_err)?;
         let fee: Decimal = fee.as_deref().unwrap_or("0").parse().map_err(|_| PersistentError::MalformedBudgetState)?;
-        let amount = row
+        let principal = row
             .2
             .ok_or(PersistentError::MalformedBudgetState)?
             .parse::<Decimal>()
-            .map_err(|_| PersistentError::MalformedBudgetState)? + fee;
+            .map_err(|_| PersistentError::MalformedBudgetState)?;
+        let amount = principal + fee;
         // The per-order ceiling bounds how much new exposure one signal may
         // open, so it applies to buys only. A sell closes a position that
         // already exists: it cannot lose more than is already at risk, and
@@ -592,10 +593,10 @@ pub async fn reserve_budget_and_mark_submitting(
         // bounded where it should be, by the tracked lot and the strict venue
         // balance in execute.rs's sizing.
         let closes_a_position = row.5 == "SELL";
-        if amount <= Decimal::ZERO || (!closes_a_position && amount > config.max_order_notional) {
+        if principal <= Decimal::ZERO || (!closes_a_position && principal > config.max_order_notional) {
             return Err(PersistentError::BudgetExceeded {
                 used: Decimal::ZERO,
-                requested: amount,
+                requested: principal,
                 cap: config.max_order_notional,
             });
         }

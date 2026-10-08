@@ -4917,13 +4917,8 @@ async fn ratio_fak_with_seven_percent_fee_rejects_leader_budget_short_of_fee_max
     init_config(&db, &cfg).await.unwrap();
     let venue = FakeVenue::succeeding(Decimal::ZERO);
     let outcome = execute_one_intent_with_marker(&db, &FeeBalance, &venue, &venue,
-        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, intent, Utc::now()).await;
-    eprintln!("OUTCOME: {outcome:?}");
-    let amt: String = sqlx::query_scalar("SELECT amount_usdc FROM persistent_budget_reservations").fetch_one(&db.pool).await.unwrap_or_default();
-    eprintln!("AMOUNT: {amt}");
-    let used: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM persistent_budget_reservations").fetch_one(&db.pool).await.unwrap();
-    eprintln!("ROWS: {used}");
-    assert_eq!(outcome.unwrap(), OrchestrateOutcome::Rejected);
+        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, intent, Utc::now()).await.unwrap();
+    assert_eq!(outcome, OrchestrateOutcome::Rejected);
     let reason: String = sqlx::query_scalar("SELECT rejection_reason FROM copy_intents WHERE id = ?").bind(intent).fetch_one(&db.pool).await.unwrap();
     assert!(reason.contains("leader 1 rolling budget exhausted"), "reason={reason}");
 }
@@ -4997,6 +4992,70 @@ async fn fee_metadata_failure_rejects_before_signing_but_fee_free_market_proceed
             assert_eq!(amount.parse::<Decimal>().unwrap(), Decimal::new(3, 0));
         }
     }
+}
+
+#[tokio::test]
+async fn ratio_fak_with_seven_percent_fee_submits_at_account_cap_with_fee_on_top() {
+    // Repro: leader 84 @ 0.63, ratio 0.2 -> 15.86 sh @ 0.63 = 9.9918 principal
+    // Account cap 10, leader cap 10, fee 7% at tick 0.01
+    // Principal 9.45 passes per-order cap; fee_max reserved on top
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    sqlx::query("INSERT INTO leader_policy (leader_id, max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, tick_size, min_price, max_price, max_order_notional, min_leader_trade_size, rolling_budget_usdc, budget_window_seconds) VALUES (1, 30, 20, 0, '0.01', '0.01', '0.99', '10', '0', '100', 600)")
+        .execute(&db.pool).await.unwrap();
+    let intent = seed_pending_buy(&db).await;
+    sqlx::query("UPDATE leader_events SET size = '84', price = '0.63' WHERE id = (SELECT event_id FROM copy_intents WHERE id = ?)").bind(intent).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.size_ratio', '0.2', '$.max_order_notional', '10', '$.rolling_budget_usdc', '100', '$.budget_window_seconds', 600) WHERE id = ?").bind(intent).execute(&db.pool).await.unwrap();
+    let cfg = PersistentRuntimeConfig::from_values(1, true, "1", "10", "100", 86400, 1, 60).unwrap();
+    init_config(&db, &cfg).await.unwrap();
+    let venue = FakeVenue::succeeding(Decimal::ZERO);
+    *venue.submit_result.lock().unwrap() = Ok(OrderReceipt::from_fak_buy_budget(
+        Decimal::new(945, 2), Decimal::new(945, 2), Decimal::new(1586, 2)).unwrap()
+        .with_executed_principal(Decimal::new(945, 2)).unwrap());
+    let outcome = execute_one_intent_with_marker(&db, &FeeBalance, &venue, &venue,
+        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, intent, Utc::now()).await.unwrap();
+    assert_eq!(outcome, OrchestrateOutcome::Filled { filled_qty: Decimal::new(1586, 2) });
+    // After fill, reservation finalises to actual principal + actual fee
+    // Principal 9.45 (15 sh * 0.63), fee at effective fill price ~0.267
+    let amount: String = sqlx::query_scalar("SELECT amount_usdc FROM persistent_budget_reservations").fetch_one(&db.pool).await.unwrap();
+    let reserved: Decimal = amount.parse().unwrap();
+    // 9.45 + fee (≈0.267) ≈ 9.717
+    assert!(reserved > Decimal::new(971, 2) && reserved < Decimal::new(973, 2), "reserved={reserved}");
+}
+
+#[tokio::test]
+async fn ratio_fak_with_seven_percent_fee_at_exact_principal_cap_with_fee() {
+    // Principal exactly at cap (10.00) with fee on top
+    // Event size 1587.3 -> 317.46 -> 317.46 * 0.2 = 317.46 (round down)
+    // Let's use: leader 500 @ 0.50, ratio 0.2 -> 100 sh, but cap at 10 USDC
+    // 100 * 0.50 = 50.00 over cap. Let's use smaller event.
+    // Leader 200 @ 0.50, ratio 0.2 -> 40 sh, principal 20.00 at 0.50. Cap 10 -> 20 sh at 0.50 = 10.00
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    sqlx::query("INSERT INTO leader_policy (leader_id, max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, tick_size, min_price, max_price, max_order_notional, min_leader_trade_size, rolling_budget_usdc, budget_window_seconds) VALUES (1, 30, 20, 0, '0.01', '0.01', '0.99', '10', '0', '100', 600)")
+        .execute(&db.pool).await.unwrap();
+    let intent = seed_pending_buy(&db).await;
+    sqlx::query("UPDATE leader_events SET size = '200', price = '0.50' WHERE id = (SELECT event_id FROM copy_intents WHERE id = ?)").bind(intent).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.size_ratio', '0.2', '$.max_order_notional', '10', '$.rolling_budget_usdc', '100', '$.budget_window_seconds', 600) WHERE id = ?").bind(intent).execute(&db.pool).await.unwrap();
+    let cfg = PersistentRuntimeConfig::from_values(1, true, "1", "10", "100", 86400, 1, 60).unwrap();
+    init_config(&db, &cfg).await.unwrap();
+    let venue = FakeVenue::succeeding(Decimal::ZERO);
+    *venue.submit_result.lock().unwrap() = Ok(OrderReceipt::from_fak_buy_budget(
+        Decimal::new(10, 0), Decimal::new(10, 0), Decimal::new(20, 0)).unwrap()
+        .with_executed_principal(Decimal::new(10, 0)).unwrap());
+    let outcome = execute_one_intent_with_marker(&db, &FeeBalance, &venue, &venue,
+        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, intent, Utc::now()).await.unwrap();
+    assert_eq!(outcome, OrchestrateOutcome::Filled { filled_qty: Decimal::new(20, 0) });
+    // Principal 10.00 passes per-order cap; reservation includes fee
+    let amount: String = sqlx::query_scalar("SELECT amount_usdc FROM persistent_budget_reservations").fetch_one(&db.pool).await.unwrap();
+    let reserved: Decimal = amount.parse().unwrap();
+    assert!(reserved > Decimal::new(10, 0) && reserved < Decimal::new(1050, 2), "reserved={reserved}");
+    // Leader rolling budget consumed = principal + fee
+    let leader_used: String = sqlx::query_scalar("SELECT amount_usdc FROM persistent_budget_reservations WHERE leader_id = 1").fetch_one(&db.pool).await.unwrap();
+    let lused: Decimal = leader_used.parse().unwrap();
+    assert!(lused > Decimal::new(10, 0), "leader budget should include fee: {lused}");
 }
 
 struct FeeBalance;
