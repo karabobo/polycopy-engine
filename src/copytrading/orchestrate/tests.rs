@@ -4499,6 +4499,25 @@ async fn ratio_fak_fixture_with_price(size: &str, price: &str) -> (TestDb, i64, 
     (db, id, cfg)
 }
 
+#[tokio::test]
+async fn fak_fallback_live_book_regression_1283() {
+    let (db, id, cfg) = ratio_fak_fixture_with_price("47.98", "0.5290").await;
+    let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
+    *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(52, 2)));
+    let outcome = execute_one_intent_with_marker(
+        &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
+        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now(),
+    ).await.unwrap();
+    assert_eq!(outcome, OrchestrateOutcome::Resting);
+    let attempts: Vec<(String, String)> = sqlx::query_as(
+        "SELECT json_extract(envelope_json, '$.order_type'), json_extract(envelope_json, '$.price') FROM order_attempts WHERE intent_id = ? ORDER BY attempt_number"
+    ).bind(id).fetch_all(&db.pool).await.unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].0, "FAK");
+    assert_eq!(attempts[1], ("GTD".into(), "0.51".into()));
+    assert_eq!(venue.fak_prepare_count.load(Ordering::SeqCst), 1);
+}
+
 async fn ratio_fak_fixture(size: &str) -> (TestDb, i64, PersistentRuntimeConfig) {
     ratio_fak_fixture_with_price(size, "0.53").await
 }
