@@ -600,6 +600,9 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                                 "size_ratio buy budget exceeds available collateral",
                             ));
                         }
+                        if !policy.maker_only && budget > max_notional {
+                            return Ok(SizingOutcome::RejectedDetail(format!("account per-order notional exceeded: requested={} cap={max_notional}", budget)));
+                        }
                         pinned_shares = Some(target_qty);
                         budget
                     } else {
@@ -664,14 +667,8 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         },
         None => Decimal::ZERO,
     };
-    if fees.is_some() {
-        let max: Decimal = policy.max_order_notional.parse().map_err(|_| ExecuteError::InvalidDecimal("max_order_notional"))?;
-        if planned_fee > Decimal::ZERO && planned_notional + planned_fee > max {
-            return Ok(SizingOutcome::RejectedDetail(format!("account per-order notional exceeded: requested={} cap={max}", planned_notional + planned_fee)));
-        }
-        if planned_notional + planned_fee > available_for_fees {
-            return Ok(SizingOutcome::Rejected("size_ratio buy budget exceeds available collateral"));
-        }
+    if fees.is_some() && planned_notional + planned_fee > available_for_fees {
+        return Ok(SizingOutcome::Rejected("size_ratio buy budget exceeds available collateral"));
     }
     // The CLOB refuses a marketable BUY below one USDC. This check is against
     // the exact cent-denominated maker budget that will be signed, never an
