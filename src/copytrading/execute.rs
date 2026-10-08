@@ -289,7 +289,8 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             limit_price: price,
             buy_budget: (claimed.side == Side::Buy).then_some(notional),
             buy_shares_exact: claimed.side == Side::Buy
-                && (policy.max_order_shares.is_some() || policy.size_ratio.is_some()),
+                && (policy.max_order_shares.is_some() || policy.size_ratio.is_some())
+                && (policy.maker_only || policy.size_ratio.is_none() || notional == qty * price),
             maker_only: policy.maker_only,
         }));
     }
@@ -536,15 +537,22 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                             policy.max_order_notional.parse().map_err(|_| {
                                 ExecuteError::InvalidDecimal("leader_policy.max_order_notional")
                             })?;
+                        // Tolerance is an execution ceiling, not permission to
+                        // multiply the leader-relative principal at penny prices.
+                        let reference_price = if policy.maker_only {
+                            limit_price
+                        } else {
+                            ((claimed.leader_price * Decimal::from(100)).ceil() / Decimal::from(100)).min(limit_price)
+                        };
                         let original_budget = ratio_buy_budget(
                             original_target_qty,
-                            limit_price,
+                            reference_price,
                             policy.maker_only,
                         );
                         let target_qty = if original_budget > max_notional {
                             let capped = max_ratio_qty_for_notional(
                                 max_notional,
-                                limit_price,
+                                reference_price,
                                 policy.maker_only,
                             );
                             eprintln!(
@@ -560,14 +568,14 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                         } else {
                             // Cap exact spend before rounding; the legacy FAK
                             // cap permits a fractional cent above the ceiling.
-                            let target = target_qty.min(round_order_qty_down(max_notional / limit_price));
-                            if (limit_price * Decimal::from(100)).fract() != Decimal::ZERO {
+                            let target = target_qty.min(round_order_qty_down(max_notional / reference_price));
+                            if (reference_price * Decimal::from(100)).fract() != Decimal::ZERO {
                                 return Ok(SizingOutcome::RejectedDetail(format!(
                                     "size_ratio FAK requires a whole-cent price: target {target} sh at {limit_price}; signal not submitted"
                                 )));
                             }
-                            let q = cent_exact_ratio_shares(target, limit_price);
-                            let cost = (q * limit_price).normalize();
+                            let q = cent_exact_ratio_shares(target, reference_price);
+                            let cost = (q * reference_price).normalize();
                             if q <= Decimal::ZERO || cost < Decimal::ONE {
                                 return Ok(SizingOutcome::RejectedDetail(format!(
                                     "size_ratio target {target} sh rounds to {q} sh at price {limit_price}: {cost} USDC; requires positive shares and at least 1 USDC"
@@ -583,7 +591,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                         let budget = if policy.maker_only {
                             ratio_buy_budget(target_qty, limit_price, true)
                         } else {
-                            (target_qty * limit_price).normalize()
+                            (target_qty * reference_price).normalize()
                         };
                         if budget > available_collateral {
                             return Ok(SizingOutcome::Rejected(
@@ -690,7 +698,8 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         limit_price,
         buy_budget,
         buy_shares_exact: claimed.side == Side::Buy
-            && (policy.max_order_shares.is_some() || policy.size_ratio.is_some()),
+            && (policy.max_order_shares.is_some() || policy.size_ratio.is_some())
+            && (policy.maker_only || policy.size_ratio.is_none() || buy_budget == Some(qty * limit_price)),
         maker_only: policy.maker_only,
     }))
 }
@@ -2480,6 +2489,12 @@ mod tests {
         assert_eq!(decision.qty, Decimal::new(300, 0));
         assert_eq!(decision.limit_price, Decimal::new(2, 2));
         assert_eq!(decision.buy_budget, Some(Decimal::new(3, 0)));
+        assert_eq!(crate::copytrading::prepare::construction_amount(&decision).unwrap(),
+            crate::venue::execution_contract::ClobOrderAmount::BuyMakerUsdc(Decimal::new(3, 0)));
+        let resumed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+        let SizingOutcome::Decision(recovered) = size_and_reserve(&db, &reader, &resumed).await.unwrap() else { panic!("missing recovered decision") };
+        assert_eq!(recovered.buy_budget, decision.buy_budget);
+        assert_eq!(recovered.buy_shares_exact, decision.buy_shares_exact);
     }
 
     #[tokio::test]

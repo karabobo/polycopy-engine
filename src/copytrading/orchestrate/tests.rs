@@ -4785,10 +4785,11 @@ async fn ratio_fak_even_cent_price_fallback_keeps_tick_aligned_price() {
 
 #[tokio::test]
 async fn ratio_fak_tolerance_fallback_preserves_exact_gtd_cost() {
-    // The low-price case also proves that GTD does not inherit FAK's $1 minimum.
+    // FAK principal now uses the cent-rounded leader price. The fallback
+    // retains that new persisted quantity without inheriting the tolerance.
     for (leader, tolerance, fak_price, qty, fak_budget, gtd_budget) in [
-        ("0.48", "0.02", "0.50", "7.64", "3.82", "3.6672"),
-        ("0.10", "0.10", "0.20", "7.6", "1.52", "0.76"),
+        ("0.48", "0.02", "0.50", "7.5", "3.60", "3.60"),
+        ("0.15", "0.05", "0.20", "7.6", "1.14", "1.14"),
     ] {
         for tick in ["0.01", "0.001"] {
             let (db, id, cfg) = ratio_fak_fixture_with_price("38.2", leader).await;
