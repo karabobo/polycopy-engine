@@ -4416,7 +4416,7 @@ async fn an_explicit_fak_no_match_does_not_submit_a_best_ask_retry() {
     let retry: PreparedOrderEnvelope = serde_json::from_str(&attempts[1].2).unwrap();
     assert_eq!(retry.order_type, "GTD");
     assert!(retry.post_only);
-    assert_eq!(retry.price, "0.55", "must use the leader price, not fresh best ask");
+    assert_eq!(retry.price, "0.39", "GTD follows the book without a second FAK");
     assert_eq!(retry.size, "5");
     assert!(retry.buy_shares_exact);
 }
@@ -4518,6 +4518,166 @@ async fn fak_fallback_live_book_regression_1283() {
     assert_eq!(venue.fak_prepare_count.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn fak_fallback_crossing_retry_never_prepares_second_fak() {
+    for immediate in [true, false] {
+        let (db, id, cfg) = ratio_fak_fixture_with_price("47.98", "0.5290").await;
+        let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
+        *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(52, 2)));
+        venue.submit_results.lock().unwrap()[1] = Err(SubmitError::Rejected("invalid post-only order: order crosses book".into()));
+        let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
+            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        assert_eq!(result, OrchestrateOutcome::Rejected);
+        if immediate { assert!(immediate_crossing_retry(&db, id).await.unwrap()); }
+        *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(50, 2)));
+        let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
+            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        assert_eq!(result, OrchestrateOutcome::Resting);
+        let rows: Vec<String> = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ? ORDER BY attempt_number")
+            .bind(id).fetch_all(&db.pool).await.unwrap();
+        let orders: Vec<PreparedOrderEnvelope> = rows.iter().map(|r| serde_json::from_str(r).unwrap()).collect();
+        assert_eq!(orders.iter().map(|o| o.order_type.as_str()).collect::<Vec<_>>(), ["FAK", "GTD", "GTD"]);
+        assert_eq!(orders[1].price, "0.51");
+        assert_eq!(orders[2].price, "0.49");
+        assert_eq!(orders[0].size, orders[2].size);
+        let qty: Decimal = orders[2].size.parse().unwrap();
+        let cost = qty * Decimal::new(49, 2);
+        assert_eq!(orders[2].buy_budget_usdc.as_ref().unwrap().parse::<Decimal>().unwrap(), cost);
+        let reserved: String = sqlx::query_scalar("SELECT planned_notional_usdc FROM copy_intents WHERE id = ?").bind(id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(reserved.parse::<Decimal>().unwrap(), cost);
+        assert_eq!(venue.fak_prepare_count.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn fak_fallback_book_error_uses_leader_cap_and_zero_price_rejects() {
+    for ask in [Err("book unavailable".to_owned()), Ok(Decimal::new(1, 2))] {
+        let (db, id, cfg) = ratio_fak_fixture_with_price("47.98", "0.5290").await;
+        let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
+        let zero = ask.is_ok();
+        *venue.best_ask_override.lock().unwrap() = Some(ask);
+        let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
+            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        assert_eq!(result, if zero { OrchestrateOutcome::Rejected } else { OrchestrateOutcome::Resting });
+        assert_eq!(venue.submit_count.load(Ordering::SeqCst), if zero { 1 } else { 2 });
+        if !zero {
+            let price: String = sqlx::query_scalar("SELECT json_extract(envelope_json, '$.price') FROM order_attempts WHERE intent_id = ? AND attempt_number = 2")
+                .bind(id).fetch_one(&db.pool).await.unwrap();
+            assert_eq!(price, "0.52");
+        }
+    }
+}
+
+#[tokio::test]
+async fn fak_fallback_crossings_respect_attempt_and_deadline_bounds() {
+    for expired in [false, true] {
+        let (db, id, cfg) = ratio_fak_fixture_with_price("47.98", "0.5290").await;
+        let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
+        let crossing = Err(SubmitError::Rejected("invalid post-only order: order crosses book".into()));
+        venue.submit_results.lock().unwrap()[1] = crossing.clone();
+        *venue.submit_result.lock().unwrap() = crossing;
+        execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
+            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        if expired {
+            sqlx::query("UPDATE copy_intents SET decision_deadline_at = '2000-01-01T00:00:00Z' WHERE id = ?").bind(id).execute(&db.pool).await.unwrap();
+        }
+        for _ in 0..8 {
+            execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
+                &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        }
+        assert_eq!(venue.submit_count.load(Ordering::SeqCst), if expired { 2 } else { 5 });
+        assert_eq!(venue.fak_prepare_count.load(Ordering::SeqCst), 1);
+        assert!(!immediate_crossing_retry(&db, id).await.unwrap());
+        let reason: Option<String> = sqlx::query_scalar("SELECT rejection_reason FROM copy_intents WHERE id = ?").bind(id).fetch_one(&db.pool).await.unwrap();
+        assert!(!reason.unwrap_or_default().contains("unexpected repeated no-FAK"));
+    }
+}
+
+struct FallbackBookFactory {
+    venue: FakeVenue,
+    empty: bool,
+    started: std::sync::Arc<AtomicU64>,
+    submitted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl EnvelopeFactory for FallbackBookFactory {
+    async fn prepare(&self, decision: &SizedDecision) -> Result<PreparedOrderEnvelope, String> {
+        self.venue.prepare(decision).await
+    }
+    fn market_spec_for_gtd<'a>(&'a self, condition: &'a str) -> Pin<Box<dyn Future<Output = Result<GtdMarketSpec, String>> + Send + 'a>> {
+        self.venue.market_spec_for_gtd(condition)
+    }
+    fn prepare_post_only_gtd_buy<'a>(&'a self, decision: &'a SizedDecision, expires: DateTime<Utc>) -> Pin<Box<dyn Future<Output = Result<PreparedOrderEnvelope, String>> + Send + 'a>> {
+        self.venue.prepare_post_only_gtd_buy(decision, expires)
+    }
+    fn fetch_best_ask_for_maker_only<'a>(&'a self, _: &'a str, leader: Decimal) -> Pin<Box<dyn Future<Output = Result<BookObservation, String>> + Send + 'a>> {
+        Box::pin(async move {
+            assert!(self.submitted.load(Ordering::SeqCst), "book read precedes FAK submission");
+            self.started.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if self.empty { observe_book([], [], leader, Utc::now()) }
+            else { observe_book([], [(Decimal::new(52, 2), Decimal::ONE)], leader, Utc::now()) }
+        })
+    }
+}
+
+struct DelayedFakExecution {
+    venue: FakeVenue,
+    started: std::sync::Arc<AtomicU64>,
+    submitted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CopyExecution for DelayedFakExecution {
+    async fn position_for_token_strict(&self, token: &str) -> Result<Decimal, String> { self.venue.position_for_token_strict(token).await }
+    async fn order_for_receipt(&self, id: &OrderId) -> Result<crate::copytrading::reconcile::VenueOrderState, String> { self.venue.order_for_receipt(id).await }
+    async fn query_prepared_envelope(&self, envelope: &PreparedOrderEnvelope) -> Result<Option<OrderReceipt>, String> { self.venue.query_prepared_envelope(envelope).await }
+    async fn submit_exact_envelope(&self, envelope: &PreparedOrderEnvelope) -> Result<OrderReceipt, SubmitError> {
+        if envelope.order_type == "FAK" {
+            self.submitted.store(true, Ordering::SeqCst);
+            self.started.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        self.venue.submit_exact_envelope(envelope).await
+    }
+}
+
+#[tokio::test]
+async fn fak_fallback_book_overlaps_submit_and_empty_book_keeps_cap() {
+    for empty in [false, true] {
+        let (db, id, _) = ratio_fak_fixture_with_price("47.98", "0.5290").await;
+        let started = std::sync::Arc::new(AtomicU64::new(0));
+        let submitted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let execution = DelayedFakExecution { venue: FakeVenue::no_fak_then_fill(Decimal::ZERO), started: started.clone(), submitted: submitted.clone() };
+        let factory = FallbackBookFactory { venue: FakeVenue::succeeding(Decimal::ZERO), empty, started: started.clone(), submitted };
+        tokio::time::pause();
+        let balance = FixedBalance(Decimal::new(100, 0));
+        let work = execute_one_intent(&db, &balance, &execution, &factory, &EmptyHistory, id, Utc::now());
+        tokio::pin!(work);
+        let start = tokio::time::Instant::now();
+        let watchdog = std::time::Instant::now();
+        let mut advanced = false;
+        loop {
+            assert!(watchdog.elapsed() < std::time::Duration::from_secs(10), "FAK and book must overlap");
+            tokio::select! {
+                biased;
+                result = &mut work => { assert_eq!(result.unwrap(), OrchestrateOutcome::Resting); break; }
+                _ = tokio::task::yield_now() => {
+                    if !advanced && started.load(Ordering::SeqCst) == 2 {
+                        tokio::time::advance(std::time::Duration::from_millis(201)).await;
+                        advanced = true;
+                    }
+                }
+            }
+        }
+        assert!(advanced);
+        assert_eq!(start.elapsed(), std::time::Duration::from_millis(201));
+        tokio::time::resume();
+        let price: String = sqlx::query_scalar("SELECT json_extract(envelope_json, '$.price') FROM order_attempts WHERE intent_id = ? AND attempt_number = 2")
+            .bind(id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(price, if empty { "0.52" } else { "0.51" });
+    }
+}
+
 async fn ratio_fak_fixture(size: &str) -> (TestDb, i64, PersistentRuntimeConfig) {
     ratio_fak_fixture_with_price(size, "0.53").await
 }
@@ -4601,6 +4761,7 @@ async fn ratio_fak_even_cent_price_fallback_keeps_tick_aligned_price() {
         let tick: Decimal = tick_str.parse().unwrap();
         let (db, id, cfg) = ratio_fak_fixture_with_price("38.2", "0.50").await;
         let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
+        *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(60, 2)));
         venue.with_minimum_order_size(Decimal::new(5, 0));
         venue.with_minimum_tick_size(tick);
         let outcome = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)),
@@ -4638,6 +4799,7 @@ async fn ratio_fak_tolerance_fallback_preserves_exact_gtd_cost() {
             sqlx::query("UPDATE copy_intents SET config_snapshot_json = ? WHERE id = ?")
                 .bind(serde_json::to_string(&policy).unwrap()).bind(id).execute(&db.pool).await.unwrap();
             let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
+            *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(60, 2)));
             venue.with_minimum_tick_size(tick.parse().unwrap());
             let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)),
                 &venue, &venue, &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
