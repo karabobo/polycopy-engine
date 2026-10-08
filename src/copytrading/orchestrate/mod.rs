@@ -194,17 +194,14 @@ pub trait EnvelopeFactory {
     }
 
     /// Fetches the real-time best ask for `token_id` and returns just the
-    /// price. Used only by the maker-only execution path (decision.maker_only
-    /// == true), which then caps the post-only GTD BUY price at this value
+    /// price. Also used as an advisory read for FAK-first maker fallbacks;
+    /// only maker-only execution fails closed on read errors. Caps GTD price
     /// when it is more favorable than the leader-derived ceiling. Distinct
     /// from `sweep_quote_for_no_fak_retry`: that helper answers a VWAP
     /// question for a dead FAK retry and is intentionally a different
-    /// shape; this one answers a single-price question for the maker-only
-    /// path and shares its pure-function implementation `best_ask_price`
-    /// with whatever tests need it. Default is fail-closed (an order-book
-    /// read failure becomes a pre-submit rejection, never a stale-price
-    /// fallback -- see docs/leader2-strategy-redesign-handoff.md Part 3
-    /// Change 4 for the design choice).
+    /// shape; this one answers a single-price question. Maker-only callers
+    /// reject a failed read. FAK-first fallback callers retain the leader
+    /// tick price when this advisory read is unavailable.
     fn fetch_best_ask_for_maker_only<'a>(
         &'a self,
         _token_id: &'a str,
@@ -851,7 +848,7 @@ where
         ))
     })?;
     persist_expected_venue_order_id(pool, intent_id, attempt.id, &attempt.envelope).await?;
-    let outcome = submit_prepared(pool, execution, marker, intent_id, attempt.clone(), now).await?;
+    let (outcome, book) = submit_with_fallback_book(pool, execution, marker, envelopes, &claimed, attempt.clone(), now).await?;
     maybe_retry_no_fak_once(
         pool,
         balance_reader,
@@ -862,6 +859,7 @@ where
         &attempt,
         outcome,
         now,
+        book,
     )
     .await
 }
@@ -891,15 +889,9 @@ where
     let window_count = attempts_in_window(pool, claimed.intent_id).await?;
     match permitted_recovery_action(&attempt.status, true, window_count) {
         RecoveryAction::MarkSubmittingThenSubmit => {
-            let outcome = submit_prepared(
-                pool,
-                execution,
-                marker,
-                claimed.intent_id,
-                attempt.clone(),
-                now,
-            )
-            .await?;
+            let (outcome, book) = submit_with_fallback_book(
+                pool, execution, marker, envelopes, claimed, attempt.clone(), now,
+            ).await?;
             maybe_retry_no_fak_once(
                 pool,
                 balance_reader,
@@ -910,6 +902,7 @@ where
                 &attempt,
                 outcome,
                 now,
+                book,
             )
             .await
         }
@@ -939,6 +932,7 @@ where
                     &attempt,
                     OrchestrateOutcome::Rejected,
                     now,
+                    None,
                 )
                 .await;
             }
@@ -1158,6 +1152,7 @@ async fn maybe_retry_no_fak_once<B, E, F, M>(
     failed_attempt: &AttemptRow,
     outcome: OrchestrateOutcome,
     now: DateTime<Utc>,
+    book: Option<Result<BookObservation, String>>,
 ) -> Result<OrchestrateOutcome, OrchestrateError>
 where
     B: StrictAccountBalanceReader,
@@ -1173,9 +1168,8 @@ where
 
     let no_match_count = no_fak_rejection_count(pool, claimed.intent_id).await?;
     // A definitive zero-fill on the initial FAK is the only trigger for the
-    // maker fallback.  Do not fetch a new book or submit a second taker
-    // order: that best-ask retry is intentionally disabled because it can
-    // introduce materially worse slippage than the leader's own execution.
+    // maker fallback. A live book can lower the GTD price, never authorize
+    // another taker order or raise the price above the leader's fill.
     if no_match_count == 1 {
         return submit_post_only_gtd_after_initial_no_fak(
             pool,
@@ -1185,6 +1179,7 @@ where
             marker,
             claimed,
             now,
+            book,
         )
         .await;
     }
@@ -1200,10 +1195,8 @@ where
     Ok(OrchestrateOutcome::Rejected)
 }
 
-/// The final path after one definitive initial FAK no-match: do not chase
-/// another ask. Reuse the immutable fixed quantity, reset the reservation to
-/// the leader's own price, and submit one post-only GTD order that expires at
-/// the venue-provided market end.
+/// Fallback and crossing retries share one GTD preparation path. The book
+/// can only lower the leader-price ceiling; the persisted quantity is retained.
 #[allow(clippy::too_many_arguments)]
 async fn submit_post_only_gtd_after_initial_no_fak<B, E, F, M>(
     pool: &SqlitePool,
@@ -1213,6 +1206,7 @@ async fn submit_post_only_gtd_after_initial_no_fak<B, E, F, M>(
     marker: &M,
     claimed: &ClaimedIntent,
     now: DateTime<Utc>,
+    book: Option<Result<BookObservation, String>>,
 ) -> Result<OrchestrateOutcome, OrchestrateError>
 where
     B: StrictAccountBalanceReader,
@@ -1220,9 +1214,24 @@ where
     F: EnvelopeFactory,
     M: SubmitAttemptMarker,
 {
+    if let Some(outcome) = prepare_fallback_gtd(pool, balance_reader, envelopes, claimed, now, book).await? {
+        return Ok(outcome);
+    }
+    let attempt = load_latest_attempt(pool, claimed.intent_id).await?.ok_or_else(|| {
+        OrchestrateError::Prepare("missing prepared fallback GTD".into())
+    })?;
+    persist_expected_venue_order_id(pool, claimed.intent_id, attempt.id, &attempt.envelope).await?;
+    submit_prepared(pool, execution, marker, claimed.intent_id, attempt, now).await
+}
+
+async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>(
+    pool: &SqlitePool, balance_reader: &B, envelopes: &F, claimed: &ClaimedIntent,
+    now: DateTime<Utc>, book: Option<Result<BookObservation, String>>,
+) -> Result<Option<OrchestrateOutcome>, OrchestrateError> {
     let Some(retry_claimed) = claim_or_resume_intent(pool, claimed.intent_id).await? else {
-        return Ok(OrchestrateOutcome::NotClaimed);
+        return Ok(Some(OrchestrateOutcome::NotClaimed));
     };
+    let outcome = async {
     let Some((target_qty, _, _)) = retry_claimed.existing_decision else {
         open_execute_case(pool, claimed, "post-only GTD retry is missing its persisted fixed-share decision").await?;
         return Ok(OrchestrateOutcome::NeedsReconcile(
@@ -1253,11 +1262,18 @@ where
         ).await?;
         return Ok(OrchestrateOutcome::Rejected);
     }
-    let maker_price = floor_to_valid_maker_price(
-        retry_claimed.leader_price,
-        market.tick_size,
-        target_qty,
-    )?;
+    let leader_cap = floor_to_valid_maker_price(retry_claimed.leader_price, market.tick_size, target_qty)?;
+    let book = match book {
+        Some(book) => book,
+        None => envelopes.fetch_best_ask_for_maker_only(&claimed.token_id, claimed.leader_price).await,
+    };
+    let maker_price = book.ok().and_then(|book| book.best_ask)
+        .map_or(leader_cap, |ask| leader_cap.min(ask - market.tick_size));
+    let maker_price = (maker_price / market.tick_size).floor() * market.tick_size;
+    if maker_price <= Decimal::ZERO {
+        reject_pre_submit_intent(pool, claimed.intent_id, "no positive tick-aligned maker price below the best ask").await?;
+        return Ok(OrchestrateOutcome::Rejected);
+    }
     let decision = match reprice_fixed_share_buy_after_no_fak(
         pool,
         balance_reader,
@@ -1298,14 +1314,9 @@ where
     };
     let attempt_number = next_attempt_number(pool, claimed.intent_id).await?;
     load_or_prepare_attempt(pool, claimed.intent_id, attempt_number, &envelope).await?;
-    let attempt = load_latest_attempt(pool, claimed.intent_id).await?.ok_or_else(|| {
-        OrchestrateError::Execute(ExecuteError::Database(
-            "missing attempt after post-only GTD preparation".into(),
-        ))
-    })?;
-    persist_expected_venue_order_id(pool, claimed.intent_id, attempt.id, &attempt.envelope)
-        .await?;
-    submit_prepared(pool, execution, marker, claimed.intent_id, attempt, now).await
+    Ok::<_, OrchestrateError>(OrchestrateOutcome::Resting)
+    }.await?;
+    Ok(if outcome == OrchestrateOutcome::Resting { None } else { Some(outcome) })
 }
 
 fn floor_to_valid_maker_price(
@@ -1343,6 +1354,14 @@ where
     B: StrictAccountBalanceReader,
     F: EnvelopeFactory,
 {
+    if claimed.side == super::execute::Side::Buy && no_fak_rejection_count(pool, claimed.intent_id).await? > 0 {
+        return match prepare_fallback_gtd(pool, balance_reader, envelopes, claimed, now, None).await? {
+            None => Ok(RetryPreparation::Prepared),
+            Some(OrchestrateOutcome::Expired) => Ok(RetryPreparation::Expired),
+            Some(OrchestrateOutcome::NeedsReconcile(reason)) => Err(OrchestrateError::Prepare(reason.into())),
+            Some(_) => Ok(RetryPreparation::Rejected),
+        };
+    }
     let (sizing, book) = tokio::join!(
         size_and_reserve(pool, balance_reader, claimed),
         prefetch_maker_book(pool, envelopes, claimed),
@@ -1446,16 +1465,43 @@ where
     Ok(RetryPreparation::Prepared)
 }
 
-async fn submit_prepared<E>(
+async fn submit_with_fallback_book<E: CopyExecution, F: EnvelopeFactory>(
+    pool: &SqlitePool, execution: &E, marker: &impl SubmitAttemptMarker,
+    envelopes: &F, claimed: &ClaimedIntent, attempt: AttemptRow, now: DateTime<Utc>,
+) -> Result<(OrchestrateOutcome, Option<Result<BookObservation, String>>), OrchestrateError> {
+    let eligible = attempt.envelope.order_type == "FAK" && claimed.side == super::execute::Side::Buy;
+    let mut book = None;
+    let read = async {
+        if eligible {
+            Some(envelopes.fetch_best_ask_for_maker_only(&claimed.token_id, claimed.leader_price).await)
+        } else { None }
+    };
+    let outcome = submit_prepared_with_book(pool, execution, marker, claimed.intent_id, attempt, now, read, &mut book).await?;
+    Ok((outcome, book))
+}
+
+async fn submit_prepared<E: CopyExecution>(
+    pool: &SqlitePool, execution: &E, marker: &impl SubmitAttemptMarker,
+    intent_id: i64, attempt: AttemptRow, now: DateTime<Utc>,
+) -> Result<OrchestrateOutcome, OrchestrateError> {
+    submit_prepared_with_book(pool, execution, marker, intent_id, attempt, now,
+        std::future::ready(None), &mut None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn submit_prepared_with_book<E, R>(
     pool: &SqlitePool,
     execution: &E,
     marker: &impl SubmitAttemptMarker,
     intent_id: i64,
     attempt: AttemptRow,
     now: DateTime<Utc>,
+    read: R,
+    book: &mut Option<Result<BookObservation, String>>,
 ) -> Result<OrchestrateOutcome, OrchestrateError>
 where
     E: CopyExecution,
+    R: std::future::Future<Output = Option<Result<BookObservation, String>>>,
 {
     if attempt.envelope.order_type == "GTD" {
         if let Err(error) = ensure_gtd_order_id_before_submit(pool, intent_id, &attempt).await {
@@ -1515,9 +1561,34 @@ where
     }
     super::timing::submit_started();
     let submit_span = super::timing::span(super::timing::Stage::Submit);
-    let reply = execution.submit_exact_envelope(&attempt.envelope).await;
-    drop(submit_span);
-    super::timing::submit_replied();
+    let submit = async {
+        let reply = execution.submit_exact_envelope(&attempt.envelope).await;
+        drop(submit_span);
+        super::timing::submit_replied();
+        reply
+    };
+    // Poll submission first, after the durable boundary marker. The book is
+    // advisory and bounded; it cannot turn an uncertain write into a retry.
+    let read = async {
+        tokio::time::timeout(std::time::Duration::from_millis(500), read).await
+            .unwrap_or_else(|_| Some(Err("fallback book read timed out".into())))
+    };
+    tokio::pin!(submit, read);
+    let reply = tokio::select! {
+        biased;
+        reply = &mut submit => {
+            // Filled/partial/uncertain orders never need a fallback book and
+            // must not wait for this optional read.
+            if matches!(&reply, Err(SubmitError::Rejected(detail)) if detail.contains("no orders found to match with FAK order")) {
+                *book = read.await;
+            }
+            reply
+        }
+        observation = &mut read => {
+            *book = observation;
+            submit.await
+        }
+    };
     match reply {
         Ok(receipt) => {
             mark_attempt_accepted(pool, intent_id, attempt.id).await?;
