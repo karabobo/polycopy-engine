@@ -2466,6 +2466,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ratio_fak_penny_budget_uses_leader_price_not_tolerance() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let intent = seed_pending_intent(&db, 1, "123456", "BUY", "1500", "0.01").await;
+        sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.size_ratio', '0.2', '$.price_tolerance_abs', '0.01') WHERE id = ?")
+            .bind(intent).execute(&*db).await.unwrap();
+        let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+        let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0));
+        let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
+        let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+        assert_eq!(decision.qty, Decimal::new(300, 0));
+        assert_eq!(decision.limit_price, Decimal::new(2, 2));
+        assert_eq!(decision.buy_budget, Some(Decimal::new(3, 0)));
+    }
+
+    #[tokio::test]
     async fn ratio_fak_cent_exact_decisions_pass_construction() {
         for (size, price, cap, qty, budget) in [
             ("38.46", "0.53", "100", "7", "3.71"),
