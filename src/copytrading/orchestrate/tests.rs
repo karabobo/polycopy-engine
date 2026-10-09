@@ -3874,6 +3874,35 @@ async fn a_gtd_poll_lookup_failure_promotes_the_attempt_to_uncertain_instead_of_
 }
 
 #[tokio::test]
+async fn terminal_buy_without_actual_principal_fails_closed_without_resubmit() {
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    let intent_id = seed_pending_buy(&db).await;
+    let venue = FakeVenue::transport_error();
+    assert_eq!(execute_one_intent(
+        &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
+        &EmptyHistory, intent_id, Utc::now(),
+    ).await.unwrap(), OrchestrateOutcome::Uncertain);
+    let recovered = FakeVenue::succeeding(Decimal::new(100, 0));
+    recovered.with_size_matched(Decimal::new(100, 0));
+    let outcome = execute_one_intent(
+        &db, &FixedBalance(Decimal::new(100, 0)), &recovered, &recovered,
+        &RecoveredHistory, intent_id, Utc::now(),
+    ).await.unwrap();
+    assert!(matches!(outcome, OrchestrateOutcome::NeedsReconcile(_)));
+    assert_eq!(recovered.submit_count.load(Ordering::SeqCst), 0);
+    assert_eq!(recovered.prepare_count.load(Ordering::SeqCst), 0);
+    let detail: String = sqlx::query_scalar(
+        "SELECT detail FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NULL",
+    ).bind(intent_id).fetch_one(&db.pool).await.unwrap();
+    assert!(detail.contains("lacks actual USDC principal"), "{detail}");
+    let lots: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM position_lots")
+        .fetch_one(&db.pool).await.unwrap();
+    assert_eq!(lots, 0);
+}
+
+#[tokio::test]
 async fn a_terminal_status_with_zero_matched_size_opens_an_unknown_submission_case() {
     // P0-3 step 8 (end-to-end): the audit and every regression
     // audit since flagged the zero-matched-size Err branch in
