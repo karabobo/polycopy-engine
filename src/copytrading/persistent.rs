@@ -1584,7 +1584,9 @@ pub async fn restore_reservation_and_finalize_recovered_fill(
                 .map_err(|_| PersistentError::UnresolvedRecovery)?
         } else {
             crate::venue::intl_clob_exec::receipt_from_submitted_envelope(
-                &envelope, filled_qty, filled_qty,
+                &envelope,
+                if envelope.side == "BUY" { maker_notional_usdc } else { filled_qty },
+                filled_qty,
             ).map_err(|error| {
                 eprintln!("recovered-fill recovery failed: recovered receipt is invalid: {error}");
                 PersistentError::UnresolvedRecovery
