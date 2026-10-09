@@ -3876,6 +3876,51 @@ mod tests {
         let _ = intent4;
     }
 
+    #[tokio::test]
+    async fn restore_reservation_and_finalize_recovered_fill_buy_fee_bearing_succeeds() {
+        let db = TestDb::new().await;
+        seed_base(&db).await;
+        let config = PersistentRuntimeConfig::from_values(1, true, "1", "10", "100", 86400, 1, 60)
+            .expect("config");
+        let now = Utc::now();
+        let (intent_id, attempt_id) = seed_attempt(
+            &db, "fee-recovery", "1", now + chrono::Duration::seconds(60),
+        ).await;
+        reserve_budget_and_mark_submitting(&db, &config, intent_id, attempt_id, now)
+            .await.unwrap();
+        sqlx::query("UPDATE order_attempts SET status = 'uncertain' WHERE id = ?")
+            .bind(attempt_id).execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE copy_intents SET status = 'needs_reconcile' WHERE id = ?")
+            .bind(intent_id).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO reconciliation_cases (account_id, token_id, intent_id, order_attempt_id, case_type) VALUES (1, '123456', ?, ?, 'unknown_submission')")
+            .bind(intent_id).bind(attempt_id).execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE copy_intents SET taker_fee_rate = '0.07', taker_fee_exponent = 1 WHERE id = (SELECT intent_id FROM order_attempts WHERE id = ?)")
+            .bind(attempt_id).execute(&db.pool).await.unwrap();
+
+        // Recover: 100 shares filled, 1.00 USDC actual spend
+        let result = restore_reservation_and_finalize_recovered_fill(&db, 1, attempt_id, Decimal::new(100, 0), Decimal::new(1, 0)).await;
+        assert!(result.is_ok(), "recovery failed: {result:?}");
+        result.unwrap();
+
+        // Check reservation finalised at principal + fee
+        // fee = 100 * 0.07 * 0.01 * 0.99 = 0.0693
+        // total = 1.00 + 0.0693 = 1.0693
+        let amount: String = sqlx::query_scalar("SELECT amount_usdc FROM persistent_budget_reservations WHERE order_attempt_id = ?")
+            .bind(attempt_id).fetch_one(&db.pool).await.unwrap();
+        let reserved: Decimal = amount.parse().unwrap();
+        assert_eq!(reserved, Decimal::new(10693, 4));
+
+        // Check lot credited with 100 shares
+        let lot: String = sqlx::query_scalar("SELECT qty FROM position_lots WHERE account_id = 1 AND leader_id = 1 AND token_id = '123456'")
+            .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(lot.parse::<Decimal>().unwrap(), Decimal::new(100, 0));
+
+        // Check case closed
+        let case_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NOT NULL")
+            .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(case_count, 1);
+    }
+
     #[test]
     fn fixed_exit_code_mapping_is_stable() {
         assert_eq!(PersistentError::FuseOpen.exit_code(), EXIT_FUSE_OPEN);
