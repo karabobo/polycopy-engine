@@ -8,13 +8,12 @@ Hand-off specifications live with the owner's reviewer; the file name is given w
 
 | Item | Owner | Branch | Notes |
 |---|---|---|---|
-| Ratio FAK priced on the market tick (0.001) instead of whole cents | Codex | `fix/fak-ratio-market-tick` | Spec `fak-ratio-market-tick-pricing.md`. Review of f88949a found a blocker: the FAK→GTD fallback is rejected by under a cent when the leader price is on-tick (shrink the GTD shares instead). Also requested: on a tick-cache miss, a bounded 500 ms lookup before rejecting. |
 
 ## Waiting for an owner decision
 
 | Item | Notes |
 |---|---|
-| Leader 3 settings after the market-tick release | Planned: `min_price` 0.001, `price_tolerance_abs` 0, `price_tolerance_bps` 1000. Apply only after the market-tick release is live. |
+| Leader 3 settings after the market-tick release | Planned: `min_price` 0.001, `price_tolerance_abs` 0, `price_tolerance_bps` 1000. Apply after `release/market-tick` is deployed. |
 | Leader 4 per-order cap 100 | After `release/per-order-cap` is deployed, raise the account cap and the leader cap together in the panel. |
 
 ## Follow-ups (not started)
@@ -28,6 +27,7 @@ Hand-off specifications live with the owner's reviewer; the file name is given w
 
 | Item | Release |
 |---|---|
+| Ratio FAK priced on the market tick (sub-cent markets); fallback GTD shrinks to the FAK budget; bounded cold-tick lookup | `release/market-tick` |
 | Hidden 10 USDC per-order constant; the account per-order cap is now the only, editable limit (bounded by the rolling budget, with a panel warning when it more than doubles) | `release/per-order-cap` |
 | CI systemd unit check red since 2026-09-29 (missing placeholders, unresolved default targets) | `release/per-order-cap` |
 | GitHub `main` replaced with the local release line; repository private | 2026-10-10 |
