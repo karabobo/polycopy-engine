@@ -160,6 +160,11 @@ async fn warmed_signing_client_builds_and_signs_without_network_calls() {
         adapter.warm_token_metadata("123456").await.unwrap();
         let before = calls.load(Ordering::SeqCst);
         assert!(before > 0);
+        use crate::venue::intl_clob::StrictAccountBalanceReader;
+        assert_eq!(adapter.read_adapter().cached_market_tick("123456"), Some(Decimal::new(1, 2)));
+        assert_eq!(adapter.read_adapter().cached_market_tick("999999"), None);
+        assert_eq!(adapter.read_adapter().cached_market_tick("invalid"), None);
+        assert_eq!(calls.load(Ordering::SeqCst), before, "cache miss must never perform HTTP");
         let decision = crate::copytrading::SizedDecision {
             intent_id: 1, token_id: "123456".to_owned(), side: crate::copytrading::Side::Buy,
             qty: Decimal::new(5, 0), limit_price: Decimal::new(50, 2),
@@ -169,7 +174,24 @@ async fn warmed_signing_client_builds_and_signs_without_network_calls() {
         assert_eq!(fak.order_type, "FAK");
         let gtd = adapter.prepare_post_only_gtd_buy(&decision, chrono::Utc::now() + chrono::Duration::minutes(5)).await.unwrap();
         assert_eq!(gtd.order_type, "GTD");
+        adapter.client.set_tick_size("123456".parse().unwrap(), polymarket_client_sdk_v2::clob::types::TickSize::Thousandth);
+        assert_eq!(adapter.read_adapter().cached_market_tick("123456"), Some(Decimal::new(1, 3)));
+        let subcent = crate::copytrading::SizedDecision {
+            qty: Decimal::new(46747, 2), limit_price: Decimal::new(8, 3),
+            buy_budget: Some(Decimal::new(327, 2)), buy_shares_exact: false,
+            ..decision
+        };
+        let envelope = adapter.prepare(&subcent).await.unwrap();
+        assert_eq!(envelope.order_type, "FAK");
+        assert_eq!(envelope.price, "0.008");
+        assert_eq!(envelope.buy_budget_usdc.as_deref(), Some("3.27"));
+        assert!(!envelope.buy_shares_exact);
         assert_eq!(calls.load(Ordering::SeqCst), before, "warm builds/signatures must use only cached metadata");
+        assert_eq!(adapter.read_adapter().fetch_market_tick("999999").await.unwrap(), Decimal::new(1, 2));
+        assert_eq!(calls.load(Ordering::SeqCst), before + 1, "cold tick performs one HTTP lookup");
+        assert_eq!(adapter.read_adapter().cached_market_tick("999999"), Some(Decimal::new(1, 2)));
+        assert_eq!(adapter.read_adapter().fetch_market_tick("999999").await.unwrap(), Decimal::new(1, 2));
+        assert_eq!(calls.load(Ordering::SeqCst), before + 1, "SDK reuses fetched tick");
     };
     // Always stop the server if an assertion panics.
     let result = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(result)).await;

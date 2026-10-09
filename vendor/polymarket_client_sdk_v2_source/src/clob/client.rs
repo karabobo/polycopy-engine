@@ -598,6 +598,12 @@ impl<S: State> Client<S> {
         self.inner.builder_fee_rates.clear();
     }
 
+    /// Reads only warmed metadata; unlike `tick_size`, never performs HTTP.
+    #[must_use]
+    pub fn cached_tick_size(&self, token_id: U256) -> Option<TickSize> {
+        self.inner.tick_sizes.get(&token_id).map(|tick| *tick)
+    }
+
     /// Pre-populates the tick size cache for a token, avoiding the HTTP call.
     ///
     /// Use this when you already have the tick size data from another source

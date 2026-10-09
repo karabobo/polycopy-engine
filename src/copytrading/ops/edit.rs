@@ -149,6 +149,7 @@ pub fn parse_unified(text: &str) -> Result<UnifiedConfig, String> {
     let config: UnifiedConfig = serde_json::from_value(value).map_err(|error| format!("配置内容不完整或类型不对:{error}"))?;
     for leader in &config.leaders {
         crate::copytrading::setup::validate_maker_floor(&leader.policy).map_err(|error| error.to_string())?;
+        crate::copytrading::setup::validate_min_price(&leader.policy.min_price).map_err(|error| error.to_string())?;
         // The engine treats a floor with no mode as shadow, which still posts
         // every order. The owner chose enforce-only; make the panel say which
         // mode is meant instead of falling into shadow silently.
@@ -710,6 +711,26 @@ mod tests {
         let mut value: Value = serde_json::from_str(unified_json).unwrap();
         edit(&mut value);
         parse_unified(&serde_json::to_string(&value).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn subcent_min_price_parses_applies_and_round_trips() {
+        let db = TestDb::new().await;
+        let mut value: Value = serde_json::from_str(&seed_json()).unwrap();
+        value["leaders"][0]["policy"]["min_price"] = serde_json::json!("0.001");
+        let unified = parse_unified(&value.to_string()).unwrap();
+        apply_trading_config(&db.pool, &unified.trading_config(), SIGNER,
+            &ConfigApplyOptions { max_notional_ceiling: Decimal::new(10, 0) }).await.unwrap();
+        let live = load_live_config(&db.pool).await.unwrap();
+        let exported = export_unified_json(&live, &BTreeMap::new()).unwrap();
+        let roundtrip = parse_unified(&exported).unwrap();
+        assert_eq!(roundtrip.leaders[0].policy.min_price, "0.001");
+        value["leaders"][0]["policy"]["min_price"] = serde_json::json!("0.0009");
+        assert!(parse_unified(&value.to_string()).is_err());
+        let mut invalid = unified.trading_config();
+        invalid.leaders[0].policy.min_price = "0.0009".into();
+        assert!(apply_trading_config(&db.pool, &invalid, SIGNER,
+            &ConfigApplyOptions { max_notional_ceiling: Decimal::new(10, 0) }).await.is_err());
     }
 
     #[test]

@@ -1300,6 +1300,12 @@ async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>
             return Ok(OrchestrateOutcome::Rejected);
         }
     };
+    // Affordability rounding can reduce ratio shares below the venue minimum.
+    if decision.qty < market.minimum_order_size {
+        reject_pre_submit_intent(pool, claimed.intent_id,
+            &format!("post-only GTD size {} is below market minimum {} shares", decision.qty, market.minimum_order_size)).await?;
+        return Ok(OrchestrateOutcome::Rejected);
+    }
     let envelope = match envelopes.prepare_post_only_gtd_buy(&decision, market.expires_at).await {
         Ok(envelope) => envelope,
         Err(detail) => {

@@ -290,15 +290,26 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             buy_budget: (claimed.side == Side::Buy).then_some(notional),
             buy_shares_exact: claimed.side == Side::Buy
                 && (policy.max_order_shares.is_some() || policy.size_ratio.is_some())
-                && (policy.maker_only || policy.size_ratio.is_none() || notional == qty * price),
+                && (policy.maker_only || policy.size_ratio.is_none()),
             maker_only: policy.maker_only,
         }));
     }
 
-    let tick_size: Decimal = policy
-        .tick_size
-        .parse()
-        .map_err(|_| ExecuteError::InvalidDecimal("leader_policy.tick_size"))?;
+    let ratio_fak_buy = claimed.side == Side::Buy && policy.size_ratio.is_some() && !policy.maker_only;
+    let tick_size: Decimal = if ratio_fak_buy {
+        let tick = match balance_reader.cached_market_tick(&claimed.token_id) {
+            Some(tick) => Some(tick),
+            None => tokio::time::timeout(std::time::Duration::from_millis(500),
+                balance_reader.fetch_market_tick(&claimed.token_id)).await.ok().and_then(Result::ok),
+        };
+        match tick {
+            Some(tick) if tick > Decimal::ZERO && tick < Decimal::ONE => tick,
+            _ => return Ok(SizingOutcome::Rejected("size_ratio FAK market tick metadata unavailable")),
+        }
+    } else {
+        policy.tick_size.parse()
+            .map_err(|_| ExecuteError::InvalidDecimal("leader_policy.tick_size"))?
+    };
     // Absent in a snapshot written before the field existed, and zero in a
     // config that sets only bps. Both mean "no flat tolerance", which leaves
     // the proportional one governing exactly as it did before.
@@ -453,6 +464,9 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                     return Ok(SizingOutcome::Rejected(reason));
                 }
             };
+            if ratio_fak_buy && limit_price % tick_size != Decimal::ZERO {
+                return Ok(SizingOutcome::Rejected("size_ratio FAK policy band is not aligned to market tick"));
+            }
             let balance_span = super::timing::span(super::timing::Stage::Balance);
             let strict_collateral = match balance_reader.collateral_balance_strict().await {
                 Ok(balance) => balance,
@@ -520,11 +534,9 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                     // fixed-share treats an exploratory first leg and a
                     // confirmed pyramid-add identically. Sizing off the
                     // leader's own per-trade amount at least tracks relative
-                    // conviction between legs. Same downstream collateral
-                    // check and same buy_shares_exact pinning as the
-                    // flat-shares branch -- a proportional BUY is still a
-                    // shares-pinned BUY at execution time, just with a
-                    // target derived from this leader's event_size * ratio.
+                    // conviction between legs. The target stays in shares
+                    // for attribution and fallback; ratio FAK execution uses
+                    // a cent-rounded USDC budget, never an exact-share form.
                     if let Some(raw_ratio) = policy.size_ratio.as_deref() {
                         let ratio: Decimal = raw_ratio.parse().map_err(|_| {
                             ExecuteError::InvalidDecimal("leader_policy.size_ratio")
@@ -544,7 +556,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                         let reference_price = if policy.maker_only {
                             limit_price
                         } else {
-                            ((claimed.leader_price * Decimal::from(100)).ceil() / Decimal::from(100)).min(limit_price)
+                            round_price(event_price, tick_size, Side::Buy).min(limit_price)
                         };
                         let original_budget = ratio_buy_budget(
                             original_target_qty,
@@ -568,32 +580,22 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                         let target_qty = if policy.maker_only {
                             target_qty
                         } else {
-                            // Cap exact spend before rounding; the legacy FAK
-                            // cap permits a fractional cent above the ceiling.
-                            let target = target_qty.min(round_order_qty_down(max_notional / reference_price));
-                            if (reference_price * Decimal::from(100)).fract() != Decimal::ZERO {
-                                return Ok(SizingOutcome::RejectedDetail(format!(
-                                    "size_ratio FAK requires a whole-cent price: target {target} sh at {limit_price}; signal not submitted"
-                                )));
-                            }
-                            let q = cent_exact_ratio_shares(target, reference_price);
-                            let cost = (q * reference_price).normalize();
+                            let target = target_qty;
+                            let q = target_qty;
+                            let cost = round_usdc_down(q * reference_price).normalize();
                             if q <= Decimal::ZERO || cost < Decimal::ONE {
                                 return Ok(SizingOutcome::RejectedDetail(format!(
                                     "size_ratio target {target} sh rounds to {q} sh at price {limit_price}: {cost} USDC; requires positive shares and at least 1 USDC"
                                 )));
                             }
-                            if q < target {
-                                eprintln!("intent {}: size_ratio {target} sh rounded to {q} sh for a cent-exact FAK at {limit_price}", claimed.intent_id);
-                            }
                             q
                         };
                         // Maker-only retains its cent-ceiling reservation.
-                        // FAK uses the exact cost of the cent-aligned shares.
+                        // FAK rounds only the USDC budget, not the share grid.
                         let budget = if policy.maker_only {
                             ratio_buy_budget(target_qty, limit_price, true)
                         } else {
-                            (target_qty * reference_price).normalize()
+                            round_usdc_down(target_qty * reference_price).normalize()
                         };
                         if budget > available_collateral {
                             return Ok(SizingOutcome::Rejected(
@@ -724,7 +726,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         buy_budget,
         buy_shares_exact: claimed.side == Side::Buy
             && (policy.max_order_shares.is_some() || policy.size_ratio.is_some())
-            && (policy.maker_only || policy.size_ratio.is_none() || buy_budget == Some(qty * limit_price)),
+            && (policy.maker_only || policy.size_ratio.is_none()),
         maker_only: policy.maker_only,
     }))
 }
@@ -757,7 +759,7 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
             "no-FAK maker fallback requires a shares-pinned policy",
         ));
     }
-    let Some((qty, _, original_fak_budget)) = claimed.existing_decision else {
+    let Some((mut qty, _, mut original_fak_budget)) = claimed.existing_decision else {
         return Ok(SizingOutcome::NeedsReconcile(
             "no-FAK retry is missing its persisted fixed-share decision",
         ));
@@ -788,6 +790,21 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
             "fresh-book sweep limit is outside the CLOB open price interval",
         ));
     }
+    if policy.size_ratio.is_some() {
+        // Crossing retries have already replaced the intent's decision with
+        // a GTD cost. Keep the original FAK envelope as the immutable ceiling.
+        let original: Option<(String, String)> = sqlx::query_as(
+            "SELECT json_extract(envelope_json, '$.size'), json_extract(envelope_json, '$.buy_budget_usdc') \
+             FROM order_attempts WHERE intent_id = ? AND json_extract(envelope_json, '$.order_type') = 'FAK' \
+             ORDER BY attempt_number LIMIT 1",
+        ).bind(claimed.intent_id).fetch_optional(pool).await
+            .map_err(|error| ExecuteError::Database(error.to_string()))?;
+        if let Some((shares, budget)) = original {
+            qty = shares.parse().map_err(|_| ExecuteError::InvalidDecimal("FAK envelope.size"))?;
+            original_fak_budget = budget.parse().map_err(|_| ExecuteError::InvalidDecimal("FAK envelope.buy_budget_usdc"))?;
+        }
+        qty = qty.min(round_order_qty_down(original_fak_budget / sweep_limit_price));
+    }
     // This path prepares a GTD limit order, not an FAK market order.
     // Tick-aligned price times two-decimal shares may cost fractional cents.
     // Keep that exact cost; the caller checks the GTD market minimum shares.
@@ -795,7 +812,7 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
     if budget <= Decimal::ZERO {
         return Ok(SizingOutcome::Rejected("GTD maker cost must be positive"));
     }
-    if budget > original_fak_budget {
+    if policy.size_ratio.is_none() && budget > original_fak_budget {
         return Ok(SizingOutcome::Rejected(
             "GTD maker cost exceeds original FAK reservation",
         ));
@@ -913,23 +930,6 @@ fn round_order_qty_down(qty: Decimal) -> Decimal {
 /// GTD BUYs instead reserve the cent ceiling of their exact share cost.
 fn round_usdc_down(amount: Decimal) -> Decimal {
     amount.round_dp_with_strategy(2, RoundingStrategy::ToZero)
-}
-
-/// On the two-decimal share grid, q*p is whole cents exactly when
-/// q is a multiple of 1/gcd(price_cents, 100). Decimal remainders avoid
-/// float arithmetic and mantissa/scale conversions. Finer prices fail closed.
-fn cent_exact_ratio_shares(target: Decimal, price: Decimal) -> Decimal {
-    let mut a = price * Decimal::from(100);
-    if a <= Decimal::ZERO || a.fract() != Decimal::ZERO {
-        return Decimal::ZERO;
-    }
-    let mut b = Decimal::from(100);
-    while b != Decimal::ZERO {
-        let remainder = a % b;
-        a = b;
-        b = remainder;
-    }
-    ((target * a).floor() / a).normalize()
 }
 
 fn ratio_buy_budget(qty: Decimal, price: Decimal, maker_only: bool) -> Decimal {
@@ -1857,6 +1857,8 @@ mod tests {
     }
 
     struct FixedBalanceReader {
+        market_tick: Option<Decimal>,
+        fee_rate: Decimal,
         token: Decimal,
         collateral: Decimal,
         allowance: Decimal,
@@ -1868,6 +1870,8 @@ mod tests {
                 token,
                 collateral,
                 allowance: collateral,
+                market_tick: Some(Decimal::new(1, 2)),
+                fee_rate: Decimal::ZERO,
             }
         }
 
@@ -1876,6 +1880,8 @@ mod tests {
                 token,
                 collateral,
                 allowance,
+                market_tick: Some(Decimal::new(1, 2)),
+                fee_rate: Decimal::ZERO,
             }
         }
     }
@@ -1892,8 +1898,11 @@ mod tests {
 
     #[async_trait]
     impl StrictAccountBalanceReader for FixedBalanceReader {
+        fn cached_market_tick(&self, _: &str) -> Option<Decimal> {
+            self.market_tick
+        }
         async fn taker_fees(&self, _: &str) -> Result<crate::venue::fees::TakerFees, String> {
-            Ok(crate::venue::fees::TakerFees { rate: Decimal::ZERO, exponent: 1 })
+            Ok(crate::venue::fees::TakerFees { rate: self.fee_rate, exponent: 1 })
         }
         async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
             Ok(self.collateral)
@@ -2493,8 +2502,8 @@ mod tests {
         assert_eq!(decision.qty, Decimal::new(15, 0));
         assert_eq!(decision.buy_budget, Some(Decimal::new(6, 0))); // 15 * 0.40
         assert!(
-            decision.buy_shares_exact,
-            "size_ratio sizing must pin shares, not budget (the venue-side bug from docs/fixed-shares-overfill-and-price-floor.md)",
+            !decision.buy_shares_exact,
+            "ratio FAK always submits its cent-rounded USDC budget",
         );
         assert!(!decision.maker_only);
     }
@@ -2524,6 +2533,129 @@ mod tests {
         (db, intent, outcome)
     }
 
+    struct CountingTickReader {
+        cached: Option<Decimal>,
+        fail: bool,
+        slow: bool,
+        calls: std::sync::atomic::AtomicUsize,
+        inner: FixedBalanceReader,
+    }
+
+    #[async_trait]
+    impl StrictTokenBalanceReader for CountingTickReader {
+        async fn position_for_token_strict(&self, token: &OutcomeTokenId) -> Result<Decimal, StrictPositionError> {
+            self.inner.position_for_token_strict(token).await
+        }
+    }
+
+    #[async_trait]
+    impl StrictAccountBalanceReader for CountingTickReader {
+        fn cached_market_tick(&self, _: &str) -> Option<Decimal> { self.cached }
+        async fn fetch_market_tick(&self, _: &str) -> Result<Decimal, String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.slow { tokio::time::sleep(std::time::Duration::from_secs(10)).await; }
+            if self.fail { Err("tick lookup failed".into()) } else { Ok(Decimal::new(1, 3)) }
+        }
+        async fn taker_fees(&self, token: &str) -> Result<crate::venue::fees::TakerFees, String> { self.inner.taker_fees(token).await }
+        async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> { self.inner.collateral_balance_strict().await }
+        async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError> { self.inner.collateral_allowance_strict().await }
+    }
+
+    #[tokio::test]
+    async fn ratio_fak_tick_cache_hit_miss_error_and_timeout_are_bounded() {
+        for (cached, fail, slow) in [(true, false, false), (false, false, false), (false, true, false), (false, false, true)] {
+            let db = TestDb::new().await;
+            seed_account_and_schedule(&db).await;
+            seed_leader(&db, 1).await;
+            let intent = seed_pending_intent(&db, 1, "123456", "BUY", "375", "0.04").await;
+            sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.size_ratio', '0.2', '$.price_tolerance_bps', 1000) WHERE id = ?")
+                .bind(intent).execute(&*db).await.unwrap();
+            let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+            let reader = CountingTickReader { cached: cached.then_some(Decimal::new(1, 3)), fail, slow,
+                calls: Default::default(), inner: FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0)) };
+            // Exercise the production collateral wrapper's forwarding too.
+            let wrapper = crate::venue::intl_clob::TickCollateralCache::new(&reader);
+            let start = std::time::Instant::now();
+            let outcome = size_and_reserve(&db, &wrapper, &claimed).await.unwrap();
+            assert_eq!(reader.calls.load(std::sync::atomic::Ordering::SeqCst), usize::from(!cached));
+            if fail || slow {
+                assert!(matches!(outcome, SizingOutcome::Rejected("size_ratio FAK market tick metadata unavailable")));
+            } else {
+                let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+                assert_eq!(decision.limit_price, Decimal::new(44, 3));
+            }
+            if slow {
+                assert!(start.elapsed() >= std::time::Duration::from_millis(500));
+                assert!(start.elapsed() < std::time::Duration::from_secs(2));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ratio_fak_intent_1326_market_tick_regression() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let intent = seed_pending_intent(&db, 1, "123456", "BUY", "2337.354", "0.0064").await;
+        sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.size_ratio', '0.2', '$.price_tolerance_abs', '0', '$.price_tolerance_bps', 1000, '$.min_price', '0.001') WHERE id = ?")
+            .bind(intent).execute(&*db).await.unwrap();
+        let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+        // This fixture's token is on a 0.001 venue tick; the policy stays 0.01.
+        let mut reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0));
+        reader.market_tick = Some(Decimal::new(1, 3));
+        let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
+        let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+        assert_eq!(decision.limit_price, Decimal::new(8, 3));
+        assert_eq!(decision.qty, Decimal::new(46747, 2));
+        assert_eq!(decision.buy_budget, Some(Decimal::new(327, 2)));
+        assert!(!decision.buy_shares_exact);
+        assert_eq!(crate::copytrading::prepare::construction_amount(&decision).unwrap(),
+            crate::venue::execution_contract::ClobOrderAmount::BuyMakerUsdc(Decimal::new(327, 2)));
+    }
+
+    #[tokio::test]
+    async fn ratio_fak_market_tick_prices_band_budget_and_recovery() {
+        for (size, price, abs, bps, minimum, limit, reference, qty, budget) in [
+            ("2337.354", "0.0064", "0.01", 0, "0.001", "0.017", "0.007", "467.47", "3.27"),
+            ("375", "0.04", "0", 1000, "0.001", "0.044", "0.04", "75", "3"),
+            ("2337.354", "0.0064", "0", 1000, "0.01", "0.01", "0.007", "467.47", "3.27"),
+            ("2337.354", "0.0064", "0", 1000, "0.001", "0.008", "0.007", "467.47", "3.27"),
+        ] {
+            let db = TestDb::new().await;
+            seed_account_and_schedule(&db).await;
+            seed_leader(&db, 1).await;
+            let intent = seed_pending_intent(&db, 1, "123456", "BUY", size, price).await;
+            sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.size_ratio', '0.2', '$.price_tolerance_abs', ?, '$.price_tolerance_bps', ?, '$.min_price', ?) WHERE id = ?")
+                .bind(abs).bind(bps).bind(minimum).bind(intent).execute(&*db).await.unwrap();
+            let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+            let mut reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0));
+            reader.market_tick = Some(Decimal::new(1, 3));
+            reader.fee_rate = Decimal::new(7, 2);
+            let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
+            let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+            let d = |s: &str| s.parse::<Decimal>().unwrap();
+            assert_eq!(decision.limit_price, d(limit));
+            assert_eq!(decision.qty, d(qty));
+            assert_eq!(decision.buy_budget, Some(d(budget)));
+            assert_eq!(round_usdc_down(decision.qty * d(reference)), d(budget));
+            let fee: String = sqlx::query_scalar("SELECT planned_fee_usdc FROM copy_intents WHERE id = ?")
+                .bind(intent).fetch_one(&*db).await.unwrap();
+            let fees = crate::venue::fees::TakerFees { rate: reader.fee_rate, exponent: 1 };
+            assert_eq!(d(&fee), fees.maximum_for_budget(d(budget), d("0.001")).unwrap());
+            assert_ne!(d(&fee), fees.maximum_for_budget(d(budget), d("0.01")).unwrap());
+            assert_eq!(crate::copytrading::prepare::construction_amount(&decision).unwrap(),
+                crate::venue::execution_contract::ClobOrderAmount::BuyMakerUsdc(d(budget)));
+            // Persisted decisions are reused even if metadata disappears.
+            reader.market_tick = None;
+            let resumed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+            let SizingOutcome::Decision(recovered) = size_and_reserve(&db, &reader, &resumed).await.unwrap() else { panic!("missing decision") };
+            assert_eq!(recovered.limit_price, decision.limit_price);
+            assert_eq!(recovered.qty, decision.qty);
+            assert_eq!(recovered.buy_budget, decision.buy_budget);
+            assert!(!recovered.buy_shares_exact);
+        }
+    }
+
     #[tokio::test]
     async fn ratio_fak_penny_budget_uses_leader_price_not_tolerance() {
         let db = TestDb::new().await;
@@ -2548,21 +2680,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ratio_fak_cent_exact_decisions_pass_construction() {
+    async fn ratio_fak_budget_decisions_pass_construction() {
         for (size, price, cap, qty, budget) in [
-            ("38.46", "0.53", "100", "7", "3.71"),
-            ("38.46", "0.50", "100", "7.68", "3.84"),
+            ("38.46", "0.53", "100", "7.69", "4.07"),
+            ("38.46", "0.50", "100", "7.69", "3.84"),
             ("38.4", "0.50", "100", "7.68", "3.84"),
-            ("38.46", "0.25", "100", "7.68", "1.92"),
-            ("38.46", "0.20", "100", "7.65", "1.53"),
-            ("38.46", "0.53", "3", "5", "2.65"),
+            ("38.46", "0.25", "100", "7.69", "1.92"),
+            ("38.46", "0.20", "100", "7.69", "1.53"),
+            ("38.46", "0.53", "3", "5.67", "3.00"),
         ] {
             let (_, _, outcome) = size_ratio_buy(size, price, cap, false).await;
             let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
             assert_eq!(decision.qty, qty.parse::<Decimal>().unwrap());
             assert_eq!(decision.buy_budget, Some(budget.parse().unwrap()));
-            assert!(decision.buy_shares_exact);
+            assert!(!decision.buy_shares_exact);
             assert!(decision.buy_budget.unwrap() <= cap.parse::<Decimal>().unwrap());
+            if cap == "3" {
+                assert!(round_usdc_down((decision.qty + Decimal::new(1, 2)) * decision.limit_price) > cap.parse::<Decimal>().unwrap());
+            }
             assert!(crate::copytrading::prepare::construction_amount(&decision).is_ok());
         }
     }
