@@ -101,6 +101,7 @@ impl CanaryOrderSpec {
             price: self.price.to_string(),
             size: self.size.to_string(),
             order_type: "FAK".to_owned(),
+            buy_form: "usdc".to_owned(),
             build_git_commit: provenance.git_commit.to_owned(),
             construction_fingerprint: provenance.construction_fingerprint.to_owned(),
         }
@@ -195,6 +196,11 @@ pub struct CanarySpecRecord {
     pub price: String,
     pub size: String,
     pub order_type: String,
+    /// BUY form selector. `usdc` (default) records a USDC-budget FAK BUY;
+    /// `shares` records a share-denominated FAK BUY with `size` as shares.
+    /// Always `usdc` for SELL orders.
+    #[serde(default = "default_buy_form")]
+    pub buy_form: String,
     /// Commit embedded by `build.rs`; `unknown` means this binary was built
     /// outside Git and without a release-provided commit.
     #[serde(default = "unknown_provenance")]
@@ -207,6 +213,10 @@ pub struct CanarySpecRecord {
 
 fn unknown_provenance() -> String {
     "unknown".to_owned()
+}
+
+fn default_buy_form() -> String {
+    "usdc".to_owned()
 }
 
 /// A redacted-safe summary of one `post_order` response, persisted after a

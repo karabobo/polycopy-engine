@@ -40,7 +40,8 @@ async fn main() {
         canary_build_provenance, write_new_record, CanaryLookupRecord, CanarySubmissionRecord,
     };
     use polycopy_engine::canary_run::{
-        build_signable_order, expected_order_id, lookup_by_id, sign_twice, submit, CanaryRunConfig,
+        build_signable_order, expected_order_id, lookup_by_id, sign_twice, submit,
+        CanaryBuyForm, CanaryRunConfig,
     };
     use polycopy_engine::venue::intl_clob::{IntlClobReadAdapter, OutcomeTokenId};
     use polycopy_engine::venue::order_hash::format_order_id;
@@ -56,13 +57,25 @@ async fn main() {
         let spec_path = artifacts_dir.join("spec.json");
 
         println!("== Phase 0.5 canary probe: {} ==", config.label);
+        let buy_form = config.effective_buy_form();
         println!(
-            "token_id={} side={:?} price={} size={} order_type=FAK",
+            "token_id={} side={:?} price={} size={} buy_form={} order_type=FAK",
             config.spec.token_id(),
             config.spec.side(),
             config.spec.price(),
-            config.spec.size()
+            config.spec.size(),
+            buy_form.as_str()
         );
+        let worst_case = config.worst_case_spend().map_err(|error| error.to_string())?;
+        if worst_case > polycopy_engine::canary_run::max_canary_spend_usdc() {
+            return Err(format!(
+                "{:?}",
+                polycopy_engine::canary_run::CanaryRunConfigError::SpendExceedsCanaryCeiling { worst_case }
+            ));
+        }
+        if buy_form == CanaryBuyForm::Shares && config.confirm_duplicate() {
+            return Err(polycopy_engine::canary_run::CanaryRunConfigError::DuplicateRefusedForSharesForm.to_string());
+        }
         let provenance = canary_build_provenance();
         println!(
             "build_commit={} construction_fingerprint={}",
@@ -141,12 +154,13 @@ async fn main() {
         }
 
         let signer = config.signer().map_err(|error| error.to_string())?;
-        let signable = build_signable_order(&client, &config.spec)
+        let signable = build_signable_order(&client, &config.spec, buy_form)
             .await
             .map_err(|error| error.to_string())?;
 
         let prepared_at = now_utc();
-        let record = config.spec.to_record(&config.label, &prepared_at);
+        let mut record = config.spec.to_record(&config.label, &prepared_at);
+        record.buy_form = buy_form.as_str().to_owned();
         let record_json = serde_json::to_string_pretty(&record)
             .map_err(|error| format!("unable to serialize the canary spec record: {error}"))?;
         write_new_record(&spec_path, &record_json).map_err(|error| error.to_string())?;

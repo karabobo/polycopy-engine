@@ -65,6 +65,47 @@ pub const CONFIRM_SUBMIT_ENV: &str = "POLYCOPY_CANARY_CONFIRM_SUBMIT";
 /// byte-identical duplicate-submission question. Only meaningful once the
 /// first submission's result already exists on disk.
 pub const CONFIRM_DUPLICATE_ENV: &str = "POLYCOPY_CANARY_CONFIRM_DUPLICATE";
+/// BUY form selector for the canary. `usdc` (default) submits a
+/// USDC-budget FAK BUY; `shares` submits a share-denominated FAK BUY at
+/// `POLYCOPY_CANARY_PRICE` and treats `POLYCOPY_CANARY_SIZE` as a share
+/// count. Other values are rejected.
+pub const BUY_FORM_ENV: &str = "POLYCOPY_CANARY_BUY_FORM";
+/// Hard ceiling on the worst-case canary spend. Five USDC, unconfigurable.
+pub const MAX_CANARY_SPEND_USDC_STR: &str = "5";
+/// Hard ceiling on the worst-case canary spend, evaluated at call time
+/// because Decimal parsing is not const-eval-compatible on the current
+/// rust_decimal release. The numeric value is fixed by
+/// [`MAX_CANARY_SPEND_USDC_STR`] and must never be raised.
+pub fn max_canary_spend_usdc() -> Decimal {
+    Decimal::from_str(MAX_CANARY_SPEND_USDC_STR).expect("5 is a valid Decimal literal")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanaryBuyForm {
+    Usdc,
+    Shares,
+}
+
+impl CanaryBuyForm {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Usdc => "usdc",
+            Self::Shares => "shares",
+        }
+    }
+}
+
+impl std::str::FromStr for CanaryBuyForm {
+    type Err = CanaryRunConfigError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "usdc" => Ok(Self::Usdc),
+            "shares" => Ok(Self::Shares),
+            _ => Err(CanaryRunConfigError::InvalidBuyForm),
+        }
+    }
+}
 
 pub struct CanaryRunConfig {
     private_key: String,
@@ -73,6 +114,7 @@ pub struct CanaryRunConfig {
     funder: Option<Address>,
     pub spec: CanaryOrderSpec,
     pub label: String,
+    pub buy_form: CanaryBuyForm,
 }
 
 impl CanaryRunConfig {
@@ -116,9 +158,12 @@ impl CanaryRunConfig {
         let size = parse_decimal(&required(&lookup, SIZE_ENV)?, SIZE_ENV)?;
         let spec = CanaryOrderSpec::new(token_id, side, price, size)
             .map_err(CanaryRunConfigError::Spec)?;
+        let buy_form = match lookup(BUY_FORM_ENV) {
+            Some(raw) if !raw.trim().is_empty() => raw.parse::<CanaryBuyForm>()?,
+            _ => CanaryBuyForm::Usdc,
+        };
         if side == CanarySide::Buy {
-            spec.buy_maker_budget()
-                .map_err(CanaryRunConfigError::Spec)?;
+            validate_buy_form_size(&spec, buy_form)?;
         }
         let label = required(&lookup, LABEL_ENV)?;
 
@@ -129,6 +174,7 @@ impl CanaryRunConfig {
             funder,
             spec,
             label,
+            buy_form,
         })
     }
 
@@ -140,6 +186,29 @@ impl CanaryRunConfig {
     /// Confirms this run is additionally authorized to submit the duplicate.
     pub fn confirm_duplicate(&self) -> bool {
         std::env::var(CONFIRM_DUPLICATE_ENV).as_deref() == Ok("yes")
+    }
+
+    /// The canary's form, fixed at `usdc` for SELL orders regardless of
+    /// `POLYCOPY_CANARY_BUY_FORM`; share form only applies to BUYs.
+    pub fn effective_buy_form(&self) -> CanaryBuyForm {
+        if self.spec.side() == CanarySide::Sell { CanaryBuyForm::Usdc } else { self.buy_form }
+    }
+
+    /// Worst-case spend the canary will sign for, in USDC. The hard ceiling
+    /// is `max_canary_spend_usdc()` regardless of which form is in use.
+    pub fn worst_case_spend(&self) -> Result<Decimal, CanaryRunConfigError> {
+        match self.effective_buy_form() {
+            CanaryBuyForm::Usdc => {
+                if self.spec.side() == CanarySide::Buy {
+                    self.spec.buy_maker_budget().map_err(CanaryRunConfigError::Spec)
+                } else {
+                    // SELL spends zero USDC: it only consumes an existing
+                    // account position.
+                    Ok(Decimal::ZERO)
+                }
+            }
+            CanaryBuyForm::Shares => Ok(self.spec.size() * self.spec.price()),
+        }
     }
 
     /// Builds an authenticated CLOB client using supplied credentials or a
@@ -193,27 +262,48 @@ impl CanaryRunConfig {
 pub async fn build_signable_order(
     client: &AuthenticatedClient,
     spec: &CanaryOrderSpec,
+    buy_form: CanaryBuyForm,
 ) -> Result<SignableOrder, CanaryRunError> {
     let token_id =
         U256::from_str(spec.token_id()).map_err(|_| CanaryRunError::InvalidCanaryTokenId)?;
-    match construction_amount(spec)? {
-        ClobOrderAmount::BuyMakerUsdc(budget) => client
-            .market_order()
-            .token_id(token_id)
-            .side(Side::Buy)
-            .price(spec.price())
-            .amount(Amount::usdc(budget).map_err(CanaryRunError::Building)?)
-            .order_type(OrderType::FAK)
-            .build()
-            .await
-            .map_err(CanaryRunError::Building),
-        ClobOrderAmount::BuyTakerShares(_) => Err(CanaryRunError::UnsupportedConstructionAmount),
-        ClobOrderAmount::SellMakerShares(shares) => client
+    let form = if spec.side() == CanarySide::Sell { CanaryBuyForm::Usdc } else { buy_form };
+    match (form, spec.side()) {
+        (CanaryBuyForm::Usdc, CanarySide::Buy) => {
+            let budget = spec.buy_maker_budget().map_err(CanaryRunError::Spec)?;
+            client
+                .market_order()
+                .token_id(token_id)
+                .side(Side::Buy)
+                .price(spec.price())
+                .amount(Amount::usdc(budget).map_err(CanaryRunError::Building)?)
+                .order_type(OrderType::FAK)
+                .build()
+                .await
+                .map_err(CanaryRunError::Building)
+        }
+        (CanaryBuyForm::Shares, CanarySide::Buy) => {
+            let shares = spec.size();
+            // The production prepare path (see `src/copytrading/prepare.rs`,
+            // `ClobOrderAmount::BuyTakerShares`) routes the share-denominated
+            // FAK BUY through `market_order().amount(Amount::shares(...))`
+            // with the limit price. Use the same builder path here.
+            client
+                .market_order()
+                .token_id(token_id)
+                .side(Side::Buy)
+                .price(spec.price())
+                .amount(Amount::shares(shares).map_err(CanaryRunError::Building)?)
+                .order_type(OrderType::FAK)
+                .build()
+                .await
+                .map_err(CanaryRunError::Building)
+        }
+        (_, CanarySide::Sell) => client
             .limit_order()
             .token_id(token_id)
             .side(Side::Sell)
             .price(spec.price())
-            .size(shares)
+            .size(spec.size())
             .order_type(OrderType::FAK)
             .build()
             .await
@@ -224,13 +314,36 @@ pub async fn build_signable_order(
 /// Canary's independently-maintained construction contract. It deliberately
 /// does not call production preparation; the all-features drift test compares
 /// the two results before either path can reach an SDK builder.
-pub fn construction_amount(spec: &CanaryOrderSpec) -> Result<ClobOrderAmount, CanaryRunError> {
-    match spec.side() {
-        CanarySide::Buy => spec
+pub fn construction_amount(
+    spec: &CanaryOrderSpec,
+    buy_form: CanaryBuyForm,
+) -> Result<ClobOrderAmount, CanaryRunError> {
+    let form = if spec.side() == CanarySide::Sell { CanaryBuyForm::Usdc } else { buy_form };
+    match (form, spec.side()) {
+        (CanaryBuyForm::Usdc, CanarySide::Buy) => spec
             .buy_maker_budget()
             .map(ClobOrderAmount::BuyMakerUsdc)
             .map_err(CanaryRunError::Spec),
-        CanarySide::Sell => Ok(ClobOrderAmount::SellMakerShares(spec.size())),
+        (CanaryBuyForm::Shares, CanarySide::Buy) => Ok(ClobOrderAmount::BuyTakerShares(spec.size())),
+        (_, CanarySide::Sell) => Ok(ClobOrderAmount::SellMakerShares(spec.size())),
+    }
+}
+
+/// Validates the BUY canary in the chosen form before any network call.
+/// The shares form must carry a share count with at most two decimals; the
+/// USDC form keeps the existing cent-denominated budget rule.
+fn validate_buy_form_size(
+    spec: &CanaryOrderSpec,
+    buy_form: CanaryBuyForm,
+) -> Result<(), CanaryRunConfigError> {
+    match buy_form {
+        CanaryBuyForm::Usdc => spec.buy_maker_budget().map(|_| ()).map_err(CanaryRunConfigError::Spec),
+        CanaryBuyForm::Shares => {
+            if spec.size().scale() > 2 {
+                return Err(CanaryRunConfigError::BuySharePrecision { shares: spec.size() });
+            }
+            Ok(())
+        }
     }
 }
 
@@ -455,6 +568,10 @@ pub enum CanaryRunConfigError {
     InvalidL2Nonce,
     NonceWithExistingCredentials,
     Spec(crate::canary::CanarySpecError),
+    InvalidBuyForm,
+    BuySharePrecision { shares: Decimal },
+    SpendExceedsCanaryCeiling { worst_case: Decimal },
+    DuplicateRefusedForSharesForm,
 }
 
 impl fmt::Display for CanaryRunConfigError {
@@ -501,6 +618,22 @@ impl fmt::Display for CanaryRunConfigError {
                 "L2 credential nonce is only valid when deriving credentials"
             ),
             Self::Spec(source) => source.fmt(formatter),
+            Self::InvalidBuyForm => write!(
+                formatter,
+                "{BUY_FORM_ENV} must be 'usdc' or 'shares'"
+            ),
+            Self::BuySharePrecision { shares } => write!(
+                formatter,
+                "BUY canary shares ({shares}) must have at most two decimals in shares form"
+            ),
+            Self::SpendExceedsCanaryCeiling { worst_case } => write!(
+                formatter,
+                "canary worst-case spend {worst_case} USDC exceeds the hard 5 USDC ceiling; refusing to sign"
+            ),
+            Self::DuplicateRefusedForSharesForm => write!(
+                formatter,
+                "{CONFIRM_DUPLICATE_ENV} is refused when {BUY_FORM_ENV}=shares: the share-capped FAK experiment runs a single submission only"
+            ),
         }
     }
 }
@@ -704,5 +837,101 @@ mod tests {
             parse_systemd_secret_credential("POLYCOPY_CLOB_PRIVATE_KEY\n"),
             Err(CanaryRunConfigError::InvalidSystemdCredentialEntry { line: 1 })
         ));
+    }
+
+    fn lookup(pairs: Vec<(&'static str, String)>) -> impl Fn(&str) -> Option<String> {
+        move |name: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    fn canary_env(price: &str, size: &str, buy_form: Option<&str>) -> Vec<(&'static str, String)> {
+        let mut pairs = vec![
+            (PRIVATE_KEY_ENV, "0xtest".to_owned()),
+            (API_KEY_ENV, "k".to_owned()),
+            (API_SECRET_ENV, "s".to_owned()),
+            (API_PASSPHRASE_ENV, "p".to_owned()),
+            (TOKEN_ID_ENV, "123456".to_owned()),
+            (SIDE_ENV, "BUY".to_owned()),
+            (PRICE_ENV, price.to_owned()),
+            (SIZE_ENV, size.to_owned()),
+            (LABEL_ENV, "lab".to_owned()),
+        ];
+        if let Some(form) = buy_form {
+            pairs.push((BUY_FORM_ENV, form.to_owned()));
+        }
+        pairs
+    }
+
+    #[test]
+    fn buy_form_defaults_to_usdc_and_changes_construction_amount() {
+        let cfg = CanaryRunConfig::from_lookup(lookup(canary_env("0.50", "5.00", None))).expect("usdc default");
+        assert_eq!(cfg.buy_form, CanaryBuyForm::Usdc);
+        let amount = construction_amount(&cfg.spec, cfg.buy_form).expect("usdc amount");
+        assert_eq!(amount, ClobOrderAmount::BuyMakerUsdc(Decimal::new(5, 0)));
+
+        let cfg = CanaryRunConfig::from_lookup(lookup(canary_env("0.50", "5.00", Some("shares")))).expect("shares form");
+        assert_eq!(cfg.buy_form, CanaryBuyForm::Shares);
+        let amount = construction_amount(&cfg.spec, cfg.buy_form).expect("shares amount");
+        assert_eq!(amount, ClobOrderAmount::BuyTakerShares(Decimal::new(5, 0)));
+    }
+
+    #[test]
+    fn buy_form_shares_rejects_three_decimal_share_counts() {
+        let err = CanaryRunConfig::from_lookup(lookup(canary_env("0.50", "5.001", Some("shares"))));
+        let error = match err { Ok(_) => panic!("must reject"), Err(e) => e };
+        assert!(matches!(error, CanaryRunConfigError::BuySharePrecision { shares } if shares == Decimal::new(5001, 3)));
+    }
+
+    #[test]
+    fn buy_form_usdc_keeps_its_cent_rule() {
+        let err = CanaryRunConfig::from_lookup(lookup(canary_env("0.50", "5.001", Some("usdc"))));
+        let error = match err { Ok(_) => panic!("must reject"), Err(e) => e };
+        assert!(matches!(error, CanaryRunConfigError::Spec(_)));
+    }
+
+    #[test]
+    fn buy_form_is_ignored_for_sells() {
+        let mut pairs = canary_env("0.50", "5.00", Some("shares"));
+        pairs.retain(|(name, _)| *name != SIDE_ENV);
+        pairs.push((SIDE_ENV, "SELL".to_owned()));
+        let cfg = CanaryRunConfig::from_lookup(lookup(pairs)).expect("sell accepts shares form value");
+        assert_eq!(cfg.effective_buy_form(), CanaryBuyForm::Usdc);
+        let amount = construction_amount(&cfg.spec, cfg.buy_form).expect("sell amount");
+        assert_eq!(amount, ClobOrderAmount::SellMakerShares(Decimal::new(5, 0)));
+    }
+
+    #[test]
+    fn worst_case_spend_form_matches_form() {
+        let usdc = CanaryRunConfig::from_lookup(lookup(canary_env("0.50", "5.00", Some("usdc")))).unwrap();
+        assert_eq!(usdc.worst_case_spend().unwrap(), Decimal::new(5, 0));
+        let shares = CanaryRunConfig::from_lookup(lookup(canary_env("0.50", "5.00", Some("shares")))).unwrap();
+        // q × price = 5 × 0.5 = 2.5
+        assert_eq!(shares.worst_case_spend().unwrap(), Decimal::new(25, 1));
+    }
+
+    #[test]
+    fn spend_ceiling_is_five_usdc_and_uses_q_times_price_for_shares_form() {
+        let over = CanaryRunConfig::from_lookup(lookup(canary_env("0.50", "5.01", Some("usdc")))).unwrap();
+        let err = match over.worst_case_spend() {
+            Ok(value) if value > max_canary_spend_usdc() => value,
+            Ok(value) => panic!("5.01 must exceed 5.00 but was {value}"),
+            Err(error) => panic!("5.01 should still parse as a cent-aligned budget: {error:?}"),
+        };
+        assert!(err > max_canary_spend_usdc());
+
+        let shares = CanaryRunConfig::from_lookup(lookup(canary_env("0.99", "5.01", Some("shares")))).unwrap();
+        // q × price = 5.01 × 0.99 = 4.9599
+        assert_eq!(shares.worst_case_spend().unwrap(), Decimal::new(49599, 4));
+    }
+
+    #[test]
+    fn hard_spend_ceiling_is_exactly_five_usdc() {
+        let cfg = CanaryRunConfig::from_lookup(lookup(canary_env("0.99", "5.00", Some("usdc")))).unwrap();
+        assert_eq!(cfg.worst_case_spend().unwrap(), max_canary_spend_usdc());
+        assert_eq!(MAX_CANARY_SPEND_USDC_STR, "5");
     }
 }

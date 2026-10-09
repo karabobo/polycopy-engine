@@ -71,7 +71,7 @@ fn buy_canary_and_production_agree_on_maker_usdc_not_independent_shares() {
     .expect("valid BUY canary");
 
     assert_eq!(
-        canary_run::construction_amount(&canary).expect("canary amount"),
+        canary_run::construction_amount(&canary, canary_run::CanaryBuyForm::Usdc).expect("canary amount"),
         ClobOrderAmount::BuyMakerUsdc(Decimal::ONE),
     );
     assert_eq!(
@@ -90,7 +90,7 @@ fn buy_canary_rejects_a_non_cent_maker_budget() {
     )
     .expect("size itself is positive");
 
-    assert!(canary_run::construction_amount(&canary).is_err());
+    assert!(canary_run::construction_amount(&canary, canary_run::CanaryBuyForm::Usdc).is_err());
     assert!(prepare::construction_amount(&production_buy(Decimal::new(1001, 3))).is_err());
 }
 
@@ -115,6 +115,6 @@ fn sell_canary_and_production_keep_share_amounts() {
     };
 
     let expected = ClobOrderAmount::SellMakerShares(Decimal::new(17241, 4));
-    assert_eq!(canary_run::construction_amount(&canary).unwrap(), expected);
+    assert_eq!(canary_run::construction_amount(&canary, canary_run::CanaryBuyForm::Usdc).unwrap(), expected);
     assert_eq!(prepare::construction_amount(&production).unwrap(), expected);
 }

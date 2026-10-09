@@ -329,3 +329,62 @@ This diagnostic does not alter persistent-service configuration. The known
 limitation remains: an order ID lost before durable persistence is not
 recoverable by the open-order listing, so recovery must continue to depend on
 the persisted precomputed ID and fail closed otherwise.
+
+## Share-capped FAK experiment
+
+Open question this section will answer: when an FAK BUY is signed with
+`size = q` shares and a `price = L` limit, does the venue deliver exactly
+`q` shares, or more when the resting asks sit above `L`? The canary tool
+now supports both the existing USDC-budget FAK BUY form and a
+share-denominated FAK BUY form for a head-to-head live comparison. The
+build that introduces this section did not place a live order; the owner
+runs the canary from their own shell.
+
+### Procedure
+
+1. **Pick a liquid, long-dated market** (not a 5/15-minute window) whose
+   asks span **several** price levels, so a limit above the best ask can
+   fill at a strictly better price.
+2. **Dry run** both forms against that token at `L = best_ask + 0.02` (or
+   the nearest valid tick if 0.02 is not on the market tick):
+   - `POLYCOPY_CANARY_BUY_FORM=usdc` with `POLYCOPY_CANARY_SIZE=5*best_ask`
+     USDC.
+   - `POLYCOPY_CANARY_BUY_FORM=shares` with `POLYCOPY_CANARY_SIZE=5` shares.
+3. **Live run** each form once with
+   `POLYCOPY_CANARY_CONFIRM_SUBMIT=yes`. The worst-case spend for both
+   forms is bounded by an in-code `5` USDC ceiling
+   (`canary_run::max_canary_spend_usdc()`) and is checked before any
+   signing call. The duplicate-submission flag is **refused** when the
+   form is `shares` (`DuplicateRefusedForSharesForm`); this experiment
+   runs a single submission per form.
+4. **Verify** by running
+   `POLYCOPY_CANARY_VERIFY_TRADE_LOOKUP=yes` with the persisted expected
+   order ID and cross-checking against the account's public on-chain
+   activity.
+5. **Answer** in the results table:
+   - `usdc` form: how many shares did the venue return for the budget?
+   - `shares` form: did the venue return exactly `q` shares, or more?
+   - Both: which `makingAmount`/`takingAmount` did the venue report?
+
+### SDK path used for the `shares` form
+
+The canary's `build_signable_order` uses the same builder path that the
+production executor would use if it ever switched ratio FAK BUYs to the
+share-denominated form: `clob::Client::market_order()` with
+`.token_id(...)`, `.side(Side::Buy)`, `.price(L)`,
+`.amount(Amount::shares(q))`, `.order_type(OrderType::FAK)`, then
+`.build()`. That builder is the only signed-order route mapped to
+`ClobOrderAmount::BuyTakerShares` in `src/copytrading/prepare.rs`. The
+SDK's market builder then encodes the order with `takerAmount = q` and
+`makerAmount = q × L` (truncated to the tick + lot precision), which the
+venue treats as a regular FAK at limit `L` spending the maker side up
+to `q × L` to obtain exactly `q` taking side. Whether the venue actually
+caps the filled shares at `q` when it matches a better price is exactly
+the empirical question the table below will answer.
+
+### Results
+
+| Date | Label | Token | Form | L | q (or USDC) | Spend USDC | Shares filled | Filled < q? |
+|---|---|---|---|---|---|---|---|---|
+| _to be filled by the owner_ | | | | | | | | |
+
