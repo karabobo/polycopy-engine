@@ -2525,6 +2525,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ratio_fak_intent_1326_market_tick_regression() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let intent = seed_pending_intent(&db, 1, "123456", "BUY", "2337.354", "0.0064").await;
+        sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.size_ratio', '0.2', '$.price_tolerance_abs', '0', '$.price_tolerance_bps', 1000, '$.min_price', '0.001') WHERE id = ?")
+            .bind(intent).execute(&*db).await.unwrap();
+        let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+        // This fixture's token is on a 0.001 venue tick; the policy stays 0.01.
+        let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0));
+        let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
+        let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+        assert_eq!(decision.limit_price, Decimal::new(8, 3));
+        assert_eq!(decision.qty, Decimal::new(46747, 2));
+        assert_eq!(decision.buy_budget, Some(Decimal::new(327, 2)));
+        assert!(!decision.buy_shares_exact);
+        assert_eq!(crate::copytrading::prepare::construction_amount(&decision).unwrap(),
+            crate::venue::execution_contract::ClobOrderAmount::BuyMakerUsdc(Decimal::new(327, 2)));
+    }
+
+    #[tokio::test]
     async fn ratio_fak_penny_budget_uses_leader_price_not_tolerance() {
         let db = TestDb::new().await;
         seed_account_and_schedule(&db).await;
