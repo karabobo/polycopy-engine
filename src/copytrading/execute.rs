@@ -754,7 +754,7 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
             "no-FAK maker fallback requires a shares-pinned policy",
         ));
     }
-    let Some((qty, _, original_fak_budget)) = claimed.existing_decision else {
+    let Some((mut qty, _, mut original_fak_budget)) = claimed.existing_decision else {
         return Ok(SizingOutcome::NeedsReconcile(
             "no-FAK retry is missing its persisted fixed-share decision",
         ));
@@ -784,6 +784,21 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
         return Ok(SizingOutcome::Rejected(
             "fresh-book sweep limit is outside the CLOB open price interval",
         ));
+    }
+    if policy.size_ratio.is_some() {
+        // Crossing retries have already replaced the intent's decision with
+        // a GTD cost. Keep the original FAK envelope as the immutable ceiling.
+        let original: Option<(String, String)> = sqlx::query_as(
+            "SELECT json_extract(envelope_json, '$.size'), json_extract(envelope_json, '$.buy_budget_usdc') \
+             FROM order_attempts WHERE intent_id = ? AND json_extract(envelope_json, '$.order_type') = 'FAK' \
+             ORDER BY attempt_number LIMIT 1",
+        ).bind(claimed.intent_id).fetch_optional(pool).await
+            .map_err(|error| ExecuteError::Database(error.to_string()))?;
+        if let Some((shares, budget)) = original {
+            qty = shares.parse().map_err(|_| ExecuteError::InvalidDecimal("FAK envelope.size"))?;
+            original_fak_budget = budget.parse().map_err(|_| ExecuteError::InvalidDecimal("FAK envelope.buy_budget_usdc"))?;
+        }
+        qty = qty.min(round_order_qty_down(original_fak_budget / sweep_limit_price));
     }
     // This path prepares a GTD limit order, not an FAK market order.
     // Tick-aligned price times two-decimal shares may cost fractional cents.
@@ -2511,6 +2526,64 @@ mod tests {
         let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0));
         let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
         (db, intent, outcome)
+    }
+
+    struct CountingTickReader {
+        cached: Option<Decimal>,
+        fail: bool,
+        slow: bool,
+        calls: std::sync::atomic::AtomicUsize,
+        inner: FixedBalanceReader,
+    }
+
+    #[async_trait]
+    impl StrictTokenBalanceReader for CountingTickReader {
+        async fn position_for_token_strict(&self, token: &OutcomeTokenId) -> Result<Decimal, StrictPositionError> {
+            self.inner.position_for_token_strict(token).await
+        }
+    }
+
+    #[async_trait]
+    impl StrictAccountBalanceReader for CountingTickReader {
+        fn cached_market_tick(&self, _: &str) -> Option<Decimal> { self.cached }
+        async fn fetch_market_tick(&self, _: &str) -> Result<Decimal, String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.slow { tokio::time::sleep(std::time::Duration::from_secs(10)).await; }
+            if self.fail { Err("tick lookup failed".into()) } else { Ok(Decimal::new(1, 3)) }
+        }
+        async fn taker_fees(&self, token: &str) -> Result<crate::venue::fees::TakerFees, String> { self.inner.taker_fees(token).await }
+        async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> { self.inner.collateral_balance_strict().await }
+        async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError> { self.inner.collateral_allowance_strict().await }
+    }
+
+    #[tokio::test]
+    async fn ratio_fak_tick_cache_hit_miss_error_and_timeout_are_bounded() {
+        for (cached, fail, slow) in [(true, false, false), (false, false, false), (false, true, false), (false, false, true)] {
+            let db = TestDb::new().await;
+            seed_account_and_schedule(&db).await;
+            seed_leader(&db, 1).await;
+            let intent = seed_pending_intent(&db, 1, "123456", "BUY", "375", "0.04").await;
+            sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.size_ratio', '0.2', '$.price_tolerance_bps', 1000) WHERE id = ?")
+                .bind(intent).execute(&*db).await.unwrap();
+            let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+            let reader = CountingTickReader { cached: cached.then_some(Decimal::new(1, 3)), fail, slow,
+                calls: Default::default(), inner: FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0)) };
+            // Exercise the production collateral wrapper's forwarding too.
+            let wrapper = crate::venue::intl_clob::TickCollateralCache::new(&reader);
+            let start = std::time::Instant::now();
+            let outcome = size_and_reserve(&db, &wrapper, &claimed).await.unwrap();
+            assert_eq!(reader.calls.load(std::sync::atomic::Ordering::SeqCst), usize::from(!cached));
+            if fail || slow {
+                assert!(matches!(outcome, SizingOutcome::Rejected("size_ratio FAK market tick metadata unavailable")));
+            } else {
+                let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+                assert_eq!(decision.limit_price, Decimal::new(44, 3));
+            }
+            if slow {
+                assert!(start.elapsed() >= std::time::Duration::from_millis(500));
+                assert!(start.elapsed() < std::time::Duration::from_secs(2));
+            }
+        }
     }
 
     #[tokio::test]

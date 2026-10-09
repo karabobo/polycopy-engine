@@ -107,6 +107,11 @@ pub trait StrictAccountBalanceReader: StrictTokenBalanceReader {
         None
     }
 
+    /// Fetch venue tick metadata on a cold cache. The caller bounds latency.
+    async fn fetch_market_tick(&self, _token_id: &str) -> Result<Decimal, String> {
+        Err("market tick metadata unavailable".into())
+    }
+
     /// Required for FAK BUY sizing. A missing metadata source is not fee-free.
     async fn taker_fees(&self, _token_id: &str) -> Result<crate::venue::fees::TakerFees, String> {
         Err("taker fee parameters unavailable".into())
