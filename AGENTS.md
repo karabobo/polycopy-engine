@@ -6,53 +6,121 @@ pipeline. DRADIS may be read as a reference for selected venue concepts, but its
 source and history must not be copied into this repository without an explicit
 decision.
 
+## Current State (keep this section true)
+
+- **Live:** the engine places real orders for one account through
+  `copy_persistent` (systemd unit `polycopy-engine-persistent`). The deployed
+  commit, its migrations and the config changes made after each deploy are
+  recorded in `RELEASES.md`.
+- **Open work:** `docs/STATUS.md` lists what is in progress, what is waiting for
+  an owner decision, and what is fixed. Read it before starting work, and update
+  it in the same commit that fixes or opens an item.
+- **Phases:** Phases 0–6 of the blueprint are implemented and Phase 7
+  verification is recorded in `docs/PHASE_7_VERIFICATION.md`. Phase-era
+  handoffs (for example `docs/LIVE_EXECUTION_HANDOFF.md`) are historical; do not
+  plan work from them.
+- **Risk limits:** they are configuration, not code constants. They live in the
+  unified `trading-config.json` (runtime and per-leader policy) and are edited
+  through the ops panel (`docs/OPS_PANEL.md`). They are:
+  - the per-order principal cap;
+  - the per-leader and account rolling budgets;
+  - the fuse.
+
 ## Source of Truth
 
-- The implementation specification is `docs/COPY_ENGINE_BLUEPRINT.md`.
-- This repository starts as a planning project. No automated trading code exists
-  yet.
-- The first release scope is one account, multiple leaders, leader-specific
-  policies, and Polymarket Intl CLOB only.
+- `docs/COPY_ENGINE_BLUEPRINT.md` is the implementation specification.
+- `RELEASES.md` and `docs/STATUS.md` describe the deployed and in-flight state.
+- This repository does **not** use a `specs/` directory (`state.yaml`,
+  `release-plan.yaml` or similar). Do not create one, and do not commit
+  planning, verification or report files that tooling generates. Put such
+  material in your hand-off message instead.
+
+## Agent Workflow (mandatory)
+
+- **Pushing:** the GitHub repository is private.
+  - You may push **your own feature branch** (`git push -u origin <branch>`).
+  - **Never push to `main` or to any `release/*` branch.**
+  - **Never force-push** (`--force`, `--force-with-lease`, `+refspec`).
+  - **Never delete remote branches or tags.**
+  - The owner's reviewer merges reviewed branches into a release branch; you do
+    not merge or deploy.
+- **Work in a new git worktree on a new branch** off the commit named in your
+  task (normally the deployed release in `RELEASES.md`). Never edit the main
+  checkout; it may hold parked work.
+- **Report the commit hash and branch name** when you hand work back.
+- **Tests come first:** write the failing regression test first, commit it, and
+  show it failing on the base before the fix.
+- **Run the gate yourself and report the result:**
+  - `cargo test --all-features --locked`
+  - `cargo clippy --all-targets --all-features --locked -- -D warnings`
+
+  If your environment cannot build Rust, say so; never claim a result you did
+  not run.
+- **Do not change vendored third-party source semantics**
+  (`vendor/polymarket_client_sdk_v2_source`). At most widen visibility, and say
+  so in the report.
+- **No real identifiers in what you write,** even though the repository is
+  private: test fixtures and docs get copied around. Do not put wallet
+  addresses, order hashes, transaction hashes or real token ids in code, tests,
+  comments, docs or commit messages. Use synthetic fixtures.
+- **Production is off limits.** Do not deploy, restart services, edit
+  production configuration or write to the production database. The owner does
+  all of these.
 
 ## Financial-Correctness Gates
 
-Do not enable real automated orders until every gate in the blueprint has passed.
-In particular:
+These gates were passed before live trading started. Every change must keep them
+true:
 
-- Phase 0 repairs the upstream `Fill.filled` defect and establishes a single
-  active engine process.
-- Phase 0.5 must prove the real CLOB behavior of a repeated identical signed
-  envelope using a deliberately tiny canary order.
-- An order submission that may have crossed the network boundary is uncertain,
-  not failed. Query it first; without proven lookup and idempotency behavior,
-  move the account/token to `needs_reconcile` rather than retrying.
-- Only confirmed `filled_qty` changes virtual lots. Receipt accounting,
-  reservation release, and intent finalization must be idempotent and atomic.
-- A token-query error is never a zero position. It blocks further work for that
-  account/token until reconciliation.
+- **One engine:** Phase 0 repaired the upstream `Fill.filled` defect and
+  established a single active engine process.
+- **Repeated envelopes:** Phase 0.5 proved the real CLOB behavior of a repeated
+  identical signed envelope using a deliberately tiny canary order. Any new
+  order form needs its own owner-approved canary before it is used.
+- **Uncertain submissions:** an order submission that may have crossed the
+  network boundary is uncertain, not failed. Query it first. Without proven
+  lookup and idempotency behavior, move the account/token to `needs_reconcile`
+  rather than retrying.
+- **Accounting:** only confirmed `filled_qty` changes virtual lots. Receipt
+  accounting, reservation release and intent finalization must be idempotent
+  and atomic. Reservations record actual spend, including taker fees, once
+  known.
+- **Token queries:** a token-query error is never a zero position. It blocks
+  further work for that account/token until reconciliation.
+- **No-fill decisions:** a missing match in authenticated trade history is not
+  proof of no fill. A GTD no-fill or historical fill correction needs
+  independent chain evidence (see the `persistent_control` chain commands).
 
 ## Architecture Boundaries
 
-- Activity WS and Activity REST backfill create canonical leader events. On-chain
-  data is confirmation/audit only and must not create a second executable event.
-- The durable database ledger is the input to execution. In-memory channels are
-  wakeups only.
-- Execution serializes by `(account_id, token_id)`, not leader. Leader identity
-  is used for attribution and policy.
-- Persist shard algorithm/version/lane count. Do not change schedule while
-  non-terminal work exists.
-- Use a dedicated strict copy-execution API. Do not silently fall back to a
-  generic position method that can omit unregistered tokens.
-- Persist every order decision's quantity, price, tick rule, TIF, and deadline
-  before preparing a signed order. Do not execute stale events.
+- **Leader events:** Activity WS and Activity REST backfill create canonical
+  leader events. On-chain data is confirmation/audit only and must not create a
+  second executable event.
+- **Ledger:** the durable database ledger is the input to execution. In-memory
+  channels are wakeups only.
+- **Serialization:** execution serializes by `(account_id, token_id)`, not by
+  leader. Leader identity is used for attribution and policy.
+- **Schedule:** persist the shard algorithm/version/lane count. Do not change
+  the schedule while non-terminal work exists.
+- **Positions:** use a dedicated strict copy-execution API. Do not silently fall
+  back to a generic position method that can omit unregistered tokens.
+- **Decisions:** persist every order decision's quantity, price, tick rule, TIF
+  and deadline before preparing a signed order. Do not execute stale events.
+- **Hot path:** the leader-signal-to-submit path is latency-sensitive. Do not
+  add network calls to it; use the warmed metadata caches, and say in your
+  report if you could not avoid one.
 
 ## Repository Discipline
 
-- Keep secrets, private keys, environment files, databases, and order artifacts
-  out of Git.
-- Do not vendor DRADIS or carry its commit history into this repository.
-- Make schema changes through versioned migrations; do not edit runtime database
-  files by hand.
-- Add failure-injection and replay tests before implementing money-moving paths.
-- A green build or healthy WebSocket is not proof of safe execution. Verify the
-  behavior specified in Phase 7 before stating that a phase is complete.
+- **Secrets:** keep secrets, private keys, environment files, databases and
+  order artifacts out of Git.
+- **DRADIS:** do not vendor DRADIS or carry its commit history into this
+  repository.
+- **Schema:** make schema changes through versioned, additive migrations. Do not
+  edit runtime database files by hand. Panel and notifier read the database
+  read-only, so a release with a migration must say so; the owner's deploy steps
+  depend on it.
+- **Money-moving paths:** add failure-injection and replay tests before
+  implementing them.
+- **Proof:** a green build or healthy WebSocket is not proof of safe execution.
+  Verify the behavior a change affects before stating that it is complete.
