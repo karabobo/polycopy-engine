@@ -1858,6 +1858,7 @@ mod tests {
 
     struct FixedBalanceReader {
         market_tick: Option<Decimal>,
+        fail_tick: bool,
         fee_rate: Decimal,
         token: Decimal,
         collateral: Decimal,
@@ -1871,6 +1872,7 @@ mod tests {
                 collateral,
                 allowance: collateral,
                 market_tick: Some(Decimal::new(1, 2)),
+                fail_tick: false,
                 fee_rate: Decimal::ZERO,
             }
         }
@@ -1881,6 +1883,7 @@ mod tests {
                 collateral,
                 allowance,
                 market_tick: Some(Decimal::new(1, 2)),
+                fail_tick: false,
                 fee_rate: Decimal::ZERO,
             }
         }
@@ -1900,6 +1903,9 @@ mod tests {
     impl StrictAccountBalanceReader for FixedBalanceReader {
         fn cached_market_tick(&self, _: &str) -> Option<Decimal> {
             self.market_tick
+        }
+        async fn fetch_market_tick(&self, _: &str) -> Result<Decimal, String> {
+            if self.fail_tick { Err("tick lookup failed".into()) } else { Ok(Decimal::new(1, 2)) }
         }
         async fn taker_fees(&self, _: &str) -> Result<crate::venue::fees::TakerFees, String> {
             Ok(crate::venue::fees::TakerFees { rate: self.fee_rate, exponent: 1 })
@@ -2589,6 +2595,55 @@ mod tests {
                 assert!(start.elapsed() < std::time::Duration::from_secs(2));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn sell_market_tick_uses_warmed_cache_for_on_tick_and_sub_cent_leaders() {
+        for (leader_price, abs, bps, minimum, expected_limit) in [
+            ("0.375", "0.01", 0, "0.001", "0.365"),
+            ("0.008", "0.01", 0, "0.001", "0.001"),
+            ("0.008", "0", 1000, "0.001", "0.007"),
+            ("0.375", "0.01", 0, "0.01", "0.36"),
+        ] {
+            let db = TestDb::new().await;
+            seed_account_and_schedule(&db).await;
+            seed_leader(&db, 1).await;
+            let intent = seed_pending_intent(&db, 1, "123456", "SELL", "10", leader_price).await;
+            sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.price_tolerance_abs', ?, '$.price_tolerance_bps', ?, '$.min_price', ?) WHERE id = ?")
+                .bind(abs).bind(bps).bind(minimum).bind(intent).execute(&*db).await.unwrap();
+            let lot = Decimal::new(10, 0);
+            sqlx::query("INSERT INTO position_lots (account_id, leader_id, token_id, qty, updated_at) VALUES (1, 1, '123456', ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))")
+                .bind(lot.to_string()).execute(&*db).await.unwrap();
+            let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+            let mut reader = FixedBalanceReader::new(lot, Decimal::new(100, 0));
+            reader.market_tick = Some(Decimal::new(1, 3));
+            let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
+            let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+            assert_eq!(decision.limit_price, expected_limit.parse::<Decimal>().unwrap(),
+                "leader={leader_price} abs={abs} bps={bps} min={minimum}");
+            assert!(!decision.maker_only);
+        }
+    }
+
+    #[tokio::test]
+    async fn sell_market_tick_rejects_cold_cache_failures_without_signing() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let intent = seed_pending_intent(&db, 1, "123456", "SELL", "10", "0.375").await;
+        sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.price_tolerance_abs', '0.01') WHERE id = ?")
+            .bind(intent).execute(&*db).await.unwrap();
+        let lot = Decimal::new(10, 0);
+        sqlx::query("INSERT INTO position_lots (account_id, leader_id, token_id, qty, updated_at) VALUES (1, 1, '123456', ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))")
+            .bind(lot.to_string()).execute(&*db).await.unwrap();
+        let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+        let mut reader = FixedBalanceReader::new(lot, Decimal::new(100, 0));
+        reader.market_tick = None;
+        reader.fail_tick = true;
+        let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
+        assert!(matches!(outcome, SizingOutcome::Rejected("sell market tick metadata unavailable")));
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM order_attempts").fetch_one(&*db).await.unwrap();
+        assert_eq!(count, 0);
     }
 
     #[tokio::test]
