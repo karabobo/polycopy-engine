@@ -3873,6 +3873,36 @@ async fn a_gtd_poll_lookup_failure_promotes_the_attempt_to_uncertain_instead_of_
     );
 }
 
+#[test]
+fn terminal_gtd_buy_is_not_blocked_by_fak_principal_requirement() {
+    let mut envelope = PreparedOrderEnvelope {
+        token_id: "123456".to_owned(),
+        side: "BUY".to_owned(),
+        price: "0.55".to_owned(),
+        size: "5".to_owned(),
+        buy_budget_usdc: Some("2.75".to_owned()),
+        buy_shares_exact: true,
+        salt: 1,
+        order_type: "GTD".to_owned(),
+        expires_at: Some("2026-01-01T00:00:00Z".to_owned()),
+        post_only: true,
+        expected_taker_order_id: "0xdead".to_owned(),
+        signed_order_json: "{}".to_owned(),
+    };
+    let state = crate::venue::types::VenueOrderState {
+        order_id: OrderId("0xdead".to_owned()),
+        status: "MATCHED".to_owned(),
+        size_matched: Decimal::new(5, 0),
+    };
+    let receipt = receipt_from_terminal_order_state(&envelope, &state)
+        .expect("GTD BUY retains terminal-order recovery");
+    assert_eq!(receipt.filled_qty(), Decimal::new(5, 0));
+    envelope.order_type = "FAK".to_owned();
+    envelope.post_only = false;
+    assert!(receipt_from_terminal_order_state(&envelope, &state)
+        .unwrap_err().contains("lacks actual USDC principal"));
+}
+
 #[tokio::test]
 async fn terminal_buy_without_actual_principal_fails_closed_without_resubmit() {
     let db = TestDb::new().await;
