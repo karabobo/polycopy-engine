@@ -717,7 +717,7 @@ fn normalize_policy(
         return Err(ConfigError::InvalidPolicyField("price_tolerance_bps"));
     }
     let tick_size = parse_positive_decimal(&policy.tick_size, "tick_size")?;
-    let min_price = parse_positive_decimal(&policy.min_price, "min_price")?;
+    let min_price = validate_min_price(&policy.min_price)?;
     let max_price = parse_positive_decimal(&policy.max_price, "max_price")?;
     if min_price >= max_price {
         return Err(ConfigError::InvalidPolicyField("min_price/max_price"));
@@ -823,6 +823,14 @@ fn normalize_policy(
         maker_floor_below_leader,
         maker_floor_mode,
     })
+}
+
+pub(crate) fn validate_min_price(raw: &str) -> Result<Decimal, ConfigError> {
+    let price = parse_positive_decimal(raw, "min_price")?;
+    if price < Decimal::new(1, 3) {
+        return Err(ConfigError::InvalidPolicyField("min_price"));
+    }
+    Ok(price)
 }
 
 pub(crate) fn validate_maker_floor(policy: &LeaderPolicyInput) -> Result<(), ConfigError> {

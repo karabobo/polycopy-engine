@@ -102,6 +102,11 @@ pub trait StrictTokenBalanceReader: Send + Sync {
 /// neither a missing token nor a venue error may be inferred from the other.
 #[async_trait]
 pub trait StrictAccountBalanceReader: StrictTokenBalanceReader {
+    /// Cache-only venue tick lookup. Missing metadata must not trigger HTTP.
+    fn cached_market_tick(&self, _token_id: &str) -> Option<Decimal> {
+        None
+    }
+
     /// Required for FAK BUY sizing. A missing metadata source is not fee-free.
     async fn taker_fees(&self, _token_id: &str) -> Result<crate::venue::fees::TakerFees, String> {
         Err("taker fee parameters unavailable".into())
@@ -442,6 +447,10 @@ impl StrictTokenBalanceReader for IntlClobReadAdapter {
 
 #[async_trait]
 impl StrictAccountBalanceReader for IntlClobReadAdapter {
+    fn cached_market_tick(&self, token_id: &str) -> Option<Decimal> {
+        self.client.cached_tick_size(token_id.parse().ok()?).map(Decimal::from)
+    }
+
     async fn taker_fees(&self, token_id: &str) -> Result<crate::venue::fees::TakerFees, String> {
         let token = token_id.parse().map_err(|error| format!("invalid fee token: {error}"))?;
         let fee = self.client.fee_info(token).await.map_err(|error| error.to_string())?;
@@ -786,6 +795,10 @@ impl<B: StrictTokenBalanceReader> StrictTokenBalanceReader for TickCollateralCac
 
 #[async_trait]
 impl<B: StrictAccountBalanceReader> StrictAccountBalanceReader for TickCollateralCache<'_, B> {
+    fn cached_market_tick(&self, token_id: &str) -> Option<Decimal> {
+        self.inner.cached_market_tick(token_id)
+    }
+
     async fn taker_fees(&self, token_id: &str) -> Result<crate::venue::fees::TakerFees, String> {
         self.inner.taker_fees(token_id).await
     }
