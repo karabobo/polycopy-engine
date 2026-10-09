@@ -58,14 +58,21 @@ jobs:
           root="$RUNNER_TEMP/polycopy-systemd-root"
           unit_dir="$root/etc/systemd/system"
           bin_dir="$root/opt/polycopy-engine/current/target/release"
-          mkdir -p "$unit_dir" "$bin_dir"
+          mkdir -p "$unit_dir" "$bin_dir" "$root/usr/bin" "$root/usr/lib/systemd/system"
           cp deploy/systemd/* "$unit_dir/"
           # verify checks absolute ExecStart paths. Provide inert executable
-          # placeholders inside --root, never host /opt paths.
-          for bin in copy_run copy_persistent persistent_control ghost_verify canary_probe; do
+          # placeholders inside --root, never host /opt paths. Every binary a
+          # unit in deploy/systemd starts must be listed here.
+          for bin in copy_run copy_persistent persistent_control ghost_verify canary_probe book_sampler; do
             printf '#!/bin/sh\nexit 0\n' > "$bin_dir/$bin"
             chmod 0755 "$bin_dir/$bin"
           done
+          # The Feishu notifier unit runs /usr/bin/python3.
+          printf '#!/bin/sh\nexit 0\n' > "$root/usr/bin/python3"
+          chmod 0755 "$root/usr/bin/python3"
+          # Default dependencies (sysinit.target, basic.target, ...) must
+          # resolve inside the isolated root; copy only the host's target units.
+          cp /usr/lib/systemd/system/*.target "$root/usr/lib/systemd/system/"
           systemd-analyze verify --root="$root" "$unit_dir"/*.service "$unit_dir"/*.timer
 
       - name: Enforce unprivileged credential-unit policy
