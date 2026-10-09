@@ -187,6 +187,11 @@ async fn warmed_signing_client_builds_and_signs_without_network_calls() {
         assert_eq!(envelope.buy_budget_usdc.as_deref(), Some("3.27"));
         assert!(!envelope.buy_shares_exact);
         assert_eq!(calls.load(Ordering::SeqCst), before, "warm builds/signatures must use only cached metadata");
+        assert_eq!(adapter.read_adapter().fetch_market_tick("999999").await.unwrap(), Decimal::new(1, 2));
+        assert_eq!(calls.load(Ordering::SeqCst), before + 1, "cold tick performs one HTTP lookup");
+        assert_eq!(adapter.read_adapter().cached_market_tick("999999"), Some(Decimal::new(1, 2)));
+        assert_eq!(adapter.read_adapter().fetch_market_tick("999999").await.unwrap(), Decimal::new(1, 2));
+        assert_eq!(calls.load(Ordering::SeqCst), before + 1, "SDK reuses fetched tick");
     };
     // Always stop the server if an assertion panics.
     let result = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(result)).await;

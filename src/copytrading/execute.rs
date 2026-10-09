@@ -297,7 +297,12 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
 
     let ratio_fak_buy = claimed.side == Side::Buy && policy.size_ratio.is_some() && !policy.maker_only;
     let tick_size: Decimal = if ratio_fak_buy {
-        match balance_reader.cached_market_tick(&claimed.token_id) {
+        let tick = match balance_reader.cached_market_tick(&claimed.token_id) {
+            Some(tick) => Some(tick),
+            None => tokio::time::timeout(std::time::Duration::from_millis(500),
+                balance_reader.fetch_market_tick(&claimed.token_id)).await.ok().and_then(Result::ok),
+        };
+        match tick {
             Some(tick) if tick > Decimal::ZERO && tick < Decimal::ONE => tick,
             _ => return Ok(SizingOutcome::Rejected("size_ratio FAK market tick metadata unavailable")),
         }
@@ -807,7 +812,7 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
     if budget <= Decimal::ZERO {
         return Ok(SizingOutcome::Rejected("GTD maker cost must be positive"));
     }
-    if budget > original_fak_budget {
+    if policy.size_ratio.is_none() && budget > original_fak_budget {
         return Ok(SizingOutcome::Rejected(
             "GTD maker cost exceeds original FAK reservation",
         ));

@@ -4931,6 +4931,30 @@ async fn ratio_fak_capped_fallback_and_crossing_retry_shrink_within_original_bud
     assert_eq!(venue.fak_prepare_count.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn ratio_gtd_crossing_retry_uses_original_fak_ceiling_not_previous_gtd_cost() {
+    let (db, id, cfg) = ratio_fak_fixture_with_price("84", "0.63").await;
+    sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.max_order_notional', '10') WHERE id = ?")
+        .bind(id).execute(&db.pool).await.unwrap();
+    let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
+    *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(63, 2)));
+    venue.submit_results.lock().unwrap()[1] = Err(SubmitError::Rejected("invalid post-only order: order crosses book".into()));
+    execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
+        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+    *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(70, 2)));
+    let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
+        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+    assert_eq!(result, OrchestrateOutcome::Resting);
+    let rows: Vec<String> = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ? ORDER BY attempt_number")
+        .bind(id).fetch_all(&db.pool).await.unwrap();
+    let orders: Vec<PreparedOrderEnvelope> = rows.iter().map(|s| serde_json::from_str(s).unwrap()).collect();
+    assert_eq!(orders.len(), 3);
+    assert_eq!(orders[1].size.parse::<Decimal>().unwrap(), Decimal::new(1588, 2));
+    assert_eq!(orders[1].price.parse::<Decimal>().unwrap(), Decimal::new(62, 2));
+    assert_eq!(orders[2].size.parse::<Decimal>().unwrap(), Decimal::new(1587, 2));
+    assert_eq!(orders[2].price.parse::<Decimal>().unwrap(), Decimal::new(63, 2));
+}
+
 struct MissingTickBalance;
 
 #[async_trait]
@@ -5242,6 +5266,13 @@ async fn ratio_fak_fallback_gtd_can_cost_less_than_one_usdc() {
 #[tokio::test]
 async fn gtd_repricing_cannot_exceed_original_fak_reservation() {
     let (db, id, _) = ratio_fak_fixture_with_price("38.2", "0.50").await;
+    let raw: String = sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE id = ?")
+        .bind(id).fetch_one(&db.pool).await.unwrap();
+    let mut policy: PolicySnapshot = serde_json::from_str(&raw).unwrap();
+    policy.size_ratio = None;
+    policy.max_order_shares = Some("7.64".to_owned());
+    sqlx::query("UPDATE copy_intents SET config_snapshot_json = ? WHERE id = ?")
+        .bind(serde_json::to_string(&policy).unwrap()).bind(id).execute(&db.pool).await.unwrap();
     let mut claimed = claim_or_resume_intent(&db, id).await.unwrap().unwrap();
     claimed.existing_decision = Some((Decimal::new(764, 2), Decimal::new(50, 2), Decimal::new(382, 2)));
     let result = reprice_fixed_share_buy_after_no_fak(&db, &FixedBalance(Decimal::new(100, 0)),
