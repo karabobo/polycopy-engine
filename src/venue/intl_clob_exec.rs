@@ -216,10 +216,12 @@ pub fn receipt_from_submitted_envelope(
             if envelope.buy_shares_exact {
                 let shares = parsed_envelope_size(envelope)?;
                 return OrderReceipt::from_fak_buy_shares(shares, shares, taking_amount)
+                    .and_then(|receipt| receipt.with_executed_principal(making_amount))
                     .map_err(|error| error.to_string());
             }
             let budget = parsed_buy_budget(envelope)?;
             OrderReceipt::from_fak_buy_budget(budget, budget, taking_amount)
+                .and_then(|receipt| receipt.with_executed_principal(making_amount))
                 .map_err(|error| error.to_string())
         }
         "SELL" => {
@@ -288,7 +290,7 @@ impl CopyExecution for IntlClobCopyAdapter {
             let window = TradeHistoryWindow::new(now - chrono::Duration::hours(24), now)
                 .map_err(|error| error.to_string())?;
             match lookup_prepared_fak_in_trade_history(&read, &envelope, window).await {
-                Ok(TradeHistoryLookup::Recovered { filled_qty, .. }) => {
+                Ok(TradeHistoryLookup::Recovered { filled_qty, maker_notional_usdc, .. }) => {
                     // P2-7: fail closed on an unparseable envelope.size.
                     // This used to `unwrap_or(Decimal::ZERO)`, which on the
                     // query-first recovery path (AGENTS.md-mandatory after
@@ -316,6 +318,9 @@ impl CopyExecution for IntlClobCopyAdapter {
                         other => return Err(format!("unsupported envelope side: {other}")),
                     }
                     .map_err(|error| error.to_string())?;
+                    let receipt = if envelope.side == "BUY" {
+                        receipt.with_executed_principal(maker_notional_usdc).map_err(|error| error.to_string())?
+                    } else { receipt };
                     Ok(Some(receipt))
                 }
                 Ok(TradeHistoryLookup::NotFound) => Ok(None),

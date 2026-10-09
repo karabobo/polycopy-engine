@@ -572,11 +572,15 @@ pub async fn reserve_budget_and_mark_submitting(
         if row.3 != "in_progress" {
             return Err(PersistentError::InvalidAttemptTransition);
         }
-        let amount = row
+        let fee: Option<String> = sqlx::query_scalar("SELECT planned_fee_usdc FROM copy_intents WHERE id = ?")
+            .bind(intent_id).fetch_one(&mut *conn).await.map_err(db_err)?;
+        let fee: Decimal = fee.as_deref().unwrap_or("0").parse().map_err(|_| PersistentError::MalformedBudgetState)?;
+        let principal = row
             .2
             .ok_or(PersistentError::MalformedBudgetState)?
             .parse::<Decimal>()
             .map_err(|_| PersistentError::MalformedBudgetState)?;
+        let amount = principal + fee;
         // The per-order ceiling bounds how much new exposure one signal may
         // open, so it applies to buys only. A sell closes a position that
         // already exists: it cannot lose more than is already at risk, and
@@ -589,10 +593,10 @@ pub async fn reserve_budget_and_mark_submitting(
         // bounded where it should be, by the tracked lot and the strict venue
         // balance in execute.rs's sizing.
         let closes_a_position = row.5 == "SELL";
-        if amount <= Decimal::ZERO || (!closes_a_position && amount > config.max_order_notional) {
+        if principal <= Decimal::ZERO || (!closes_a_position && principal > config.max_order_notional) {
             return Err(PersistentError::BudgetExceeded {
                 used: Decimal::ZERO,
-                requested: amount,
+                requested: principal,
                 cap: config.max_order_notional,
             });
         }
@@ -1580,7 +1584,9 @@ pub async fn restore_reservation_and_finalize_recovered_fill(
                 .map_err(|_| PersistentError::UnresolvedRecovery)?
         } else {
             crate::venue::intl_clob_exec::receipt_from_submitted_envelope(
-                &envelope, filled_qty, filled_qty,
+                &envelope,
+                if envelope.side == "BUY" { maker_notional_usdc } else { filled_qty },
+                filled_qty,
             ).map_err(|error| {
                 eprintln!("recovered-fill recovery failed: recovered receipt is invalid: {error}");
                 PersistentError::UnresolvedRecovery
@@ -3870,6 +3876,51 @@ mod tests {
         assert!(resolve_chain_proven_gtd_historical_fill(
             &db4, 1, attempt4, "not latest", &submitted4, &expires4, &hist_proof()).await.is_err());
         let _ = intent4;
+    }
+
+    #[tokio::test]
+    async fn restore_reservation_and_finalize_recovered_fill_buy_fee_bearing_succeeds() {
+        let db = TestDb::new().await;
+        seed_base(&db).await;
+        let config = PersistentRuntimeConfig::from_values(1, true, "1", "10", "100", 86400, 1, 60)
+            .expect("config");
+        let now = Utc::now();
+        let (intent_id, attempt_id) = seed_attempt(
+            &db, "fee-recovery", "1", now + chrono::Duration::seconds(60),
+        ).await;
+        reserve_budget_and_mark_submitting(&db, &config, intent_id, attempt_id, now)
+            .await.unwrap();
+        sqlx::query("UPDATE order_attempts SET status = 'uncertain' WHERE id = ?")
+            .bind(attempt_id).execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE copy_intents SET status = 'needs_reconcile' WHERE id = ?")
+            .bind(intent_id).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO reconciliation_cases (account_id, token_id, intent_id, order_attempt_id, case_type) VALUES (1, '123456', ?, ?, 'unknown_submission')")
+            .bind(intent_id).bind(attempt_id).execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE copy_intents SET taker_fee_rate = '0.07', taker_fee_exponent = 1 WHERE id = (SELECT intent_id FROM order_attempts WHERE id = ?)")
+            .bind(attempt_id).execute(&db.pool).await.unwrap();
+
+        // Recover: 100 shares filled, 1.00 USDC actual spend
+        let result = restore_reservation_and_finalize_recovered_fill(&db, 1, attempt_id, Decimal::new(100, 0), Decimal::new(1, 0)).await;
+        assert!(result.is_ok(), "recovery failed: {result:?}");
+        result.unwrap();
+
+        // Check reservation finalised at principal + fee
+        // fee = 100 * 0.07 * 0.01 * 0.99 = 0.0693
+        // total = 1.00 + 0.0693 = 1.0693
+        let amount: String = sqlx::query_scalar("SELECT amount_usdc FROM persistent_budget_reservations WHERE order_attempt_id = ?")
+            .bind(attempt_id).fetch_one(&db.pool).await.unwrap();
+        let reserved: Decimal = amount.parse().unwrap();
+        assert_eq!(reserved, Decimal::new(10693, 4));
+
+        // Check lot credited with 100 shares
+        let lot: String = sqlx::query_scalar("SELECT qty FROM position_lots WHERE account_id = 1 AND leader_id = 1 AND token_id = '123456'")
+            .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(lot.parse::<Decimal>().unwrap(), Decimal::new(100, 0));
+
+        // Check case closed
+        let case_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NOT NULL")
+            .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(case_count, 1);
     }
 
     #[test]

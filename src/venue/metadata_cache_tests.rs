@@ -42,6 +42,46 @@ fn request_headers_allow_fragmented_reads_and_reject_incomplete_requests() {
 }
 
 #[tokio::test]
+async fn fee_metadata_missing_fd_is_free_but_lookup_failure_is_an_error() {
+    use crate::venue::intl_clob::StrictAccountBalanceReader;
+    for fail in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for _ in 0..if fail { 1 } else { 2 } {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let bytes = read_request_headers(&mut stream).unwrap();
+                let request = String::from_utf8_lossy(&bytes);
+                let condition = format!("0x{}", "11".repeat(32));
+                let body = if fail { serde_json::json!({"error":"metadata unavailable"}) }
+                    else if request.contains("/markets-by-token") {
+                        serde_json::json!({"condition_id":condition,"primary_token_id":"123456","secondary_token_id":"654321"})
+                    } else {
+                        // A resolved fee-free market deliberately has no fd.
+                        serde_json::json!({"c":condition,"t":[{"t":"123456","o":"Yes"}],"mts":"0.01","mos":"5","nr":false})
+                    }.to_string();
+                let status = if fail { "404 Not Found" } else { "200 OK" };
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let signer = PrivateKeySigner::random().with_chain_id(Some(POLYGON));
+        let credentials = Credentials::new(Default::default(), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(), "test".to_owned());
+        let client = Client::new(&host, Config::default()).unwrap()
+            .authentication_builder(&signer).credentials(credentials).authenticate().await.unwrap();
+        let reader = IntlClobReadAdapter::new(client.clone());
+        let result = reader.taker_fees("123456").await;
+        if fail { assert!(result.is_err()); }
+        else {
+            assert_eq!(result.unwrap().rate, Decimal::ZERO);
+            assert_eq!(client.fee_exponent("123456".parse().unwrap()).await.unwrap(), 0);
+            assert_eq!(reader.taker_fees("123456").await.unwrap().rate, Decimal::ZERO);
+        }
+        server.join().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn warmed_signing_client_builds_and_signs_without_network_calls() {
     // Local counting HTTP venue; never contacts Polymarket or submits orders.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

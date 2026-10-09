@@ -289,7 +289,8 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             limit_price: price,
             buy_budget: (claimed.side == Side::Buy).then_some(notional),
             buy_shares_exact: claimed.side == Side::Buy
-                && (policy.max_order_shares.is_some() || policy.size_ratio.is_some()),
+                && (policy.max_order_shares.is_some() || policy.size_ratio.is_some())
+                && (policy.maker_only || policy.size_ratio.is_none() || notional == qty * price),
             maker_only: policy.maker_only,
         }));
     }
@@ -319,6 +320,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         .parse()
         .map_err(|_| ExecuteError::InvalidDecimal("leader_policy.max_price"))?;
 
+    let mut available_for_fees = Decimal::ZERO;
     let (qty, limit_price, buy_budget) = match claimed.side {
         Side::Sell => {
             let lot = load_position_lot(
@@ -477,6 +479,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             .await?;
             let available_collateral =
                 (strict_collateral.min(strict_allowance) - other_buy_notional).max(Decimal::ZERO);
+            available_for_fees = available_collateral;
             // A marketable BUY is denominated by the CLOB maker-side USDC
             // amount. Round that budget down to cents *before* signing;
             // rounding shares and price independently leaves a maker amount
@@ -536,15 +539,22 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                             policy.max_order_notional.parse().map_err(|_| {
                                 ExecuteError::InvalidDecimal("leader_policy.max_order_notional")
                             })?;
+                        // Tolerance is an execution ceiling, not permission to
+                        // multiply the leader-relative principal at penny prices.
+                        let reference_price = if policy.maker_only {
+                            limit_price
+                        } else {
+                            ((claimed.leader_price * Decimal::from(100)).ceil() / Decimal::from(100)).min(limit_price)
+                        };
                         let original_budget = ratio_buy_budget(
                             original_target_qty,
-                            limit_price,
+                            reference_price,
                             policy.maker_only,
                         );
                         let target_qty = if original_budget > max_notional {
                             let capped = max_ratio_qty_for_notional(
                                 max_notional,
-                                limit_price,
+                                reference_price,
                                 policy.maker_only,
                             );
                             eprintln!(
@@ -560,14 +570,14 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                         } else {
                             // Cap exact spend before rounding; the legacy FAK
                             // cap permits a fractional cent above the ceiling.
-                            let target = target_qty.min(round_order_qty_down(max_notional / limit_price));
-                            if (limit_price * Decimal::from(100)).fract() != Decimal::ZERO {
+                            let target = target_qty.min(round_order_qty_down(max_notional / reference_price));
+                            if (reference_price * Decimal::from(100)).fract() != Decimal::ZERO {
                                 return Ok(SizingOutcome::RejectedDetail(format!(
                                     "size_ratio FAK requires a whole-cent price: target {target} sh at {limit_price}; signal not submitted"
                                 )));
                             }
-                            let q = cent_exact_ratio_shares(target, limit_price);
-                            let cost = (q * limit_price).normalize();
+                            let q = cent_exact_ratio_shares(target, reference_price);
+                            let cost = (q * reference_price).normalize();
                             if q <= Decimal::ZERO || cost < Decimal::ONE {
                                 return Ok(SizingOutcome::RejectedDetail(format!(
                                     "size_ratio target {target} sh rounds to {q} sh at price {limit_price}: {cost} USDC; requires positive shares and at least 1 USDC"
@@ -583,12 +593,15 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                         let budget = if policy.maker_only {
                             ratio_buy_budget(target_qty, limit_price, true)
                         } else {
-                            (target_qty * limit_price).normalize()
+                            (target_qty * reference_price).normalize()
                         };
                         if budget > available_collateral {
                             return Ok(SizingOutcome::Rejected(
                                 "size_ratio buy budget exceeds available collateral",
                             ));
+                        }
+                        if !policy.maker_only && budget > max_notional {
+                            return Ok(SizingOutcome::RejectedDetail(format!("account per-order notional exceeded: requested={} cap={max_notional}", budget)));
                         }
                         pinned_shares = Some(target_qty);
                         budget
@@ -641,6 +654,22 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     };
 
     let planned_notional = buy_budget.unwrap_or(qty * limit_price);
+    let fees = if claimed.side == Side::Buy && !policy.maker_only {
+        match balance_reader.taker_fees(&claimed.token_id).await {
+            Ok(fees) => Some(fees),
+            Err(detail) => return Ok(SizingOutcome::RejectedDetail(format!("taker fee parameters unavailable: {detail}"))),
+        }
+    } else { None };
+    let planned_fee = match fees {
+        Some(fees) => match fees.maximum_for_budget(planned_notional, tick_size) {
+            Ok(fee) => fee,
+            Err(reason) => return Ok(SizingOutcome::Rejected(reason)),
+        },
+        None => Decimal::ZERO,
+    };
+    if fees.is_some() && planned_notional + planned_fee > available_for_fees {
+        return Ok(SizingOutcome::Rejected("size_ratio buy budget exceeds available collateral"));
+    }
     // The CLOB refuses a marketable BUY below one USDC. This check is against
     // the exact cent-denominated maker budget that will be signed, never an
     // independently rounded shares-times-price estimate.
@@ -657,6 +686,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     let updated = sqlx::query(
         "UPDATE copy_intents SET planned_qty = ?, planned_price = ?, tick_size = ?, \
          time_in_force = 'FAK', reserved_qty = ?, planned_notional_usdc = ?, \
+         taker_fee_rate = ?, taker_fee_exponent = ?, planned_fee_usdc = ?, \
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
          WHERE id = ? AND status = 'in_progress'",
     )
@@ -665,6 +695,9 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     .bind(policy.tick_size.clone())
     .bind(qty.to_string())
     .bind(planned_notional.to_string())
+    .bind(fees.map(|fee| fee.rate.to_string()))
+    .bind(fees.map(|fee| i64::from(fee.exponent)))
+    .bind(planned_fee.to_string())
     .bind(claimed.intent_id)
     .execute(&mut *tx)
     .await
@@ -690,7 +723,8 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         limit_price,
         buy_budget,
         buy_shares_exact: claimed.side == Side::Buy
-            && (policy.max_order_shares.is_some() || policy.size_ratio.is_some()),
+            && (policy.max_order_shares.is_some() || policy.size_ratio.is_some())
+            && (policy.maker_only || policy.size_ratio.is_none() || buy_budget == Some(qty * limit_price)),
         maker_only: policy.maker_only,
     }))
 }
@@ -798,7 +832,7 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
 
     let updated = sqlx::query(
         "UPDATE copy_intents SET planned_qty = ?, planned_price = ?, reserved_qty = ?, \
-         planned_notional_usdc = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+         planned_notional_usdc = ?, planned_fee_usdc = '0', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
          WHERE id = ? AND status = 'in_progress'",
     )
     .bind(qty.to_string())
@@ -1132,8 +1166,9 @@ async fn sum_other_active_buy_reservation_notional(
     // real spend is already carried by the budget reservation at the executed
     // principal, so counting the whole planned notional here would subtract
     // collateral for an order that can never draw again.
-    let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT reserved_qty, planned_price, planned_notional_usdc FROM copy_intents \
+    type BuyReservationRow = (String, Option<String>, Option<String>, Option<String>);
+    let rows: Vec<BuyReservationRow> = sqlx::query_as(
+        "SELECT reserved_qty, planned_price, planned_notional_usdc, planned_fee_usdc FROM copy_intents \
          WHERE account_id = ? AND id != ? AND side = 'BUY' \
          AND status = 'in_progress'",
     )
@@ -1144,7 +1179,9 @@ async fn sum_other_active_buy_reservation_notional(
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
 
     let mut total = Decimal::ZERO;
-    for (reserved_qty, planned_price, planned_notional) in rows {
+    for (reserved_qty, planned_price, planned_notional, fee) in rows {
+        total += fee.as_deref().unwrap_or("0").parse::<Decimal>()
+            .map_err(|_| ExecuteError::InvalidDecimal("planned_fee_usdc"))?;
         let reserved_qty = reserved_qty
             .parse::<Decimal>()
             .map_err(|_| ExecuteError::InvalidDecimal("copy_intents.reserved_qty"))?;
@@ -1540,6 +1577,25 @@ pub(crate) async fn finalize_receipt_with_conn(
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
 
+    let fee_policy: (Option<String>, Option<i64>, String) = sqlx::query_as(
+        "SELECT i.taker_fee_rate, i.taker_fee_exponent, COALESCE(json_extract(a.envelope_json, '$.order_type'), '') FROM copy_intents i JOIN order_attempts a ON a.intent_id = i.id WHERE i.id = ? AND a.id = ?"
+    ).bind(intent_id).bind(attempt_id).fetch_one(&mut *conn).await
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    if let (Some(rate), Some(exponent), "FAK") = (fee_policy.0, fee_policy.1, fee_policy.2.as_str()) {
+        let principal = receipt.executed_principal().ok_or(ExecuteError::InvalidDecimal("FAK receipt actual principal unavailable"))?;
+        let fees = crate::venue::fees::TakerFees {
+            rate: rate.parse().map_err(|_| ExecuteError::InvalidDecimal("taker_fee_rate"))?,
+            exponent: exponent.try_into().map_err(|_| ExecuteError::InvalidDecimal("taker_fee_exponent"))?,
+        };
+        let fee = if receipt.filled_qty() == Decimal::ZERO { Decimal::ZERO } else {
+            fees.fee(receipt.filled_qty(), principal / receipt.filled_qty())
+                .map_err(ExecuteError::InvalidDecimal)?
+        };
+        sqlx::query("UPDATE persistent_budget_reservations SET amount_usdc = ? WHERE order_attempt_id = ? AND state = 'reserved'")
+            .bind((principal + fee).normalize().to_string()).bind(attempt_id).execute(&mut *conn).await
+            .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    }
+
     let intent_status = if receipt.remaining_qty() > Decimal::ZERO && delta > Decimal::ZERO {
         "partially_filled"
     } else {
@@ -1836,6 +1892,9 @@ mod tests {
 
     #[async_trait]
     impl StrictAccountBalanceReader for FixedBalanceReader {
+        async fn taker_fees(&self, _: &str) -> Result<crate::venue::fees::TakerFees, String> {
+            Ok(crate::venue::fees::TakerFees { rate: Decimal::ZERO, exponent: 1 })
+        }
         async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
             Ok(self.collateral)
         }
@@ -2463,6 +2522,29 @@ mod tests {
         let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0));
         let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
         (db, intent, outcome)
+    }
+
+    #[tokio::test]
+    async fn ratio_fak_penny_budget_uses_leader_price_not_tolerance() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let intent = seed_pending_intent(&db, 1, "123456", "BUY", "1500", "0.01").await;
+        sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.size_ratio', '0.2', '$.price_tolerance_abs', '0.01') WHERE id = ?")
+            .bind(intent).execute(&*db).await.unwrap();
+        let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+        let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0));
+        let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
+        let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+        assert_eq!(decision.qty, Decimal::new(300, 0));
+        assert_eq!(decision.limit_price, Decimal::new(2, 2));
+        assert_eq!(decision.buy_budget, Some(Decimal::new(3, 0)));
+        assert_eq!(crate::copytrading::prepare::construction_amount(&decision).unwrap(),
+            crate::venue::execution_contract::ClobOrderAmount::BuyMakerUsdc(Decimal::new(3, 0)));
+        let resumed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+        let SizingOutcome::Decision(recovered) = size_and_reserve(&db, &reader, &resumed).await.unwrap() else { panic!("missing recovered decision") };
+        assert_eq!(recovered.buy_budget, decision.buy_budget);
+        assert_eq!(recovered.buy_shares_exact, decision.buy_shares_exact);
     }
 
     #[tokio::test]

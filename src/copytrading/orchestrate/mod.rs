@@ -1850,6 +1850,11 @@ fn receipt_from_terminal_order_state(
             state.status, state.order_id.0
         ));
     }
+    // FAK order status proves shares, not actual USDC spent. Require
+    // authenticated fills for FAK BUY; preserve the existing GTD recovery.
+    if envelope.order_type == "FAK" && envelope.side == "BUY" {
+        return Err("strict BUY order lookup lacks actual USDC principal".to_owned());
+    }
     receipt_from_submitted_envelope(envelope, state.size_matched, state.size_matched)
 }
 
