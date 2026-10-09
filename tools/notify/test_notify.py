@@ -94,6 +94,10 @@ class ReasonText(unittest.TestCase):
             notify._reason("no positive tick-aligned maker price below the best ask"),
             "卖一价太低,算不出有效的挂单价,未挂单",
         )
+        self.assertEqual(
+            notify._reason("taker fee parameters unavailable: market lookup failed"),
+            "取不到该市场的吃单手续费参数,未下单 market lookup failed",
+        )
         self.assertEqual(notify._reason("something new"), "something new")
 
     def test_only_the_account_rolling_refusal_is_suppressed(self):

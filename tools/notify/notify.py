@@ -465,6 +465,8 @@ REASON_TEXT = {
         "吃单未成交、转挂单后又出现一次吃单未成交(异常路径,已修复),未跟上",
     "no positive tick-aligned maker price below the best ask":
         "卖一价太低,算不出有效的挂单价,未挂单",
+    "taker fee parameters unavailable":
+        "取不到该市场的吃单手续费参数,未下单",
     "leader sell arrived before this account's own fill was visible on the venue":
         "本账户的买入尚未在场馆可见,leader 卖出先到",
 }
@@ -493,7 +495,7 @@ def _reason(raw: str) -> str:
         return "(未记录)"
     for english, chinese in REASON_TEXT.items():
         if raw.startswith(english):
-            extra = raw[len(english):].strip()
+            extra = raw[len(english):].strip().lstrip(":").strip()
             return f"{chinese}{(' ' + extra) if extra else ''}"
     for pattern, chinese in REASON_PATTERNS:
         match = pattern.match(raw)
