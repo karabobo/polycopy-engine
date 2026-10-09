@@ -385,6 +385,22 @@ fn shown<'a>(names: &'a BTreeMap<String, String>, label: &'a str) -> &'a str {
     names.get(label).map(String::as_str).unwrap_or(label)
 }
 
+fn cap_increase_warning(title: &str, old_raw: &str, new_raw: &str) -> Option<String> {
+    let old: Decimal = old_raw.trim().parse().ok()?;
+    let new: Decimal = new_raw.trim().parse().ok()?;
+    let doubled = old.checked_mul(Decimal::from(2))?;
+    if old <= Decimal::ZERO || new <= doubled {
+        return None;
+    }
+    let multiple = new.checked_div(old)?;
+    Some(format!(
+        "{title} {} → {} USDC(放大 {} 倍,请确认)",
+        old.normalize(),
+        new.normalize(),
+        multiple.normalize()
+    ))
+}
+
 /// Chinese, one line per change, dangerous ones flagged.
 pub fn describe_changes(
     before: &LiveConfig,
@@ -440,10 +456,20 @@ pub fn describe_changes(
             changes.push(change(Level::Warn, format!("{name}:不再跟踪钱包 {}", removed.join("、"))));
         }
         if let (Some(old_policy), Some(new_policy)) = (&old.policy, &leader.policy) {
+            let leader_cap_warning = cap_increase_warning(
+                &format!("{name}:单笔上限"),
+                &old_policy.max_order_notional,
+                &new_policy.max_order_notional,
+            );
+            if let Some(warning) = &leader_cap_warning {
+                changes.push(change(Level::Warn, warning.clone()));
+            }
             let old_rows = leader_field_rows(old_policy);
             for row in leader_field_rows(new_policy) {
                 if let Some(previous) = old_rows.iter().find(|r| r.name == row.name) {
-                    if previous.value != row.value {
+                    if previous.value != row.value
+                        && !(row.name == "单笔上限" && leader_cap_warning.is_some())
+                    {
                         changes.push(change(
                             Level::Ok,
                             format!("{name}:{} {} → {}", row.name, previous.value, row.value),
@@ -461,16 +487,28 @@ pub fn describe_changes(
     }
 
     if let (Some(old), Some(new)) = (&before.runtime, &after.runtime) {
+        if normalize(&old.max_order_notional_usdc) != normalize(&new.max_order_notional_usdc) {
+            match cap_increase_warning(
+                "账户单笔上限",
+                &old.max_order_notional_usdc,
+                &new.max_order_notional_usdc,
+            ) {
+                Some(warning) => changes.push(change(Level::Warn, warning)),
+                None => changes.push(change(
+                    Level::Warn,
+                    format!(
+                        "账户单笔上限:{} USDC → {} USDC",
+                        normalize(&old.max_order_notional_usdc),
+                        normalize(&new.max_order_notional_usdc)
+                    ),
+                )),
+            }
+        }
         let mut runtime_change = |title: &str, old_value: String, new_value: String| {
             if old_value != new_value {
                 changes.push(change(Level::Warn, format!("{title}:{old_value} → {new_value}")));
             }
         };
-        runtime_change(
-            "账户单笔上限",
-            format!("{} USDC", normalize(&old.max_order_notional_usdc)),
-            format!("{} USDC", normalize(&new.max_order_notional_usdc)),
-        );
         runtime_change(
             "账户滚动预算",
             format!("{} USDC / {}", normalize(&old.rolling_budget_usdc), duration_zh(old.budget_window_seconds)),
@@ -822,19 +860,100 @@ mod tests {
         });
         assert!(dry_run(&db.pool, &over_cap, &names, &temp).await.unwrap_err().contains("配置校验失败"));
 
-        let runtime_over_hard_cap = edited(&exported, |value| {
-            value["runtime"]["max_order_notional_usdc"] = Value::from("20");
+        let runtime_over_rolling_budget = edited(&exported, |value| {
+            value["runtime"]["max_order_notional_usdc"] = Value::from("700");
             value["leaders"][1]["policy"]["max_order_notional"] = Value::from("20");
         });
-        assert!(dry_run(&db.pool, &runtime_over_hard_cap, &names, &temp)
+        let runtime_error = dry_run(&db.pool, &runtime_over_rolling_budget, &names, &temp)
             .await
-            .unwrap_err()
-            .contains("runtime 参数无效"));
+            .unwrap_err();
+        assert!(runtime_error.contains("runtime 参数无效"), "{runtime_error}");
+        assert!(
+            runtime_error.contains("per-order cap 700 exceeds the account rolling budget 600"),
+            "{runtime_error}"
+        );
 
         let nobody = edited(&exported, |value| value["leaders"][1]["enabled"] = Value::from(false));
         assert!(dry_run(&db.pool, &nobody, &names, &temp).await.unwrap_err().contains("至少要启用"));
 
         assert_eq!(load_live_config(&db.pool).await.unwrap(), live);
+    }
+
+    #[tokio::test]
+    async fn raising_account_and_leader_caps_together_passes_parser_dry_run_and_apply() {
+        let (db, _) = seeded().await;
+        let live = load_live_config(&db.pool).await.unwrap();
+        let exported = export_unified_json(&live, &BTreeMap::new()).unwrap();
+        let names = BTreeMap::new();
+        let temp = std::env::temp_dir();
+
+        let unified = edited(&exported, |value| {
+            value["runtime"]["max_order_notional_usdc"] = Value::from("100");
+            value["leaders"][1]["policy"]["max_order_notional"] = Value::from("100");
+        });
+        assert_eq!(unified.account_cap().unwrap(), Decimal::new(100, 0));
+        let dry = dry_run(&db.pool, &unified, &names, &temp)
+            .await
+            .expect("raising the account and leader caps together must pass the dry run");
+        assert_eq!(dry.runtime.max_order_notional, Decimal::new(100, 0));
+        let applied_leader = dry
+            .after
+            .leaders
+            .iter()
+            .find(|leader| leader.label == "leader2-fixed-5-shares")
+            .and_then(|leader| leader.policy.as_ref())
+            .expect("the applied leader policy must be readable");
+        assert_eq!(applied_leader.max_order_notional, "100");
+        assert_eq!(load_live_config(&db.pool).await.unwrap(), live);
+
+        let leader_above_account = edited(&exported, |value| {
+            value["runtime"]["max_order_notional_usdc"] = Value::from("100");
+            value["leaders"][1]["policy"]["max_order_notional"] = Value::from("150");
+        });
+        let error = dry_run(&db.pool, &leader_above_account, &names, &temp)
+            .await
+            .unwrap_err();
+        assert!(error.contains("配置校验失败"), "{error}");
+        assert!(error.contains("150"), "{error}");
+        assert!(error.contains("100"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn preview_warns_only_when_a_per_order_cap_more_than_doubles() {
+        for (cap, should_warn) in [("100", true), ("15", false)] {
+            let (db, _) = seeded().await;
+            let live = load_live_config(&db.pool).await.unwrap();
+            let exported = export_unified_json(&live, &BTreeMap::new()).unwrap();
+            let unified = edited(&exported, |value| {
+                value["runtime"]["max_order_notional_usdc"] = Value::from(cap);
+                value["leaders"][1]["policy"]["max_order_notional"] = Value::from(cap);
+            });
+            let dry = dry_run(&db.pool, &unified, &BTreeMap::new(), &std::env::temp_dir())
+                .await
+                .unwrap();
+            let warnings: Vec<&str> = dry
+                .changes
+                .iter()
+                .filter(|change| change.level == Level::Warn)
+                .map(|change| change.text.as_str())
+                .collect();
+            if should_warn {
+                assert!(
+                    warnings.contains(&"账户单笔上限 10 → 100 USDC(放大 10 倍,请确认)"),
+                    "{warnings:?}"
+                );
+                assert!(
+                    warnings.iter().any(|text| text
+                        .contains("leader2-fixed-5-shares:单笔上限 10 → 100 USDC(放大 10 倍,请确认)")),
+                    "{warnings:?}"
+                );
+            } else {
+                assert!(
+                    warnings.iter().all(|text| !text.contains("放大")),
+                    "{warnings:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
