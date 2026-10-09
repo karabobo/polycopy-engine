@@ -1,0 +1,73 @@
+# Production releases
+
+Newest first. Times are Asia/Shanghai (CST).
+
+**Deploy steps**, run by the owner:
+1. `deploy/remote-release.sh <commit>` builds on the server and switches `current`.
+2. Then `systemctl restart polycopy-engine-persistent`.
+3. If the notifier changed: `deploy/install-notify-unit.sh`, then restart `polycopy-engine-notify`.
+
+**Releases with a migration:** take a backup first with `deploy/backup-db.sh <label>`. The engine applies the migration when it starts; the panel and the notifier open the database read-only and never migrate.
+
+Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
+
+## 23211e6 — 2026-10-09 12:55 (`release/fak-ratio-fees`)
+
+- **Ratio FAK sizing:** the budget is computed at the leader's price, not at leader + tolerance. At penny prices this stops 2–4× over-sizing.
+- **Taker fees:** reserved before submit at the worst case; reservations are finalised at actual principal + fee.
+- **Caps:** per-order caps bound the principal only (owner option B). The collateral check and the rolling budgets include fees.
+- **Recovery:**
+  - operator recovery of a FAK BUY uses the real USDC principal;
+  - query-first recovery of a FAK BUY without a known principal opens a case.
+- **Notify:** Chinese text for the taker-fee rejection.
+- **Migration:** **0022** `taker_fee_reservations` (nullable columns on `copy_intents`), with a backup beforehand (`pre-0022`).
+
+## 9e6e4a1 — 2026-10-08 15:24 (`release/fak-fallback-retry`)
+
+- **FAK-first fallback GTD:** priced from the live book (`min(leader, best_ask − tick)`). A crossed fallback is retried as a GTD, never as a second FAK (intent 1283).
+- **Backup script:** `deploy/backup-db.sh` uses Python's sqlite3 backup and fails loudly.
+- **Notify:** Chinese text for the fallback rejection reasons.
+- **Migration:** none.
+
+## c253e2a — 2026-10-08 ~01:45 (`release/maker-price-floor`)
+
+- **Maker price floor:** per-leader `maker_floor_below_leader` / `maker_floor_mode` (shadow or enforce), for maker-only leaders.
+- **Panel and notify:** the panel shows the floor and requires an explicit mode; Feishu shows the floor rejection in Chinese.
+- **Migration:** **0021** `maker_price_floor`. It was applied by `persistent_control status` before the panel was opened; the panel cannot migrate.
+
+**Config after deploy:**
+- 01:58: leader 2 ratio 0.2, floor 0.015 `enforce`.
+- 02:02: owner pause fuse cleared, trading resumed.
+- 02:19: leader 3 enabled.
+- 02:28: leader 4 added (ratio 0.2, FAK-first, sells followed).
+- 11:50: leader 4 rolling budget 100 / 10 min.
+- 12:25: leader 4 signal age and decision window 5 s.
+
+## 43acbf4 — 2026-10-07 ~03:55 (`release/gtd-recovery-723`)
+
+- **GTD recovered fills:** require expiry + 30 min before recovery may finalise.
+- **New command:** `persistent_control reconcile-gtd-chain-historical-fill`, which repairs a wrong historical no-fill from two-RPC chain evidence. It was used once, for intent 723 / attempt 537 (case 12).
+- **Partial fills:** a finalised partial fill no longer holds collateral headroom.
+- **Migration:** none.
+
+## d75cd44 — 2026-10-02 (`release/order-latency-2`)
+
+- **Latency round 2:** cached maker markets, book read overlapped with sizing, immediate crossing retry.
+
+## da69e1d — 2026-10-01 21:29 (`release/order-latency`)
+
+- **Latency round 1:** wake-up on ingest, hot path first, one balance snapshot, warmed metadata.
+
+## ac74276 — 2026-09-30 (`release/ratio-fak`)
+
+- **Ratio sizing on the FAK path.**
+
+## 101d6cb — 2026-09-30 (`release/account-budget-notify`)
+
+- **Budget exhaustion:** an exhausted account budget skips signals instead of halting the engine.
+- **Ops panel and notifier:** the panel budget line and the Feishu notifier.
+
+## Book sampler: c0cd23d — 2026-09-26 22:43
+
+- **Separate unit:** `polycopy-engine-book-sampler` still runs from this release directory. Keep it when pruning old releases.
+- **Migration:** **0020** `intent_book_snapshots`.
