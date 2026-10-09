@@ -39,10 +39,6 @@ pub const BUDGET_WINDOW_ENV: &str = "POLYCOPY_PERSISTENT_BUDGET_WINDOW_SECONDS";
 pub const TICK_SECONDS_ENV: &str = "POLYCOPY_PERSISTENT_TICK_SECONDS";
 pub const BACKFILL_SECONDS_ENV: &str = "POLYCOPY_PERSISTENT_BACKFILL_EVERY_SECONDS";
 
-/// Absolute upper bound for a persistent-copy order. The environment and
-/// per-leader policy remain independent lower-or-equal gates; this merely
-/// prevents an accidental configuration from expanding live risk without a
-/// reviewed code change.
 /// Shortest budget window an operator may set. Below a minute the window
 /// stops bounding anything useful: a burst inside one tick would clear it.
 pub const MIN_BUDGET_WINDOW_SECONDS: u64 = 60;
@@ -51,15 +47,6 @@ pub const MIN_BUDGET_WINDOW_SECONDS: u64 = 60;
 /// often enough for an operator to reason about, and was the only value this
 /// field previously accepted.
 pub const MAX_BUDGET_WINDOW_SECONDS: u64 = 86_400;
-
-/// Runtime ceiling on a single order, independent of anything a config file
-/// says. Five USDC is the reviewed figure; it was briefly fifty, which left
-/// the cap ten times looser than the decision behind it while a test in this
-/// same file still asserted five. Headroom is the wrong instinct here: a cap
-/// exists to bound the worst case, so one set well above what the operator
-/// intends to do stops bounding anything short of catastrophe. Raising it
-/// should cost a code change and a redeploy.
-pub const MAX_PERSISTENT_ORDER_NOTIONAL_USDC: Decimal = Decimal::from_parts(10, 0, 0, false, 0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistentRuntimeConfig {
@@ -114,21 +101,30 @@ impl PersistentRuntimeConfig {
             ));
         }
         let allowed_leader_ids = parse_allowed_leaders(allowed_leaders)?;
-        let max_order_notional = parse_decimal(max_order_notional, MAX_ORDER_NOTIONAL_ENV)?;
-        if !(max_order_notional > Decimal::ZERO
-            && max_order_notional <= MAX_PERSISTENT_ORDER_NOTIONAL_USDC)
-        {
-            return Err(PersistentError::Config(format!(
-                "persistent max order notional must be > 0 and \
-                     <= {MAX_PERSISTENT_ORDER_NOTIONAL_USDC} USDC"
-            )));
-        }
         let rolling_budget = parse_decimal(rolling_budget, ROLLING_BUDGET_ENV)?;
         if rolling_budget <= Decimal::ZERO {
             return Err(PersistentError::Config(
                 "account cumulative-turnover circuit breaker must be greater than 0 USDC"
                     .to_owned(),
             ));
+        }
+        let max_order_notional = parse_decimal(max_order_notional, MAX_ORDER_NOTIONAL_ENV)?;
+        if max_order_notional <= Decimal::ZERO {
+            return Err(PersistentError::Config(format!(
+                "per-order cap {} must be > 0 (account rolling budget {})",
+                max_order_notional.normalize(),
+                rolling_budget.normalize()
+            )));
+        }
+        // The account's configured rolling budget is the only outer bound
+        // on its per-order cap: a single order larger than the whole budget
+        // window can never be admitted, whatever the per-order value says.
+        if max_order_notional > rolling_budget {
+            return Err(PersistentError::Config(format!(
+                "per-order cap {} exceeds the account rolling budget {}",
+                max_order_notional.normalize(),
+                rolling_budget.normalize()
+            )));
         }
         // This cap bounds cumulative turnover, not exposure: settled fills
         // retain their reservation until the window rolls off. A shorter
@@ -2082,17 +2078,34 @@ mod tests {
     }
 
     #[test]
-    fn persistent_per_order_cap_allows_ten_usdc_but_rejects_any_larger_value() {
-        let at_cap = PersistentRuntimeConfig::from_values(1, true, "1", "10", "50", 86_400, 1, 60)
-            .expect("the reviewed ten-USDC cap must be accepted");
-        assert_eq!(at_cap.max_order_notional, Decimal::new(10, 0));
+    fn persistent_per_order_cap_is_bounded_only_by_the_account_rolling_budget() {
+        let accepted =
+            PersistentRuntimeConfig::from_values(1, true, "1", "100", "1000", 86_400, 1, 60)
+                .expect("a 100 USDC cap inside a 1000 USDC rolling budget must be accepted");
+        assert_eq!(accepted.max_order_notional, Decimal::new(100, 0));
+        assert_eq!(accepted.rolling_budget, Decimal::new(1000, 0));
+
+        let at_budget =
+            PersistentRuntimeConfig::from_values(1, true, "1", "1000", "1000", 86_400, 1, 60)
+                .expect("a per-order cap equal to the whole rolling budget must be accepted");
+        assert_eq!(at_budget.max_order_notional, Decimal::new(1000, 0));
+
+        let unchanged_at_ten =
+            PersistentRuntimeConfig::from_values(1, true, "1", "10", "1000", 86_400, 1, 60)
+                .expect("the existing 10 USDC configuration must remain accepted");
+        assert_eq!(unchanged_at_ten.max_order_notional, Decimal::new(10, 0));
 
         assert_eq!(
-            PersistentRuntimeConfig::from_values(1, true, "1", "10.01", "50", 86_400, 1, 60),
-            Err(PersistentError::Config(format!(
-                "persistent max order notional must be > 0 and \
-                 <= {MAX_PERSISTENT_ORDER_NOTIONAL_USDC} USDC"
-            )))
+            PersistentRuntimeConfig::from_values(1, true, "1", "1000.01", "1000", 86_400, 1, 60),
+            Err(PersistentError::Config(
+                "per-order cap 1000.01 exceeds the account rolling budget 1000".to_owned()
+            ))
+        );
+        assert_eq!(
+            PersistentRuntimeConfig::from_values(1, true, "1", "0", "1000", 86_400, 1, 60),
+            Err(PersistentError::Config(
+                "per-order cap 0 must be > 0 (account rolling budget 1000)".to_owned()
+            ))
         );
     }
 
@@ -2706,7 +2719,7 @@ mod tests {
             .execute(&*db)
             .await
             .expect("mark terminal");
-        let lower = PersistentRuntimeConfig::from_values(1, true, "1", "1", "0.5", 86_400, 1, 60)
+        let lower = PersistentRuntimeConfig::from_values(1, true, "1", "0.5", "0.5", 86_400, 1, 60)
             .expect("lower config parses");
 
         assert!(matches!(

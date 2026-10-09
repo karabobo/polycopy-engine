@@ -5117,6 +5117,40 @@ async fn ratio_fak_with_seven_percent_fee_at_exact_principal_cap_with_fee() {
     assert!(lused > Decimal::new(10, 0), "leader budget should include fee: {lused}");
 }
 
+#[tokio::test]
+async fn ratio_fak_at_caps_of_one_hundred_submits_sixty_usdc_principal_plus_fee_max() {
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    let intent = seed_pending_buy(&db).await;
+    sqlx::query("UPDATE leader_events SET size = '30000', price = '0.01' WHERE id = (SELECT event_id FROM copy_intents WHERE id = ?)")
+        .bind(intent).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.size_ratio', '0.2', '$.max_order_notional', '100') WHERE id = ?")
+        .bind(intent).execute(&db.pool).await.unwrap();
+    let cfg = PersistentRuntimeConfig::from_values(1, true, "1", "100", "1000", 86400, 1, 60)
+        .expect("100 USDC caps inside a 1000 USDC account rolling budget must be valid");
+    init_config(&db, &cfg).await.unwrap();
+    let venue = FakeVenue::succeeding(Decimal::ZERO);
+    *venue.submit_result.lock().unwrap() = Ok(OrderReceipt::from_fak_buy_budget(
+        Decimal::new(60, 0), Decimal::new(60, 0), Decimal::new(6000, 0)).unwrap()
+        .with_executed_principal(Decimal::new(60, 0)).unwrap());
+    let outcome = execute_one_intent_with_marker(&db, &FeeBalance, &venue, &venue,
+        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, intent, Utc::now()).await.unwrap();
+    assert_eq!(outcome, OrchestrateOutcome::Filled { filled_qty: Decimal::new(6000, 0) });
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
+    let (planned_notional, planned_fee): (String, String) = sqlx::query_as(
+        "SELECT planned_notional_usdc, planned_fee_usdc FROM copy_intents WHERE id = ?"
+    ).bind(intent).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(planned_notional.parse::<Decimal>().unwrap(), Decimal::new(60, 0));
+    assert_eq!(planned_fee.parse::<Decimal>().unwrap(), Decimal::new(4158, 3));
+    let reserved: String = sqlx::query_scalar("SELECT amount_usdc FROM persistent_budget_reservations")
+        .fetch_one(&db.pool).await.unwrap();
+    assert_eq!(reserved.parse::<Decimal>().unwrap(), Decimal::new(64158, 3));
+    let reason: Option<String> = sqlx::query_scalar("SELECT rejection_reason FROM copy_intents WHERE id = ?")
+        .bind(intent).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(reason, None);
+}
+
 struct FeeBalance;
 
 #[async_trait]
@@ -5409,20 +5443,40 @@ async fn an_account_out_of_budget_is_a_skipped_signal_not_a_halt() {
     .await
     .expect("leader policy");
 
-    // 10 USDC per-order ceiling, 4 USDC account rolling cap: a 6 USDC
-    // pending order passes the per-order gate and trips the rolling cap.
-    let cfg = PersistentRuntimeConfig::from_values(1, true, "1", "10", "4", 86_400, 1, 60)
-        .expect("valid persistent config: 10 USDC per-order, 4 USDC account rolling cap");
+    // A 4 USDC per-order cap inside a 4 USDC account rolling budget,
+    // with 3 USDC already reserved in the window: a further 2 USDC order
+    // passes the per-order gate and trips the rolling cap.
+    let cfg = PersistentRuntimeConfig::from_values(1, true, "1", "4", "4", 86_400, 1, 60)
+        .expect("valid persistent config: 4 USDC per-order, 4 USDC account rolling cap");
     init_config(&db, &cfg)
         .await
         .expect("init persistent config");
+    let prior_intent =
+        seed_pending_buy_with_event_key(&db, "activity:prior-reservation:tok:BUY:5:1").await;
+    let prior_attempt: i64 = sqlx::query_scalar(
+        "INSERT INTO order_attempts (intent_id, attempt_number, envelope_json, status, requested_qty) \
+         VALUES (?, 1, '{}', 'finalized', '6') RETURNING id",
+    )
+    .bind(prior_intent)
+    .fetch_one(&db.pool)
+    .await
+    .expect("prior attempt");
+    sqlx::query(
+        "INSERT INTO persistent_budget_reservations \
+         (account_id, leader_id, order_attempt_id, amount_usdc, reserved_at, state) \
+         VALUES (1, 1, ?, '3', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'reserved')",
+    )
+    .bind(prior_attempt)
+    .execute(&db.pool)
+    .await
+    .expect("prior reservation");
 
-    // The pending order: 6 USDC. Above the account cap (4), below the
-    // per-order ceiling (10), so the rolling-window check is the one that
-    // trips.
+    // The pending order: 2 USDC. Below the per-order ceiling (4), but
+    // 3 USDC already reserved + 2 USDC would exceed the account rolling
+    // cap (4), so the rolling-window check is the one that trips.
     sqlx::query(
         "UPDATE copy_intents SET status = 'in_progress', \
-         planned_qty = '12', planned_price = '0.5', planned_notional_usdc = '6' \
+         planned_qty = '4', planned_price = '0.5', planned_notional_usdc = '2' \
          WHERE id = ?",
     )
     .bind(intent_id)
@@ -5478,7 +5532,7 @@ async fn an_account_out_of_budget_is_a_skipped_signal_not_a_halt() {
     .fetch_one(&db.pool)
     .await
     .expect("reservation count");
-    assert_eq!(reserved, 0, "no reservation row may have been written");
+    assert_eq!(reserved, 1, "only the pre-existing reservation may remain");
 
     // The fuse must NOT be latched: that was the whole point of the change.
     let fuse_open: i64 = sqlx::query_scalar(
