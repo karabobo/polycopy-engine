@@ -1501,7 +1501,7 @@ async fn submit_prepared_with_book<E, R>(
     marker: &impl SubmitAttemptMarker,
     intent_id: i64,
     attempt: AttemptRow,
-    now: DateTime<Utc>,
+    _now: DateTime<Utc>,
     read: R,
     book: &mut Option<Result<BookObservation, String>>,
 ) -> Result<OrchestrateOutcome, OrchestrateError>
@@ -1524,10 +1524,29 @@ where
             ));
         }
     }
+    // Preparation may have consumed the entire decision window. All marker
+    // types share this last pre-boundary check with a freshly sampled clock.
+    let deadline: Option<String> = sqlx::query_scalar(
+        "SELECT decision_deadline_at FROM copy_intents WHERE id = ?",
+    ).bind(intent_id).fetch_one(pool).await
+        .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+    let now = Utc::now();
+    if !deadline.as_deref().and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+        .is_some_and(|deadline| deadline >= now) {
+        cancel_expired_intent(pool, intent_id).await?;
+        release_pre_boundary_failure(pool, attempt.id, "decision deadline expired before submission").await?;
+        return Ok(OrchestrateOutcome::Expired);
+    }
     if let Err(error) = marker
         .mark_submitting(pool, intent_id, attempt.id, now)
         .await
     {
+        if matches!(error, OrchestrateError::Persistent(
+            crate::copytrading::persistent::PersistentError::DecisionExpired)) {
+            cancel_expired_intent(pool, intent_id).await?;
+            release_pre_boundary_failure(pool, attempt.id, "decision deadline expired before submission").await?;
+            return Ok(OrchestrateOutcome::Expired);
+        }
         // Three budget refusals mean the limit is working, not a fault: a
         // per-order ceiling (`OrderNotionalExceeded`, mapped by the marker
         // from the legacy BudgetExceeded branch), a per-Leader rolling
