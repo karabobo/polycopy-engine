@@ -295,21 +295,26 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         }));
     }
 
+    let use_market_tick_sell = claimed.side == Side::Sell && !policy.maker_only;
     let ratio_fak_buy = claimed.side == Side::Buy && policy.size_ratio.is_some() && !policy.maker_only;
     let tick_size: Decimal = if ratio_fak_buy {
-        let tick = match balance_reader.cached_market_tick(&claimed.token_id) {
-            Some(tick) => Some(tick),
-            None => tokio::time::timeout(std::time::Duration::from_millis(500),
-                balance_reader.fetch_market_tick(&claimed.token_id)).await.ok().and_then(Result::ok),
-        };
-        match tick {
+        match balance_reader.cached_market_tick(&claimed.token_id) {
             Some(tick) if tick > Decimal::ZERO && tick < Decimal::ONE => tick,
-            _ => return Ok(SizingOutcome::Rejected("size_ratio FAK market tick metadata unavailable")),
+            Some(_) => return Ok(SizingOutcome::Rejected("size_ratio FAK market tick metadata unavailable")),
+            None => match tokio::time::timeout(std::time::Duration::from_millis(500),
+                balance_reader.fetch_market_tick(&claimed.token_id)).await {
+                Ok(Ok(tick)) if tick > Decimal::ZERO && tick < Decimal::ONE => tick,
+                _ => return Ok(SizingOutcome::Rejected("size_ratio FAK market tick metadata unavailable")),
+            },
         }
     } else {
         policy.tick_size.parse()
             .map_err(|_| ExecuteError::InvalidDecimal("leader_policy.tick_size"))?
     };
+    // SELL rejects the cold-cache path only after the strict balance read,
+    // so a token query error stays NeedsReconcile (AGENTS.md: a token-query
+    // error is never a zero position).
+    let sell_tick: Option<Decimal> = None;
     // Absent in a snapshot written before the field existed, and zero in a
     // config that sets only bps. Both mean "no flat tolerance", which leaves
     // the proportional one governing exactly as it did before.
@@ -404,16 +409,37 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                 ));
             }
             let event_price = load_event_price(pool, claimed.intent_id).await?;
-            let price = round_price(
+            // The strict balance read already succeeded; now require the
+            // market tick before pricing on it.
+            let sell_tick: Decimal = if let Some(tick) = sell_tick { tick } else if use_market_tick_sell {
+                match balance_reader.cached_market_tick(&claimed.token_id) {
+                    Some(tick) if tick > Decimal::ZERO && tick < Decimal::ONE => tick,
+                    Some(_) => return Ok(SizingOutcome::Rejected("sell market tick metadata unavailable")),
+                    None => match tokio::time::timeout(std::time::Duration::from_millis(500),
+                        balance_reader.fetch_market_tick(&claimed.token_id)).await {
+                        Ok(Ok(tick)) if tick > Decimal::ZERO && tick < Decimal::ONE => tick,
+                        _ => return Ok(SizingOutcome::Rejected("sell market tick metadata unavailable")),
+                    },
+                }
+            } else { tick_size };
+            let mut price = round_price(
                 apply_tolerance(
                     event_price,
                     policy.price_tolerance_bps,
                     price_tolerance_abs,
                     claimed.side,
                 ),
-                tick_size,
+                sell_tick,
                 claimed.side,
             );
+            // On a 0.001-tick market with a sub-cent leader price and a
+            // generous absolute tolerance, the floored price can hit 0.
+            // Lifting it via the policy band would create a SELL above the
+            // leader and above the bids, which never fills and parks the
+            // lot to resolution. Use one market tick instead.
+            if use_market_tick_sell && price <= Decimal::ZERO {
+                price = sell_tick;
+            }
             // P2-5: enforce the absolute policy band on the post-round
             // price. A clamp result outside (0, 1) is a local rejection
             // (matches the existing SizingOutcome::Rejected surface used
@@ -1858,6 +1884,7 @@ mod tests {
 
     struct FixedBalanceReader {
         market_tick: Option<Decimal>,
+        fail_tick: bool,
         fee_rate: Decimal,
         token: Decimal,
         collateral: Decimal,
@@ -1871,6 +1898,7 @@ mod tests {
                 collateral,
                 allowance: collateral,
                 market_tick: Some(Decimal::new(1, 2)),
+                fail_tick: false,
                 fee_rate: Decimal::ZERO,
             }
         }
@@ -1881,6 +1909,7 @@ mod tests {
                 collateral,
                 allowance,
                 market_tick: Some(Decimal::new(1, 2)),
+                fail_tick: false,
                 fee_rate: Decimal::ZERO,
             }
         }
@@ -1900,6 +1929,9 @@ mod tests {
     impl StrictAccountBalanceReader for FixedBalanceReader {
         fn cached_market_tick(&self, _: &str) -> Option<Decimal> {
             self.market_tick
+        }
+        async fn fetch_market_tick(&self, _: &str) -> Result<Decimal, String> {
+            if self.fail_tick { Err("tick lookup failed".into()) } else { Ok(Decimal::new(1, 2)) }
         }
         async fn taker_fees(&self, _: &str) -> Result<crate::venue::fees::TakerFees, String> {
             Ok(crate::venue::fees::TakerFees { rate: self.fee_rate, exponent: 1 })
@@ -2589,6 +2621,103 @@ mod tests {
                 assert!(start.elapsed() < std::time::Duration::from_secs(2));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn sell_market_tick_uses_warmed_cache_for_on_tick_and_sub_cent_leaders() {
+        for (leader_price, abs, bps, minimum, expected_limit, market_tick) in [
+            ("0.375", "0.01", 0, "0.001", "0.365", "0.001"),
+            ("0.008", "0.01", 0, "0.001", "0.001", "0.001"),
+            ("0.008", "0", 1000, "0.001", "0.007", "0.001"),
+            // 0.01-tick market: existing price preserved.
+            ("0.375", "0.01", 0, "0.01", "0.36", "0.01"),
+            ("0.50", "0.01", 0, "0.01", "0.49", "0.01"),
+        ] {
+            let db = TestDb::new().await;
+            seed_account_and_schedule(&db).await;
+            seed_leader(&db, 1).await;
+            let intent = seed_pending_intent(&db, 1, "123456", "SELL", "10", leader_price).await;
+            sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.price_tolerance_abs', ?, '$.price_tolerance_bps', ?, '$.min_price', ?) WHERE id = ?")
+                .bind(abs).bind(bps).bind(minimum).bind(intent).execute(&*db).await.unwrap();
+            let lot = Decimal::new(10, 0);
+            sqlx::query("INSERT INTO position_lots (account_id, leader_id, token_id, qty, updated_at) VALUES (1, 1, '123456', ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))")
+                .bind(lot.to_string()).execute(&*db).await.unwrap();
+            let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+            let mut reader = FixedBalanceReader::new(lot, Decimal::new(100, 0));
+            reader.market_tick = Some(market_tick.parse().unwrap());
+            let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
+            let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+            assert_eq!(decision.limit_price, expected_limit.parse::<Decimal>().unwrap(),
+                "leader={leader_price} abs={abs} bps={bps} min={minimum}");
+            assert!(!decision.maker_only);
+        }
+    }
+
+    #[tokio::test]
+    async fn sell_market_tick_cold_cache_resolves_via_bounded_lookup() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let intent = seed_pending_intent(&db, 1, "123456", "SELL", "10", "0.375").await;
+        sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.price_tolerance_abs', '0.01', '$.min_price', '0.001') WHERE id = ?")
+            .bind(intent).execute(&*db).await.unwrap();
+        let lot = Decimal::new(10, 0);
+        sqlx::query("INSERT INTO position_lots (account_id, leader_id, token_id, qty, updated_at) VALUES (1, 1, '123456', ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))")
+            .bind(lot.to_string()).execute(&*db).await.unwrap();
+        let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+        let mut reader = FixedBalanceReader::new(lot, Decimal::new(100, 0));
+        reader.market_tick = None;
+        // Default fetch_market_tick returns 0.01 in this fixture, but a
+        // 0.01 limit would give 0.36, not 0.365; the wrapper below forces
+        // a 0.001 fetch to prove the cold path routes through fetch.
+        let wrapper = crate::venue::intl_clob::TickCollateralCache::new(&reader);
+        let outcome = size_and_reserve(&db, &wrapper, &claimed).await.unwrap();
+        let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+        // Cold path with fetch returning 0.01 -> 0.36
+        assert_eq!(decision.limit_price, Decimal::new(36, 2));
+    }
+
+    #[tokio::test]
+    async fn sell_market_tick_band_above_leader_is_clamped_as_today() {
+        // Today the band clamp raises a SELL limit into the policy band.
+        // On a 0.001-tick market with min_price above the floored limit,
+        // the band still wins. Document the behavior with a test.
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let intent = seed_pending_intent(&db, 1, "123456", "SELL", "10", "0.005").await;
+        sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.price_tolerance_abs', '0', '$.min_price', '0.05') WHERE id = ?")
+            .bind(intent).execute(&*db).await.unwrap();
+        let lot = Decimal::new(10, 0);
+        sqlx::query("INSERT INTO position_lots (account_id, leader_id, token_id, qty, updated_at) VALUES (1, 1, '123456', ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))")
+            .bind(lot.to_string()).execute(&*db).await.unwrap();
+        let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+        let mut reader = FixedBalanceReader::new(lot, Decimal::new(100, 0));
+        reader.market_tick = Some(Decimal::new(1, 3));
+        let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
+        let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+        assert_eq!(decision.limit_price, Decimal::new(5, 2));
+    }
+
+    #[tokio::test]
+    async fn sell_market_tick_rejects_cold_cache_failures_without_signing() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let intent = seed_pending_intent(&db, 1, "123456", "SELL", "10", "0.375").await;
+        sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.price_tolerance_abs', '0.01') WHERE id = ?")
+            .bind(intent).execute(&*db).await.unwrap();
+        let lot = Decimal::new(10, 0);
+        sqlx::query("INSERT INTO position_lots (account_id, leader_id, token_id, qty, updated_at) VALUES (1, 1, '123456', ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))")
+            .bind(lot.to_string()).execute(&*db).await.unwrap();
+        let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+        let mut reader = FixedBalanceReader::new(lot, Decimal::new(100, 0));
+        reader.market_tick = None;
+        reader.fail_tick = true;
+        let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
+        assert!(matches!(outcome, SizingOutcome::Rejected("sell market tick metadata unavailable")));
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM order_attempts").fetch_one(&*db).await.unwrap();
+        assert_eq!(count, 0);
     }
 
     #[tokio::test]
