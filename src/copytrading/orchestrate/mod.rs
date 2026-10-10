@@ -1052,6 +1052,22 @@ where
             filled_qty: state.size_matched,
         });
     }
+    if state.size_matched < Decimal::ZERO || !matches!(
+        state.status.trim().to_ascii_lowercase().as_str(), "cancelled" | "canceled" | "expired") {
+        let mut tx = pool.begin().await
+            .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+        sqlx::query("UPDATE order_attempts SET status = 'uncertain', failure_detail = 'GTD terminal status contradicts zero matched', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND status = 'accepted'")
+            .bind(attempt.id).execute(&mut *tx).await
+            .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+        sqlx::query("UPDATE copy_intents SET status = 'needs_reconcile' WHERE id = ?")
+            .bind(intent_id).execute(&mut *tx).await
+            .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+        sqlx::query("INSERT INTO reconciliation_cases (account_id, token_id, intent_id, order_attempt_id, case_type, detail) SELECT account_id, token_id, id, ?, 'unknown_submission', 'GTD terminal status contradicts zero matched' FROM copy_intents WHERE id = ? AND NOT EXISTS (SELECT 1 FROM reconciliation_cases WHERE order_attempt_id = ? AND case_type = 'unknown_submission' AND resolved_at IS NULL)")
+            .bind(attempt.id).bind(intent_id).bind(attempt.id).execute(&mut *tx).await
+            .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+        tx.commit().await.map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+        return Ok(OrchestrateOutcome::Uncertain);
+    }
     // A terminal zero-fill GTD has reached its venue expiry/cancellation.
     // No submission ambiguity remains, so release its reservation atomically
     // with the terminal local state rather than treating it as a failed FAK.

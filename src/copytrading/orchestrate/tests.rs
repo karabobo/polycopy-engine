@@ -1558,7 +1558,7 @@ async fn filled_class_gtd_zero_match_is_uncertain_not_expired() {
         let cases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND case_type = 'unknown_submission'")
             .bind(id).fetch_one(&db.pool).await.unwrap();
         assert_eq!(cases, 1);
-        let state: String = sqlx::query_scalar("SELECT state FROM persistent_budget_reservations WHERE intent_id = ?")
+        let state: String = sqlx::query_scalar("SELECT state FROM persistent_budget_reservations WHERE order_attempt_id IN (SELECT id FROM order_attempts WHERE intent_id = ?)")
             .bind(id).fetch_one(&db.pool).await.unwrap();
         assert_eq!(state, "reserved");
         let lots: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM position_lots").fetch_one(&db.pool).await.unwrap();
