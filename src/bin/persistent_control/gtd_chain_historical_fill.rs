@@ -61,6 +61,7 @@ pub async fn run(
         .map_err(|_|refuse("envelope price is not a decimal"))?;
     let adapter=IntlClobCopyAdapter::from_env().await
         .map_err(|_|refuse("authenticated CLOB setup failed"))?;
+    adapter.verify_account_identity(pool, account_id).await?;
     let neg_risk=adapter.client().neg_risk(polymarket_client_sdk_v2::types::U256::from_str(&token)
         .map_err(|_|refuse("invalid token for neg-risk query"))?).await
         .map_err(|_|refuse("neg-risk lookup failed"))?.neg_risk;

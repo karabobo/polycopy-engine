@@ -3,9 +3,21 @@ use crate::copytrading::persistent::PersistentError;
 use sqlx::SqlitePool;
 
 pub async fn verify_account_identity(
-    _pool: &SqlitePool, _account_id: i64, _signer: &str,
-    _funder: Option<&str>, _signature_type: &str,
+    pool: &SqlitePool, account_id: i64, signer: &str,
+    funder: Option<&str>, signature_type: &str,
 ) -> Result<(), PersistentError> {
+    let row: Option<(String, Option<String>, String)> = sqlx::query_as(
+        "SELECT signing_address, funder_address, signature_type FROM accounts WHERE id = ?")
+        .bind(account_id).fetch_optional(pool).await
+        .map_err(|error| PersistentError::Database(error.to_string()))?;
+    let matches = row.is_some_and(|(stored_signer, stored_funder, stored_type)| {
+        stored_signer.eq_ignore_ascii_case(signer)
+            && stored_funder.as_deref().map(str::to_ascii_lowercase) == funder.map(str::to_ascii_lowercase)
+            && stored_type == signature_type
+    });
+    if !matches {
+        return Err(PersistentError::Config("authenticated wallet identity does not match ledger account; execution and recovery refused".into()));
+    }
     Ok(())
 }
 

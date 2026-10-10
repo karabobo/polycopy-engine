@@ -38,6 +38,7 @@ pub async fn run(pool: &SqlitePool, account_id: i64, attempt_id: i64) -> Result<
     let settled=expires.checked_add_signed(Duration::minutes(GTD_SETTLEMENT_MARGIN_MINUTES))
         .ok_or_else(||refuse("invalid expiry margin"))?;
     let adapter=IntlClobCopyAdapter::from_env().await.map_err(|_|refuse("authenticated CLOB setup failed"))?;
+    adapter.verify_account_identity(pool, account_id).await?;
     let token_id=OutcomeTokenId::from_str(&token).map_err(|_|refuse("invalid persisted token"))?;
     let neg_risk=adapter.client().neg_risk(polymarket_client_sdk_v2::types::U256::from_str(&token)
         .map_err(|_|refuse("invalid token for neg-risk query"))?).await

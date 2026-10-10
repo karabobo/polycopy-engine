@@ -71,6 +71,8 @@ mod live {
         let adapter = IntlClobCopyAdapter::from_env()
             .await
             .map_err(|error| RunnerError::Other(error.to_string()))?;
+        adapter.verify_account_identity(&pool, config.account_id).await
+            .map_err(RunnerError::Persistent)?;
         let resolver = std::sync::Arc::new(AddressResolver::new());
         resolver
             .reload_from_db(&pool)

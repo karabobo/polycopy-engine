@@ -126,6 +126,7 @@ async fn main() {
                         "authenticated trade-history setup failed: {error}"
                     ))
                 })?;
+                adapter.verify_account_identity(&pool, account_id_from_env()?).await?;
                 for (label, trades) in [
                     ("asset-filtered", adapter.read_adapter().trades_for_token_between(&token, after, before).await),
                     ("unfiltered", adapter.read_adapter().trades_between_unfiltered(&token, after, before).await),
@@ -328,6 +329,7 @@ async fn main() {
                         "strict trade-history lookup could not authenticate: {error}"
                     ))
                 })?;
+                adapter.verify_account_identity(&pool, account_id).await?;
                 let lookup = inspect_uncertain_attempt_for_operator(
                     &pool,
                     adapter.read_adapter(),
@@ -427,6 +429,7 @@ async fn main() {
                         "strict trade-history lookup could not authenticate: {error}"
                     ))
                 })?;
+                adapter.verify_account_identity(&pool, account_id).await?;
                 let lookup = inspect_uncertain_attempt_for_operator(
                     &pool,
                     adapter.read_adapter(),
@@ -479,6 +482,7 @@ async fn main() {
                         "strict collateral preflight could not authenticate: {error}"
                     ))
                 })?;
+                adapter.verify_account_identity(&pool, config.account_id).await?;
                 let balance = adapter
                     .read_adapter()
                     .collateral_balance_strict()
