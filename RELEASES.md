@@ -11,6 +11,20 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 5b15319 — 2026-10-10 17:48 (`release/reliability`)
+
+- **Reliability batch (review H1–H4, M1, M2, M5):**
+  - the decision deadline is re-checked with a fresh clock just before every submit marker;
+  - a crash-left `submitting` attempt is recoverable through `persistent_control reconcile-uncertain`, query-first and never resubmitted;
+  - startup refuses when the credential's signer, funder or signature type differ from the DB account;
+  - `persistent_control` takes the engine lock before migrating, and `status` and `dump-trades` open read-only;
+  - `pause` and `resume` work without migrating.
+- **GTD zero fill:** a venue-confirmed cancelled or expired GTD with zero matched releases its budget reservation at once. A filled-class status with zero matched opens an `unknown_submission` case instead.
+- **SELL sizing:** subtracts only in-flight SELL reservations.
+- **Operational change:** `persistent_control status` no longer migrates. Every command other than `status`, `dump-trades`, `pause` and `resume` needs the engine stopped.
+- **Migration:** none.
+- **Deploy note:** the first restart's ssh was dropped before it ran, so it was repeated.
+
 ## 81a19b8 — 2026-10-10 17:10 (`release/sell-canary`)
 
 - **Sells on the market tick:** sells are priced on the market tick through the same bounded resolver as ratio buys. A sub-cent sell is no longer lifted above the bids once the leader's `min_price` is 0.001.
