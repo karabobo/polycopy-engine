@@ -82,6 +82,51 @@ fn gtd_market_fixture(
         .build()
 }
 
+struct ExpiringPreparation<'a> { venue: &'a FakeVenue, pool: &'a SqlitePool }
+
+impl EnvelopeFactory for ExpiringPreparation<'_> {
+    async fn prepare(&self, decision: &SizedDecision) -> Result<PreparedOrderEnvelope, String> {
+        let envelope = self.venue.prepare(decision).await?;
+        // Deterministic preparation kill-point: time ran out during signing.
+        sqlx::query("UPDATE copy_intents SET decision_deadline_at = '2000-01-01T00:00:00Z' WHERE id = ?")
+            .bind(decision.intent_id).execute(self.pool).await.map_err(|e| e.to_string())?;
+        Ok(envelope)
+    }
+}
+
+#[tokio::test]
+async fn deadline_expired_during_preparation_never_crosses_either_submit_marker() {
+    for persistent in [false, true] {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let id = seed_pending_buy(&db).await;
+        let cfg = PersistentRuntimeConfig::from_values(1, true, "1", "10", "100", 86400, 1, 60).unwrap();
+        init_config(&db, &cfg).await.unwrap();
+        let venue = FakeVenue::succeeding(Decimal::new(5, 0));
+        let factory = ExpiringPreparation { venue: &venue, pool: &db.pool };
+        let now = Utc::now();
+        let result = if persistent {
+            execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &factory,
+                &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, now).await.unwrap()
+        } else {
+            execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &factory,
+                &EmptyHistory, id, now).await.unwrap()
+        };
+        assert_eq!(result, OrchestrateOutcome::Expired);
+        assert_eq!(venue.submit_count.load(Ordering::SeqCst), 0);
+        let row: (String, String) = sqlx::query_as("SELECT status, reserved_qty FROM copy_intents WHERE id = ?")
+            .bind(id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(row, ("cancelled".into(), "0".into()));
+        let crossed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM order_attempts WHERE submission_started_at IS NOT NULL")
+            .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(crossed, 0);
+        let reserved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM persistent_budget_reservations WHERE state = 'reserved'")
+            .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(reserved, 0);
+    }
+}
+
 struct DelayedMetadataFactory {
     venue: FakeVenue,
     warmed: std::sync::atomic::AtomicBool,
