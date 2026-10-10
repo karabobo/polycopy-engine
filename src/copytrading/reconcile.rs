@@ -354,17 +354,23 @@ pub async fn inspect_uncertain_attempt_for_operator<R>(
 where
     R: StrictTradeHistoryReader + ?Sized,
 {
-    let intent_id: Option<i64> = sqlx::query_scalar(
-        "SELECT oa.intent_id FROM order_attempts oa \
+    let row: Option<(i64, String)> = sqlx::query_as(
+        "SELECT oa.intent_id, oa.status FROM order_attempts oa \
          JOIN copy_intents ci ON ci.id = oa.intent_id \
-         WHERE oa.id = ? AND ci.account_id = ? AND oa.status = 'uncertain'",
+         WHERE oa.id = ? AND ci.account_id = ? AND oa.status IN ('submitting', 'uncertain')",
     )
     .bind(attempt_id)
     .bind(account_id)
     .fetch_optional(pool)
     .await
     .map_err(db_err)?;
-    let intent_id = intent_id.ok_or(ReconcileError::AttemptNotFound)?;
+    let (intent_id, status) = row.ok_or(ReconcileError::AttemptNotFound)?;
+    if status == "submitting" {
+        // Invoked under the operator's EngineLock: a crash-left boundary
+        // state is uncertain, never authority to send another envelope.
+        open_reconciliation_case(pool, intent_id, Some(attempt_id), "unknown_submission",
+            "operator recovery of crash-left submitting attempt").await?;
+    }
     let pending =
         load_pending_trade_history_recovery(pool, intent_id, attempt_id, queried_at).await?;
 
