@@ -10,6 +10,8 @@
 pub mod control_tower;
 pub mod db;
 #[cfg(feature = "execute")]
+pub mod account_identity;
+#[cfg(feature = "execute")]
 pub mod book_observation;
 #[cfg(feature = "execute")]
 pub mod book_sampler;

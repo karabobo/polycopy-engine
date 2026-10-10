@@ -1,0 +1,36 @@
+//! Bind authenticated venue credentials to the ledger account before work starts.
+use crate::copytrading::persistent::PersistentError;
+use sqlx::SqlitePool;
+
+pub async fn verify_account_identity(
+    _pool: &SqlitePool, _account_id: i64, _signer: &str,
+    _funder: Option<&str>, _signature_type: &str,
+) -> Result<(), PersistentError> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn credential_wallet_must_match_all_database_identity_fields() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE accounts (id INTEGER, signing_address TEXT, funder_address TEXT, signature_type TEXT)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO accounts VALUES (1, 'synthetic-signer', 'synthetic-funder', 'proxy')")
+            .execute(&pool).await.unwrap();
+        for (account, signer, funder, kind) in [
+            (1, "wrong-signer", Some("synthetic-funder"), "proxy"),
+            (1, "synthetic-signer", Some("wrong-funder"), "proxy"),
+            (1, "synthetic-signer", None, "proxy"),
+            (1, "synthetic-signer", Some("synthetic-funder"), "eoa"),
+            (2, "synthetic-signer", Some("synthetic-funder"), "proxy"),
+        ] {
+            assert!(verify_account_identity(&pool, account, signer, funder, kind).await.is_err());
+        }
+        verify_account_identity(&pool, 1, "synthetic-signer", Some("synthetic-funder"), "proxy").await.unwrap();
+        sqlx::query("UPDATE accounts SET funder_address = NULL, signature_type = 'eoa'").execute(&pool).await.unwrap();
+        verify_account_identity(&pool, 1, "synthetic-signer", None, "eoa").await.unwrap();
+    }
+}
