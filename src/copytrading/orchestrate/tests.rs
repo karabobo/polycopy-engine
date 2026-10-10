@@ -1535,6 +1535,38 @@ async fn all_accepted_gtds_are_polled_before_one_new_intent() {
 }
 
 #[tokio::test]
+async fn filled_class_gtd_zero_match_is_uncertain_not_expired() {
+    for status in ["MATCHED", "FILLED", "CONFIRMED", "MINED"] {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let id = seed_pending_buy(&db).await;
+        set_maker_only_policy(&db, id).await;
+        let venue = FakeVenue::succeeding(Decimal::ZERO);
+        let cfg = PersistentRuntimeConfig::from_values(1, true, "1", "10", "100", 86400, 1, 60).unwrap();
+        init_config(&db, &cfg).await.unwrap();
+        let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
+            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        assert_eq!(result, OrchestrateOutcome::Resting);
+        venue.set_order_status(status);
+        *venue.size_matched_override.lock().unwrap() = Some(Decimal::ZERO);
+        let result = poll_accepted_gtd_intent(&db, &venue, id, Utc::now()).await.unwrap();
+        assert_eq!(result, OrchestrateOutcome::Uncertain, "{status}");
+        let row: (String, String) = sqlx::query_as("SELECT a.status, i.status FROM order_attempts a JOIN copy_intents i ON i.id = a.intent_id WHERE i.id = ?")
+            .bind(id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(row, ("uncertain".into(), "needs_reconcile".into()));
+        let cases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND case_type = 'unknown_submission'")
+            .bind(id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(cases, 1);
+        let state: String = sqlx::query_scalar("SELECT state FROM persistent_budget_reservations WHERE intent_id = ?")
+            .bind(id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(state, "reserved");
+        let lots: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM position_lots").fetch_one(&db.pool).await.unwrap();
+        assert_eq!(lots, 0);
+    }
+}
+
+#[tokio::test]
 async fn gtd_lookup_retry_does_not_change_accepted_attempt() {
     let db = TestDb::new().await;
     seed_account_and_schedule(&db).await;
