@@ -1555,7 +1555,7 @@ async fn expired_zero_fill_gtd_releases_budget_for_next_signal() {
             .bind(id).fetch_one(&db.pool).await.unwrap();
         if matched == Decimal::ZERO {
             assert_eq!(result, OrchestrateOutcome::Expired);
-            assert_eq!(state, "released");
+            assert_eq!(state, "released_pre_boundary");
             let next = seed_pending_buy_with_event_key(&db, "activity:after-zero-gtd").await;
             set_maker_only_policy(&db, next).await;
             venue.set_order_status("LIVE");

@@ -1095,6 +1095,9 @@ where
     .execute(&mut *tx)
     .await
     .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+    crate::copytrading::persistent::release_pre_boundary_failure_with_conn(
+        &mut tx, attempt.id, "GTD ended with zero fill",
+    ).await?;
     tx.commit()
         .await
         .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
