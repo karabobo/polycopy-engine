@@ -14,7 +14,7 @@ mod live {
             assert_persistent_startup_clear, ensure_fuse_clear, execute_one_intent_with_marker,
             ingest::{spawn_supervised_ingest_with_prefetch, AddressResolver},
             list_runnable_intents_by_phase, pause_persistent_fuse,
-            runner_batch::{hot_then_polls, poll_with_fuse},
+            runner_batch::{hot_then_polls, poll_with_fuse, polls_due, should_skip_wait},
             verify_schedule_compatible_with_pending_work, OrchestrateError, OrchestrateOutcome,
             PersistentError, PersistentRuntimeConfig, PersistentSubmitMarker, EXIT_CONFIG,
             EXIT_LOCK_COLLISION,
@@ -85,6 +85,8 @@ mod live {
             .map_err(|error| RunnerError::Other(error.to_string()))?;
         let marker = PersistentSubmitMarker { config: &config };
 
+        let mut consecutive = 0_u32;
+        let mut last_polls = None;
         loop {
             if ingest_guard.realtime_finished() {
                 pause_persistent_fuse(
@@ -148,16 +150,26 @@ mod live {
                 Err(error) => return Err(RunnerError::Persistent(error)),
             };
 
-            // One cache per tick: every intent in this batch sees the same
-            // collateral, so the two account-level reads happen once here
-            // rather than once per intent. Rebuilt on the next tick so the
-            // figure never outlives the batch it was taken for.
+            // Fresh cache per round, including immediate drain rounds.
+            // Never carry a collateral figure from one hot intent to another.
             let collateral = TickCollateralCache::new(adapter.read_adapter());
             // Await every operation before starting the next: hot work no
             // longer waits for resting orders, and account/token writes can
             // never interleave. Polls do not consume the hot work slot.
             let mut immediate_retry = false;
+            let executed = work_ids.first().copied();
+            // During a drain, polls keep their tick cadence rather than
+            // inserting a venue GET between every hot intent.
+            let mut polled = false;
             for (is_poll, intent_id) in hot_then_polls(work_ids, poll_ids) {
+                if is_poll && !polled {
+                    let now = tokio::time::Instant::now();
+                    if executed.is_some() && consecutive > 0 && !polls_due(last_polls, now, config.tick) {
+                        continue;
+                    }
+                    last_polls = Some(now);
+                    polled = true;
+                }
                 let outcome = if is_poll {
                     poll_with_fuse(&pool, &adapter, config.account_id, intent_id, Utc::now()).await
                 } else {
@@ -273,8 +285,23 @@ mod live {
                 }
             }
 
+            let remaining = if executed.is_some() && !immediate_retry {
+                match retry_local_busy("remaining_runnable_intents", || {
+                    runnable_intents_for_allowed_leaders_uncut(&pool, config.account_id,
+                        &config.allowed_leader_ids, config.max_order_notional, false)
+                }).await {
+                    Ok((_, work)) => work,
+                    Err(error) if is_sqlite_busy(&error.to_string()) => {
+                        log_busy_pause("remaining_runnable_intents", &error.to_string());
+                        Vec::new()
+                    }
+                    Err(error) => return Err(RunnerError::Persistent(error)),
+                }
+            } else { Vec::new() };
+            let skip = should_skip_wait(executed, &remaining, immediate_retry, consecutive);
+            consecutive = if skip { consecutive.saturating_add(1) } else { 0 };
             polycopy_engine::copytrading::runner_batch::wait_unless_retry(
-                immediate_retry, ingest_guard.wait_for_work(config.tick),
+                skip, ingest_guard.wait_for_work(config.tick),
             ).await;
         }
     }
@@ -367,6 +394,13 @@ mod live {
         allowed_leader_ids: &BTreeSet<i64>,
         max_order_notional: Decimal,
     ) -> Result<(Vec<i64>, Vec<i64>), PersistentError> {
+        runnable_intents_for_allowed_leaders_uncut(pool, account_id, allowed_leader_ids, max_order_notional, true).await
+    }
+
+    async fn runnable_intents_for_allowed_leaders_uncut(
+        pool: &SqlitePool, account_id: i64, allowed_leader_ids: &BTreeSet<i64>,
+        max_order_notional: Decimal, one_hot: bool,
+    ) -> Result<(Vec<i64>, Vec<i64>), PersistentError> {
         let mut polls = Vec::new();
         let mut work = Vec::new();
         let (poll_ids, work_ids) = list_runnable_intents_by_phase(pool, account_id)
@@ -375,7 +409,7 @@ mod live {
         for (is_poll, intent_id) in poll_ids.into_iter().map(|id| (true, id))
             .chain(work_ids.into_iter().map(|id| (false, id)))
         {
-            if !is_poll && !work.is_empty() {
+            if one_hot && !is_poll && !work.is_empty() {
                 break;
             }
             let (leader_id, snapshot_json): (i64, String) = sqlx::query_as(
