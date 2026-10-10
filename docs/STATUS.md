@@ -8,7 +8,7 @@ Hand-off specifications live with the owner's reviewer; the file name is given w
 
 | Item | Owner | Branch | Notes |
 |---|---|---|---|
-| Drain queued hot work without tick waits | Reviewer | `perf/runner-drain-hot-queue` | Serial one-hot rounds; fresh collateral per round; queue drain capped at 20 skipped waits; accepted-GTD polls retain tick cadence during draining. Awaiting review, not deployed. |
+| — | | | |
 
 ## Waiting for an owner decision
 
@@ -21,6 +21,8 @@ Hand-off specifications live with the owner's reviewer; the file name is given w
 | Item | Notes |
 |---|---|
 | Remaining code-review items (Medium/Low beyond M1, M2, M5) | Triaged once the full review report is available. |
+| Runner drain: loop wiring untested | The tests cover the decision functions only; reverting the loop to `immediate_retry` passes every test. Cover it when the startup/loop extraction (H3 gaps) lands. |
+| Re-measure `tick_wait` after `release/runner-drain` | Compare p90/p95 from the `timing:` lines with the baseline in `RELEASES.md` after 1–2 days. |
 | Reliability batch test gaps | H2 replays crash-left state rather than real kill points; H3 has no end-to-end startup test; H4 is not a full command matrix. |
 | Leader 2/3/4 trade-by-trade review | After several days on the current settings: sizing vs 20 %, slippage vs the leader, fees, latency, sell following, P&L. |
 
@@ -28,6 +30,7 @@ Hand-off specifications live with the owner's reviewer; the file name is given w
 
 | Item | Release |
 |---|---|
+| Queued hot work waited a full tick between intents (`tick_wait` p95 2.1 s) | `release/runner-drain` |
 | Code-review reliability batch: fresh deadline at the submit marker, crash-left `submitting` recovery, credential/account binding at startup, `persistent_control` lock-before-migrate and migration-free pause, GTD zero-fill releases its reservation, SELL sizing ignores BUY reservations, filled-with-zero opens a case | `release/reliability` |
 | Leader 3 market-tick settings; leader 4 per-order cap 100 | panel, 2026-10-10 |
 | Sells priced on the market tick (sub-cent sells no longer lifted above the bids once `min_price` is 0.001) | `release/sell-canary` |

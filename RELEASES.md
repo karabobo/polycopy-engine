@@ -11,6 +11,17 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 854e5f0 — 2026-10-10 23:36 (`release/runner-drain`)
+
+- **Runner drains queued hot work:** after a round that executed a hot intent, the runner starts the next round at once if other work is queued and the executed intent has left the queue.
+  - Execution stays strictly serial, one intent per round.
+  - Every round still re-checks the fuse and the WS gate, and reads collateral fresh.
+  - Back-to-back rounds are capped at 20.
+  - Accepted-GTD polls keep a one-per-tick cadence while the queue drains.
+  - Baseline before this release: `tick_wait` p90 1111 ms, p95 2129 ms, max 4271 ms (7 days, 175 BUY intents).
+- **Docs:** `docs/OPERATIONS.md` lists the owner's production commands.
+- **Migration:** none.
+
 ## 5b15319 — 2026-10-10 17:48 (`release/reliability`)
 
 - **Reliability batch (review H1–H4, M1, M2, M5):**
