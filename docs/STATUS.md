@@ -8,6 +8,7 @@ Hand-off specifications live with the owner's reviewer; the file name is given w
 
 | Item | Owner | Branch | Notes |
 |---|---|---|---|
+| Reliability review H1–H4, M1/M2/M5 | Reviewer | `fix/review-reliability` | Seven fixes committed; full tests and clippy pass locally. Not merged or deployed. H2 tests replay crash-left state, not actual kill points; H3 tests identity matching, not end-to-end startup. These validation gaps remain open. |
 
 ## Waiting for an owner decision
 

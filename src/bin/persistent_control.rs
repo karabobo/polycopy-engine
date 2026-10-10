@@ -1,6 +1,9 @@
 //! Operator control for persistent copy execution.
 //!
 //! This tool writes only local persistent configuration/fuse state.  Its
+//! `reconcile-uncertain <attempt-id>` also accepts crash-left `submitting`
+//! attempts: under EngineLock it marks them uncertain, opens unknown_submission,
+//! and queries exact history without resubmitting. NotFound is not no-fill proof.
 //! `reconcile-uncertain` and `reconcile-gtd-chain-no-fill` perform strict
 //! read-only evidence lookups; neither has an order-submission path.
 
@@ -683,7 +686,7 @@ fn reconcile_uncertain_arguments(
         .first()
         .ok_or_else(|| {
             polycopy_engine::copytrading::PersistentError::Config(
-                "reconcile-uncertain requires an attempt id".to_owned(),
+                "reconcile-uncertain requires an attempt id (uncertain or crash-left submitting; query-only unless explicitly confirmed)".to_owned(),
             )
         })?
         .parse()
