@@ -354,17 +354,23 @@ pub async fn inspect_uncertain_attempt_for_operator<R>(
 where
     R: StrictTradeHistoryReader + ?Sized,
 {
-    let intent_id: Option<i64> = sqlx::query_scalar(
-        "SELECT oa.intent_id FROM order_attempts oa \
+    let row: Option<(i64, String)> = sqlx::query_as(
+        "SELECT oa.intent_id, oa.status FROM order_attempts oa \
          JOIN copy_intents ci ON ci.id = oa.intent_id \
-         WHERE oa.id = ? AND ci.account_id = ? AND oa.status = 'uncertain'",
+         WHERE oa.id = ? AND ci.account_id = ? AND oa.status IN ('submitting', 'uncertain')",
     )
     .bind(attempt_id)
     .bind(account_id)
     .fetch_optional(pool)
     .await
     .map_err(db_err)?;
-    let intent_id = intent_id.ok_or(ReconcileError::AttemptNotFound)?;
+    let (intent_id, status) = row.ok_or(ReconcileError::AttemptNotFound)?;
+    if status == "submitting" {
+        // Invoked under the operator's EngineLock: a crash-left boundary
+        // state is uncertain, never authority to send another envelope.
+        open_reconciliation_case(pool, intent_id, Some(attempt_id), "unknown_submission",
+            "operator recovery of crash-left submitting attempt").await?;
+    }
     let pending =
         load_pending_trade_history_recovery(pool, intent_id, attempt_id, queried_at).await?;
 
@@ -1963,6 +1969,30 @@ mod tests {
             case_count, 0,
             "a uniquely recovered ID is not a receipt or a failure"
         );
+    }
+
+    #[tokio::test]
+    async fn operator_inspection_recovers_crash_left_submitting_without_resubmission() {
+        // All three crash windows have the same durable boundary state:
+        // marker committed, HTTP in flight, response before classification.
+        for point in ["after-marker", "during-http", "after-http"] {
+            let db = TestDb::new().await;
+            let (intent, attempt, _) = prepared_submitting_attempt(&db).await;
+            let reader = FakeTradeHistoryReader { reply: FakeTradeHistoryReply::Trades(vec![]) };
+            let result = inspect_uncertain_attempt_for_operator(&db, &reader, 1, attempt,
+                trade_history_window().before()).await;
+            assert_eq!(result.unwrap(), OperatorUncertainLookup::NotFound, "{point}");
+            let row: (String, String) = sqlx::query_as(
+                "SELECT a.status, i.status FROM order_attempts a JOIN copy_intents i ON i.id = a.intent_id WHERE a.id = ?")
+                .bind(attempt).fetch_one(&db.pool).await.unwrap();
+            assert_eq!(row, ("uncertain".into(), "needs_reconcile".into()));
+            let cases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND case_type = 'unknown_submission'")
+                .bind(intent).fetch_one(&db.pool).await.unwrap();
+            assert_eq!(cases, 1);
+            let repeat = inspect_uncertain_attempt_for_operator(&db, &reader, 1, attempt,
+                trade_history_window().before()).await.unwrap();
+            assert_eq!(repeat, OperatorUncertainLookup::NotFound);
+        }
     }
 
     #[tokio::test]

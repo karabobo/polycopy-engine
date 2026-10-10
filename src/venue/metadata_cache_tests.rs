@@ -126,7 +126,7 @@ async fn warmed_signing_client_builds_and_signs_without_network_calls() {
     let credentials = Credentials::new(Default::default(), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(), "test".to_owned());
     let client = Client::new(&host, Config::default()).unwrap()
         .authentication_builder(&signer).credentials(credentials).authenticate().await.unwrap();
-    let adapter = IntlClobCopyAdapter { read: IntlClobReadAdapter::new(client.clone()), client, signer, markets: Default::default() };
+    let adapter = IntlClobCopyAdapter { read: IntlClobReadAdapter::new(client.clone()), client, signer, funder: None, signature_type: polymarket_client_sdk_v2::clob::types::SignatureType::Eoa, markets: Default::default() };
     let result = async {
         let condition = format!("0x{}", "11".repeat(32));
         crate::copytrading::metadata_warmer::warm_discovered_market(&adapter, &serde_json::json!({"conditionId":condition})).await;

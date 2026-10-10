@@ -45,6 +45,8 @@ pub struct IntlClobCopyAdapter {
     client: Client<Authenticated<Normal>>,
     read: IntlClobReadAdapter,
     signer: PrivateKeySigner,
+    funder: Option<Address>,
+    signature_type: SignatureType,
     markets: std::sync::Arc<tokio::sync::Mutex<HashMap<String, (tokio::time::Instant, polymarket_client_sdk_v2::clob::types::response::MarketResponse)>>>,
 }
 
@@ -125,8 +127,26 @@ impl IntlClobCopyAdapter {
             client,
             read,
             signer,
+            funder,
+            signature_type,
             markets: Default::default(),
         })
+    }
+
+    /// Validate the actual authenticated configuration, not a second reading
+    /// of environment variables. This must precede balance/history/sign calls.
+    pub async fn verify_account_identity(&self, pool: &sqlx::SqlitePool, account_id: i64)
+        -> Result<(), crate::copytrading::persistent::PersistentError> {
+        let kind = match self.signature_type {
+            SignatureType::Eoa => "eoa",
+            SignatureType::Proxy => "proxy",
+            SignatureType::GnosisSafe => "gnosis_safe",
+            SignatureType::Poly1271 => "poly1271",
+            _ => return Err(crate::copytrading::persistent::PersistentError::Config("unsupported signature type".into())),
+        };
+        let funder = self.funder.map(|value| value.to_string());
+        crate::copytrading::account_identity::verify_account_identity(pool, account_id,
+            &self.signer.address().to_string(), funder.as_deref(), kind).await
     }
 
     /// Populate the signing client's own metadata caches; never builds or signs.

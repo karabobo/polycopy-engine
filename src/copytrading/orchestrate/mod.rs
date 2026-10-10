@@ -1052,6 +1052,22 @@ where
             filled_qty: state.size_matched,
         });
     }
+    if state.size_matched < Decimal::ZERO || !matches!(
+        state.status.trim().to_ascii_lowercase().as_str(), "cancelled" | "canceled" | "expired") {
+        let mut tx = pool.begin().await
+            .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+        sqlx::query("UPDATE order_attempts SET status = 'uncertain', failure_detail = 'GTD terminal status contradicts zero matched', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND status = 'accepted'")
+            .bind(attempt.id).execute(&mut *tx).await
+            .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+        sqlx::query("UPDATE copy_intents SET status = 'needs_reconcile' WHERE id = ?")
+            .bind(intent_id).execute(&mut *tx).await
+            .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+        sqlx::query("INSERT INTO reconciliation_cases (account_id, token_id, intent_id, order_attempt_id, case_type, detail) SELECT account_id, token_id, id, ?, 'unknown_submission', 'GTD terminal status contradicts zero matched' FROM copy_intents WHERE id = ? AND NOT EXISTS (SELECT 1 FROM reconciliation_cases WHERE order_attempt_id = ? AND case_type = 'unknown_submission' AND resolved_at IS NULL)")
+            .bind(attempt.id).bind(intent_id).bind(attempt.id).execute(&mut *tx).await
+            .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+        tx.commit().await.map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+        return Ok(OrchestrateOutcome::Uncertain);
+    }
     // A terminal zero-fill GTD has reached its venue expiry/cancellation.
     // No submission ambiguity remains, so release its reservation atomically
     // with the terminal local state rather than treating it as a failed FAK.
@@ -1079,6 +1095,9 @@ where
     .execute(&mut *tx)
     .await
     .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+    crate::copytrading::persistent::release_pre_boundary_failure_with_conn(
+        &mut tx, attempt.id, "GTD ended with zero fill",
+    ).await?;
     tx.commit()
         .await
         .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
@@ -1501,7 +1520,7 @@ async fn submit_prepared_with_book<E, R>(
     marker: &impl SubmitAttemptMarker,
     intent_id: i64,
     attempt: AttemptRow,
-    now: DateTime<Utc>,
+    _now: DateTime<Utc>,
     read: R,
     book: &mut Option<Result<BookObservation, String>>,
 ) -> Result<OrchestrateOutcome, OrchestrateError>
@@ -1524,10 +1543,29 @@ where
             ));
         }
     }
+    // Preparation may have consumed the entire decision window. All marker
+    // types share this last pre-boundary check with a freshly sampled clock.
+    let deadline: Option<String> = sqlx::query_scalar(
+        "SELECT decision_deadline_at FROM copy_intents WHERE id = ?",
+    ).bind(intent_id).fetch_one(pool).await
+        .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+    let now = Utc::now();
+    if !deadline.as_deref().and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+        .is_some_and(|deadline| deadline >= now) {
+        cancel_expired_intent(pool, intent_id).await?;
+        release_pre_boundary_failure(pool, attempt.id, "decision deadline expired before submission").await?;
+        return Ok(OrchestrateOutcome::Expired);
+    }
     if let Err(error) = marker
         .mark_submitting(pool, intent_id, attempt.id, now)
         .await
     {
+        if matches!(error, OrchestrateError::Persistent(
+            crate::copytrading::persistent::PersistentError::DecisionExpired)) {
+            cancel_expired_intent(pool, intent_id).await?;
+            release_pre_boundary_failure(pool, attempt.id, "decision deadline expired before submission").await?;
+            return Ok(OrchestrateOutcome::Expired);
+        }
         // Three budget refusals mean the limit is working, not a fault: a
         // per-order ceiling (`OrderNotionalExceeded`, mapped by the marker
         // from the legacy BudgetExceeded branch), a per-Leader rolling

@@ -82,6 +82,51 @@ fn gtd_market_fixture(
         .build()
 }
 
+struct ExpiringPreparation<'a> { venue: &'a FakeVenue, pool: &'a SqlitePool }
+
+impl EnvelopeFactory for ExpiringPreparation<'_> {
+    async fn prepare(&self, decision: &SizedDecision) -> Result<PreparedOrderEnvelope, String> {
+        let envelope = self.venue.prepare(decision).await?;
+        // Deterministic preparation kill-point: time ran out during signing.
+        sqlx::query("UPDATE copy_intents SET decision_deadline_at = '2000-01-01T00:00:00Z' WHERE id = ?")
+            .bind(decision.intent_id).execute(self.pool).await.map_err(|e| e.to_string())?;
+        Ok(envelope)
+    }
+}
+
+#[tokio::test]
+async fn deadline_expired_during_preparation_never_crosses_either_submit_marker() {
+    for persistent in [false, true] {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let id = seed_pending_buy(&db).await;
+        let cfg = PersistentRuntimeConfig::from_values(1, true, "1", "10", "100", 86400, 1, 60).unwrap();
+        init_config(&db, &cfg).await.unwrap();
+        let venue = FakeVenue::succeeding(Decimal::new(5, 0));
+        let factory = ExpiringPreparation { venue: &venue, pool: &db.pool };
+        let now = Utc::now();
+        let result = if persistent {
+            execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &factory,
+                &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, now).await.unwrap()
+        } else {
+            execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &factory,
+                &EmptyHistory, id, now).await.unwrap()
+        };
+        assert_eq!(result, OrchestrateOutcome::Expired);
+        assert_eq!(venue.submit_count.load(Ordering::SeqCst), 0);
+        let row: (String, String) = sqlx::query_as("SELECT status, reserved_qty FROM copy_intents WHERE id = ?")
+            .bind(id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(row, ("cancelled".into(), "0".into()));
+        let crossed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM order_attempts WHERE submission_started_at IS NOT NULL")
+            .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(crossed, 0);
+        let reserved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM persistent_budget_reservations WHERE state = 'reserved'")
+            .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(reserved, 0);
+    }
+}
+
 struct DelayedMetadataFactory {
     venue: FakeVenue,
     warmed: std::sync::atomic::AtomicBool,
@@ -1487,6 +1532,72 @@ async fn all_accepted_gtds_are_polled_before_one_new_intent() {
     assert!(execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)),
         &venue, &venue, &EmptyHistory, work[0], Utc::now()).await.is_ok());
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn expired_zero_fill_gtd_releases_budget_for_next_signal() {
+    for matched in [Decimal::ZERO, Decimal::new(2, 0)] {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let id = seed_pending_buy(&db).await;
+        set_maker_only_policy(&db, id).await;
+        let venue = FakeVenue::succeeding(Decimal::ZERO);
+        let cfg = PersistentRuntimeConfig::from_values(1, true, "1", "5", "5", 86400, 1, 60).unwrap();
+        init_config(&db, &cfg).await.unwrap();
+        let first = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
+            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        assert_eq!(first, OrchestrateOutcome::Resting);
+        venue.set_order_status("EXPIRED");
+        *venue.size_matched_override.lock().unwrap() = Some(matched);
+        let result = poll_accepted_gtd_intent(&db, &venue, id, Utc::now()).await.unwrap();
+        let state: String = sqlx::query_scalar("SELECT state FROM persistent_budget_reservations WHERE order_attempt_id IN (SELECT id FROM order_attempts WHERE intent_id = ?)")
+            .bind(id).fetch_one(&db.pool).await.unwrap();
+        if matched == Decimal::ZERO {
+            assert_eq!(result, OrchestrateOutcome::Expired);
+            assert_eq!(state, "released_pre_boundary");
+            let next = seed_pending_buy_with_event_key(&db, "activity:after-zero-gtd").await;
+            set_maker_only_policy(&db, next).await;
+            venue.set_order_status("LIVE");
+            assert_eq!(execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
+                &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, next, Utc::now()).await.unwrap(), OrchestrateOutcome::Resting);
+        } else {
+            assert_eq!(result, OrchestrateOutcome::Filled { filled_qty: matched });
+            assert_eq!(state, "reserved");
+        }
+    }
+}
+
+#[tokio::test]
+async fn filled_class_gtd_zero_match_is_uncertain_not_expired() {
+    for status in ["MATCHED", "FILLED", "CONFIRMED", "MINED"] {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let id = seed_pending_buy(&db).await;
+        set_maker_only_policy(&db, id).await;
+        let venue = FakeVenue::succeeding(Decimal::ZERO);
+        let cfg = PersistentRuntimeConfig::from_values(1, true, "1", "10", "100", 86400, 1, 60).unwrap();
+        init_config(&db, &cfg).await.unwrap();
+        let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
+            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        assert_eq!(result, OrchestrateOutcome::Resting);
+        venue.set_order_status(status);
+        *venue.size_matched_override.lock().unwrap() = Some(Decimal::ZERO);
+        let result = poll_accepted_gtd_intent(&db, &venue, id, Utc::now()).await.unwrap();
+        assert_eq!(result, OrchestrateOutcome::Uncertain, "{status}");
+        let row: (String, String) = sqlx::query_as("SELECT a.status, i.status FROM order_attempts a JOIN copy_intents i ON i.id = a.intent_id WHERE i.id = ?")
+            .bind(id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(row, ("uncertain".into(), "needs_reconcile".into()));
+        let cases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND case_type = 'unknown_submission'")
+            .bind(id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(cases, 1);
+        let state: String = sqlx::query_scalar("SELECT state FROM persistent_budget_reservations WHERE order_attempt_id IN (SELECT id FROM order_attempts WHERE intent_id = ?)")
+            .bind(id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(state, "reserved");
+        let lots: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM position_lots").fetch_one(&db.pool).await.unwrap();
+        assert_eq!(lots, 0);
+    }
 }
 
 #[tokio::test]

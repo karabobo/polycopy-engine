@@ -8,7 +8,7 @@ Hand-off specifications live with the owner's reviewer; the file name is given w
 
 | Item | Owner | Branch | Notes |
 |---|---|---|---|
-| Code-review reliability batch (H1–H4, M1, M2, M5) | Codex | `fix/review-reliability` | Spec `review-2026-10-10-reliability-batch.md`. M1 owner decision: release the reservation when a GTD ends with zero fill. Remaining review items wait for the full report. |
+| Code-review reliability batch (H1–H4, M1, M2, M5) | Codex | `fix/review-reliability` | Spec `review-2026-10-10-reliability-batch.md`; M1 owner decision: release the reservation when a GTD ends with zero fill. Seven fixes committed and reviewed; open validation gaps: H2 replays crash-left state rather than real kill points, H3 tests identity matching rather than the full startup chain, H4 is not a full command matrix. Remaining review items wait for the full report. |
 
 ## Waiting for an owner decision
 
