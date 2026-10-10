@@ -1535,6 +1535,40 @@ async fn all_accepted_gtds_are_polled_before_one_new_intent() {
 }
 
 #[tokio::test]
+async fn expired_zero_fill_gtd_releases_budget_for_next_signal() {
+    for matched in [Decimal::ZERO, Decimal::new(2, 0)] {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let id = seed_pending_buy(&db).await;
+        set_maker_only_policy(&db, id).await;
+        let venue = FakeVenue::succeeding(Decimal::ZERO);
+        let cfg = PersistentRuntimeConfig::from_values(1, true, "1", "5", "5", 86400, 1, 60).unwrap();
+        init_config(&db, &cfg).await.unwrap();
+        let first = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
+            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        assert_eq!(first, OrchestrateOutcome::Resting);
+        venue.set_order_status("EXPIRED");
+        *venue.size_matched_override.lock().unwrap() = Some(matched);
+        let result = poll_accepted_gtd_intent(&db, &venue, id, Utc::now()).await.unwrap();
+        let state: String = sqlx::query_scalar("SELECT state FROM persistent_budget_reservations WHERE order_attempt_id IN (SELECT id FROM order_attempts WHERE intent_id = ?)")
+            .bind(id).fetch_one(&db.pool).await.unwrap();
+        if matched == Decimal::ZERO {
+            assert_eq!(result, OrchestrateOutcome::Expired);
+            assert_eq!(state, "released");
+            let next = seed_pending_buy_with_event_key(&db, "activity:after-zero-gtd").await;
+            set_maker_only_policy(&db, next).await;
+            venue.set_order_status("LIVE");
+            assert_eq!(execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
+                &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, next, Utc::now()).await.unwrap(), OrchestrateOutcome::Resting);
+        } else {
+            assert_eq!(result, OrchestrateOutcome::Filled { filled_qty: matched });
+            assert_eq!(state, "reserved");
+        }
+    }
+}
+
+#[tokio::test]
 async fn filled_class_gtd_zero_match_is_uncertain_not_expired() {
     for status in ["MATCHED", "FILLED", "CONFIRMED", "MINED"] {
         let db = TestDb::new().await;
