@@ -11,6 +11,14 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 81a19b8 — 2026-10-10 17:10 (`release/sell-canary`)
+
+- **Sells on the market tick:** sells are priced on the market tick through the same bounded resolver as ratio buys. A sub-cent sell is no longer lifted above the bids once the leader's `min_price` is 0.001.
+- **Canary:** `canary_probe` gains `POLYCOPY_CANARY_BUY_FORM=usdc|shares` (share-capped FAK experiment). Worst-case spend is hard-capped at 5 USDC, and the duplicate submission is refused for the shares form.
+- **CI:** the credential-policy step names the book sampler as the one credential-free unit.
+- **Migration:** none.
+- **Deploy note:** the ssh session dropped mid-build. The detached `cargo build` still finished. The binaries were verified (all ten required, plus the embedded commit), and `current` was switched by hand with the script's own `ln`/`mv`.
+
 ## d2a1e60 — 2026-10-10 05:00 (`release/market-tick`)
 
 - **Ratio FAK buys on the market tick:** prices follow the venue's market tick (0.001 on `btc-updown-5m`), not whole cents. Only the USDC budget is cent-rounded, and the order always uses the USDC-budget form.
