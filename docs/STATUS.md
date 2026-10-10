@@ -8,26 +8,28 @@ Hand-off specifications live with the owner's reviewer; the file name is given w
 
 | Item | Owner | Branch | Notes |
 |---|---|---|---|
-| Code-review reliability batch (H1–H4, M1, M2, M5) | Codex | `fix/review-reliability` | Spec `review-2026-10-10-reliability-batch.md`; M1 owner decision: release the reservation when a GTD ends with zero fill. Seven fixes committed and reviewed; open validation gaps: H2 replays crash-left state rather than real kill points, H3 tests identity matching rather than the full startup chain, H4 is not a full command matrix. Remaining review items wait for the full report. |
+| — | | | |
 
 ## Waiting for an owner decision
 
 | Item | Notes |
 |---|---|
 | Run the share-capped FAK canary | Tool ships in `release/sell-canary`. Procedure in `docs/PHASE_0_5_CANARY_REPORT.md` (≤ 5 USDC, owner runs it from their own shell). |
-| Leader 3 settings after the market-tick release | Planned: `min_price` 0.001, `price_tolerance_abs` 0, `price_tolerance_bps` 1000. Apply after `release/market-tick` is deployed. |
-| Leader 4 per-order cap 100 | After `release/per-order-cap` is deployed, raise the account cap and the leader cap together in the panel. |
 
 ## Follow-ups (not started)
 
 | Item | Notes |
 |---|---|
+| Remaining code-review items (Medium/Low beyond M1, M2, M5) | Triaged once the full review report is available. |
+| Reliability batch test gaps | H2 replays crash-left state rather than real kill points; H3 has no end-to-end startup test; H4 is not a full command matrix. |
 | Leader 2/3/4 trade-by-trade review | After several days on the current settings: sizing vs 20 %, slippage vs the leader, fees, latency, sell following, P&L. |
 
 ## Recently closed
 
 | Item | Release |
 |---|---|
+| Code-review reliability batch: fresh deadline at the submit marker, crash-left `submitting` recovery, credential/account binding at startup, `persistent_control` lock-before-migrate and migration-free pause, GTD zero-fill releases its reservation, SELL sizing ignores BUY reservations, filled-with-zero opens a case | `release/reliability` |
+| Leader 3 market-tick settings; leader 4 per-order cap 100 | panel, 2026-10-10 |
 | Sells priced on the market tick (sub-cent sells no longer lifted above the bids once `min_price` is 0.001) | `release/sell-canary` |
 | CI credential-policy step could never pass (book sampler) | `release/sell-canary` |
 | Ratio FAK priced on the market tick (sub-cent markets); fallback GTD shrinks to the FAK budget; bounded cold-tick lookup | `release/market-tick` |
