@@ -48,8 +48,28 @@ async fn main() {
                     .to_owned(),
             )
         })?;
-        let pool = if command == "dump-trades" {
+        if command != "init-config" && !std::path::Path::new(&db_path).is_file() {
+            return Err(polycopy_engine::copytrading::PersistentError::Config(
+                "database file does not exist; only init-config may create it".into()));
+        }
+        // Keep this guard alive through the complete command. Migration is
+        // itself a write and must never precede the engine ownership check.
+        let _command_lock = if matches!(command.as_str(), "status" | "dump-trades" | "pause" | "resume") {
+            None
+        } else {
+            Some(EngineLock::acquire_for_database(&db_path).map_err(|error|
+                polycopy_engine::copytrading::PersistentError::Config(format!("cannot acquire engine lock: {error}")))?)
+        };
+        let pool = if matches!(command.as_str(), "status" | "dump-trades") {
             polycopy_engine::copytrading::open_read_only(&db_path).await
+        } else if matches!(command.as_str(), "pause" | "resume") {
+            // Emergency fuse controls must work without loading migrations.
+            let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&db_path)
+                .create_if_missing(false).foreign_keys(true)
+                .synchronous(sqlx::sqlite::SqliteSynchronous::Full)
+                .busy_timeout(std::time::Duration::from_secs(5));
+            sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect_with(options).await
+                .map_err(polycopy_engine::copytrading::db::DbError::Connect)
         } else {
             open_and_migrate(&db_path).await
         }
@@ -127,11 +147,6 @@ async fn main() {
                 }
             }
             "init-config" => {
-                let _lock = EngineLock::acquire_for_database(&db_path).map_err(|error| {
-                    polycopy_engine::copytrading::PersistentError::Config(format!(
-                        "cannot initialize persistent config while an engine owns the database: {error}"
-                    ))
-                })?;
                 let config = PersistentRuntimeConfig::from_env()?;
                 init_persistent_config(&pool, &config).await?;
                 println!(
@@ -143,11 +158,6 @@ async fn main() {
                 );
             }
             "reconfigure" => {
-                let _lock = EngineLock::acquire_for_database(&db_path).map_err(|error| {
-                    polycopy_engine::copytrading::PersistentError::Config(format!(
-                        "cannot reconfigure persistent mode while an engine owns the database: {error}"
-                    ))
-                })?;
                 let config = PersistentRuntimeConfig::from_env()?;
                 reconfigure_persistent_config(&pool, &config).await?;
                 println!(
@@ -182,11 +192,6 @@ async fn main() {
                 println!("persistent fuse resumed: account_id={account_id} reason={reason}");
             }
             "cancel-overdue-pre-submit" => {
-                let _lock = EngineLock::acquire_for_database(&db_path).map_err(|error| {
-                    polycopy_engine::copytrading::PersistentError::Config(format!(
-                        "cannot cancel an overdue intent while an engine owns the database: {error}"
-                    ))
-                })?;
                 let account_id = account_id_from_env()?;
                 let intent_id = std::env::args()
                     .nth(2)
@@ -213,11 +218,6 @@ async fn main() {
                 );
             }
             "release-definitive-rejection" => {
-                let _lock = EngineLock::acquire_for_database(&db_path).map_err(|error| {
-                    polycopy_engine::copytrading::PersistentError::Config(format!(
-                        "cannot release a rejected reservation while an engine owns the database: {error}"
-                    ))
-                })?;
                 let account_id = account_id_from_env()?;
                 let attempt_id = std::env::args()
                     .nth(2)
@@ -238,11 +238,6 @@ async fn main() {
                 );
             }
             "resolve-exhausted-fak-no-match" => {
-                let _lock = EngineLock::acquire_for_database(&db_path).map_err(|error| {
-                    polycopy_engine::copytrading::PersistentError::Config(format!(
-                        "cannot resolve exhausted FAK retries while an engine owns the database: {error}"
-                    ))
-                })?;
                 let account_id = account_id_from_env()?;
                 let intent_id = std::env::args()
                     .nth(2)
@@ -259,11 +254,6 @@ async fn main() {
                 );
             }
             "resolve-exhausted-maker-only-crossing" => {
-                let _lock = EngineLock::acquire_for_database(&db_path).map_err(|error| {
-                    polycopy_engine::copytrading::PersistentError::Config(format!(
-                        "cannot resolve exhausted maker-only crossing retries while an engine owns the database: {error}"
-                    ))
-                })?;
                 let account_id = account_id_from_env()?;
                 let intent_id = std::env::args()
                     .nth(2)
@@ -280,11 +270,6 @@ async fn main() {
                 );
             }
             "resolve-no-virtual-lot-sell" => {
-                let _lock = EngineLock::acquire_for_database(&db_path).map_err(|error| {
-                    polycopy_engine::copytrading::PersistentError::Config(format!(
-                        "cannot resolve a sell case while an engine owns the database: {error}"
-                    ))
-                })?;
                 let account_id = account_id_from_env()?;
                 let intent_id = std::env::args()
                     .nth(2)
@@ -305,11 +290,6 @@ async fn main() {
                 );
             }
             "reconcile-gtd-chain-no-fill" => {
-                let _lock = EngineLock::acquire_for_database(&db_path).map_err(|error| {
-                    polycopy_engine::copytrading::PersistentError::Config(format!(
-                        "cannot reconcile while an engine owns the database: {error}"
-                    ))
-                })?;
                 let account_id=account_id_from_env()?;
                 let args=std::env::args().skip(2).collect::<Vec<_>>();
                 if args.len()!=1 {return Err(polycopy_engine::copytrading::PersistentError::Config(
@@ -319,21 +299,11 @@ async fn main() {
                 gtd_chain_no_fill::run(&pool,account_id,attempt_id).await?;
             }
             "reconcile-gtd-chain-historical-fill" => {
-                let _lock = EngineLock::acquire_for_database(&db_path).map_err(|error| {
-                    polycopy_engine::copytrading::PersistentError::Config(format!(
-                        "cannot correct a historical no-fill while an engine owns the database: {error}"
-                    ))
-                })?;
                 let account_id=account_id_from_env()?;
                 let (attempt_id,reason,apply)=historical_fill_arguments()?;
                 gtd_chain_historical_fill::run(&pool,account_id,attempt_id,&reason,apply).await?;
             }
             "reconcile-uncertain" => {
-                let _lock = EngineLock::acquire_for_database(&db_path).map_err(|error| {
-                    polycopy_engine::copytrading::PersistentError::Config(format!(
-                        "cannot reconcile an uncertain attempt while an engine owns the database: {error}"
-                    ))
-                })?;
                 let account_id = account_id_from_env()?;
                 let (attempt_id, confirmation) = reconcile_uncertain_arguments()?;
                 if confirmation.is_some() {
@@ -428,11 +398,6 @@ async fn main() {
                 }
             }
             "reconcile-fill" => {
-                let _lock = EngineLock::acquire_for_database(&db_path).map_err(|error| {
-                    polycopy_engine::copytrading::PersistentError::Config(format!(
-                        "cannot reconcile a recovered fill while an engine owns the database: {error}"
-                    ))
-                })?;
                 let account_id = account_id_from_env()?;
                 let attempt_id = std::env::args()
                     .nth(2)
@@ -577,11 +542,6 @@ async fn main() {
             // attempt. It does not itself prove a fill or no-fill; run
             // `reconcile-uncertain <attempt-id>` next to determine that.
             "mark-attempt-gtd-uncertain" => {
-                let _lock = EngineLock::acquire_for_database(&db_path).map_err(|error| {
-                    polycopy_engine::copytrading::PersistentError::Config(format!(
-                        "cannot mark an attempt uncertain while an engine owns the database: {error}"
-                    ))
-                })?;
                 let account_id = account_id_from_env()?;
                 let attempt_id = std::env::args()
                     .nth(2)
