@@ -1218,7 +1218,7 @@ async fn sum_other_active_reservations(
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT reserved_qty FROM copy_intents \
          WHERE account_id = ? AND token_id = ? AND id != ? \
-         AND status = 'in_progress'",
+         AND side = 'SELL' AND status = 'in_progress'",
     )
     .bind(account_id)
     .bind(token_id)
