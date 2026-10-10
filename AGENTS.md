@@ -30,6 +30,8 @@ decision.
 
 - `docs/COPY_ENGINE_BLUEPRINT.md` is the implementation specification.
 - `RELEASES.md` and `docs/STATUS.md` describe the deployed and in-flight state.
+- `docs/OPERATIONS.md` holds the owner's production commands (panel, fuse,
+  deploy, backups). Agents never run them against production.
 - This repository does **not** use a `specs/` directory (`state.yaml`,
   `release-plan.yaml` or similar). Do not create one, and do not commit
   planning, verification or report files that tooling generates. Put such
