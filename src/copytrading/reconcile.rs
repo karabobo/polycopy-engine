@@ -1966,6 +1966,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn operator_inspection_recovers_crash_left_submitting_without_resubmission() {
+        // All three crash windows have the same durable boundary state:
+        // marker committed, HTTP in flight, response before classification.
+        for point in ["after-marker", "during-http", "after-http"] {
+            let db = TestDb::new().await;
+            let (intent, attempt, _) = prepared_submitting_attempt(&db).await;
+            let reader = FakeTradeHistoryReader { reply: FakeTradeHistoryReply::Trades(vec![]) };
+            let result = inspect_uncertain_attempt_for_operator(&db, &reader, 1, attempt,
+                trade_history_window().before()).await;
+            assert_eq!(result.unwrap(), OperatorUncertainLookup::NotFound, "{point}");
+            let row: (String, String) = sqlx::query_as(
+                "SELECT a.status, i.status FROM order_attempts a JOIN copy_intents i ON i.id = a.intent_id WHERE a.id = ?")
+                .bind(attempt).fetch_one(&db.pool).await.unwrap();
+            assert_eq!(row, ("uncertain".into(), "needs_reconcile".into()));
+            let cases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND case_type = 'unknown_submission'")
+                .bind(intent).fetch_one(&db.pool).await.unwrap();
+            assert_eq!(cases, 1);
+            let repeat = inspect_uncertain_attempt_for_operator(&db, &reader, 1, attempt,
+                trade_history_window().before()).await.unwrap();
+            assert_eq!(repeat, OperatorUncertainLookup::NotFound);
+        }
+    }
+
+    #[tokio::test]
     async fn operator_inspection_reports_not_found_without_mutating_uncertain_state() {
         let db = TestDb::new().await;
         let (intent_id, attempt_id, _) = prepared_submitting_attempt(&db).await;
