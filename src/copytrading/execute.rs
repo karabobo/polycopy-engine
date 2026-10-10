@@ -2166,6 +2166,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resting_buy_reservation_does_not_reduce_sellable_lot() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        seed_leader(&db, 2).await;
+        sqlx::query("INSERT INTO position_lots (account_id, leader_id, token_id, qty) VALUES (1, 1, '123456', '10')")
+            .execute(&*db).await.unwrap();
+        let buy = seed_pending_intent(&db, 2, "123456", "BUY", "20", "0.50").await;
+        sqlx::query("UPDATE copy_intents SET status = 'in_progress', reserved_qty = '20' WHERE id = ?")
+            .bind(buy).execute(&*db).await.unwrap();
+        let sell = seed_pending_intent(&db, 1, "123456", "SELL", "1", "0.50").await;
+        let claimed = claim_or_resume_intent(&db, sell).await.unwrap().unwrap();
+        let reader = FixedBalanceReader::new(Decimal::new(10, 0), Decimal::new(100, 0));
+        let result = size_and_reserve(&db, &reader, &claimed).await.unwrap();
+        let SizingOutcome::Decision(decision) = result else { panic!("{result:?}") };
+        assert_eq!(decision.qty, Decimal::new(10, 0));
+    }
+
+    #[tokio::test]
     async fn a_second_leaders_sell_cannot_oversell_while_the_first_is_still_uncertain() {
         let db = TestDb::new().await;
         seed_account_and_schedule(&db).await;
