@@ -8,7 +8,7 @@ Hand-off specifications live with the owner's reviewer; the file name is given w
 
 | Item | Owner | Branch | Notes |
 |---|---|---|---|
-| — | | | |
+| Drain queued hot work without tick waits | Reviewer | `perf/runner-drain-hot-queue` | Serial one-hot rounds; fresh collateral per round; queue drain capped at 20 skipped waits; accepted-GTD polls retain tick cadence during draining. Awaiting review, not deployed. |
 
 ## Waiting for an owner decision
 
