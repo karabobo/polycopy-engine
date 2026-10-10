@@ -78,7 +78,13 @@ jobs:
       - name: Enforce unprivileged credential-unit policy
         run: |
           ! grep -R '^User=root\|^Group=root' deploy/systemd/*.service
-          test "$(grep -RL '^LoadCredential=' deploy/systemd/*.service | wc -l)" -eq 0
+          # Every unit that needs a secret must take it via LoadCredential.
+          # The book sampler is read-only and credential-free by design: it is
+          # the one named exemption, and it must stay credential-free.
+          credential_free="polycopy-engine-book-sampler.service"
+          missing=$(grep -RL '^LoadCredential=' deploy/systemd/*.service | xargs -n1 basename | grep -vx "$credential_free" || true)
+          test -z "$missing" || { echo "units without LoadCredential: $missing"; exit 1; }
+          ! grep -q '^LoadCredential=\|^EnvironmentFile=' "deploy/systemd/$credential_free"
           ! grep -RE '^Environment(File)?=.*POLYCOPY_CLOB_' deploy/systemd/*.service
 
   blueprint_gate:
