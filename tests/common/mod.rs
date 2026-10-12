@@ -79,7 +79,7 @@ pub async fn seed_account_and_schedule(pool: &SqlitePool, lane_count: i64) {
         "INSERT INTO leader_policy \
          (leader_id, max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
           tick_size, max_order_notional, min_leader_trade_size) \
-         VALUES (1, 315360000, 300, 100, '0.01', '10000', '1')",
+         VALUES (1, 315360000, 300, 100, '0.01', '100', '1')",
     )
     .execute(pool)
     .await
@@ -115,16 +115,16 @@ pub async fn seed_intent(
     let now = chrono::Utc::now().to_rfc3339();
     sqlx::query(
         "INSERT INTO leader_events \
-         (leader_id, canonical_event_key, condition_id, token_id, side, size, price, \
-          occurred_at, observed_at, realtime_observed) \
-         VALUES (1, ?, '0xcond', ?, ?, ?, ?, ?, ?, 1)",
+         (leader_id, canonical_event_key, condition_id, token_id, outcome_index, side, size, \
+          price, occurred_at, observed_at) \
+         VALUES (1, ?, '0xcond', ?, 0, ?, ?, ?, ?, ?)",
     )
     .bind(event_key)
     .bind(token_id)
     .bind(side)
     .bind(size)
     .bind(price)
-    .bind(now)
+    .bind(now.clone())
     .bind(now)
     .execute(pool)
     .await
@@ -197,6 +197,10 @@ pub struct VenueScript {
     pub resting_status: String,
     pub resting_matched: Mutex<Decimal>,
     pub order_lookup_error: Mutex<Option<String>>,
+    /// The market's real tick, served from the warmed cache. A SELL and a
+    /// ratio FAK BUY are both priced on it, and neither may reach the venue
+    /// on a missing tick.
+    pub market_tick: Decimal,
 }
 
 impl VenueScript {
@@ -211,6 +215,7 @@ impl VenueScript {
             resting_status: "LIVE".to_owned(),
             resting_matched: Mutex::new(Decimal::ZERO),
             order_lookup_error: Mutex::new(None),
+            market_tick: dec("0.01"),
         }
     }
 }
@@ -279,6 +284,10 @@ impl StrictTokenBalanceReader for FakeVenue {
 
 #[async_trait]
 impl StrictAccountBalanceReader for FakeVenue {
+    fn cached_market_tick(&self, _token_id: &str) -> Option<Decimal> {
+        Some(self.script.market_tick)
+    }
+
     async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
         self.log.strict_balance_reads.fetch_add(1, Ordering::SeqCst);
         Ok(*self.script.balance.lock().expect("script lock"))
@@ -370,9 +379,26 @@ impl FakeVenue {
             .lock()
             .expect("log lock")
             .push(envelope.token_id.clone());
+        // A FAK receipt is built from the venue's actual matched shares in the
+        // order's own unit: USDC budget for a BUY, shares for a SELL. A
+        // `OrderReceipt::new` built from the request size would be missing the
+        // executed principal that finalization needs.
         let size = dec(&envelope.size);
-        OrderReceipt::new(size, size, size, Decimal::ZERO)
-            .map_err(|error| SubmitError::Local(error.to_string()))
+        let price = dec(&envelope.price);
+        let receipt = if envelope.side == "BUY" {
+            let budget = envelope
+                .buy_budget_usdc
+                .as_deref()
+                .map(dec)
+                .unwrap_or(size * price);
+            // A BUY receipt carries the USDC actually spent, which is what
+            // finalization turns into a lot and a budget reservation.
+            OrderReceipt::from_fak_buy_budget(budget, budget, size)
+                .and_then(|receipt| receipt.with_executed_principal(size * price))
+        } else {
+            OrderReceipt::from_fak_sell_shares(size, size, size)
+        };
+        receipt.map_err(|error| SubmitError::Local(error.to_string()))
     }
 }
 

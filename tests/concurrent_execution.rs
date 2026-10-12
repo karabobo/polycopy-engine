@@ -25,7 +25,16 @@ mod common;
 
 use std::{sync::Arc, time::Duration};
 
-use common::{dec, seed_account_and_schedule, seed_intent, seed_lot, FakeVenue, VenueScript};
+use common::{
+    allowed_leaders, dec, seed_account_and_schedule, seed_intent, seed_lot, FakeVenue,
+    RecordingMarker, VenueScript,
+};
+
+/// Production-shaped settings: the enabled leader set the binary verifies at
+/// startup, and the single lane the deployed schedule persists.
+fn settings() -> RunnerSettings {
+    RunnerSettings::single_lane(1, dec("100")).with_allowed_leaders(allowed_leaders())
+}
 use polycopy_engine::{
     copytrading::runner::{Runner, RunnerSettings, RunnerWakeup},
     venue::execution_contract::Side,
@@ -44,18 +53,36 @@ async fn runner_single_lane_executes_every_queued_intent_in_persisted_order() {
     let second = seed_intent(&pool, "900002", Side::Buy, "20", "0.50", "runner-b").await;
 
     let (venue, log) = FakeVenue::new(VenueScript::new("1000"));
-    let runner = Runner::new(
+    let runner = Runner::new_standard(
         pool.clone(),
-        RunnerSettings::single_lane(1, 100),
+        settings(),
         venue.clone(),
         venue.clone(),
         venue.clone(),
         venue.clone(),
     );
 
-    let report = runner.run_round().await.expect("round must succeed");
-    assert_eq!(report.executed, vec![first, second]);
-    assert_eq!(report.remaining_work, 0);
+    // One lane runs one hot operation per round, exactly as the old
+    // sequential loop did, and the round reports that work remains so the
+    // loop skips its idle wait.
+    let first_round = runner.run_round().await.expect("round must succeed");
+    assert_eq!(
+        first_round.executed,
+        vec![first],
+        "runner events: {:?}",
+        first_round.events
+    );
+    assert_eq!(first_round.remaining_work, 1, "the second intent is still queued");
+    assert!(first_round.skip_wait, "a queued intent must not wait for a tick");
+
+    let second_round = runner.run_round().await.expect("round must succeed");
+    assert_eq!(
+        second_round.executed,
+        vec![second],
+        "runner events: {:?}",
+        second_round.events
+    );
+    assert_eq!(second_round.remaining_work, 0);
     assert_eq!(log.submit_count(), 2, "one submit per queued intent");
     assert_eq!(
         common::intent_row(&pool, first).await.status,
@@ -75,9 +102,9 @@ async fn runner_rescans_a_lost_notification_and_executes_each_intent_once() {
     let intent = seed_intent(&pool, "900003", Side::Buy, "20", "0.50", "rescan-a").await;
 
     let (venue, log) = FakeVenue::new(VenueScript::new("1000"));
-    let runner = Runner::new(
+    let runner = Runner::new_standard(
         pool.clone(),
-        RunnerSettings::single_lane(1, 100),
+        settings(),
         venue.clone(),
         venue.clone(),
         venue.clone(),
@@ -104,18 +131,22 @@ async fn runner_executes_a_sell_against_its_tracked_lot() {
     seed_lot(&pool, "900004", "50").await;
     let intent = seed_intent(&pool, "900004", Side::Sell, "20", "0.40", "sell-a").await;
 
-    let (venue, log) = FakeVenue::new(VenueScript::new("1000"));
-    let runner = Runner::new(
+    let mut script = VenueScript::new("1000");
+    // The strict venue position is what bounds a SELL; the tracked lot is the
+    // attribution ceiling. Both must be positive for the order to be sized.
+    script.position = dec("50");
+    let (venue, log) = FakeVenue::new(script);
+    let runner = Runner::new_standard(
         pool.clone(),
-        RunnerSettings::single_lane(1, 100),
+        settings(),
         venue.clone(),
         venue.clone(),
         venue.clone(),
         venue.clone(),
     );
     let report = runner.run_round().await.expect("round");
-    assert_eq!(report.executed, vec![intent]);
-    assert_eq!(log.submit_count(), 1);
+    assert_eq!(report.executed, vec![intent], "events: {:?}", report.events);
+    assert_eq!(log.submit_count(), 1, "runner events: {:?}", report.events);
     let row = common::intent_row(&pool, intent).await;
     assert_eq!(row.status, "completed");
     let lot: String = sqlx::query_scalar(
@@ -140,11 +171,14 @@ async fn runner_waits_on_its_wakeup_source_when_no_work_is_executed() {
     let wakeup = Arc::new(CountingWakeup::default());
     let runner = Runner::with_wakeup(
         pool,
-        RunnerSettings::single_lane(1, 100),
+        settings(),
         venue.clone(),
         venue.clone(),
         venue.clone(),
         venue.clone(),
+        Arc::new(RecordingMarker {
+            reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }),
         wakeup.clone(),
     );
     let report = runner.run_round().await.expect("round");
@@ -178,8 +212,13 @@ impl RunnerWakeup for CountingWakeup {
         false
     }
 
-    async fn wait_for_work(&self, _tick: Duration) {
-        self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        tokio::time::sleep(_tick).await;
+    fn wait_for_work(
+        &self,
+        tick: Duration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(tick).await;
+        })
     }
 }

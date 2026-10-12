@@ -42,6 +42,15 @@ pub mod persistent;
 #[cfg(feature = "execute")]
 pub mod reconcile;
 
+#[cfg(all(feature = "execute", feature = "intl_clob"))]
+pub mod registry;
+
+#[cfg(all(feature = "execute", feature = "intl_clob"))]
+pub mod runner;
+
+#[cfg(all(feature = "execute", feature = "intl_clob"))]
+pub mod funds;
+
 #[cfg(feature = "ingest")]
 pub mod ingest;
 
@@ -115,6 +124,7 @@ pub use persistent::{
     resolve_exhausted_maker_only_crossing,
     restore_reservation_and_finalize_recovered_fill,
     resume_fuse as resume_persistent_fuse, rolling_reserved_total,
-    PersistentError, PersistentRuntimeConfig, PersistentSubmitMarker, EXIT_BUDGET_STATE,
+    OwnedPersistentSubmitMarker, PersistentError, PersistentRuntimeConfig,
+    PersistentSubmitMarker, EXIT_BUDGET_STATE,
     EXIT_CONFIG, EXIT_FUSE_OPEN, EXIT_LOCK_COLLISION, EXIT_UNRESOLVED_RECOVERY,
 };

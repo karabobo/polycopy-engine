@@ -169,6 +169,44 @@ pub struct PersistentSubmitMarker<'a> {
     pub config: &'a PersistentRuntimeConfig,
 }
 
+/// Owned form of [`PersistentSubmitMarker`].
+///
+/// A lane task outlives the stack frame that started it, so the production
+/// runner cannot borrow the runtime config out of `main`. Holding the same
+/// validated values keeps the submit gate identical -- this is a lifetime
+/// change only, never a second configuration source.
+pub struct OwnedPersistentSubmitMarker {
+    pub config: PersistentRuntimeConfig,
+}
+
+impl SubmitAttemptMarker for OwnedPersistentSubmitMarker {
+    fn mark_submitting<'a>(
+        &'a self,
+        pool: &'a SqlitePool,
+        intent_id: i64,
+        attempt_id: i64,
+        now: DateTime<Utc>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), OrchestrateError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            reserve_budget_and_mark_submitting(pool, &self.config, intent_id, attempt_id, now)
+                .await
+                .map_err(|error| match error {
+                    PersistentError::BudgetExceeded { requested, .. }
+                        if requested > self.config.max_order_notional =>
+                    {
+                        OrchestrateError::Persistent(PersistentError::OrderNotionalExceeded {
+                            requested,
+                            cap: self.config.max_order_notional,
+                        })
+                    }
+                    error => OrchestrateError::Persistent(error),
+                })
+        })
+    }
+}
+
 impl SubmitAttemptMarker for PersistentSubmitMarker<'_> {
     fn mark_submitting<'a>(
         &'a self,

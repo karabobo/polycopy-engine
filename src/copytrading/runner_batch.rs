@@ -16,10 +16,25 @@ pub fn should_skip_wait(
     immediate_retry: bool,
     consecutive: u32,
 ) -> bool {
+    should_skip_wait_by_count(
+        executed.is_some_and(|id| !remaining_work.contains(&id)),
+        remaining_work.len(),
+        immediate_retry,
+        consecutive,
+    )
+}
+
+/// The same rule as [`should_skip_wait`] for a caller that knows only *how
+/// much* work is left, not which ids. Keeping one definition matters: the
+/// drain behaviour and the loop that drives it must not be able to disagree.
+pub fn should_skip_wait_by_count(
+    executed_and_no_longer_queued: bool,
+    remaining_work: usize,
+    immediate_retry: bool,
+    consecutive: u32,
+) -> bool {
     immediate_retry
-        || (consecutive < MAX_IMMEDIATE_ROUNDS
-            && !remaining_work.is_empty()
-            && executed.is_some_and(|id| !remaining_work.contains(&id)))
+        || (consecutive < MAX_IMMEDIATE_ROUNDS && remaining_work > 0 && executed_and_no_longer_queued)
 }
 
 pub fn polls_due(
