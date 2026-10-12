@@ -167,6 +167,66 @@ pub async fn set_allow_repeated_market_direction(pool: &SqlitePool) {
     .expect("policy update");
 }
 
+/// Turns an intent into an accepted resting post-only GTD without going near
+/// a venue: the poll path is about what the engine does with an order that is
+/// already on the book.
+/// A complete synthetic resting GTD envelope. `load_latest_attempt`
+/// deserializes it into the real `PreparedOrderEnvelope`, so every required
+/// field has to be present.
+pub fn resting_gtd_envelope_json(order_id: &str) -> String {
+    serde_json::json!({
+        "token_id": "900000",
+        "side": "BUY",
+        "price": "0.50",
+        "size": "20",
+        "buy_budget_usdc": "10",
+        "buy_shares_exact": false,
+        "salt": 1,
+        "order_type": "GTD",
+        "expires_at": "2099-01-01T00:00:00Z",
+        "post_only": true,
+        "expected_taker_order_id": order_id,
+        "signed_order_json": "{}",
+    })
+    .to_string()
+}
+
+pub async fn make_maker_only_and_resting(pool: &SqlitePool, intent_id: i64) {
+    sqlx::query("UPDATE leader_policy SET maker_only = 1 WHERE leader_id = 1")
+        .execute(pool)
+        .await
+        .expect("policy update");
+    // `time_in_force` on the intent only ever records FAK; the resting
+    // order's GTD lives in its attempt envelope, which is what the poll
+    // path reads.
+    sqlx::query("UPDATE copy_intents SET status = 'in_progress' WHERE id = ?")
+    .bind(intent_id)
+    .execute(pool)
+    .await
+    .expect("intent update");
+    sqlx::query(
+        "INSERT INTO order_attempts (intent_id, attempt_number, envelope_json, status, requested_qty) \
+         VALUES (?, 1, ?, 'accepted', '10')",
+    )
+    .bind(intent_id)
+    .bind(resting_gtd_envelope_json(&format!(
+        "synthetic-resting-{intent_id}"
+    )))
+    .execute(pool)
+    .await
+    .expect("attempt row");
+}
+
+/// Turns a maker-only policy back off for leaders that should use the plain
+/// marketable path.
+pub async fn set_maker_only(pool: &SqlitePool, enabled: bool) {
+    sqlx::query("UPDATE leader_policy SET maker_only = ? WHERE leader_id = 1")
+        .bind(i64::from(enabled))
+        .execute(pool)
+        .await
+        .expect("policy update");
+}
+
 pub async fn seed_lot(pool: &SqlitePool, token_id: &str, qty: &str) {
     sqlx::query(
         "INSERT INTO position_lots (account_id, leader_id, token_id, qty) VALUES (1, 1, ?, ?)",
@@ -248,6 +308,8 @@ pub struct VenueScript {
     pub allowance: Decimal,
     pub position: Decimal,
     pub submit_delay: Duration,
+    /// Venue order-lookup latency, used to make a slow poll observable.
+    pub lookup_delay: Duration,
     /// When set, every submit waits on this barrier before completing. With
     /// N parties it cannot be satisfied unless N submits are genuinely in
     /// flight at once, which is what the lane test needs to prove.
@@ -275,6 +337,7 @@ impl VenueScript {
             allowance: dec("1000000"),
             position: dec("0"),
             submit_delay: Duration::ZERO,
+            lookup_delay: Duration::ZERO,
             submit_barrier: Mutex::new(None),
             balance_barrier: Mutex::new(None),
             submit_error: Mutex::new(None),

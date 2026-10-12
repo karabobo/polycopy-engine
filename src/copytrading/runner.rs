@@ -58,7 +58,7 @@ use super::{
     plan::PolicySnapshot,
     registry::{ExecutionRegistry, IntentOwner},
     runner_batch::{
-        poll_with_fuse, polls_due, should_skip_wait_by_count, wait_unless_retry,
+        polls_due, should_skip_wait_by_count, wait_unless_retry,
     },
 };
 use crate::venue::intl_clob::{
@@ -465,6 +465,12 @@ where
         // round; nothing is dropped.
         let mut hot = Vec::with_capacity(selection.hot_work.len());
         for intent_id in selection.hot_work.clone() {
+            // Linearization point: once the circuit breaker closes, no new
+            // submission is admitted. Work already in flight keeps its state
+            // and finishes; work not yet admitted stays queued for recovery.
+            if !self.deps.gate.admission_is_open() {
+                break;
+            }
             let deps = Arc::clone(&self.deps);
             if let Some(owner) = deps.registry.try_claim_intent(intent_id) {
                 hot.push((
@@ -506,17 +512,61 @@ where
         }
 
         let mut polled = false;
-        // `true` marks a poll, whose outcome is still to be fetched;
+        // Venue lookups run on their own bounded pool, separate from the hot
+        // lanes: a resting GTD waits for the venue, and that wait must not
+        // occupy an execution slot or starve new submissions. The permit is
+        // held only across the lookup; the apply half takes the token guard
+        // and is short.
+        let queries = self
+            .deps
+            .settings
+            .max_gtd_queries
+            .max(1)
+            .min(selection.polls.len().max(1));
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(queries));
+        let poll_ids = selection.polls.clone();
+        let mut poll_handles = Vec::with_capacity(poll_ids.len());
+        for intent_id in poll_ids.iter().copied() {
+            let deps = Arc::clone(&self.deps);
+            let permit = Arc::clone(&semaphore)
+                .acquire_owned()
+                .await
+                .map_err(|_| {
+                    OrchestrateError::Execute(ExecuteError::Database(
+                        "GTD query scheduler closed".to_owned(),
+                    ))
+                });
+            poll_handles.push((intent_id, tokio::spawn(async move {
+                let permit = permit?;
+                let outcome = poll_owned(deps, intent_id).await;
+                drop(permit);
+                outcome
+            })));
+        }
+        let mut poll_outcomes: Vec<(i64, Result<OrchestrateOutcome, OrchestrateError>)> =
+            Vec::with_capacity(poll_handles.len());
+        for (intent_id, handle) in poll_handles {
+            match handle.await {
+                Ok(outcome) => poll_outcomes.push((intent_id, outcome)),
+                Err(join_error) => poll_outcomes.push((
+                    intent_id,
+                    Err(OrchestrateError::Execute(ExecuteError::Database(format!(
+                        "GTD query task for intent {intent_id} did not complete: {join_error}"
+                    )))),
+                )),
+            }
+        }
+
+        // `true` marks a poll, whose outcome has now been fetched and applied;
         // `false` marks hot work whose outcome is already known.
         type ScheduledUnit = (bool, i64, Option<Result<OrchestrateOutcome, OrchestrateError>>);
         let mut poll_iter: Vec<ScheduledUnit> = hot_outcomes
             .into_iter()
             .map(|(intent_id, outcome)| (false, intent_id, Some(outcome)))
             .chain(
-                selection
-                    .polls
-                    .iter()
-                    .map(|intent_id| (true, *intent_id, None)),
+                poll_outcomes
+                    .into_iter()
+                    .map(|(intent_id, outcome)| (true, intent_id, Some(outcome))),
             )
             .collect();
 
@@ -537,16 +587,7 @@ where
 
             let outcome = match precomputed {
                 Some(outcome) => outcome,
-                None => {
-                    poll_with_fuse(
-                        &self.deps.pool,
-                        self.deps.execution.as_ref(),
-                        self.deps.settings.account_id,
-                        intent_id,
-                        Utc::now(),
-                    )
-                    .await
-                }
+                None => continue,
             };
 
             match outcome {
@@ -813,6 +854,63 @@ where
             Arc::new(super::orchestrate::StandardSubmitAttemptMarker),
         )
     }
+}
+
+/// Polls one resting GTD: a read-only venue fetch, then a guarded apply.
+///
+/// The split is what keeps a slow lookup off the execution slots. Ownership
+/// of the intent is claimed for the whole operation so a hot execution for the
+/// same intent can never overlap its own apply, and the apply half takes the
+/// token guard so a lot write cannot interleave with another token's sizing.
+async fn poll_owned<B, E, F, H, M>(
+    deps: Arc<LaneDeps<B, E, F, H, M>>,
+    intent_id: i64,
+) -> Result<OrchestrateOutcome, OrchestrateError>
+where
+    B: StrictAccountBalanceReader + Send + Sync + 'static,
+    E: CopyExecution + Send + Sync + 'static,
+    F: EnvelopeFactory + Send + Sync + 'static,
+    H: StrictTradeHistoryReader + Send + Sync + 'static,
+    M: SubmitAttemptMarker + Send + Sync + 'static,
+{
+    let Some(owner) = deps.registry.try_claim_intent(intent_id) else {
+        return Ok(OrchestrateOutcome::NotClaimed);
+    };
+    let identity = load_intent_identity(&deps.pool, owner.intent_id()).await?;
+    let outcome = match identity {
+        Some(identity) => {
+            let fetched = super::orchestrate::fetch_accepted_gtd_status(
+                &deps.pool,
+                deps.execution.as_ref(),
+                intent_id,
+            )
+            .await?;
+            match fetched {
+                None => Ok(OrchestrateOutcome::NotClaimed),
+                Some(fetched) => {
+                    let token_guard =
+                        deps.registry.token_guard(identity.account_id, &identity.token_id);
+                    let _token = token_guard.lock().await;
+                    let market_guard = if identity.balance_within_market {
+                        Some(deps.registry.market_guard(
+                            identity.account_id,
+                            identity.leader_id,
+                            &identity.condition_id,
+                        ))
+                    } else {
+                        None
+                    };
+                    let _market = match &market_guard {
+                        Some(guard) => Some(guard.lock().await),
+                        None => None,
+                    };
+                    super::orchestrate::apply_gtd_status(&deps.pool, fetched, Utc::now()).await
+                }
+            }
+        }
+        None => Ok(OrchestrateOutcome::NotClaimed),
+    };
+    outcome
 }
 
 struct IntentIdentity {

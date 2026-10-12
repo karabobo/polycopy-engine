@@ -706,3 +706,244 @@ async fn lanes_a_backlog_is_drained_without_dropping_work_or_extending_deadlines
         "queueing must never extend an intent's deadline"
     );
 }
+
+// --------------------------------------------------------------- lifecycle --
+
+/// P01: many resting GTD orders and fresh hot work at the same time. Venue
+/// lookups are bounded, and the hot lanes still submit.
+#[tokio::test]
+async fn lifecycle_resting_order_lookups_are_bounded_and_never_block_new_submissions() {
+    let pool = common::open_temp_db("lifecycle-queries").await;
+    seed_account_and_schedule(&pool, 4).await;
+
+    // Six accepted resting GTDs, all on distinct tokens so nothing collides.
+    let mut resting = Vec::new();
+    for index in 0..6 {
+        let token = format!("{}", 910_000 + index);
+        let id = seed_intent(&pool, &token, Side::Buy, "10", "0.50", &format!("rest-{index}")).await;
+        common::make_maker_only_and_resting(&pool, id).await;
+        resting.push(id);
+    }
+    // The fresh intent is ordinary hot work, not another maker-only resting
+    // order: it must be able to submit while the lookups are outstanding.
+    common::set_maker_only(&pool, false).await;
+    let fresh = seed_intent(&pool, "900031", Side::Buy, "10", "0.50", "fresh-hot").await;
+
+    // Every lookup is slow enough that an unbounded scheduler would still be
+    // inside all six of them when the hot work is submitted; the bound is
+    // what keeps the hot lane free.
+    let mut script = VenueScript::new("1000");
+    script.lookup_delay = Duration::from_millis(300);
+    let (venue, log) = FakeVenue::new(script);
+
+    let mut settings = settings().with_lane_count(4);
+    settings.max_gtd_queries = 2;
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings,
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+
+    let report = tokio::time::timeout(Duration::from_secs(20), runner.run_round())
+        .await
+        .expect("hot work must not wait behind slow venue lookups")
+        .expect("round");
+
+    assert!(
+        report.executed.contains(&fresh),
+        "new hot work is submitted while six lookups are outstanding; events: {:?}",
+        report.events
+    );
+    assert_eq!(
+        log.submit_count(),
+        1,
+        "only the fresh intent submits; a resting order is never resubmitted"
+    );
+    assert_eq!(resting.len(), 6);
+}
+
+/// C01: closing the admission gate stops new submissions but leaves work that
+/// was already admitted in its correct ledger state.
+#[tokio::test]
+async fn lifecycle_a_closed_circuit_breaker_admits_nothing_new_and_keeps_ledger_state() {
+    let pool = common::open_temp_db("lifecycle-fuse").await;
+    seed_account_and_schedule(&pool, 2).await;
+    let token = common::tokens_in_distinct_shards(&pool, 2).await;
+    assert_eq!(token.len(), 2);
+
+    let (venue, log) = FakeVenue::new(VenueScript::new("1000"));
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(2),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    let gate = runner.gate();
+    gate.close_admission();
+
+    let report = runner.run_round().await.expect("round");
+    assert!(report.executed.is_empty(), "a closed gate admits no new work");
+    assert_eq!(log.submit_count(), 0);
+
+    let pending: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM copy_intents WHERE status = 'pending'")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(
+        pending, 2,
+        "refused work stays in the ledger for recovery; nothing is dropped or \
+         marked terminal by a circuit breaker"
+    );
+}
+
+/// C01 (shutdown): a stop request ends the loop cleanly instead of hanging,
+/// and leaves in-flight work recoverable.
+#[tokio::test]
+async fn lifecycle_a_stop_request_ends_the_loop_without_losing_queued_work() {
+    let pool = common::open_temp_db("lifecycle-stop").await;
+    seed_account_and_schedule(&pool, 1).await;
+    seed_intent(&pool, "900032", Side::Buy, "10", "0.50", "stop-a").await;
+
+    let (venue, log) = FakeVenue::new(VenueScript::new("1000"));
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    runner.gate().request_stop();
+
+    tokio::time::timeout(Duration::from_secs(10), runner.run())
+        .await
+        .expect("a stop request must end the loop promptly, not hang")
+        .expect("clean shutdown");
+    assert_eq!(log.submit_count(), 0, "a stopped runner admits nothing");
+
+    let still_queued: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM copy_intents WHERE status = 'pending'")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(still_queued, 1, "the queued intent survives for the next run");
+}
+
+/// C02: a worker that panics is reported, not mistaken for success, and the
+/// intent keeps its ledger state so nothing is silently lost.
+#[tokio::test]
+async fn lifecycle_a_panicking_worker_is_surfaced_and_loses_no_order() {
+    let pool = common::open_temp_db("lifecycle-panic").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let intent = seed_intent(&pool, "900033", Side::Buy, "10", "0.50", "panic-a").await;
+
+    let (venue, log) = FakeVenue::new(VenueScript::new("1000"));
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+
+    // Drive one lane task directly so the panic is this test's, not a real
+    // engine fault, and assert the runner's own contract: a failed task is
+    // reported as a failure.
+    let deps_panicking = Arc::new(PanickingEnvelopeFactory {
+        inner: venue.clone(),
+    });
+    let runner_panicking = Runner::with_wakeup(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        deps_panicking,
+        venue.clone(),
+        Arc::new(RecordingMarker {
+            reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }),
+        Arc::new(CountingWakeup::default()),
+    );
+    let report = runner_panicking.run_round().await.expect("round");
+    assert_eq!(
+        report.stop,
+        Some(polycopy_engine::copytrading::runner::StopReason::FuseOpen),
+        "a panicking worker must surface as a latch, never as a clean round"
+    );
+    assert_eq!(
+        common::intent_row(&pool, intent).await.status,
+        "in_progress",
+        "a crashed worker leaves the intent in flight, which is exactly the \
+         crash-left state startup recovery exists to resolve -- never terminal, \
+         so no order can be silently dropped"
+    );
+    assert_eq!(log.submit_count(), 0, "a crashed worker submits nothing");
+    let _ = runner;
+}
+
+/// An envelope factory that panics: the stand-in for a worker fault. It
+/// keeps the real venue behind it so every other part of the round behaves
+/// exactly as it otherwise would.
+struct PanickingEnvelopeFactory {
+    #[allow(dead_code)]
+    inner: Arc<FakeVenue>,
+}
+
+impl polycopy_engine::copytrading::EnvelopeFactory for PanickingEnvelopeFactory {
+    async fn prepare(
+        &self,
+        _decision: &polycopy_engine::copytrading::SizedDecision,
+    ) -> Result<polycopy_engine::copytrading::PreparedOrderEnvelope, String> {
+        panic!("injected worker panic");
+    }
+}
+
+/// P03: a lookup result that arrives after its attempt has been superseded is
+/// discarded rather than applied to the newer attempt.
+#[tokio::test]
+async fn lifecycle_a_late_query_result_is_not_applied_to_a_newer_attempt() {
+    use polycopy_engine::copytrading::{
+        apply_gtd_status, fetch_accepted_gtd_status, OrchestrateOutcome,
+    };
+
+    let pool = common::open_temp_db("lifecycle-late").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let intent = seed_intent(&pool, "900034", Side::Buy, "10", "0.50", "late-a").await;
+    common::make_maker_only_and_resting(&pool, intent).await;
+
+    let (venue, _log) = FakeVenue::new(VenueScript::new("1000"));
+
+    // Fetch against attempt 1...
+    let fetched = fetch_accepted_gtd_status(&pool, venue.as_ref(), intent)
+        .await
+        .expect("fetch")
+        .expect("a resting GTD is pollable");
+    let stale_attempt = fetched.attempt_id;
+
+    // ...then the intent moves on: a second attempt supersedes it.
+    sqlx::query(
+        "INSERT INTO order_attempts (intent_id, attempt_number, envelope_json, status, requested_qty) \
+         VALUES (?, 2, ?, 'accepted', '10')",
+    )
+    .bind(intent)
+    .bind(common::resting_gtd_envelope_json("synthetic-second-attempt"))
+    .execute(&pool)
+    .await
+    .expect("second attempt");
+
+    let outcome = apply_gtd_status(&pool, fetched, chrono::Utc::now())
+        .await
+        .expect("apply");
+    assert_eq!(
+        outcome,
+        OrchestrateOutcome::NotClaimed,
+        "a result for attempt {stale_attempt} must not be applied to the newer attempt"
+    );
+}

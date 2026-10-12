@@ -9,6 +9,8 @@ use std::{future::Future, pin::Pin};
 use rust_decimal::Decimal;
 use sqlx::SqlitePool;
 
+use crate::copytrading::VenueOrderState;
+
 use crate::{
     copytrading::{
         execute::{
@@ -391,23 +393,106 @@ pub async fn poll_accepted_gtd_intent<E: CopyExecution>(
     now: DateTime<Utc>,
 ) -> Result<OrchestrateOutcome, OrchestrateError> {
     if token_has_open_reconciliation_lock(pool, intent_id).await? {
-        return Ok(OrchestrateOutcome::Blocked("account/token needs reconciliation"));
+        return Ok(OrchestrateOutcome::Blocked(
+            "account/token needs reconciliation",
+        ));
     }
+    match fetch_accepted_gtd_status(pool, execution, intent_id).await? {
+        Some(fetched) => apply_gtd_status(pool, fetched, now).await,
+        None => Ok(OrchestrateOutcome::NotClaimed),
+    }
+}
+
+/// One read-only venue observation of a resting GTD order.
+///
+/// The fetch half deliberately performs **no** write: it does not release a
+/// reservation, does not touch a lot, and does not change an attempt. Only
+/// [`apply_gtd_status`] may do that, and only after re-checking that the
+/// result still belongs to the intent's current attempt. Splitting them is
+/// what lets a slow venue lookup run concurrently with hot execution instead
+/// of occupying an execution slot, and what stops a late result being applied
+/// to a newer attempt.
+#[derive(Debug, Clone)]
+pub struct GtdStatusFetch {
+    pub intent_id: i64,
+    pub attempt_id: i64,
+    pub order_id: String,
+    pub observed_at: DateTime<Utc>,
+    /// A failed lookup is data, not an outcome: the retry/escalation rules
+    /// belong to the apply step.
+    pub observation: Result<VenueOrderState, String>,
+}
+
+/// Reads what the venue currently says about a resting GTD. Writes nothing.
+pub async fn fetch_accepted_gtd_status<E: CopyExecution>(
+    pool: &SqlitePool,
+    execution: &E,
+    intent_id: i64,
+) -> Result<Option<GtdStatusFetch>, OrchestrateError> {
     let status: Option<String> = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ?")
         .bind(intent_id)
         .fetch_optional(pool)
         .await
         .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
     if status.as_deref() != Some("in_progress") {
-        return Ok(OrchestrateOutcome::NotClaimed);
+        return Ok(None);
     }
     let Some(attempt) = load_latest_attempt(pool, intent_id).await? else {
-        return Ok(OrchestrateOutcome::NotClaimed);
+        return Ok(None);
     };
     if attempt.status != "accepted" || attempt.envelope.order_type != "GTD" {
+        return Ok(None);
+    }
+    let order_id = attempt.envelope.expected_taker_order_id.clone();
+    let observation = execution
+        .order_for_receipt(&crate::venue::types::OrderId(order_id.clone()))
+        .await;
+    Ok(Some(GtdStatusFetch {
+        intent_id,
+        attempt_id: attempt.id,
+        order_id,
+        observed_at: Utc::now(),
+        observation,
+    }))
+}
+
+/// Applies a previously fetched observation, re-checking that it still
+/// describes the intent's current attempt.
+///
+/// A result that arrives after the intent moved on -- cancelled, superseded
+/// by a newer attempt, or finalized by another apply -- is discarded rather
+/// than applied. A *failed* observation for a superseded attempt is not
+/// discarded silently: it is left to the existing attempt-scoped
+/// reconciliation path, because evidence of a real submission cannot just be
+/// dropped.
+pub async fn apply_gtd_status(
+    pool: &SqlitePool,
+    fetched: GtdStatusFetch,
+    now: DateTime<Utc>,
+) -> Result<OrchestrateOutcome, OrchestrateError> {
+    // Re-checked at apply time as well as fetch time: an account/token can
+    // open a reconciliation case while the venue lookup is in flight, and a
+    // result that arrived across that window must not be written.
+    if token_has_open_reconciliation_lock(pool, fetched.intent_id).await? {
+        return Ok(OrchestrateOutcome::Blocked(
+            "account/token needs reconciliation",
+        ));
+    }
+    let Some(attempt) = load_latest_attempt(pool, fetched.intent_id).await? else {
+        return Ok(OrchestrateOutcome::NotClaimed);
+    };
+    if attempt.id != fetched.attempt_id {
         return Ok(OrchestrateOutcome::NotClaimed);
     }
-    poll_resting_gtd(pool, execution, intent_id, attempt, now).await
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ?")
+        .bind(fetched.intent_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+    if status.as_deref() != Some("in_progress") {
+        return Ok(OrchestrateOutcome::NotClaimed);
+    }
+    poll_resting_gtd(pool, fetched, attempt, now).await
 }
 
 #[derive(Clone)]
@@ -884,7 +969,25 @@ where
     M: SubmitAttemptMarker,
 {
     if attempt.envelope.order_type == "GTD" && attempt.status == "accepted" {
-        return poll_resting_gtd(pool, execution, claimed.intent_id, attempt, now).await;
+        // The same fetch/apply split as the poll path: the venue lookup is
+        // the only network call here, and the apply half owns every write.
+        let order_id = attempt.envelope.expected_taker_order_id.clone();
+        let observation = execution
+            .order_for_receipt(&crate::venue::types::OrderId(order_id.clone()))
+            .await;
+        return poll_resting_gtd(
+            pool,
+            GtdStatusFetch {
+                intent_id: claimed.intent_id,
+                attempt_id: attempt.id,
+                order_id,
+                observed_at: Utc::now(),
+                observation,
+            },
+            attempt,
+            now,
+        )
+        .await;
     }
     let window_count = attempts_in_window(pool, claimed.intent_id).await?;
     match permitted_recovery_action(&attempt.status, true, window_count) {
@@ -966,27 +1069,21 @@ where
     }
 }
 
-async fn poll_resting_gtd<E>(
+async fn poll_resting_gtd(
     pool: &SqlitePool,
-    execution: &E,
-    intent_id: i64,
+    fetched: GtdStatusFetch,
     attempt: AttemptRow,
     now: DateTime<Utc>,
-) -> Result<OrchestrateOutcome, OrchestrateError>
-where
-    E: CopyExecution,
-{
+) -> Result<OrchestrateOutcome, OrchestrateError> {
+    let GtdStatusFetch {
+        intent_id, observation, ..
+    } = fetched;
     // A failed order lookup during the signed GTD lifetime proves neither
     // a fill nor a zero fill. Keep the accepted attempt and its reservation;
     // subsequent ticks may retry the read, but must never resubmit the order.
     // Only after expiry plus settlement margin may a persistent lookup error
     // escalate to operator reconciliation.
-    let state = match execution
-        .order_for_receipt(&crate::venue::types::OrderId(
-            attempt.envelope.expected_taker_order_id.clone(),
-        ))
-        .await
-    {
+    let state = match observation {
         Ok(state) => state,
         Err(detail) => {
             let expiry = attempt.envelope.expires_at.as_deref()
