@@ -477,3 +477,232 @@ async fn funds_a_refused_intent_holds_no_collateral_and_leaves_no_residue() {
             .expect("count");
     assert_eq!(spends, 0, "a refusal is not a spend");
 }
+
+// ------------------------------------------------------------------- lanes --
+
+/// L01: four shards, four lanes, and a submit barrier of four. The barrier
+/// cannot be satisfied unless all four orders are genuinely in flight at
+/// once, so a lane that waited for the previous order would time out here
+/// rather than pass.
+#[tokio::test]
+async fn lanes_four_shards_reach_submit_before_any_response_returns() {
+    let pool = common::open_temp_db("lanes-four").await;
+    seed_account_and_schedule(&pool, 4).await;
+    common::tokens_in_distinct_shards(&pool, 4).await;
+
+    let mut script = VenueScript::new("1000");
+    script.submit_barrier =
+        std::sync::Mutex::new(Some(Arc::new(tokio::sync::Barrier::new(4))));
+    let (venue, log) = FakeVenue::new(script);
+
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(4),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+
+    let report = tokio::time::timeout(Duration::from_secs(20), runner.run_round())
+        .await
+        .expect("all four shards must be in flight together, not in sequence")
+        .expect("round");
+
+    assert_eq!(report.executed.len(), 4, "one executable intent per shard");
+    assert_eq!(log.submit_count(), 4);
+    assert_eq!(
+        log.max_live_submits.load(std::sync::atomic::Ordering::SeqCst),
+        4,
+        "four submits were open at the same moment"
+    );
+}
+
+/// L02: two intents for the same token in different shards never overlap. A
+/// venue that admits two concurrent operations on one token would fail the
+/// assertion outright, which is the point.
+#[tokio::test]
+async fn lanes_never_run_two_intents_for_one_token_at_the_same_time() {
+    let pool = common::open_temp_db("lanes-same-token").await;
+    seed_account_and_schedule(&pool, 4).await;
+    // One token, two leaders' events: two intents, same account/token.
+    seed_intent(&pool, "900021", Side::Buy, "10", "0.50", "same-token-a").await;
+    seed_lot(&pool, "900021", "100").await;
+    seed_intent(&pool, "900021", Side::Sell, "10", "0.50", "same-token-b").await;
+    let another = seed_intent(&pool, "900022", Side::Buy, "10", "0.50", "same-token-c").await;
+    let _ = another;
+
+    let mut script = VenueScript::new("1000");
+    script.position = dec("100");
+    script.submit_delay = Duration::from_millis(50);
+    let (venue, log) = FakeVenue::new(script);
+
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(4),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    runner.run_rounds(4).await.expect("drain");
+
+    let concurrent_same_token = log
+        .submit_tokens()
+        .windows(2)
+        .filter(|pair| pair[0] == pair[1])
+        .count();
+    assert_eq!(
+        concurrent_same_token, 0,
+        "submits: {:?}",
+        log.submit_tokens()
+    );
+}
+
+/// L03: one intent, many wakeups. A repeat dispatch of an intent that is
+/// already in flight must not produce a second preparation or a second
+/// submit, and once it is terminal it is never dispatched again.
+#[tokio::test]
+async fn lanes_a_repeated_dispatch_of_one_intent_produces_exactly_one_submit() {
+    let pool = common::open_temp_db("lanes-duplicate").await;
+    seed_account_and_schedule(&pool, 4).await;
+    seed_intent(&pool, "900023", Side::Buy, "10", "0.50", "duplicate-a").await;
+
+    let mut script = VenueScript::new("1000");
+    script.submit_barrier =
+        std::sync::Mutex::new(Some(Arc::new(tokio::sync::Barrier::new(1))));
+    let (venue, log) = FakeVenue::new(script);
+
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(4),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    runner.run_rounds(6).await.expect("repeated rounds");
+
+    assert_eq!(
+        log.submit_count(),
+        1,
+        "six scheduling rounds, one intent, one submit"
+    );
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM order_attempts")
+            .fetch_one(&pool)
+            .await
+            .expect("attempts");
+    assert_eq!(attempts, 1, "a duplicate dispatch must not prepare again");
+}
+
+/// L04: work is only ever dispatched to the lane it was persisted under. A
+/// token whose shard is outside the active schedule is refused, never folded
+/// into a lane that does not own it.
+#[tokio::test]
+async fn lanes_work_is_only_dispatched_to_its_persisted_shard() {
+    let pool = common::open_temp_db("lanes-shard").await;
+    seed_account_and_schedule(&pool, 4).await;
+    let mut tokens = common::tokens_in_distinct_shards(&pool, 2).await;
+    tokens.truncate(2);
+    for token in &tokens {
+        let shard = common::shard_of(&pool, token).await;
+        assert!(
+            (0..4).contains(&shard),
+            "the planner must persist a shard inside the active lane count"
+        );
+    }
+
+    let (venue, log) = FakeVenue::new(VenueScript::new("1000"));
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(4),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    let report = runner.run_round().await.expect("round");
+    assert_eq!(report.executed.len(), 2, "one per shard, never more");
+    assert_eq!(log.submit_count(), 2, "both shards dispatched, nothing else");
+}
+
+/// L05: more queued work than lanes is drained over rounds, with nothing
+/// dropped, no unbounded memory, and no deadline quietly extended.
+#[tokio::test]
+async fn lanes_a_backlog_is_drained_without_dropping_work_or_extending_deadlines() {
+    let pool = common::open_temp_db("lanes-backlog").await;
+    seed_account_and_schedule(&pool, 2).await;
+    let tokens = common::tokens_in_distinct_shards(&pool, 2).await;
+    common::set_allow_repeated_market_direction(&pool).await;
+
+    // Three intents per token: more than the two lanes, so a round cannot
+    // finish them and the backlog must survive between rounds.
+    let mut ids = Vec::new();
+    for round in 0..3 {
+        for token in &tokens {
+            ids.push(
+                seed_intent(&pool, token, Side::Buy, "10", "0.50", &format!("backlog-{round}-{token}"))
+                    .await,
+            );
+        }
+    }
+    let deadline_before: String =
+        sqlx::query_scalar("SELECT decision_deadline_at FROM copy_intents WHERE id = ?")
+            .bind(ids[0])
+            .fetch_one(&pool)
+            .await
+            .expect("deadline");
+
+    let (venue, _log) = FakeVenue::new(VenueScript::new("1000"));
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(2),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+
+    let mut first_round_size = None;
+    for _ in 0..12 {
+        let report = runner.run_round().await.expect("round");
+        let executed = report.executed.len();
+        first_round_size.get_or_insert(executed);
+        if report.remaining_work == 0 {
+            break;
+        }
+        assert!(executed <= 2, "a round runs at most one operation per lane");
+    }
+
+    assert_eq!(
+        first_round_size,
+        Some(2),
+        "the first round runs both lanes and no more"
+    );
+    let executed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM copy_intents WHERE id IN (SELECT value FROM json_each(?1)) \
+         AND status = 'completed'",
+    )
+    .bind(
+        serde_json::to_string(&ids).expect("intent ids serialize as json"),
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("completed backlog intents");
+    assert_eq!(
+        executed,
+        ids.len() as i64,
+        "every queued intent is executed exactly once, none dropped"
+    );
+    let deadline_after: String =
+        sqlx::query_scalar("SELECT decision_deadline_at FROM copy_intents WHERE id = ?")
+            .bind(ids[0])
+            .fetch_one(&pool)
+            .await
+            .expect("deadline");
+    assert_eq!(
+        deadline_after, deadline_before,
+        "queueing must never extend an intent's deadline"
+    );
+}

@@ -154,6 +154,19 @@ pub async fn set_fixed_share_policy(pool: &SqlitePool, shares: &str) {
         .expect("policy update");
 }
 
+/// Lets one leader queue a second same-direction order for the same market.
+/// Without this the planner's market/direction backstop rejects the repeat at
+/// planning time, which is correct engine behaviour but makes it impossible
+/// to build a backlog for a queueing test.
+pub async fn set_allow_repeated_market_direction(pool: &SqlitePool) {
+    sqlx::query(
+        "UPDATE leader_policy SET allow_repeated_market_direction = 1 WHERE leader_id = 1",
+    )
+    .execute(pool)
+    .await
+    .expect("policy update");
+}
+
 pub async fn seed_lot(pool: &SqlitePool, token_id: &str, qty: &str) {
     sqlx::query(
         "INSERT INTO position_lots (account_id, leader_id, token_id, qty) VALUES (1, 1, ?, ?)",
