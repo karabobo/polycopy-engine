@@ -1,0 +1,427 @@
+//! Synthetic venue + database harness for `tests/concurrent_execution.rs`.
+//!
+//! Every identifier here is synthetic (leader `0xleader`, condition `0xcond`,
+//! token `900001`, account `1`). No wallet address, order hash, transaction
+//! hash or real token id appears in this file, and nothing in it reaches a
+//! network: the venue is an in-process fake, so a failing test can never
+//! place a real order.
+//!
+//! This file is *only* a venue and a fixture builder. Every scheduling,
+//! funding, ownership and lifecycle decision under test is made by production
+//! code (`polycopy_engine::copytrading::...`), never by the harness.
+
+#![allow(dead_code)]
+
+use std::{
+    collections::BTreeSet,
+    env, process,
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use async_trait::async_trait;
+use polycopy_engine::{
+    copytrading::{
+        open_and_migrate, CopyExecution, EnvelopeFactory, OrderId, PreparedOrderEnvelope, Side,
+        SizedDecision, SubmitAttemptMarker, SubmitError, VenueOrderState,
+    },
+    venue::fees::TakerFees,
+    AccountTrade, OrderReceipt, OutcomeTokenId, StrictAccountBalanceReader,
+    StrictCollateralError, StrictPositionError, StrictTokenBalanceReader, StrictTradeHistoryError,
+    StrictTradeHistoryReader,
+};
+use rust_decimal::Decimal;
+use sqlx::SqlitePool;
+
+// ---------------------------------------------------------------- database --
+
+pub async fn open_temp_db(tag: &str) -> SqlitePool {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system time must be after the Unix epoch")
+        .as_nanos();
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = env::temp_dir().join(format!(
+        "polycopy-engine-concurrency-{tag}-{}-{nonce}-{counter}.sqlite",
+        process::id()
+    ));
+    open_and_migrate(&path)
+        .await
+        .expect("migrations must apply to a fresh database")
+}
+
+pub async fn seed_account_and_schedule(pool: &SqlitePool, lane_count: i64) {
+    sqlx::query(
+        "INSERT INTO accounts (id, label, signing_address, signature_type) \
+         VALUES (1, 'primary', '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'eoa')",
+    )
+    .execute(pool)
+    .await
+    .expect("account row");
+    sqlx::query(
+        "INSERT INTO leader_config (id, label, enabled, activation_at) \
+         VALUES (1, 'leader-one', 1, '2020-01-01T00:00:00Z')",
+    )
+    .execute(pool)
+    .await
+    .expect("leader row");
+    sqlx::query(
+        "INSERT INTO leader_wallet_aliases (leader_id, address, enabled) VALUES (1, '0xleader', 1)",
+    )
+    .execute(pool)
+    .await
+    .expect("alias row");
+    sqlx::query(
+        "INSERT INTO leader_policy \
+         (leader_id, max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
+          tick_size, max_order_notional, min_leader_trade_size) \
+         VALUES (1, 315360000, 300, 100, '0.01', '10000', '1')",
+    )
+    .execute(pool)
+    .await
+    .expect("policy row");
+    sqlx::query(
+        "INSERT INTO execution_schedule (id, shard_scheme_version, shard_algorithm, lane_count) \
+         VALUES (1, 1, 'hash_mod_lane_count', ?)",
+    )
+    .bind(lane_count)
+    .execute(pool)
+    .await
+    .expect("schedule row");
+}
+
+pub fn allowed_leaders() -> BTreeSet<i64> {
+    BTreeSet::from([1])
+}
+
+/// Inserts one canonical leader event and plans it into a copy intent.
+/// Returns the intent id.
+pub async fn seed_intent(
+    pool: &SqlitePool,
+    token_id: &str,
+    side: Side,
+    size: &str,
+    price: &str,
+    event_key: &str,
+) -> i64 {
+    let side = match side {
+        Side::Buy => "BUY",
+        Side::Sell => "SELL",
+    };
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO leader_events \
+         (leader_id, canonical_event_key, condition_id, token_id, side, size, price, \
+          occurred_at, observed_at, realtime_observed) \
+         VALUES (1, ?, '0xcond', ?, ?, ?, ?, ?, ?, 1)",
+    )
+    .bind(event_key)
+    .bind(token_id)
+    .bind(side)
+    .bind(size)
+    .bind(price)
+    .bind(now)
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("leader event row");
+    polycopy_engine::copytrading::plan_next_batch(pool, 1)
+        .await
+        .expect("planner must accept a synthetic event");
+    sqlx::query_scalar(
+        "SELECT ci.id FROM copy_intents ci JOIN leader_events le ON le.id = ci.event_id \
+         WHERE le.canonical_event_key = ?",
+    )
+    .bind(event_key)
+    .fetch_one(pool)
+    .await
+    .expect("planned intent row")
+}
+
+/// Seeds the confirmed virtual lot a SELL is sized against.
+pub async fn seed_lot(pool: &SqlitePool, token_id: &str, qty: &str) {
+    sqlx::query(
+        "INSERT INTO position_lots (account_id, leader_id, token_id, qty) VALUES (1, 1, ?, ?)",
+    )
+    .bind(token_id)
+    .bind(qty)
+    .execute(pool)
+    .await
+    .expect("lot row");
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntentRow {
+    pub status: String,
+    pub rejection_reason: String,
+    pub planned_qty: String,
+    pub reserved_qty: String,
+}
+
+pub async fn intent_row(pool: &SqlitePool, intent_id: i64) -> IntentRow {
+    let (status, reason, qty, reserved): (String, Option<String>, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT status, rejection_reason, planned_qty, reserved_qty FROM copy_intents WHERE id = ?",
+        )
+        .bind(intent_id)
+        .fetch_one(pool)
+        .await
+        .expect("intent row");
+    IntentRow {
+        status,
+        rejection_reason: reason.unwrap_or_default(),
+        planned_qty: qty.unwrap_or_default(),
+        reserved_qty: reserved.unwrap_or_default(),
+    }
+}
+
+// ------------------------------------------------------------------- venue --
+
+/// Everything the synthetic venue is told to do. Plain data only, so a test
+/// can build a fully deterministic world and replay it.
+pub struct VenueScript {
+    pub balance: Mutex<Decimal>,
+    pub allowance: Decimal,
+    pub position: Decimal,
+    pub submit_delay: Duration,
+    /// When set, every submit waits on this barrier before completing. With
+    /// N parties it cannot be satisfied unless N submits are genuinely in
+    /// flight at once, which is what the lane test needs to prove.
+    pub submit_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    /// When set, `submit_exact_envelope` returns this transport failure once.
+    pub submit_error: Mutex<Option<String>>,
+    pub resting_status: String,
+    pub resting_matched: Mutex<Decimal>,
+    pub order_lookup_error: Mutex<Option<String>>,
+}
+
+impl VenueScript {
+    pub fn new(balance: &str) -> Self {
+        Self {
+            balance: Mutex::new(dec(balance)),
+            allowance: dec("1000000"),
+            position: dec("0"),
+            submit_delay: Duration::ZERO,
+            submit_barrier: Mutex::new(None),
+            submit_error: Mutex::new(None),
+            resting_status: "LIVE".to_owned(),
+            resting_matched: Mutex::new(Decimal::ZERO),
+            order_lookup_error: Mutex::new(None),
+        }
+    }
+}
+
+/// Records every venue call so a test can assert what actually crossed the
+/// network boundary, how often, and how many were simultaneously open.
+#[derive(Default)]
+pub struct VenueLog {
+    pub submits: Mutex<Vec<String>>,
+    pub submit_arrivals: AtomicUsize,
+    pub strict_balance_reads: AtomicUsize,
+    pub live_submits: AtomicUsize,
+    pub max_live_submits: AtomicUsize,
+    pub order_lookups: AtomicUsize,
+    pub concurrent_lookups: AtomicUsize,
+    pub max_concurrent_lookups: AtomicUsize,
+}
+
+impl VenueLog {
+    pub fn submit_count(&self) -> usize {
+        self.submits.lock().expect("log lock").len()
+    }
+
+    pub fn submit_tokens(&self) -> Vec<String> {
+        self.submits.lock().expect("log lock").clone()
+    }
+}
+
+pub struct FakeVenue {
+    pub script: VenueScript,
+    pub log: Arc<VenueLog>,
+}
+
+impl FakeVenue {
+    pub fn new(script: VenueScript) -> (Arc<Self>, Arc<VenueLog>) {
+        let log = Arc::new(VenueLog::default());
+        let venue = Arc::new(Self {
+            script,
+            log: log.clone(),
+        });
+        (venue, log)
+    }
+
+    fn enter_submit(&self) {
+        let live = self.log.live_submits.fetch_add(1, Ordering::SeqCst) + 1;
+        self.log.max_live_submits.fetch_max(live, Ordering::SeqCst);
+        self.log.submit_arrivals.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+pub fn dec(value: &str) -> Decimal {
+    value
+        .parse()
+        .unwrap_or_else(|_| panic!("{value} must be a decimal literal"))
+}
+
+#[async_trait]
+impl StrictTokenBalanceReader for FakeVenue {
+    async fn position_for_token_strict(
+        &self,
+        _token_id: &OutcomeTokenId,
+    ) -> Result<Decimal, StrictPositionError> {
+        Ok(self.script.position)
+    }
+}
+
+#[async_trait]
+impl StrictAccountBalanceReader for FakeVenue {
+    async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
+        self.log.strict_balance_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(*self.script.balance.lock().expect("script lock"))
+    }
+
+    async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError> {
+        Ok(self.script.allowance)
+    }
+
+    async fn taker_fees(&self, _token_id: &str) -> Result<TakerFees, String> {
+        Ok(TakerFees {
+            rate: Decimal::ZERO,
+            exponent: 0,
+        })
+    }
+}
+
+#[async_trait]
+impl StrictTradeHistoryReader for FakeVenue {
+    async fn trades_for_token_between(
+        &self,
+        _token_id: &OutcomeTokenId,
+        _after: chrono::DateTime<chrono::Utc>,
+        _before: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<AccountTrade>, StrictTradeHistoryError> {
+        Ok(Vec::new())
+    }
+}
+
+impl CopyExecution for FakeVenue {
+    async fn position_for_token_strict(&self, _token_id: &str) -> Result<Decimal, String> {
+        Ok(self.script.position)
+    }
+
+    async fn order_for_receipt(&self, order_id: &OrderId) -> Result<VenueOrderState, String> {
+        let live = self.log.concurrent_lookups.fetch_add(1, Ordering::SeqCst) + 1;
+        self.log.max_concurrent_lookups.fetch_max(live, Ordering::SeqCst);
+        self.log.order_lookups.fetch_add(1, Ordering::SeqCst);
+        let outcome = match self.script.order_lookup_error.lock().expect("script lock").take() {
+            Some(detail) => Err(detail),
+            None => Ok(VenueOrderState {
+                order_id: order_id.clone(),
+                status: self.script.resting_status.clone(),
+                size_matched: *self.script.resting_matched.lock().expect("script lock"),
+            }),
+        };
+        self.log.concurrent_lookups.fetch_sub(1, Ordering::SeqCst);
+        outcome
+    }
+
+    async fn query_prepared_envelope(
+        &self,
+        _envelope: &PreparedOrderEnvelope,
+    ) -> Result<Option<OrderReceipt>, String> {
+        Ok(None)
+    }
+
+    async fn submit_exact_envelope(
+        &self,
+        envelope: &PreparedOrderEnvelope,
+    ) -> Result<OrderReceipt, SubmitError> {
+        self.enter_submit();
+        let outcome = self.submit_inner(envelope).await;
+        self.log.live_submits.fetch_sub(1, Ordering::SeqCst);
+        outcome
+    }
+}
+
+impl FakeVenue {
+    async fn submit_inner(
+        &self,
+        envelope: &PreparedOrderEnvelope,
+    ) -> Result<OrderReceipt, SubmitError> {
+        // Bind before awaiting: a `std::sync::MutexGuard` held across an await
+        // point would make this future non-Send, and the runner spawns it.
+        let barrier = { self.script.submit_barrier.lock().expect("script lock").clone() };
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+        }
+        if !self.script.submit_delay.is_zero() {
+            tokio::time::sleep(self.script.submit_delay).await;
+        }
+        let injected = { self.script.submit_error.lock().expect("script lock").take() };
+        if let Some(detail) = injected {
+            return Err(SubmitError::Transport(detail));
+        }
+        self.log
+            .submits
+            .lock()
+            .expect("log lock")
+            .push(envelope.token_id.clone());
+        let size = dec(&envelope.size);
+        OrderReceipt::new(size, size, size, Decimal::ZERO)
+            .map_err(|error| SubmitError::Local(error.to_string()))
+    }
+}
+
+impl EnvelopeFactory for FakeVenue {
+    async fn prepare(&self, decision: &SizedDecision) -> Result<PreparedOrderEnvelope, String> {
+        Ok(PreparedOrderEnvelope {
+            token_id: decision.token_id.clone(),
+            side: match decision.side {
+                Side::Buy => "BUY".to_owned(),
+                Side::Sell => "SELL".to_owned(),
+            },
+            price: decision.limit_price.to_string(),
+            size: decision.qty.to_string(),
+            buy_budget_usdc: decision.buy_budget.map(|b| b.to_string()),
+            buy_shares_exact: decision.buy_shares_exact,
+            salt: 1,
+            order_type: "FAK".to_owned(),
+            expires_at: None,
+            post_only: false,
+            expected_taker_order_id: format!("synthetic-order-{}", decision.token_id),
+            signed_order_json: "{}".to_owned(),
+        })
+    }
+}
+
+/// Records how many intents reached the submit gate, so a test can assert the
+/// runner really submitted rather than short-circuiting on a refusal.
+pub struct RecordingMarker {
+    pub reached: Arc<AtomicUsize>,
+}
+
+impl SubmitAttemptMarker for RecordingMarker {
+    fn mark_submitting<'a>(
+        &'a self,
+        _pool: &'a SqlitePool,
+        _intent_id: i64,
+        _attempt_id: i64,
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<(), polycopy_engine::copytrading::OrchestrateError>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            self.reached.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+}
