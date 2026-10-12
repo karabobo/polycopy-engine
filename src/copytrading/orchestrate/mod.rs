@@ -793,8 +793,9 @@ where
     let Some(claimed) = claim_or_resume_intent(pool, intent_id).await? else {
         return Ok(OrchestrateOutcome::NotClaimed);
     };
-    if claimed.side == super::execute::Side::Buy {
-        super::timing::mark_buy();
+    match claimed.side {
+        super::execute::Side::Buy => super::timing::mark_buy(),
+        super::execute::Side::Sell => super::timing::mark_sell(),
     }
 
     if let Some(attempt) = load_latest_attempt(pool, intent_id).await? {

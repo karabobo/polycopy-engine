@@ -750,6 +750,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     // lazily; a read-modify-write under it could read state, lose the race,
     // and write on top of the winner. `BEGIN IMMEDIATE` takes the write lock
     // up front, matching the submit gate in `persistent.rs`.
+    let admission_span = super::timing::span(super::timing::Stage::Admission);
     let mut conn = pool
         .acquire()
         .await
@@ -780,6 +781,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             .execute(&mut *conn)
             .await
             .map_err(|error| ExecuteError::Database(error.to_string()))?;
+        drop(admission_span);
         return Ok(SizingOutcome::Rejected(reason));
     }
     let updated = sqlx::query(
@@ -805,6 +807,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         .execute(&mut *conn)
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    drop(admission_span);
 
     if updated.rows_affected() == 0 {
         // Revalidation failed: the intent moved out of in_progress under us
@@ -1842,6 +1845,18 @@ async fn finalize_receipt_transaction(
 /// Transaction-aware variant used by operator recovery so restoring a budget
 /// reservation, applying the confirmed lot delta, finalizing the attempt, and
 /// closing its case can commit together.
+/// Pool-scoped finalization used by operator recovery and by the idempotent
+/// replay path: one receipt may be applied any number of times, and only the
+/// first application has an effect.
+pub async fn finalize_receipt_replay(
+    pool: &SqlitePool,
+    intent_id: i64,
+    attempt_id: i64,
+    receipt: &OrderReceipt,
+) -> Result<(), ExecuteError> {
+    finalize_receipt_transaction(pool, intent_id, attempt_id, receipt, false).await
+}
+
 pub(crate) async fn finalize_receipt_with_conn(
     conn: &mut sqlx::SqliteConnection,
     intent_id: i64,

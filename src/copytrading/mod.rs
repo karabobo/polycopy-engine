@@ -22,7 +22,7 @@ pub mod setup;
 pub mod execute;
 
 #[cfg(feature = "execute")]
-pub(crate) mod timing;
+pub mod timing;
 
 #[cfg(feature = "copy_run")]
 pub mod metadata_warmer;
@@ -84,7 +84,8 @@ pub use dashboard::{
 
 #[cfg(feature = "execute")]
 pub use execute::{
-    cancel_overdue_pre_submit_intent, execute_intent, finalize_receipt, ExecuteError,
+    cancel_overdue_pre_submit_intent, execute_intent, finalize_receipt,
+    finalize_receipt_replay, ExecuteError,
     ExecutionOutcome, OrderSubmitter, Side, SizedDecision,
 };
 

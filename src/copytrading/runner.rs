@@ -795,6 +795,12 @@ where
         return Ok(OrchestrateOutcome::NotClaimed);
     }
 
+    // Queue time is everything between being dispatched and being allowed to
+    // execute. It is recorded here, in the dispatcher, because the
+    // instrumented future does not exist yet: this wait is a different thing
+    // from any stage inside the order's own work, and conflating the two is
+    // how a queueing regression hides inside a latency number.
+    let queued_at = tokio::time::Instant::now();
     let token_guard = deps.registry.token_guard(identity.account_id, &identity.token_id);
     let _token = token_guard.lock().await;
 
@@ -812,6 +818,8 @@ where
         Some(guard) => Some(guard.lock().await),
         None => None,
     };
+
+    super::timing::record_queue_wait(intent_id, queued_at.elapsed());
 
     execute_one_intent_with_marker(
         &deps.pool,
