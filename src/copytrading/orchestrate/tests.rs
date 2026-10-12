@@ -4182,6 +4182,42 @@ async fn a_terminal_status_with_zero_matched_size_opens_an_unknown_submission_ca
 }
 
 #[tokio::test]
+async fn maker_only_leader_proportional_sell_uses_fak_for_new_and_resumed_decisions() {
+    for resumed in [false, true] {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        sqlx::query("INSERT INTO position_lots (account_id, leader_id, token_id, qty) VALUES (1, 1, '123456', '10')")
+            .execute(&db.pool).await.unwrap();
+        let intent = seed_pending_sell(&db).await;
+        set_maker_only_policy(&db, intent).await;
+        sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.size_ratio', '0.2') WHERE id = ?")
+            .bind(intent).execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE leader_events SET size = '30' WHERE id = (SELECT event_id FROM copy_intents WHERE id = ?)")
+            .bind(intent).execute(&db.pool).await.unwrap();
+        if resumed {
+            sqlx::query("UPDATE copy_intents SET status = 'in_progress', planned_qty = '6', planned_price = '0.50', planned_notional_usdc = '3', reserved_qty = '6' WHERE id = ?")
+                .bind(intent).execute(&db.pool).await.unwrap();
+        }
+        let venue = FakeVenue::succeeding(Decimal::new(6, 0));
+        let outcome = execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
+            &EmptyHistory, intent, Utc::now()).await.unwrap();
+        assert_eq!(outcome, OrchestrateOutcome::Filled { filled_qty: Decimal::new(6, 0) }, "resumed={resumed}");
+        let json: String = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
+            .bind(intent).fetch_one(&db.pool).await.unwrap();
+        let envelope: PreparedOrderEnvelope = serde_json::from_str(&json).unwrap();
+        assert_eq!(envelope.side, "SELL");
+        assert_eq!(envelope.order_type, "FAK");
+        assert_eq!(envelope.size, "6");
+        assert!(!envelope.post_only);
+        let qty: String = sqlx::query_scalar("SELECT qty FROM position_lots WHERE leader_id = 1 AND token_id = '123456'")
+            .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(qty, "4");
+        assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
 async fn a_sell_fill_decrements_the_leader_virtual_lot() {
     // P0-4 (end-to-end): the SELL path was zero-covered by the
     // orchestrator tests before this round. The `execute` module
