@@ -2198,6 +2198,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proportional_sell_sizes_caps_and_accounts_only_the_confirmed_exit() {
+        for (event, lot, balance, expected) in [
+            ("30", "10", "100", "6"),
+            ("30", "3", "100", "3"),
+            ("30", "10", "4", "4"),
+            ("30.09", "10", "100", "6.01"),
+        ] {
+            let db = TestDb::new().await;
+            seed_account_and_schedule(&db).await;
+            seed_leader(&db, 1).await;
+            sqlx::query("INSERT INTO position_lots (account_id, leader_id, token_id, qty) VALUES (1, 1, '123456', ?)")
+                .bind(lot).execute(&*db).await.unwrap();
+            let intent = seed_pending_intent(&db, 1, "123456", "SELL", event, "0.50").await;
+            sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.size_ratio', '0.2') WHERE id = ?")
+                .bind(intent).execute(&*db).await.unwrap();
+            let reader = FixedBalanceReader::new(balance.parse().unwrap(), Decimal::new(100, 0));
+            let outcome = execute_intent(&db, &reader, &FullFillSubmitter, intent).await.unwrap();
+            let expected: Decimal = expected.parse().unwrap();
+            assert_eq!(outcome, Some(ExecutionOutcome::Filled { filled_qty: expected }), "event={event} lot={lot} balance={balance}");
+            assert_eq!(lot_qty(&db, 1, "123456").await, lot.parse::<Decimal>().unwrap() - expected);
+        }
+    }
+
+    #[tokio::test]
     async fn resting_buy_reservation_does_not_reduce_sellable_lot() {
         let db = TestDb::new().await;
         seed_account_and_schedule(&db).await;
