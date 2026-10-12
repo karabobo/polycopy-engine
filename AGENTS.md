@@ -41,7 +41,8 @@ decision.
 
 - **Pushing:** the GitHub repository is private.
   - You may push **your own feature branch** (`git push -u origin <branch>`).
-  - **Never push to `main` or to any `release/*` branch.**
+  - You may push reviewed changes to `main` when the owner requests it.
+  - **Never push to any `release/*` branch.**
   - **Never force-push** (`--force`, `--force-with-lease`, `+refspec`).
   - **Never delete remote branches or tags.**
   - The owner's reviewer merges reviewed branches into a release branch; you do
