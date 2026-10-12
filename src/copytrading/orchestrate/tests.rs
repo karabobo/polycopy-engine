@@ -4208,7 +4208,7 @@ async fn maker_only_leader_proportional_sell_uses_fak_for_new_and_resumed_decisi
         let envelope: PreparedOrderEnvelope = serde_json::from_str(&json).unwrap();
         assert_eq!(envelope.side, "SELL");
         assert_eq!(envelope.order_type, "FAK");
-        assert_eq!(envelope.size, "6");
+        assert_eq!(envelope.size.parse::<Decimal>().unwrap(), Decimal::new(6, 0));
         assert!(!envelope.post_only);
         let qty: String = sqlx::query_scalar("SELECT qty FROM position_lots WHERE leader_id = 1 AND token_id = '123456'")
             .fetch_one(&db.pool).await.unwrap();

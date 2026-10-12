@@ -14,7 +14,7 @@ Hand-off specifications live with the owner's reviewer; the file name is given w
 
 | Item | Notes |
 |---|---|
-| Proportional SELL following | `fix/proportional-sell`: SELL follows event shares × persisted size_ratio, capped by attributed lot and strict available balance; awaiting review/release. |
+| Proportional SELL following | `fix/proportional-sell`: SELL follows event shares × persisted size_ratio, capped by attributed lot and strict available balance. Maker-only applies to BUY; new and resumed SELL decisions use FAK. Awaiting review/release. |
 | Run the share-capped FAK canary | Tool ships in `release/sell-canary`. Procedure in `docs/PHASE_0_5_CANARY_REPORT.md` (≤ 5 USDC, owner runs it from their own shell). |
 
 ## Follow-ups (not started)

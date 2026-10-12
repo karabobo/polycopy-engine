@@ -291,11 +291,11 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             buy_shares_exact: claimed.side == Side::Buy
                 && (policy.max_order_shares.is_some() || policy.size_ratio.is_some())
                 && (policy.maker_only || policy.size_ratio.is_none()),
-            maker_only: policy.maker_only,
+            maker_only: claimed.side == Side::Buy && policy.maker_only,
         }));
     }
 
-    let use_market_tick_sell = claimed.side == Side::Sell && !policy.maker_only;
+    let use_market_tick_sell = claimed.side == Side::Sell;
     let ratio_fak_buy = claimed.side == Side::Buy && policy.size_ratio.is_some() && !policy.maker_only;
     let tick_size: Decimal = if ratio_fak_buy {
         match balance_reader.cached_market_tick(&claimed.token_id) {
@@ -772,7 +772,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         buy_shares_exact: claimed.side == Side::Buy
             && (policy.max_order_shares.is_some() || policy.size_ratio.is_some())
             && (policy.maker_only || policy.size_ratio.is_none()),
-        maker_only: policy.maker_only,
+        maker_only: claimed.side == Side::Buy && policy.maker_only,
     }))
 }
 
