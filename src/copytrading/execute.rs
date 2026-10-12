@@ -374,8 +374,27 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             )
             .await?;
             let account_sellable = (strict_available - other_reservations).max(Decimal::ZERO);
-            let sell_qty =
-                round_order_qty_down(leader_lot.min(account_sellable).max(Decimal::ZERO));
+            // Apply the same persisted copy ratio to each BUY and SELL event.
+            // Legacy fixed-share/notional policies retain full-lot exits.
+            let target_sell = match policy.size_ratio.as_deref() {
+                Some(raw_ratio) => {
+                    let ratio: Decimal = raw_ratio.parse().map_err(|_| {
+                        ExecuteError::InvalidDecimal("leader_policy.size_ratio")
+                    })?;
+                    if ratio <= Decimal::ZERO || ratio > Decimal::ONE {
+                        return Ok(SizingOutcome::Rejected("SELL size_ratio must be in (0, 1]"));
+                    }
+                    let target = round_order_qty_down(load_event_size(pool, claimed.intent_id).await? * ratio);
+                    if target <= Decimal::ZERO {
+                        return Ok(SizingOutcome::Rejected("size_ratio produced a non-positive sell target"));
+                    }
+                    target
+                }
+                None => leader_lot,
+            };
+            let sell_qty = round_order_qty_down(
+                target_sell.min(leader_lot).min(account_sellable).max(Decimal::ZERO),
+            );
             if sell_qty <= Decimal::ZERO {
                 // A lot this account filled moments ago is not drift: the
                 // venue's balance view simply trails its own matching engine.
@@ -2204,6 +2223,7 @@ mod tests {
             ("30", "3", "100", "3"),
             ("30", "10", "4", "4"),
             ("30.09", "10", "100", "6.01"),
+            ("2", "10", "100", "0.4"),
         ] {
             let db = TestDb::new().await;
             seed_account_and_schedule(&db).await;
@@ -2218,6 +2238,34 @@ mod tests {
             let expected: Decimal = expected.parse().unwrap();
             assert_eq!(outcome, Some(ExecutionOutcome::Filled { filled_qty: expected }), "event={event} lot={lot} balance={balance}");
             assert_eq!(lot_qty(&db, 1, "123456").await, lot.parse::<Decimal>().unwrap() - expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn proportional_sell_respects_other_sells_and_skips_dust_without_reconciliation() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        seed_leader(&db, 2).await;
+        sqlx::query("INSERT INTO position_lots (account_id, leader_id, token_id, qty) VALUES (1, 1, '123456', '10')")
+            .execute(&*db).await.unwrap();
+        let other = seed_pending_intent(&db, 2, "123456", "SELL", "5", "0.50").await;
+        sqlx::query("UPDATE copy_intents SET status = 'in_progress', reserved_qty = '5' WHERE id = ?")
+            .bind(other).execute(&*db).await.unwrap();
+        let reader = FixedBalanceReader::new(Decimal::new(8, 0), Decimal::new(100, 0));
+        for (event, expected) in [("30", Some(Decimal::new(3, 0))), ("0.01", None)] {
+            let intent = seed_pending_intent(&db, 1, "123456", "SELL", event, "0.50").await;
+            sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.size_ratio', '0.2') WHERE id = ?")
+                .bind(intent).execute(&*db).await.unwrap();
+            let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+            let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
+            match expected {
+                Some(qty) => {
+                    let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+                    assert_eq!(decision.qty, qty);
+                }
+                None => assert!(matches!(outcome, SizingOutcome::Rejected("size_ratio produced a non-positive sell target"))),
+            }
         }
     }
 
