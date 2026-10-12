@@ -4218,6 +4218,60 @@ async fn maker_only_leader_proportional_sell_uses_fak_for_new_and_resumed_decisi
 }
 
 #[tokio::test]
+async fn maker_only_sell_uses_market_millitick_instead_of_policy_cent_tick() {
+    struct MillitickBalance;
+
+    #[async_trait]
+    impl StrictTokenBalanceReader for MillitickBalance {
+        async fn position_for_token_strict(&self, _: &OutcomeTokenId) -> Result<Decimal, StrictPositionError> {
+            Ok(Decimal::new(100, 0))
+        }
+    }
+
+    #[async_trait]
+    impl StrictAccountBalanceReader for MillitickBalance {
+        fn cached_market_tick(&self, _: &str) -> Option<Decimal> { Some(Decimal::new(1, 3)) }
+        async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
+            Ok(Decimal::new(100, 0))
+        }
+        async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError> {
+            Ok(Decimal::new(100, 0))
+        }
+    }
+
+    for (leader_price, tolerance, expected_price) in [
+        ("0.375", "0.01", "0.365"),
+        ("0.007", "0", "0.007"),
+        ("0.007", "0.01", "0.001"),
+    ] {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        sqlx::query("INSERT INTO position_lots (account_id, leader_id, token_id, qty) VALUES (1, 1, '123456', '10')")
+            .execute(&db.pool).await.unwrap();
+        let intent = seed_pending_sell(&db).await;
+        set_maker_only_policy(&db, intent).await;
+        sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.size_ratio', '0.2', '$.tick_size', '0.01', '$.min_price', '0.001', '$.price_tolerance_abs', ?) WHERE id = ?")
+            .bind(tolerance).bind(intent).execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE leader_events SET size = '30', price = ? WHERE id = (SELECT event_id FROM copy_intents WHERE id = ?)")
+            .bind(leader_price).bind(intent).execute(&db.pool).await.unwrap();
+        let venue = FakeVenue::succeeding(Decimal::new(6, 0));
+        let outcome = execute_one_intent(&db, &MillitickBalance, &venue, &venue,
+            &EmptyHistory, intent, Utc::now()).await.unwrap();
+        assert_eq!(outcome, OrchestrateOutcome::Filled { filled_qty: Decimal::new(6, 0) });
+        let json: String = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
+            .bind(intent).fetch_one(&db.pool).await.unwrap();
+        let envelope: PreparedOrderEnvelope = serde_json::from_str(&json).unwrap();
+        assert_eq!(envelope.price.parse::<Decimal>().unwrap(), expected_price.parse::<Decimal>().unwrap(),
+            "leader={leader_price} tolerance={tolerance}");
+        assert_eq!(envelope.side, "SELL");
+        assert_eq!(envelope.order_type, "FAK");
+        assert!(!envelope.post_only);
+        assert_eq!(envelope.size.parse::<Decimal>().unwrap(), Decimal::new(6, 0));
+    }
+}
+
+#[tokio::test]
 async fn a_sell_fill_decrements_the_leader_virtual_lot() {
     // P0-4 (end-to-end): the SELL path was zero-covered by the
     // orchestrator tests before this round. The `execute` module
