@@ -1,0 +1,512 @@
+//! Funding admission: the account-collateral protocol that makes concurrent
+//! lanes safe to enable.
+//!
+//! # The problem this solves
+//!
+//! Collateral protection is not one thing. It is three, and none substitutes
+//! for another:
+//!
+//! 1. the account's real collateral and allowance at the venue;
+//! 2. a token's sellable quantity and attributed lots;
+//! 3. the account and per-leader rolling budgets.
+//!
+//! This module owns (1). `execute.rs` owns (2). `persistent.rs` owns (3).
+//!
+//! Before concurrent lanes, reading the balance and reading every other
+//! intent's reservation both happened *outside* the transaction that wrote
+//! this intent's own decision. One worker at a time made that safe. Two lanes
+//! can read the same balance and the same empty reservation set and both
+//! admit themselves, so the executor now re-derives availability inside the
+//! transaction that writes the decision.
+//!
+//! # The balance snapshot trap
+//!
+//! Moving reservation arithmetic into a transaction is necessary but not
+//! sufficient. If intent A fills and releases its reservation while intent B
+//! is still reading the balance, B can hold a balance figure that does not
+//! yet reflect A's spend and re-commit the same money. The engine cannot fix
+//! this by asking whether its *local* state changed: a quiet local epoch only
+//! proves nothing changed locally, not that the venue has caught up.
+//!
+//! So no local signal is trusted. A completed spend is recorded as an
+//! **unproven** collateral spend and stays held until a *later* venue read is
+//! **observed to fall** by at least that much. A repeated read of the same
+//! number, an idle epoch, or elapsed time never retire it.
+//!
+//! The resulting invariant, which is what makes concurrency safe:
+//!
+//! ```text
+//! available = min(observed balance, observed allowance)
+//!          - reservations held by other in-flight intents
+//!          - unproven spends not yet observed as absorbed
+//! ```
+//!
+//! Every term is either read from the venue or a local upper bound on money
+//! that may already be gone, so `available` can lag reality but never lead
+//! it. The cost is deliberate: a venue that never shows the decrease leaves
+//! the funds held and admission refused, which is the correct answer when
+//! the engine cannot prove the money came back.
+
+use rust_decimal::Decimal;
+use sqlx::{Row as _, SqliteConnection};
+
+use super::execute::ExecuteError;
+
+/// What the engine knows about spendable collateral at one instant, as read
+/// inside the admission transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollateralState {
+    /// The venue figure the arithmetic is anchored to.
+    pub snapshot_min: Decimal,
+    /// Principal plus fees reserved by *other* in-flight intents.
+    pub reserved_by_others: Decimal,
+    /// Completed spends the venue has not yet been observed to absorb.
+    pub unproven_spend: Decimal,
+    /// What may still be committed. Never an over-estimate.
+    pub available: Decimal,
+}
+
+/// Records a strict venue read and returns what is safe to commit against it.
+///
+/// Must be called inside the same short write transaction that admits the
+/// decision, for two reasons: the snapshot's retirement credit must not be
+/// computed against a concurrent writer's row, and the availability it
+/// returns must describe the state the decision is actually written into.
+pub async fn record_snapshot_and_read_collateral(
+    conn: &mut SqliteConnection,
+    account_id: i64,
+    balance: Decimal,
+    allowance: Decimal,
+    exclude_intent_id: Option<i64>,
+) -> Result<CollateralState, ExecuteError> {
+    if balance < Decimal::ZERO || allowance < Decimal::ZERO {
+        return Err(ExecuteError::Database(
+            "venue reported a negative collateral figure".to_owned(),
+        ));
+    }
+    let state = sqlx::query(
+        "SELECT funds_epoch, observed_balance, retirement_credit FROM account_funds_state \
+         WHERE account_id = ?",
+    )
+    .bind(account_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_error)?;
+
+    let (_epoch, previous_balance, mut credit) = match state {
+        Some(row) => (
+            row.get::<i64, _>("funds_epoch"),
+            row.get::<Option<String>, _>("observed_balance"),
+            parse_decimal(
+                &row.get::<String, _>("retirement_credit"),
+                "account_funds_state.retirement_credit",
+            )?,
+        ),
+        None => {
+            sqlx::query(
+                "INSERT INTO account_funds_state (account_id, funds_epoch, observed_balance, \
+                 observed_allowance, observed_at, retirement_credit) \
+                 VALUES (?, 0, NULL, NULL, strftime('%Y-%m-%dT%H:%M:%fZ','now'), '0')",
+            )
+            .bind(account_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_error)?;
+            (0i64, None, Decimal::ZERO)
+        }
+    };
+
+    // Only a decrease can retire a spend. The first ever observation has
+    // nothing to compare against and therefore proves nothing.
+    if let Some(previous) = previous_balance.as_deref() {
+        let previous = parse_decimal(previous, "account_funds_state.observed_balance")?;
+        if previous > balance {
+            credit += previous - balance;
+        }
+    }
+
+    credit = retire_unproven_with_credit(conn, account_id, credit).await?;
+
+    sqlx::query(
+        "UPDATE account_funds_state SET funds_epoch = funds_epoch + 1, \
+         observed_balance = ?, observed_allowance = ?, retirement_credit = ?, \
+         observed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE account_id = ?",
+    )
+    .bind(balance.to_string())
+    .bind(allowance.to_string())
+    .bind(credit.to_string())
+    .bind(account_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_error)?;
+
+    let reserved =
+        sum_active_buy_reservation(conn, account_id, exclude_intent_id).await?;
+    let unproven = unproven_spend_total(conn, account_id).await?;
+    let snapshot_min = balance.min(allowance);
+    Ok(CollateralState {
+        snapshot_min,
+        reserved_by_others: reserved,
+        unproven_spend: unproven,
+        available: (snapshot_min - reserved - unproven).max(Decimal::ZERO),
+    })
+}
+
+/// Sums principal plus fees reserved by in-flight BUY intents.
+///
+/// `exclude_intent_id` keeps a resumed intent from shrinking its own already
+/// persisted decision during crash recovery.
+pub async fn sum_active_buy_reservation(
+    conn: &mut SqliteConnection,
+    account_id: i64,
+    exclude_intent_id: Option<i64>,
+) -> Result<Decimal, ExecuteError> {
+    type Row = (String, Option<String>, Option<String>, Option<String>);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT reserved_qty, planned_price, planned_notional_usdc, planned_fee_usdc \
+         FROM copy_intents WHERE account_id = ? AND side = 'BUY' AND status = 'in_progress' \
+         AND id IS NOT (?2)",
+    )
+    .bind(account_id)
+    .bind(exclude_intent_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_error)?;
+
+    let mut total = Decimal::ZERO;
+    for (reserved_qty, planned_price, planned_notional, fee) in rows {
+        // An in-flight intent with no persisted decision yet holds nothing:
+        // it has been claimed but not sized. Under concurrency another lane
+        // can legitimately be looking at that row right now, so it must
+        // contribute zero rather than fail the whole sum.
+        let Some(planned_price) = planned_price.as_deref() else {
+            continue;
+        };
+        total += parse_decimal(fee.as_deref().unwrap_or("0"), "planned_fee_usdc")?;
+        let price = parse_decimal(planned_price, "copy_intents.planned_price")?;
+        let reserved_qty = parse_decimal(&reserved_qty, "copy_intents.reserved_qty")?;
+        // New decisions persist the exact cent-denominated budget. The
+        // multiplication fallback only covers rows written before
+        // migration 0007 introduced planned_notional_usdc.
+        total += match planned_notional.as_deref() {
+            Some(notional) => parse_decimal(notional, "copy_intents.planned_notional_usdc")?,
+            None => reserved_qty * price,
+        };
+    }
+    Ok(total)
+}
+
+/// Collateral this account has spent that the venue has not been observed to
+/// reflect yet.
+pub async fn unproven_spend_total(
+    conn: &mut SqliteConnection,
+    account_id: i64,
+) -> Result<Decimal, ExecuteError> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT amount_usdc, retired_usdc FROM unproven_collateral_spends WHERE account_id = ?",
+    )
+    .bind(account_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_error)?;
+    let mut total = Decimal::ZERO;
+    for (amount, retired) in rows {
+        let amount = parse_decimal(&amount, "unproven_collateral_spends.amount_usdc")?;
+        let retired = parse_decimal(&retired, "unproven_collateral_spends.retired_usdc")?;
+        total += (amount - retired).max(Decimal::ZERO);
+    }
+    Ok(total)
+}
+
+/// Records collateral this account is known to have spent.
+///
+/// Idempotent on `order_attempt_id`: a replayed receipt cannot double-count.
+/// A real fill larger than planned is recorded at its **actual** size, and
+/// the excess is not silently dropped -- it simply keeps more collateral
+/// held than planned until the venue shows the decrease.
+///
+/// Call this inside the same transaction that finalizes the receipt, so
+/// releasing the reservation and recording the spend are one fact, not two.
+pub async fn record_realized_spend(
+    conn: &mut SqliteConnection,
+    account_id: i64,
+    intent_id: i64,
+    order_attempt_id: i64,
+    amount: Decimal,
+) -> Result<(), ExecuteError> {
+    if amount <= Decimal::ZERO {
+        return Ok(());
+    }
+    let epoch = bump_funds_epoch(conn, account_id).await?;
+    sqlx::query(
+        "INSERT INTO unproven_collateral_spends \
+         (account_id, intent_id, order_attempt_id, amount_usdc, funds_epoch) \
+         VALUES (?, ?, ?, ?, ?) ON CONFLICT(order_attempt_id) DO NOTHING",
+    )
+    .bind(account_id)
+    .bind(intent_id)
+    .bind(order_attempt_id)
+    .bind(amount.to_string())
+    .bind(epoch)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_error)?;
+    Ok(())
+}
+
+/// Releases unproven spends oldest-first, but only up to the observed
+/// decrease. Partial retirement is deliberate: a decrease that covers half a
+/// spend retires half of it, because retiring the whole row would hand back
+/// money the venue was never shown to take.
+async fn retire_unproven_with_credit(
+    conn: &mut SqliteConnection,
+    account_id: i64,
+    mut credit: Decimal,
+) -> Result<Decimal, ExecuteError> {
+    if credit <= Decimal::ZERO {
+        return Ok(Decimal::ZERO);
+    }
+    let rows: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT id, amount_usdc, retired_usdc FROM unproven_collateral_spends \
+         WHERE account_id = ? ORDER BY id",
+    )
+    .bind(account_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_error)?;
+
+    for (id, amount, retired) in rows {
+        if credit <= Decimal::ZERO {
+            break;
+        }
+        let amount = parse_decimal(&amount, "unproven_collateral_spends.amount_usdc")?;
+        let retired = parse_decimal(&retired, "unproven_collateral_spends.retired_usdc")?;
+        let outstanding = amount - retired;
+        if outstanding <= Decimal::ZERO {
+            continue;
+        }
+        let applied = outstanding.min(credit);
+        let new_retired = retired + applied;
+        credit -= applied;
+        sqlx::query("UPDATE unproven_collateral_spends SET retired_usdc = ? WHERE id = ?")
+            .bind(new_retired.to_string())
+            .bind(id)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_error)?;
+    }
+    // Whatever decrease has not yet matched a spend is carried forward: it
+    // is decrease the venue has already shown, and discarding it would
+    // under-count a later absorption.
+    Ok(credit)
+}
+
+pub async fn bump_funds_epoch(
+    conn: &mut SqliteConnection,
+    account_id: i64,
+) -> Result<i64, ExecuteError> {
+    sqlx::query(
+        "INSERT INTO account_funds_state (account_id, funds_epoch) VALUES (?, 0) \
+         ON CONFLICT(account_id) DO UPDATE SET funds_epoch = funds_epoch + 1",
+    )
+    .bind(account_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_error)?;
+    let epoch: i64 = sqlx::query_scalar(
+        "SELECT funds_epoch FROM account_funds_state WHERE account_id = ?",
+    )
+    .bind(account_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_error)?;
+    Ok(epoch)
+}
+
+fn parse_decimal(value: &str, field: &'static str) -> Result<Decimal, ExecuteError> {
+    value.parse().map_err(|_| ExecuteError::InvalidDecimal(field))
+}
+
+fn db_error(error: sqlx::Error) -> ExecuteError {
+    ExecuteError::Database(error.to_string())
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+    use crate::copytrading::open_and_migrate;
+    use sqlx::SqlitePool;
+
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// Minimal referentially valid ledger: one account, one leader event,
+    /// one intent. The protocol tests never execute anything, they only need
+    /// the foreign keys a recorded spend must satisfy.
+    async fn seed() -> SqlitePool {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pool = open_and_migrate(std::env::temp_dir().join(format!(
+            "polycopy-funds-{}-{nonce}-{counter}.sqlite",
+            std::process::id()
+        )))
+        .await
+        .expect("migrations");
+        sqlx::query(
+            "INSERT INTO accounts (id, label, signing_address, signature_type) \
+             VALUES (1, 'primary', '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'eoa')",
+        )
+        .execute(&pool)
+        .await
+        .expect("account");
+        sqlx::query(
+            "INSERT INTO leader_config (id, label, enabled, activation_at) \
+             VALUES (1, 'leader-one', 1, '2020-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("leader");
+        sqlx::query(
+            "INSERT INTO leader_events \
+             (id, leader_id, canonical_event_key, condition_id, token_id, outcome_index, side, \
+              size, price, occurred_at, observed_at) \
+             VALUES (1, 1, 'synthetic-funds-key', '0xcond', '900001', 0, 'BUY', '10', '0.5', \
+              '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("event");
+        sqlx::query(
+            "INSERT INTO copy_intents \
+             (event_id, account_id, leader_id, token_id, side, config_snapshot_json, \
+              config_snapshot_hash, shard_scheme_version, lane_count, shard_id) \
+             VALUES (1, 1, 1, '900001', 'BUY', '{}', '0', 1, 1, 0)",
+        )
+        .execute(&pool)
+        .await
+        .expect("intent");
+        pool
+    }
+
+    async fn attempt(pool: &SqlitePool, id: i64) {
+        sqlx::query(
+            "INSERT INTO order_attempts (id, intent_id, attempt_number, envelope_json, status, \
+             requested_qty) VALUES (?, 1, 1, '{}', 'accepted', '10') \
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("attempt");
+    }
+
+    /// Records a spend. The live pool has exactly one connection, so every
+    /// helper here acquires and releases it; a caller that holds a connection
+    /// across another helper would simply deadlock. That is the same rule the
+    /// executor's lock ordering follows.
+    async fn spend(pool: &SqlitePool, attempt_id: i64, amount: &str) {
+        attempt(pool, attempt_id).await;
+        let mut conn = pool.acquire().await.expect("connection");
+        let result = record_realized_spend(
+            &mut conn,
+            1,
+            1,
+            attempt_id,
+            amount.parse().expect("decimal"),
+        )
+        .await;
+        drop(conn);
+        result.expect("record spend");
+    }
+
+    /// Observes a venue snapshot and returns the resulting state.
+    async fn snapshot(pool: &SqlitePool, balance: &str, allowance: &str) -> CollateralState {
+        let mut conn = pool.acquire().await.expect("connection");
+        let state = record_snapshot_and_read_collateral(
+            &mut conn,
+            1,
+            balance.parse().expect("decimal"),
+            allowance.parse().expect("decimal"),            None,
+        )
+        .await;
+        drop(conn);
+        state.expect("snapshot")
+    }
+
+    #[tokio::test]
+    async fn a_first_snapshot_never_retires_anything_and_a_repeat_read_never_retires_either() {
+        let pool = seed().await;
+        spend(&pool, 1, "10").await;
+        // Reading the same value twice is exactly the shortcut this protocol
+        // refuses: it proves nothing about whether the venue caught up.
+        for _ in 0..2 {
+            let state = snapshot(&pool, "100", "100").await;
+            assert_eq!(state.unproven_spend, dec("10"));
+            assert_eq!(state.available, dec("90"));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_observed_decrease_retires_a_spend_and_only_the_observed_part() {
+        let pool = seed().await;
+        spend(&pool, 1, "10").await;
+        snapshot(&pool, "100", "100").await;
+
+        // The venue has absorbed 4 of the 10: exactly 4 comes back.
+        let state = snapshot(&pool, "96", "100").await;
+        assert_eq!(state.unproven_spend, dec("6"));
+        assert_eq!(state.available, dec("90"));
+
+        // An increase is never evidence of absorption.
+        let state = snapshot(&pool, "500", "500").await;
+        assert_eq!(state.unproven_spend, dec("6"));
+    }
+
+    #[tokio::test]
+    async fn unconsumed_credit_is_carried_forward_instead_of_lost() {
+        let pool = seed().await;
+        snapshot(&pool, "100", "100").await;
+        // The balance falls before any spend is recorded: a fill this process
+        // did not perform, or an account movement.
+        let state = snapshot(&pool, "80", "100").await;
+        assert_eq!(state.snapshot_min, dec("80"));
+
+        // The 20 of decrease already observed must still absorb a spend that
+        // only becomes known afterwards, rather than being discarded.
+        spend(&pool, 1, "20").await;
+        let state = snapshot(&pool, "80", "100").await;
+        assert_eq!(
+            state.unproven_spend,
+            dec("0"),
+            "carried credit absorbs the spend"
+        );
+        assert_eq!(state.available, dec("80"));
+    }
+
+    #[tokio::test]
+    async fn recording_the_same_attempt_twice_does_not_double_count() {
+        let pool = seed().await;
+        spend(&pool, 7, "10").await;
+        spend(&pool, 7, "10").await;
+        let state = snapshot(&pool, "100", "100").await;
+        assert_eq!(
+            state.unproven_spend,
+            dec("10"),
+            "a replayed receipt is not a second spend"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_allowance_bounds_what_a_large_balance_may_commit() {
+        let pool = seed().await;
+        let state = snapshot(&pool, "1000", "40").await;
+        assert_eq!(state.snapshot_min, dec("40"));
+        assert_eq!(state.available, dec("40"));
+    }
+
+    fn dec(value: &str) -> Decimal {
+        value.parse().expect("decimal")
+    }
+}

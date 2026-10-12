@@ -53,11 +53,12 @@ use super::{
         execute_one_intent_with_marker, list_runnable_intents_by_phase, OrchestrateError,
         OrchestrateOutcome,
     },
+    execute::ExecuteError,
     persistent::{pause_fuse, PersistentError, EXIT_CONFIG, EXIT_LOCK_COLLISION},
     plan::PolicySnapshot,
     registry::{ExecutionRegistry, IntentOwner},
     runner_batch::{
-        hot_then_polls, poll_with_fuse, polls_due, should_skip_wait_by_count, wait_unless_retry,
+        poll_with_fuse, polls_due, should_skip_wait_by_count, wait_unless_retry,
     },
 };
 use crate::venue::intl_clob::{
@@ -454,18 +455,72 @@ where
             }
         };
 
-        let executed_before = report.executed.len();
         let mut immediate_retry = false;
+
+        // One hot operation per lane, each on its own task. `hot_work` holds
+        // at most one intent per shard and the shard count is the lane count,
+        // so this spawns at most `lane_count` tasks: the bound is structural,
+        // not a queue that has to be policed at runtime. An intent a lane
+        // declines (already owned) simply stays in the ledger for a later
+        // round; nothing is dropped.
+        let mut hot = Vec::with_capacity(selection.hot_work.len());
+        for intent_id in selection.hot_work.clone() {
+            let deps = Arc::clone(&self.deps);
+            if let Some(owner) = deps.registry.try_claim_intent(intent_id) {
+                hot.push((
+                    intent_id,
+                    tokio::spawn(async move {
+                        // A fresh collateral cache per operation. A longer
+                        // lived cache shared by every worker would serve a
+                        // figure the account has since moved past; one per
+                        // operation cannot outlive the intent that read it.
+                        // The cache borrows its own handle, not the shared
+                        // dependency bundle, so the bundle can still be moved
+                        // into the worker.
+                        let balance = Arc::clone(&deps.balance);
+                        let collateral = TickCollateralCache::new(balance.as_ref());
+                        execute_owned(deps, &collateral, owner).await
+                    }),
+                ));
+            }
+        }
+        // Collected in shard order rather than completion order so a round's
+        // report -- and every test asserting on it -- is deterministic even
+        // though the work itself overlapped.
+        let mut hot_outcomes = Vec::with_capacity(hot.len());
+        for (intent_id, task) in hot {
+            match task.await {
+                Ok(outcome) => hot_outcomes.push((intent_id, outcome)),
+                Err(join_error) => {
+                    // A panicked worker must not be mistaken for a completed
+                    // one: the intent keeps its ledger state and the failure
+                    // is surfaced, never swallowed as a silent no-op.
+                    hot_outcomes.push((
+                        intent_id,
+                        Err(OrchestrateError::Execute(ExecuteError::Database(
+                            format!("lane task for intent {intent_id} did not complete: {join_error}"),
+                        ))),
+                    ));
+                }
+            }
+        }
+
         let mut polled = false;
+        // `true` marks a poll, whose outcome is still to be fetched;
+        // `false` marks hot work whose outcome is already known.
+        type ScheduledUnit = (bool, i64, Option<Result<OrchestrateOutcome, OrchestrateError>>);
+        let mut poll_iter: Vec<ScheduledUnit> = hot_outcomes
+            .into_iter()
+            .map(|(intent_id, outcome)| (false, intent_id, Some(outcome)))
+            .chain(
+                selection
+                    .polls
+                    .iter()
+                    .map(|intent_id| (true, *intent_id, None)),
+            )
+            .collect();
 
-        // Fresh collateral cache per round, including immediate drain rounds:
-        // a collateral figure is never carried from one hot intent to another.
-        let collateral = TickCollateralCache::new(self.deps.balance.as_ref());
-
-        for (is_poll, intent_id) in hot_then_polls(
-            selection.hot_work.clone(),
-            selection.polls.clone(),
-        ) {
+        for (is_poll, intent_id, precomputed) in poll_iter.drain(..) {
             if is_poll && !polled {
                 let now = tokio::time::Instant::now();
                 // During a drain, polls keep their tick cadence rather than
@@ -480,25 +535,17 @@ where
                 polled = true;
             }
 
-            let outcome = if is_poll {
-                poll_with_fuse(
-                    &self.deps.pool,
-                    self.deps.execution.as_ref(),
-                    self.deps.settings.account_id,
-                    intent_id,
-                    Utc::now(),
-                )
-                .await
-            } else {
-                let deps = Arc::clone(&self.deps);
-                match Arc::clone(&self.deps.registry)
-                    .try_claim_intent(intent_id)
-                {
-                    Some(owner) => {
-                        let result = execute_owned(deps, &collateral, owner).await;
-                        result
-                    }
-                    None => continue,
+            let outcome = match precomputed {
+                Some(outcome) => outcome,
+                None => {
+                    poll_with_fuse(
+                        &self.deps.pool,
+                        self.deps.execution.as_ref(),
+                        self.deps.settings.account_id,
+                        intent_id,
+                        Utc::now(),
+                    )
+                    .await
                 }
             };
 
@@ -635,8 +682,7 @@ where
             }
         }
 
-        let executed_count = report.executed.len() - executed_before;
-        let remaining = if executed_count > 0 && !immediate_retry {
+        let remaining = if !report.executed.is_empty() && !immediate_retry {
             match retry_local_busy("remaining_runnable_intents", || {
                 count_remaining_work(&self.deps.pool, &self.deps.settings)
             })

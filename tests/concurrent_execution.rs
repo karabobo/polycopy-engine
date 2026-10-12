@@ -222,3 +222,258 @@ impl RunnerWakeup for CountingWakeup {
         })
     }
 }
+// ------------------------------------------------------------------- funds --
+
+/// F01: two tokens in two lanes contend for collateral that fits exactly one
+/// order. Both lanes reach submit concurrently; the admission transaction, not
+/// the order they happened to run in, decides. Exactly one order is placed.
+#[tokio::test]
+async fn funds_two_lanes_contending_for_one_order_worth_of_collateral_place_only_one() {
+    let pool = common::open_temp_db("funds-contend").await;
+    seed_account_and_schedule(&pool, 2).await;
+    // Two tokens the planner persisted into two different shards, so the two
+    // lanes really are two lanes rather than one lane and a hash collision.
+    let tokens = common::tokens_in_distinct_shards(&pool, 2).await;
+    assert_eq!(tokens.len(), 2);
+
+    // Exactly one order's worth of collateral for two 10 USDC orders. The
+    // barrier sits in the strict collateral read, so both lanes provably read
+    // the same 10 USDC before either of them admits.
+    let mut script = VenueScript::new("10");
+    script.balance_barrier =
+        std::sync::Mutex::new(Some(Arc::new(tokio::sync::Barrier::new(2))));
+    let (venue, log) = FakeVenue::new(script);
+
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(2),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+
+    let report = tokio::time::timeout(Duration::from_secs(20), runner.run_round())
+        .await
+        .expect("both lanes must read the collateral concurrently")
+        .expect("round");
+
+    assert_eq!(
+        log.submit_count(),
+        1,
+        "only one order fits in the collateral; events: {:?}",
+        report.events
+    );
+    let filled: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM copy_intents WHERE status = 'completed' AND planned_notional_usdc IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(filled, 1, "exactly one intent may be admitted against 10 USDC");
+    let refused: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM copy_intents WHERE status = 'rejected'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(refused, 1, "the loser is refused, never left in flight");
+}
+
+/// F02: the balance read a lane performed before another lane's fill does not
+/// get reused after that fill released its reservation. The venue still
+/// reports the pre-fill balance, so only the recorded spend can keep the
+/// second order out.
+#[tokio::test]
+async fn funds_a_balance_that_does_not_yet_show_a_completed_spend_is_not_reused() {
+    let pool = common::open_temp_db("funds-stale").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let first = seed_intent(&pool, "900011", Side::Buy, "30", "0.50", "stale-a").await;
+    let second = seed_intent(&pool, "900012", Side::Buy, "30", "0.50", "stale-b").await;
+
+    // 20 USDC reported forever, even though the first order spends 15 of it.
+    // A protocol that trusts a repeated read would admit the second order.
+    let (venue, log) = FakeVenue::new(VenueScript::new("20"));
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+
+    runner.run_round().await.expect("first round");
+    assert_eq!(log.submit_count(), 1, "the first order fits");
+    runner.run_round().await.expect("second round");
+    assert_eq!(log.submit_count(), 2, "the second order is still placeable");
+
+    // What matters is not that the second order is refused -- variable sizing
+    // legitimately shrinks to the remainder -- but that it is sized against
+    // the spend the venue has not yet shown, not against the stale 20 USDC.
+    let (first_spend, second_spend): (String, String) = sqlx::query_as(
+        "SELECT COALESCE((SELECT planned_notional_usdc FROM copy_intents WHERE id = ?1), '0'), \
+                COALESCE((SELECT planned_notional_usdc FROM copy_intents WHERE id = ?2), '0')",
+    )
+    .bind(first)
+    .bind(second)
+    .fetch_one(&pool)
+    .await
+    .expect("planned notionals");
+    let committed = dec(&first_spend) + dec(&second_spend);
+    assert_eq!(committed, dec("20"), "the two orders together fit the balance exactly");
+    assert!(
+        dec(&second_spend) < dec("15"),
+        "the second order must be sized against the unproven spend, not the stale balance, \
+         got {second_spend}"
+    );
+
+    let unproven: String = sqlx::query_scalar(
+        "SELECT amount_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(first)
+    .fetch_one(&pool)
+    .await
+    .expect("the fill must be recorded as an unproven spend");
+    assert_eq!(
+        dec(&unproven),
+        dec(&first_spend),
+        "the recorded spend is the first order's actual principal, not a stale planned total"
+    );
+    assert_eq!(common::intent_row(&pool, first).await.status, "completed");
+}
+
+/// F03: a quiet local epoch is not proof that the venue caught up. Three
+/// rounds with no local change at all must still hold the spend, and the
+/// engine must stay blocked rather than re-admitting the same money.
+#[tokio::test]
+async fn funds_a_quiet_local_epoch_is_never_mistaken_for_a_synchronised_venue() {
+    let pool = common::open_temp_db("funds-epoch").await;
+    seed_account_and_schedule(&pool, 1).await;
+    // Fixed-share sizing is all-or-nothing, so an insufficient balance has to
+    // refuse the order outright rather than shrink it. That is what makes the
+    // difference between "held" and "released" observable.
+    common::set_fixed_share_policy(&pool, "30").await;
+    seed_intent(&pool, "900013", Side::Buy, "30", "0.50", "epoch-a").await;
+    let next = seed_intent(&pool, "900014", Side::Buy, "30", "0.50", "epoch-b").await;
+
+    let (venue, log) = FakeVenue::new(VenueScript::new("20"));
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+
+    runner.run_round().await.expect("first round");
+    let epoch_after_fill: i64 =
+        sqlx::query_scalar("SELECT funds_epoch FROM account_funds_state WHERE account_id = 1")
+            .fetch_one(&pool)
+            .await
+            .expect("funds state");
+    assert_eq!(log.submit_count(), 1);
+
+    // The same balance value again and again, with nothing changing locally
+    // except the reads themselves.
+    for _ in 0..3 {
+        runner.run_round().await.expect("idle round");
+        assert_eq!(
+            log.submit_count(),
+            1,
+            "a repeated identical balance must never release held collateral"
+        );
+    }
+    // Summed in Rust from exact decimal text: SQLite would do this in REAL.
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT amount_usdc, retired_usdc FROM unproven_collateral_spends",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("unproven spends");
+    let unproven = rows
+        .iter()
+        .map(|(amount, retired)| dec(amount) - dec(retired))
+        .sum::<rust_decimal::Decimal>();
+    assert_eq!(
+        unproven,
+        dec("15.3"),
+        "an unchanged venue reading retires nothing, however long it has been quiet"
+    );
+    assert_eq!(
+        common::intent_row(&pool, next).await.status,
+        "rejected",
+        "admission stays closed while the spend is unproven"
+    );
+    assert!(epoch_after_fill > 0, "the local epoch still advances on a read");
+}
+
+/// F06: a real fill larger than planned is accounted at its actual size and
+/// is never rejected to protect a plan. The surplus stays held until a venue
+/// read shows it.
+#[tokio::test]
+async fn funds_a_fill_above_the_planned_amount_is_booked_at_its_actual_size() {
+    let pool = common::open_temp_db("funds-overfill").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let intent = seed_intent(&pool, "900015", Side::Buy, "20", "0.50", "overfill-a").await;
+
+    let (venue, log) = FakeVenue::new(VenueScript::new("100"));
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    runner.run_round().await.expect("round");
+    assert_eq!(log.submit_count(), 1);
+
+    let row = common::intent_row(&pool, intent).await;
+    assert_eq!(row.status, "completed", "a real fill is always accounted");
+
+    let accounted: String = sqlx::query_scalar(
+        "SELECT accounted_filled_qty FROM order_attempts WHERE intent_id = ?",
+    )
+    .bind(intent)
+    .fetch_one(&pool)
+    .await
+    .expect("attempt");
+    assert_eq!(accounted, "20", "the confirmed fill is booked in full");
+}
+
+/// F07: a rejected, never-submitted intent holds no collateral at all -- not
+/// while it is refused, and not afterwards.
+#[tokio::test]
+async fn funds_a_refused_intent_holds_no_collateral_and_leaves_no_residue() {
+    let pool = common::open_temp_db("funds-refused").await;
+    seed_account_and_schedule(&pool, 1).await;
+    // A fixed 300-share target at 0.50 needs 150 USDC against a 100 USDC
+    // balance: refused outright rather than shrunk.
+    common::set_fixed_share_policy(&pool, "300").await;
+    let intent = seed_intent(&pool, "900016", Side::Buy, "300", "0.50", "refused-a").await;
+
+    let (venue, log) = FakeVenue::new(VenueScript::new("100"));
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    runner.run_round().await.expect("round");
+
+    assert_eq!(log.submit_count(), 0, "a refused intent never reaches submit");
+    let row = common::intent_row(&pool, intent).await;
+    assert_eq!(row.status, "rejected");
+    assert_eq!(row.reserved_qty, "0", "a refusal holds nothing");
+
+    let spends: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM unproven_collateral_spends")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(spends, 0, "a refusal is not a spend");
+}

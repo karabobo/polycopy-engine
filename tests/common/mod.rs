@@ -143,6 +143,17 @@ pub async fn seed_intent(
 }
 
 /// Seeds the confirmed virtual lot a SELL is sized against.
+/// Switches the leader to a fixed-share, all-or-nothing BUY policy: the
+/// configured share target is placed whole or not at all. Sizing never
+/// silently shrinks it, which makes it the honest way to show a refusal.
+pub async fn set_fixed_share_policy(pool: &SqlitePool, shares: &str) {
+    sqlx::query("UPDATE leader_policy SET max_order_shares = ? WHERE leader_id = 1")
+        .bind(shares)
+        .execute(pool)
+        .await
+        .expect("policy update");
+}
+
 pub async fn seed_lot(pool: &SqlitePool, token_id: &str, qty: &str) {
     sqlx::query(
         "INSERT INTO position_lots (account_id, leader_id, token_id, qty) VALUES (1, 1, ?, ?)",
@@ -152,6 +163,42 @@ pub async fn seed_lot(pool: &SqlitePool, token_id: &str, qty: &str) {
     .execute(pool)
     .await
     .expect("lot row");
+}
+
+/// The shard the planner persisted for a token, read back from the ledger
+/// rather than recomputed here: a test must not carry its own copy of the
+/// sharding rule.
+pub async fn shard_of(pool: &SqlitePool, token_id: &str) -> i64 {
+    sqlx::query_scalar("SELECT shard_id FROM copy_intents WHERE token_id = ? ORDER BY id LIMIT 1")
+        .bind(token_id)
+        .fetch_one(pool)
+        .await
+        .expect("planned intent")
+}
+
+/// Finds `count` distinct synthetic tokens that the planner persisted into
+/// `count` different shards, so a concurrency test genuinely has one lane's
+/// worth of work per lane instead of a hash collision queueing everything.
+pub async fn tokens_in_distinct_shards(pool: &SqlitePool, count: i64) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut candidate = 900_000i64;
+    while found.len() as i64 != count {
+        let token = candidate.to_string();
+        let _ = seed_intent(pool, &token, Side::Buy, "20", "0.50", &format!("shard-{token}")).await;
+        let shard = shard_of(pool, &token).await;
+        let mut clashes = false;
+        for existing in &found {
+            if shard_of(pool, existing).await == shard {
+                clashes = true;
+            }
+        }
+        if !clashes {
+            found.push(token);
+        }
+        candidate += 1;
+        assert!(candidate < 910_000, "could not find {count} distinct shards");
+    }
+    found
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,6 +239,11 @@ pub struct VenueScript {
     /// N parties it cannot be satisfied unless N submits are genuinely in
     /// flight at once, which is what the lane test needs to prove.
     pub submit_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    /// Waited on inside the strict collateral read. This is the barrier a
+    /// funding race needs: it forces N lanes to have read the *same* balance
+    /// before any of them admits, which is exactly the window a
+    /// read-outside-the-transaction design loses.
+    pub balance_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     /// When set, `submit_exact_envelope` returns this transport failure once.
     pub submit_error: Mutex<Option<String>>,
     pub resting_status: String,
@@ -211,6 +263,7 @@ impl VenueScript {
             position: dec("0"),
             submit_delay: Duration::ZERO,
             submit_barrier: Mutex::new(None),
+            balance_barrier: Mutex::new(None),
             submit_error: Mutex::new(None),
             resting_status: "LIVE".to_owned(),
             resting_matched: Mutex::new(Decimal::ZERO),
@@ -290,6 +343,10 @@ impl StrictAccountBalanceReader for FakeVenue {
 
     async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
         self.log.strict_balance_reads.fetch_add(1, Ordering::SeqCst);
+        let barrier = { self.script.balance_barrier.lock().expect("script lock").clone() };
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+        }
         Ok(*self.script.balance.lock().expect("script lock"))
     }
 
