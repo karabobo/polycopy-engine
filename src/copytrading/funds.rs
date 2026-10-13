@@ -886,6 +886,67 @@ snapshot(&pool, "90", "100").await;
         );
     }
 
+    /// Strict attribution rule under unrelated decreases. A balance drop and
+    /// a same-amount outstanding spend do not, together, prove the spend was
+    /// the cause of the drop. Concrete counter-example: balance 100; an
+    /// external transfer pulls the venue balance down by 20 (the engine never
+    /// sees this directly); the engine then submits a 20-USDC fill, recorded
+    /// as `unproven_collateral_spends`; the engine next reads the venue and
+    /// still sees 80 because the venue has not yet absorbed the engine's
+    /// fill. With only a balance to inspect, the engine has no way to tell
+    /// whether the 20-drop is the external transfer or the engine's fill --
+    /// both are consistent. Retiring the engine's spend on the strength of
+    /// "drop equals spend" would release a hold the venue has not confirmed,
+    /// freeing 20 USDC the engine never actually had.
+    ///
+    /// The safe rule is to retire a spend only on an explicit per-spend
+    /// confirmation (a receipt from the venue for that specific
+    /// `order_attempt_id`, or a matching row in the venue's trade history);
+    /// a raw balance observation is *not* a receipt. The `created_at <=
+    /// observed_at` filter rules out spends committed after the read, but it
+    /// does not turn "the spend exists and the drop matches its amount"
+    /// into "this spend caused the drop". The test exercises exactly that
+    /// shape and asserts the spend is not retired.
+    #[tokio::test]
+    async fn an_unrelated_balance_drop_does_not_retire_a_spend_with_the_same_amount() {
+        let pool = seed().await;
+        // Baseline at 100 first.
+        snapshot(&pool, "100", "100").await;
+
+        // The engine submits a 20-USDC fill; the spend is recorded as
+        // `unproven` because no receipt has come back yet. The engine's
+        // spend happened; the venue has not yet absorbed it.
+        spend(&pool, 1, "20").await;
+
+        // The venue reports 80. There is a real 20-drop between the last
+        // baseline and this read, and there is an outstanding 20-spend.
+        // The drop could be from the spend or it could be from an
+        // unrelated transfer that happened before the engine submitted.
+        // The engine has no way to tell, so the spend MUST stay held.
+        let state = snapshot(&pool, "80", "100").await;
+
+        let retired: String = sqlx::query_scalar(
+            "SELECT retired_usdc FROM unproven_collateral_spends WHERE order_attempt_id = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("retired");
+        assert_eq!(
+            retired, "0",
+            "a balance drop that happens to match an outstanding spend's \
+             amount is not proof the spend caused the drop; the spend must \
+             stay held until the venue confirms it on its own. \
+             got retired_usdc={retired}, state.unproven_spend={}",
+            state.unproven_spend
+        );
+        assert_eq!(
+            state.unproven_spend,
+            dec("20"),
+            "the hold must remain intact so the engine cannot admit new \
+             orders against collateral the venue has not been shown to take"
+        );
+    }
+
     fn dec(value: &str) -> Decimal {
         value.parse().expect("decimal")
     }

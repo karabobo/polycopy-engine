@@ -2331,3 +2331,155 @@ async fn runner_ws_disconnect_closes_the_gate_while_every_lane_is_busy() {
          complete first)"
     );
 }
+
+
+/// P1-2: a fused supervisor must not abort the loop while orders are still
+/// in flight. When `handle_outcome` decides a task is `Uncertain` it opens
+/// the runtime fuse, latches the breaker and sets `state.stop = Some(
+/// StopReason::FuseOpen)`. The next loop iteration runs `supervise()`
+/// which calls `ensure_fuse_clear`; the previous implementation
+/// propagated that error via `?` and exited `pump()` without checking
+/// `state.has_in_flight()`. An order that was already past the
+/// admission gate and was waiting on its submit reply would be lost:
+/// the process exits before the receipt comes back.
+///
+/// The correct shape is "close admission, then enter a bounded
+/// finalization". `supervise()` must turn the open fuse into a stop
+/// reason (with admission closed) and let the loop's existing
+/// in-flight draining logic process every dispatched task to its
+/// outcome, so each order gets a receipt and its ledger state is
+/// written before the runner returns.
+///
+/// Test shape: A is a GTD intent whose venue returns a terminal status
+/// that is *not* one of the recognised cancellation statuses -- the
+/// orchestrator's GTD lookup path treats this as `Uncertain` and the
+/// runner latches the fuse. B is a regular BUY with a deliberately
+/// slow submit (1.5 s). With a `lane_count` of 1 the dispatcher fills
+/// the lane with B as hot work; the GTD poll runs in `state.polls`
+/// (polls do not consume a shard). The poll returns `Uncertain`
+/// quickly; the runner latches the fuse and sets the stop. With the
+/// bug the runner exits and B is never processed. With the fix the
+/// runner waits for B's submit reply, the outcome lands in `events`,
+/// and the runner exits cleanly after B is done.
+#[tokio::test]
+async fn runner_finalizes_in_flight_orders_after_fuse_open_before_exiting() {
+    use std::sync::Arc;
+
+    let pool = common::open_temp_db("runner-fuse-finalize").await;
+    seed_account_and_schedule(&pool, 1).await;
+    common::set_allow_repeated_market_direction(&pool).await;
+
+    // A: GTD intent. The orchestrator's lookup path returns `Uncertain`
+    // when the venue's terminal status is not in {cancelled, canceled,
+    // expired}; the default FakeVenue status is `LIVE`, which is
+    // non-terminal and would return `Resting` instead. Force a status
+    // that the orchestrator treats as a contradiction.
+    let a_token = "980001".to_owned();
+    let a_intent = common::seed_intent_in_condition(
+        &pool,
+        &a_token,
+        Side::Buy,
+        "10",
+        "0.50",
+        "fuse-a",
+        &format!("0xcond-{a_token}"),
+    )
+    .await;
+    common::make_maker_only_and_resting(&pool, a_intent).await;
+
+    // B: regular BUY intent with a slow submit so it is still in flight
+    // when A's Uncertain fires.
+    let b_token = "980002".to_owned();
+    let b_intent = common::seed_intent_in_condition(
+        &pool,
+        &b_token,
+        Side::Buy,
+        "10",
+        "0.50",
+        "fuse-b",
+        &format!("0xcond-{b_token}"),
+    )
+    .await;
+
+    let mut script = VenueScript::new("1000");
+    // The orchestrator treats a terminal status that is *not* one of
+    // {cancelled, canceled, expired} with `size_matched == 0` as an
+    // `Uncertain` -- a "matched" status with zero matched shares is the
+    // contradiction the orchestrator catches and the runner latches on.
+    script.resting_status = "matched".to_owned();
+    script
+        .submit_delays
+        .lock()
+        .expect("script lock")
+        .insert(b_token.clone(), Duration::from_millis(1500));
+    let (venue, _log) = FakeVenue::new(script);
+
+    let settings = settings().with_lane_count(1);
+    let wakeup: Arc<dyn polycopy_engine::copytrading::runner::RunnerWakeup> =
+        Arc::new(CountingWakeup::default());
+    let gate = Arc::new(polycopy_engine::copytrading::runner::SupervisorGate::new());
+    let marker = Arc::new(
+        polycopy_engine::copytrading::orchestrate::StandardSubmitAttemptMarker {
+            gate: Some(Arc::clone(&gate)),
+        },
+    );
+    let runner = Runner::with_wakeup_and_gate(
+        pool.clone(),
+        settings,
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        marker,
+        Arc::clone(&wakeup),
+        Arc::clone(&gate),
+    );
+
+    let captured: Arc<std::sync::Mutex<Vec<polycopy_engine::copytrading::runner::RunnerEvent>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured_for_observer = Arc::clone(&captured);
+    let gate_for_observer = Arc::clone(&gate);
+    let join = tokio::spawn(async move {
+        runner
+            .run_with_observer(move |report| {
+                captured_for_observer
+                    .lock()
+                    .expect("events lock")
+                    .extend_from_slice(&report.events);
+                // The runner will exit on its own once the fuse-open
+                // stop is reached after in-flight drains; do not pre-empt.
+                let _ = gate_for_observer;
+            })
+            .await
+    });
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), join)
+        .await
+        .expect("runner must exit after B's submit completes")
+        .expect("join");
+
+    // The runner must report it returned cleanly (Ok), not an
+    // unhandled Persistent(FuseOpen) error from the supervising pump.
+    assert!(
+        outcome.is_ok(),
+        "the runner must exit cleanly after B is processed, got {outcome:?}"
+    );
+
+    let events = captured.lock().expect("events lock").clone();
+    let b_was_processed = events.iter().any(|event| match event {
+        polycopy_engine::copytrading::runner::RunnerEvent::Filled { intent_id, .. }
+        | polycopy_engine::copytrading::runner::RunnerEvent::Resting { intent_id }
+        | polycopy_engine::copytrading::runner::RunnerEvent::NonSubmitted { intent_id }
+        | polycopy_engine::copytrading::runner::RunnerEvent::Rejected { intent_id, .. }
+        | polycopy_engine::copytrading::runner::RunnerEvent::GtdLookupRetry { intent_id, .. }
+        | polycopy_engine::copytrading::runner::RunnerEvent::FuseLatched { intent_id: Some(intent_id), .. }
+        | polycopy_engine::copytrading::runner::RunnerEvent::Blocked { intent_id, .. } => {
+            *intent_id == b_intent
+        }
+        _ => false,
+    });
+    assert!(
+        b_was_processed,
+        "the runner must process B (intent {b_intent}) before exiting;          A's Uncertain must not abort the loop while B is in flight.          events: {events:?}"
+    );
+}
