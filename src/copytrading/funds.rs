@@ -503,13 +503,6 @@ mod protocol_tests {
         state.expect("snapshot")
     }
 
-    /// Snapshots the venue figure without consulting any read-time
-    /// timestamp; the historical read-window race protection is now
-    /// exercised only by tests that drive `record_snapshot_and_read_collateral`
-    /// directly.
-    fn unused_observed_at_helper() -> String {
-        chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
-    }
 
     #[tokio::test]
     async fn a_first_snapshot_never_retires_anything_and_a_repeat_read_never_retires_either() {
