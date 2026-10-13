@@ -784,7 +784,7 @@ async fn lifecycle_a_closed_circuit_breaker_admits_nothing_new_and_keeps_ledger_
         venue.clone(),
     );
     let gate = runner.gate();
-    gate.close_admission();
+    gate.latch_breaker();
 
     let report = runner.run_round().await.expect("round");
     assert!(report.executed.is_empty(), "a closed gate admits no new work");
@@ -1274,13 +1274,18 @@ async fn load_serial_and_parallel_execute_the_same_events_with_identical_outcome
             for index in 0..100 {
                 let token = format!("{}", 920_000 + (index % 8));
                 events.push(
-                    seed_intent(
+                    common::seed_intent_in_condition(
                         &pool,
                         &token,
                         Side::Buy,
                         "4",
                         "0.50",
                         &format!("b-{index}-{token}"),
+                        // One market per token, so the eight shards are eight
+                        // independently writable markets. Sharing a condition
+                        // would serialize them behind the same-market lock and
+                        // the four lanes could never overlap.
+                        &format!("0xcond-{token}"),
                     )
                     .await,
                 );
@@ -1415,4 +1420,399 @@ async fn load_serial_and_parallel_execute_the_same_events_with_identical_outcome
         serial_a.rounds,
         parallel_a.rounds,
     );
+}
+
+// ------------------------------------------------- review P1 regressions --
+//
+// One test per issue raised against the first-phase concurrency branch. Each
+// names the failure it is a regression for; a test that passes for the wrong
+// reason is worse than no test, so every assertion below states the invariant
+// rather than the symptom.
+
+/// P1-1: a balance that fell for a reason the engine cannot attribute is
+/// never banked as spending power. The old protocol accumulated it into a
+/// retirement credit, so an unrelated 20 USDC drop later released a *new*
+/// order's reservation while the venue was still reporting the pre-drop
+/// balance -- counting 80 as spendable when only 60 was.
+#[tokio::test]
+async fn funds_an_unattributed_balance_drop_never_becomes_spending_power_later() {
+    let pool = common::open_temp_db("funds-unattributed").await;
+    seed_account_and_schedule(&pool, 1).await;
+    // 100 shares at 0.50 is a ~51 USDC order including the taker fee, so it
+    // nearly exhausts the 80 USDC the account is left with.
+    let first = seed_intent(&pool, "900091", Side::Buy, "100", "0.50", "unattr-a").await;
+    let second = seed_intent(&pool, "900092", Side::Buy, "80", "0.50", "unattr-b").await;
+
+    let (venue, log) = FakeVenue::new(VenueScript::new("100"));
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+
+    // The account's balance falls by 20 for a reason that is not one of our
+    // orders -- a transfer, a fee, anything outside this ledger.
+    *venue.script.balance.lock().expect("script lock") = dec("80");
+    runner.run_round().await.expect("round");
+
+    let credit: String = sqlx::query_scalar(
+        "SELECT retirement_credit FROM account_funds_state WHERE account_id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("funds state row");
+    assert_eq!(
+        dec(&credit),
+        dec("0"),
+        "an unattributed decrease is dropped for operators, not banked as a \
+         credit that later admissions may spend"
+    );
+
+    // The ~51 USDC order now fills against the 80 the venue reports. The venue
+    // keeps reporting 80: it has not yet shown the spend.
+    assert_eq!(log.submit_count(), 1, "the first order fits the reduced balance");
+    runner.run_round().await.expect("round");
+
+    let (available, unproven): (String, String) = sqlx::query_as(
+        "SELECT COALESCE((SELECT observed_balance FROM account_funds_state WHERE account_id = 1), '0'), \
+                COALESCE((SELECT amount_usdc FROM unproven_collateral_spends WHERE intent_id = ?), '0')",
+    )
+    .bind(first)
+    .fetch_one(&pool)
+    .await
+    .expect("funds state");
+
+    // Spendable is the reported balance minus what the venue has not yet shown
+    // as spent. A banked credit would add the unattributed 20 back.
+    let spendable = dec(&available) - dec(&unproven);
+    assert!(
+        spendable < dec("30") && spendable > dec("20"),
+        "80 reported minus an unproven ~51 USDC spend leaves ~29 spendable, \
+         got {spendable}"
+    );
+
+    // The next order asks for more than that, so it can only be sized -- or
+    // refused -- against what the ledger can prove.
+    runner.run_round().await.expect("round");
+    let (principal, fee): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(planned_notional_usdc, '0'), COALESCE(planned_fee_usdc, '0') \
+         FROM copy_intents WHERE id = ?",
+    )
+    .bind(second)
+    .fetch_one(&pool)
+    .await
+    .expect("planned figures");
+    let committed = dec(&principal) + dec(&fee);
+    assert!(
+        committed <= spendable,
+        "the second order was sized against {committed} USDC but only \
+         {spendable} USDC is provable: a banked retirement credit of 20 would \
+         have let it through"
+    );
+    assert_eq!(
+        common::intent_row(&pool, first).await.status,
+        "completed",
+        "the first order still completed"
+    );
+}
+
+/// P1-2: the scheduler is not a batch loop. When one shard is slow, a freed
+/// lane takes its next intent while the slow one is still in flight, and the
+/// work that lane picks up is not held back by the batch.
+#[tokio::test]
+async fn lanes_a_freed_lane_refills_while_another_shard_is_still_in_flight() {
+    let pool = common::open_temp_db("lanes-refill").await;
+    seed_account_and_schedule(&pool, 2).await;
+    let tokens = common::tokens_in_distinct_shards(&pool, 2).await;
+    common::set_allow_repeated_market_direction(&pool).await;
+
+    let slow = tokens[0].clone();
+    let fast = tokens[1].clone();
+    // Two intents for the fast shard. They serialize on its token guard, so
+    // the second can only start after the first -- which is exactly the
+    // moment the lane must already be refilled.
+    let _first_fast = common::seed_intent_in_condition(
+        &pool,
+        &fast,
+        Side::Buy,
+        "4",
+        "0.50",
+        "refill-fast-1",
+        &format!("0xcond-{fast}"),
+    )
+    .await;
+    let _second_fast = common::seed_intent_in_condition(
+        &pool,
+        &fast,
+        Side::Buy,
+        "4",
+        "0.50",
+        "refill-fast-2",
+        &format!("0xcond-{fast}"),
+    )
+    .await;
+
+    let mut script = VenueScript::new("100000");
+    // Every submit takes the same time, so the fast shard's second order
+    // cannot finish until well after the slow shard's first has started.
+    script.submit_delay = Duration::from_millis(200);
+    let (venue, log) = FakeVenue::new(script);
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(2),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        runner.run_rounds_with_observer(12, |_| {}),
+    )
+    .await
+    .expect("the backlog must drain")
+    .expect("rounds");
+
+    assert_eq!(log.submit_count(), 4, "every queued intent reached the venue");
+    assert!(
+        log.overlapped_a_slow_submit(&slow),
+        "the slow shard was still in flight while other submits ran: a global \
+         batch barrier would have made every submit wait for it"
+    );
+}
+
+/// P1-3: throttle before dispatch, never after. A GTD lookup that actually
+/// ran must have its result acted on -- a lookup that needs reconciliation
+/// reaching the fuse -- rather than dropped because the tick said it was too
+/// early. The invariant is the implication: looked up => fuse.
+#[tokio::test]
+async fn lifecycle_a_lookup_that_ran_always_reaches_the_fuse_when_it_needs_one() {
+    let pool = common::open_temp_db("lifecycle-poll-fuse").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let resting = seed_intent(&pool, "900093", Side::Buy, "10", "0.50", "poll-rest").await;
+    // A second hot intent keeps the loop in a drain, which is the state the
+    // old post-hoc throttle skipped results in.
+    let queued = seed_intent(&pool, "900094", Side::Buy, "10", "0.50", "poll-queued").await;
+    let _ = queued;
+
+    let mut script = VenueScript::new("1000");
+    // The first order stays on the book, so it becomes a poll candidate; the
+    // next lookup cannot establish its state.
+    script.resting_status = "LIVE".to_owned();
+    script.order_lookup_error = std::sync::Mutex::new(Some("venue order lookup failed".to_owned()));
+    let (venue, log) = FakeVenue::new(script);
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+
+    // Drive enough cycles for a drain and at least one due poll.
+    for _ in 0..6 {
+        let _ = runner.run_round().await;
+    }
+
+    let lookups = log.order_lookups.load(std::sync::atomic::Ordering::SeqCst);
+    let fuse: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM persistent_execution_fuse WHERE account_id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("fuse count");
+
+    assert!(
+        lookups == 0 || fuse > 0,
+        "a lookup that ran and could not establish the order's state must have \
+         latched the fuse, not been discarded: {lookups} lookups, {fuse} open fuses"
+    );
+    let _ = resting;
+}
+
+/// P1-4: admission is checked where it can still be enforced. An order that
+/// is parked past dispatch -- here, inside the strict collateral read, well
+/// before the venue boundary -- must not submit once the supervisor has
+/// closed admission, and must stay in the ledger for recovery.
+#[tokio::test]
+async fn lifecycle_a_closed_gate_stops_an_order_that_is_already_past_dispatch() {
+    let pool = common::open_temp_db("lifecycle-gate-inflight").await;
+    seed_account_and_schedule(&pool, 2).await;
+    let tokens = common::tokens_in_distinct_shards(&pool, 2).await;
+
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut script = VenueScript::new("1000");
+    script.balance_release = std::sync::Mutex::new(Some(Arc::clone(&release)));
+    script.balance_barrier =
+        std::sync::Mutex::new(Some(Arc::new(tokio::sync::Barrier::new(2))));
+    let (venue, log) = FakeVenue::new(script);
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(2),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+
+    let gate = runner.gate();
+    let round = tokio::spawn(async move { runner.run_round().await });
+
+    // Both orders are now inside the strict collateral read: past dispatch,
+    // blocked, and nowhere near the venue boundary yet.
+    let lookups = log.strict_balance_reads.load(std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..200 {
+        if log.strict_balance_reads.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        log.strict_balance_reads.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "both orders must be parked in the collateral read first, saw {lookups}"
+    );
+
+    // The realtime link drops while the orders wait.
+    gate.close_admission();
+    release.notify_waiters();
+
+    let _report = tokio::time::timeout(Duration::from_secs(20), round)
+        .await
+        .expect("the parked orders must be released and finish")
+        .expect("join")
+        .expect("round");
+
+    assert_eq!(
+        log.submit_count(),
+        0,
+        "a submission must not cross the venue boundary after admission closed"
+    );
+    for token in &tokens {
+        // Runnable is the invariant that matters, not a particular status
+        // column: both `pending` and `in_progress` are what the ledger feeds
+        // back to the executor, and a closed gate must not push an intent
+        // into a terminal state it never reached.
+        let runnable: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM copy_intents WHERE token_id = ? \
+             AND status IN ('pending', 'in_progress')",
+        )
+        .bind(token)
+        .fetch_one(&pool)
+        .await
+        .expect("runnable count");
+        assert_eq!(runnable, 1, "{token} stays runnable for recovery");
+    }
+}
+
+/// P1-5: the same-market guard covers every writer of that Leader's
+/// confirmed lots in that market, not only the ones whose own policy snapshot
+/// asked to balance. Two orders in one market must serialize even though
+/// neither was planned as a hedge.
+#[tokio::test]
+async fn lanes_two_orders_in_one_market_never_run_at_the_same_time() {
+    let pool = common::open_temp_db("lanes-same-market").await;
+    seed_account_and_schedule(&pool, 2).await;
+
+    // Two shards, one market. Neither intent balances within its market, so
+    // under the old rule neither took the guard at all.
+    let tokens = common::tokens_in_distinct_shards(&pool, 2).await;
+    for (index, token) in tokens.iter().enumerate() {
+        sqlx::query("UPDATE leader_events SET condition_id = '0xshared-market' WHERE token_id = ?")
+            .bind(token)
+            .execute(&pool)
+            .await
+            .expect("condition rewrite");
+        let _ = index;
+    }
+
+    let mut script = VenueScript::new("1000");
+    script.submit_delay = Duration::from_millis(150);
+    let (venue, log) = FakeVenue::new(script);
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(2),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+
+    tokio::time::timeout(Duration::from_secs(20), runner.run_round())
+        .await
+        .expect("round")
+        .expect("round");
+
+    assert_eq!(
+        log.max_live_submits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "two writers of one market's confirmed lots must serialize"
+    );
+}
+
+/// P1-6: an error between `BEGIN IMMEDIATE` and the commit must roll back. A
+/// leaked write transaction is handed back to the pool still open, and every
+/// later reservation and fuse write on that database then blocks or fails.
+#[tokio::test]
+async fn funds_an_admission_error_after_begin_never_leaks_a_write_transaction() {
+    use polycopy_engine::copytrading::execute::{size_and_reserve, ClaimedIntent};
+
+    let pool = common::open_temp_db("funds-rollback").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let intent = seed_intent(&pool, "900095", Side::Buy, "10", "0.50", "rollback-a").await;
+
+    // A funds row the in-transaction re-verification cannot parse. This fails
+    // *inside* the write transaction, on the `?` path, after `BEGIN IMMEDIATE`.
+    sqlx::query(
+        "INSERT INTO account_funds_state (account_id, funds_epoch, observed_balance, \
+         observed_allowance, observed_at, retirement_credit, last_applied_read_seq) \
+         VALUES (1, 0, 'not-a-decimal', '0', '2026-01-01T00:00:00.000Z', '0', 0)",
+    )
+    .execute(&pool)
+    .await
+    .expect("funds state row");
+
+    let (venue, _log) = FakeVenue::new(VenueScript::new("1000"));
+    let claimed = ClaimedIntent {
+        intent_id: intent,
+        account_id: 1,
+        leader_id: 1,
+        token_id: "900095".to_owned(),
+        condition_id: "0xcond".to_owned(),
+        leader_price: dec("0.50"),
+        side: Side::Buy,
+        decision_deadline_at: Some(
+            (chrono::Utc::now() + chrono::Duration::minutes(5))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        ),
+        existing_decision: None,
+    };
+
+    let outcome = size_and_reserve(&pool, venue.as_ref(), &claimed).await;
+    assert!(
+        outcome.is_err(),
+        "the corrupted funds state must fail the admission, got {outcome:?}"
+    );
+
+    // The pool must be immediately usable. A leaked transaction either fails
+    // this outright ("cannot start a transaction within a transaction") or
+    // blocks it on the write lock until the busy timeout expires.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tx = pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("a clean connection is required for this write");
+        sqlx::query("UPDATE copy_intents SET updated_at = updated_at WHERE id = ?")
+            .bind(intent)
+            .execute(&mut *tx)
+            .await
+            .expect("write inside the transaction");
+        tx.commit().await.expect("commit");
+    })
+    .await
+    .expect("a leaked write transaction would block or fail every later write");
 }

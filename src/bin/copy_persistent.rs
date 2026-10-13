@@ -20,6 +20,7 @@ mod live {
             assert_persistent_startup_clear, ensure_fuse_clear, ingest::{
                 spawn_supervised_ingest_with_prefetch, AddressResolver, IngestSupervisor,
             },
+            gate::SupervisorGate,
             runner::{RoundReport, Runner, RunnerError, RunnerEvent, RunnerSettings, RunnerWakeup},
             verify_schedule_compatible_with_pending_work, PersistentError, PersistentRuntimeConfig,
             OwnedPersistentSubmitMarker,
@@ -131,8 +132,14 @@ mod live {
             )
             .map_err(|error| RunnerError::Other(error.to_string()))?,
         );
+        // One gate, shared by the supervisor and the submit marker. The
+        // marker is built first because it has to hold the very same handle:
+        // a second gate would let the scheduler close admission while a
+        // submission the marker cannot see kept going to the venue.
+        let gate = Arc::new(SupervisorGate::new());
         let marker = OwnedPersistentSubmitMarker {
             config: config.clone(),
+            gate: Some(Arc::clone(&gate)),
         };
 
         // The runner owns shared handles so a lane task can hold one for the
@@ -141,7 +148,7 @@ mod live {
         // readers, and the executor must never be handed a signing surface
         // where a strict read is expected.
         let reads = Arc::new(adapter.read_adapter().clone());
-        let runner = Runner::with_wakeup(
+        let runner = Runner::with_wakeup_and_gate(
             pool.clone(),
             settings,
             reads.clone(),
@@ -150,6 +157,7 @@ mod live {
             reads,
             Arc::new(marker),
             Arc::new(IngestWakeup(ingest)),
+            gate,
         );
 
         runner.run_with_observer(render).await

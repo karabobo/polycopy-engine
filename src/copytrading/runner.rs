@@ -44,6 +44,7 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use rust_decimal::Decimal;
 use sqlx::SqlitePool;
 
@@ -86,47 +87,7 @@ pub trait RunnerWakeup: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
-/// The runner's own view of "may a new submission be admitted".
-///
-/// This is the linearization point between a supervisor that stops admitting
-/// work and workers that are already in flight. Closing the gate stops *new*
-/// admissions; it never retracts a request that already crossed the network
-/// boundary, and it never releases a reservation on its own.
-#[derive(Default)]
-pub struct SupervisorGate {
-    admission_open: std::sync::atomic::AtomicBool,
-    stop_requested: std::sync::atomic::AtomicBool,
-}
-
-impl SupervisorGate {
-    pub fn new() -> Self {
-        Self {
-            admission_open: std::sync::atomic::AtomicBool::new(true),
-            stop_requested: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
-
-    pub fn admission_is_open(&self) -> bool {
-        self.admission_open.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// Circuit breaker / WS supervisor stop: no new submission is admitted.
-    pub fn close_admission(&self) {
-        self.admission_open
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Graceful shutdown request. In-flight work finishes first.
-    pub fn request_stop(&self) {
-        self.stop_requested
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    pub fn stop_is_requested(&self) -> bool {
-        self.stop_requested
-            .load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
+pub use super::gate::SupervisorGate;
 
 #[derive(Debug, Clone)]
 pub struct RunnerSettings {
@@ -233,6 +194,81 @@ struct LaneDeps<B, E, F, H, M> {
     gate: Arc<SupervisorGate>,
 }
 
+/// How far the driving loop should keep going.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Schedule {
+    /// Production: keep scheduling until something latches the fuse, the
+    /// realtime supervisor stops, or a stop is requested.
+    UntilStop,
+    /// Tests: at most this many cycles, then hand back.
+    Rounds(usize),
+}
+
+type HotCompletion = Pin<
+    Box<
+        dyn std::future::Future<
+                Output = (
+                    i64,
+                    i64,
+                    Result<
+                        Result<OrchestrateOutcome, OrchestrateError>,
+                        tokio::task::JoinError,
+                    >,
+                ),
+            > + Send,
+    >,
+>;
+type PollCompletion = Pin<
+    Box<
+        dyn std::future::Future<
+                Output = (i64, Result<OrchestrateOutcome, OrchestrateError>),
+            > + Send,
+    >,
+>;
+
+/// Live scheduling state. In-flight work is held as futures that resolve to
+/// their outcome, so "whichever finishes first" is a real join rather than a
+/// poll loop, and a finished lane is refilled on the very next dispatch.
+#[derive(Default)]
+struct Scheduler {
+    busy_shards: std::collections::BTreeSet<i64>,
+    hot: FuturesUnordered<HotCompletion>,
+    polls: FuturesUnordered<PollCompletion>,
+    events: Vec<RunnerEvent>,
+    executed: Vec<i64>,
+    consecutive: u32,
+    last_polls: Option<tokio::time::Instant>,
+    /// When the ledger was last re-read. Bounds how often an *idle* lane is
+    /// allowed to wake up and look for work that arrived while every other
+    /// lane was busy, so the loop cannot spin on a wakeup that reports
+    /// nothing.
+    last_select: Option<tokio::time::Instant>,
+    immediate_retry: bool,
+    stop: Option<StopReason>,
+    fatal: Option<RunnerError>,
+}
+
+impl Scheduler {
+    fn has_in_flight(&self) -> bool {
+        !self.hot.is_empty() || !self.polls.is_empty()
+    }
+
+    fn poll_count(&self) -> usize {
+        self.polls.len()
+    }
+
+    fn into_report(mut self, stop: Option<StopReason>) -> RoundReport {
+        self.stop = stop;
+        RoundReport {
+            executed: self.executed,
+            events: self.events,
+            remaining_work: 0,
+            skip_wait: false,
+            stop: self.stop,
+        }
+    }
+}
+
 pub struct Runner<B, E, F, H, M> {
     deps: Arc<LaneDeps<B, E, F, H, M>>,
     wakeup: Arc<dyn RunnerWakeup>,
@@ -278,6 +314,34 @@ where
         marker: Arc<M>,
         wakeup: Arc<dyn RunnerWakeup>,
     ) -> Self {
+        Self::with_wakeup_and_gate(
+            pool,
+            settings,
+            balance,
+            execution,
+            envelopes,
+            history,
+            marker,
+            wakeup,
+            Arc::new(SupervisorGate::new()),
+        )
+    }
+
+    /// Production constructor: the caller owns the gate so the submit marker
+    /// can hold the *same* one. A marker holding a second copy would be a
+    /// gate the scheduler could close and the submission would never see.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_wakeup_and_gate(
+        pool: SqlitePool,
+        settings: RunnerSettings,
+        balance: Arc<B>,
+        execution: Arc<E>,
+        envelopes: Arc<F>,
+        history: Arc<H>,
+        marker: Arc<M>,
+        wakeup: Arc<dyn RunnerWakeup>,
+        gate: Arc<SupervisorGate>,
+    ) -> Self {
         Self {
             deps: Arc::new(LaneDeps {
                 pool,
@@ -288,7 +352,7 @@ where
                 history,
                 marker,
                 registry: Arc::new(ExecutionRegistry::new()),
-                gate: Arc::new(SupervisorGate::new()),
+                gate,
             }),
             wakeup,
         }
@@ -306,42 +370,25 @@ where
         &self.deps.settings
     }
 
-    /// Repeats `run_round` until it reports a stop, waiting on the wakeup
-    /// source between rounds exactly as the production loop does.
+    /// The production loop: a continuous dispatcher, not a batch loop.
+    ///
+    /// A lane is refilled the moment its current operation finishes, so one
+    /// slow shard no longer holds back the others, and a signal that arrives
+    /// mid-flight is picked up by an idle lane instead of waiting for a whole
+    /// round to drain.
     pub async fn run(&self) -> Result<(), RunnerError> {
         self.run_with_observer(|_| {}).await
     }
 
-    /// The production loop, reporting each round as it completes so the
-    /// caller can render it. The observer runs outside every lock and after
-    /// the round's database work is finished.
     pub async fn run_with_observer<O>(&self, mut observer: O) -> Result<(), RunnerError>
     where
         O: FnMut(&RoundReport),
     {
-        let mut consecutive = 0_u32;
-        let mut last_polls: Option<tokio::time::Instant> = None;
-        loop {
-            let report = self.run_round_inner(&mut consecutive, &mut last_polls).await?;
-            observer(&report);
-            if let Some(stop) = report.stop {
-                return match stop {
-                    StopReason::FuseOpen => Err(RunnerError::Persistent(PersistentError::FuseOpen)),
-                    StopReason::RealtimeStopped => Err(RunnerError::Persistent(
-                        PersistentError::FuseOpen,
-                    )),
-                    StopReason::StopRequested => Ok(()),
-                };
-            }
-            wait_unless_retry(
-                report.skip_wait,
-                self.wakeup.wait_for_work(self.deps.settings.tick),
-            )
-            .await;
-        }
+        self.pump(Schedule::UntilStop, &mut observer).await
     }
 
-    /// Bounded loop for tests: runs at most `max_rounds` rounds.
+    /// Bounded loop for tests: runs at most `max_rounds` cycles, waiting on
+    /// the wakeup source between cycles exactly as the production loop does.
     pub async fn run_rounds(&self, max_rounds: usize) -> Result<(), RunnerError> {
         self.run_rounds_with_observer(max_rounds, |_| {}).await
     }
@@ -354,34 +401,117 @@ where
     where
         O: FnMut(&RoundReport),
     {
-        let mut consecutive = 0_u32;
-        let mut last_polls = None;
-        for _ in 0..max_rounds {
-            let report = self.run_round_inner(&mut consecutive, &mut last_polls).await?;
-            observer(&report);
-            if report.stop.is_some() {
-                break;
-            }
-            wait_unless_retry(
-                report.skip_wait,
-                self.wakeup.wait_for_work(self.deps.settings.tick),
-            )
-            .await;
-        }
-        Ok(())
+        self.pump(Schedule::Rounds(max_rounds), &mut observer).await
     }
 
-    async fn run_round_inner(
-        &self,
-        consecutive: &mut u32,
-        last_polls: &mut Option<tokio::time::Instant>,
-    ) -> Result<RoundReport, RunnerError> {
-        let mut report = RoundReport::default();
-        if self.deps.gate.stop_is_requested() {
-            report.stop = Some(StopReason::StopRequested);
-            return Ok(report);
+    /// One deterministic cycle, exposed for tests that step the runner
+    /// instead of sleeping. It selects once and drains what it selected; it
+    /// deliberately does *not* refill a lane mid-cycle, so a test can assert
+    /// "one round executed exactly these intents". The production loop is
+    /// [`Runner::run`].
+    pub async fn run_round(&self) -> Result<RoundReport, RunnerError> {
+        let mut state = Scheduler::default();
+        if let Some(stop) = self.supervise(&mut state).await? {
+            return Ok(state.into_report(Some(stop)));
         }
+        if let Some(fatal) = state.fatal.take() {
+            return Err(fatal);
+        }
+        self.dispatch(&mut state).await?;
+        while state.has_in_flight() && state.stop.is_none() && state.fatal.is_none() {
+            self.complete_next(&mut state, false).await?;
+        }
+        if let Some(fatal) = state.fatal.take() {
+            return Err(fatal);
+        }
+        self.finish_cycle(&mut state).await
+    }
+
+    /// Drives the scheduler until the requested stopping condition.
+    async fn pump<O>(&self, schedule: Schedule, observer: &mut O) -> Result<(), RunnerError>
+    where
+        O: FnMut(&RoundReport),
+    {
+        let mut state = Scheduler::default();
+        let mut cycles = 0usize;
+        loop {
+            // Supervisor checks come first on every pass, so a fuse, a
+            // realtime drop or a worker panic is acted on before the next
+            // dispatch rather than after a whole batch drains.
+            if let Some(stop) = self.supervise(&mut state).await? {
+                if !state.has_in_flight() {
+                    let report = state.into_report(Some(stop));
+                    observer(&report);
+                    return Self::finish(stop, schedule);
+                }
+                // In-flight work keeps its ledger state; the gate is already
+                // closed, so nothing new is admitted while it finishes.
+            }
+            if let Some(fatal) = state.fatal.take() {
+                return Err(fatal);
+            }
+            if !state.has_in_flight() {
+                if let Some(stop) = state.stop {
+                    let report = state.into_report(Some(stop));
+                    observer(&report);
+                    return Self::finish(stop, schedule);
+                }
+            }
+
+            self.dispatch(&mut state).await?;
+
+            if state.has_in_flight() {
+                // Handle exactly one completion, then go straight back to the
+                // top: the next thing that happens is a dispatch, so a lane
+                // that just freed is refilled on this very iteration.
+                self.complete_next(&mut state, true).await?;
+                continue;
+            }
+
+            let report = self.finish_cycle(&mut state).await?;
+            cycles += 1;
+            observer(&report);
+            match schedule {
+                Schedule::Rounds(limit) => {
+                    wait_unless_retry(
+                        report.skip_wait,
+                        self.wakeup.wait_for_work(self.deps.settings.tick),
+                    )
+                    .await;
+                    if cycles >= limit {
+                        return Ok(());
+                    }
+                }
+                Schedule::UntilStop => {
+                    wait_unless_retry(
+                        report.skip_wait,
+                        self.wakeup.wait_for_work(self.deps.settings.tick),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    /// Maps a stop condition onto the loop's exit for the active schedule.
+    fn finish(stop: StopReason, schedule: Schedule) -> Result<(), RunnerError> {
+        match (schedule, stop) {
+            (_, StopReason::StopRequested) => Ok(()),
+            (Schedule::Rounds(_), _) => Ok(()),
+            (Schedule::UntilStop, _) => Err(RunnerError::Persistent(PersistentError::FuseOpen)),
+        }
+    }
+
+    /// Supervisor checks that gate every admission decision.
+    ///
+    /// The gate is shared with the submit marker, so closing it here also
+    /// stops an operation that is already waiting on a lock or on a balance
+    /// read -- not merely the next dispatch.
+    async fn supervise(&self, state: &mut Scheduler) -> Result<Option<StopReason>, RunnerError> {
         if self.wakeup.realtime_finished() {
+            // A supervisor that has stopped for good is not a reconnect gap:
+            // nothing will ever reopen the link, so this latches.
+            self.deps.gate.latch_breaker();
             pause_fuse(
                 &self.deps.pool,
                 self.deps.settings.account_id,
@@ -390,12 +520,21 @@ where
             )
             .await
             .map_err(RunnerError::Persistent)?;
-            report.stop = Some(StopReason::RealtimeStopped);
-            return Ok(report);
+            return Ok(Some(StopReason::RealtimeStopped));
         }
-        if !self.wakeup.realtime_connected() {
-            tokio::time::sleep(self.deps.settings.tick).await;
-            return Ok(report);
+        if self.wakeup.realtime_connected() {
+            self.deps.gate.open_admission();
+        } else {
+            // Do not plan or submit during a WS reconnect gap. REST audit
+            // health is intentionally not an execution gate: backfill events
+            // are ledger-only and cannot create executable work.
+            self.deps.gate.close_admission();
+        }
+        if self.deps.gate.stop_is_requested() {
+            self.deps.gate.close_admission();
+            if !state.has_in_flight() {
+                return Ok(Some(StopReason::StopRequested));
+            }
         }
 
         match retry_local_busy("ensure_fuse_clear", || {
@@ -406,15 +545,36 @@ where
             Ok(()) => {}
             Err(error) => {
                 if is_sqlite_busy(&error.to_string()) {
-                    report.events.push(RunnerEvent::Busy {
+                    state.events.push(RunnerEvent::Busy {
                         operation: "ensure_fuse_clear",
                         detail: error.to_string(),
                     });
-                    tokio::time::sleep(self.deps.settings.tick).await;
-                    return Ok(report);
+                    return Ok(None);
                 }
                 return Err(RunnerError::Persistent(error));
             }
+        }
+        Ok(None)
+    }
+
+    /// Plans, selects and dispatches work to whatever is idle. Returns whether
+    /// anything was dispatched.
+    ///
+    /// The ledger is re-read only when re-reading can actually admit
+    /// something: an idle lane, or a GTD lookup that has become due. With
+    /// every lane busy this is a no-op, so a drain costs one select per free
+    /// lane rather than one select per completed intent.
+    async fn dispatch(&self, state: &mut Scheduler) -> Result<bool, RunnerError> {
+        if !self.wakeup.realtime_connected() || !self.deps.gate.admission_is_open() {
+            return Ok(false);
+        }
+
+        let now = tokio::time::Instant::now();
+        let poll_due = self.polls_are_due(state, now);
+        let poll_room = self.poll_room(state) > 0;
+        let has_idle_lane = (state.busy_shards.len() as u32) < self.deps.settings.lane_count;
+        if !has_idle_lane && !(poll_due && poll_room) {
+            return Ok(false);
         }
 
         match retry_local_busy("plan_next_batch", || {
@@ -425,12 +585,11 @@ where
             Ok(_) => {}
             Err(error) => {
                 if is_sqlite_busy(&error.to_string()) {
-                    report.events.push(RunnerEvent::Busy {
+                    state.events.push(RunnerEvent::Busy {
                         operation: "plan_next_batch",
                         detail: error.to_string(),
                     });
-                    tokio::time::sleep(self.deps.settings.tick).await;
-                    return Ok(report);
+                    return Ok(false);
                 }
                 return Err(RunnerError::Other(error.to_string()));
             }
@@ -444,286 +603,304 @@ where
             Ok(selection) => selection,
             Err(error) => {
                 if is_sqlite_busy(&error.to_string()) {
-                    report.events.push(RunnerEvent::Busy {
+                    state.events.push(RunnerEvent::Busy {
                         operation: "list_runnable_intents",
                         detail: error.to_string(),
                     });
-                    tokio::time::sleep(self.deps.settings.tick).await;
-                    return Ok(report);
+                    return Ok(false);
                 }
                 return Err(RunnerError::Persistent(error));
             }
         };
+        state.last_select = Some(tokio::time::Instant::now());
 
-        let mut immediate_retry = false;
+        let mut dispatched = false;
 
-        // One hot operation per lane, each on its own task. `hot_work` holds
-        // at most one intent per shard and the shard count is the lane count,
-        // so this spawns at most `lane_count` tasks: the bound is structural,
-        // not a queue that has to be policed at runtime. An intent a lane
-        // declines (already owned) simply stays in the ledger for a later
-        // round; nothing is dropped.
-        let mut hot = Vec::with_capacity(selection.hot_work.len());
-        for intent_id in selection.hot_work.clone() {
-            // Linearization point: once the circuit breaker closes, no new
-            // submission is admitted. Work already in flight keeps its state
-            // and finishes; work not yet admitted stays queued for recovery.
-            if !self.deps.gate.admission_is_open() {
-                break;
+        // Fill every idle lane. A shard already running one operation is
+        // skipped, so "one hot operation per lane" is structural rather than
+        // something a queue has to police.
+        for (shard, intent_id) in selection.hot_work {
+            if state.busy_shards.contains(&shard) || !self.deps.gate.admission_is_open() {
+                continue;
             }
             let deps = Arc::clone(&self.deps);
-            if let Some(owner) = deps.registry.try_claim_intent(intent_id) {
-                hot.push((
-                    intent_id,
-                    tokio::spawn(async move {
-                        // A fresh collateral cache per operation. A longer
-                        // lived cache shared by every worker would serve a
-                        // figure the account has since moved past; one per
-                        // operation cannot outlive the intent that read it.
-                        // The cache borrows its own handle, not the shared
-                        // dependency bundle, so the bundle can still be moved
-                        // into the worker.
-                        let balance = Arc::clone(&deps.balance);
-                        let collateral = TickCollateralCache::new(balance.as_ref());
-                        execute_owned(deps, &collateral, owner).await
-                    }),
-                ));
-            }
+            let Some(owner) = deps.registry.try_claim_intent(intent_id) else {
+                continue;
+            };
+            state.busy_shards.insert(shard);
+            let task = tokio::spawn(async move {
+                // A fresh collateral cache per operation. A longer lived cache
+                // shared by all workers would serve a figure the account has
+                // since moved past; one per operation cannot outlive the
+                // intent that read it.
+                let balance = Arc::clone(&deps.balance);
+                let collateral = TickCollateralCache::new(balance.as_ref());
+                execute_owned(deps, &collateral, owner).await
+            });
+            state.hot.push(Box::pin(async move { (shard, intent_id, task.await) }));
+            dispatched = true;
         }
-        // Collected in shard order rather than completion order so a round's
-        // report -- and every test asserting on it -- is deterministic even
-        // though the work itself overlapped.
-        let mut hot_outcomes = Vec::with_capacity(hot.len());
-        for (intent_id, task) in hot {
-            match task.await {
-                Ok(outcome) => hot_outcomes.push((intent_id, outcome)),
-                Err(join_error) => {
-                    // A panicked worker must not be mistaken for a completed
-                    // one: the intent keeps its ledger state and the failure
-                    // is surfaced, never swallowed as a silent no-op.
-                    hot_outcomes.push((
-                        intent_id,
-                        Err(OrchestrateError::Execute(ExecuteError::Database(
-                            format!("lane task for intent {intent_id} did not complete: {join_error}"),
-                        ))),
-                    ));
+
+        // Poll throttling happens here, before anything is dispatched. A
+        // throttle applied after dispatch drops the result of a lookup that
+        // already ran -- including a NeedsReconcile or an uncertain outcome
+        // that has to reach the fuse.
+        let now = tokio::time::Instant::now();
+        if self.polls_are_due(state, now) && self.poll_room(state) > 0 {
+            let budget = self.poll_room(state).min(selection.polls.len());
+            if budget > 0 {
+                state.last_polls = Some(now);
+                for intent_id in selection.polls.iter().copied().take(budget) {
+                    let deps = Arc::clone(&self.deps);
+                    state
+                        .polls
+                        .push(Box::pin(async move { (intent_id, poll_owned(deps, intent_id).await) }));
                 }
+                dispatched = true;
             }
         }
 
-        let mut polled = false;
-        // Venue lookups run on their own bounded pool, separate from the hot
-        // lanes: a resting GTD waits for the venue, and that wait must not
-        // occupy an execution slot or starve new submissions. The permit is
-        // held only across the lookup; the apply half takes the token guard
-        // and is short.
-        let queries = self
-            .deps
+        Ok(dispatched)
+    }
+
+    fn polls_are_due(&self, state: &Scheduler, now: tokio::time::Instant) -> bool {
+        let _ = state;
+        polls_due(state.last_polls, now, self.deps.settings.tick)
+    }
+
+    fn poll_room(&self, state: &Scheduler) -> usize {
+        self.deps
             .settings
             .max_gtd_queries
             .max(1)
-            .min(selection.polls.len().max(1));
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(queries));
-        let poll_ids = selection.polls.clone();
-        let mut poll_handles = Vec::with_capacity(poll_ids.len());
-        for intent_id in poll_ids.iter().copied() {
-            let deps = Arc::clone(&self.deps);
-            let permit = Arc::clone(&semaphore)
-                .acquire_owned()
-                .await
-                .map_err(|_| {
-                    OrchestrateError::Execute(ExecuteError::Database(
-                        "GTD query scheduler closed".to_owned(),
-                    ))
-                });
-            poll_handles.push((intent_id, tokio::spawn(async move {
-                let permit = permit?;
-                let outcome = poll_owned(deps, intent_id).await;
-                drop(permit);
-                outcome
-            })));
-        }
-        let mut poll_outcomes: Vec<(i64, Result<OrchestrateOutcome, OrchestrateError>)> =
-            Vec::with_capacity(poll_handles.len());
-        for (intent_id, handle) in poll_handles {
-            match handle.await {
-                Ok(outcome) => poll_outcomes.push((intent_id, outcome)),
-                Err(join_error) => poll_outcomes.push((
-                    intent_id,
-                    Err(OrchestrateError::Execute(ExecuteError::Database(format!(
-                        "GTD query task for intent {intent_id} did not complete: {join_error}"
-                    )))),
-                )),
+            .saturating_sub(state.poll_count())
+    }
+
+    /// Awaits whichever operation finishes first and handles exactly that one.
+    /// Handling one at a time is the point: a failed worker is latched as
+    /// soon as it fails, not after its whole batch drains, and a freed lane is
+    /// refilled on the very next dispatch.
+    ///
+    /// With `allow_redispatch`, an idle lane also races a `tick`-paced
+    /// re-read of the ledger against the next completion. That is what lets a
+    /// signal which arrived while every other lane was busy reach an idle
+    /// lane without waiting for the slow one to finish. The pacing is what
+    /// keeps a wakeup that finds nothing new from turning the loop into a
+    /// spin.
+    async fn complete_next(
+        &self,
+        state: &mut Scheduler,
+        allow_redispatch: bool,
+    ) -> Result<(), RunnerError> {
+        // Hot work wins a tie so a steady stream of resting-order lookups
+        // cannot starve submissions.
+        let wakeup_due = allow_redispatch
+            && (state.busy_shards.len() as u32) < self.deps.settings.lane_count
+            && state.last_select.is_none_or(|last| {
+                tokio::time::Instant::now().saturating_duration_since(last)
+                    >= self.deps.settings.tick
+            });
+
+        let step = if wakeup_due {
+            tokio::select! {
+                biased;
+                Some((shard, intent_id, result)) = state.hot.next() => {
+                    Step::Hot { shard, intent_id, result }
+                }
+                Some((intent_id, result)) = state.polls.next() => {
+                    Step::Poll { intent_id, result }
+                }
+                else => Step::Redispatch,
             }
-        }
-
-        // `true` marks a poll, whose outcome has now been fetched and applied;
-        // `false` marks hot work whose outcome is already known.
-        type ScheduledUnit = (bool, i64, Option<Result<OrchestrateOutcome, OrchestrateError>>);
-        let mut poll_iter: Vec<ScheduledUnit> = hot_outcomes
-            .into_iter()
-            .map(|(intent_id, outcome)| (false, intent_id, Some(outcome)))
-            .chain(
-                poll_outcomes
-                    .into_iter()
-                    .map(|(intent_id, outcome)| (true, intent_id, Some(outcome))),
-            )
-            .collect();
-
-        for (is_poll, intent_id, precomputed) in poll_iter.drain(..) {
-            if is_poll && !polled {
-                let now = tokio::time::Instant::now();
-                // During a drain, polls keep their tick cadence rather than
-                // inserting a venue GET between every hot intent.
-                if !selection.hot_work.is_empty()
-                    && *consecutive > 0
-                    && !polls_due(*last_polls, now, self.deps.settings.tick)
-                {
-                    continue;
+        } else {
+            tokio::select! {
+                biased;
+                Some((shard, intent_id, result)) = state.hot.next() => {
+                    Step::Hot { shard, intent_id, result }
                 }
-                *last_polls = Some(now);
-                polled = true;
+                Some((intent_id, result)) = state.polls.next() => {
+                    Step::Poll { intent_id, result }
+                }
             }
+        };
 
-            let outcome = match precomputed {
-                Some(outcome) => outcome,
-                None => continue,
-            };
-
-            match outcome {
-                Ok(OrchestrateOutcome::Filled { filled_qty }) => report.events.push(
-                    RunnerEvent::Filled {
-                        intent_id,
-                        filled_qty: filled_qty.to_string(),
-                    },
-                ),
-                Ok(OrchestrateOutcome::Resting) => {
-                    report.events.push(RunnerEvent::Resting { intent_id })
-                }
-                Ok(OrchestrateOutcome::GtdLookupRetry { detail, remaining }) => {
-                    report.events.push(RunnerEvent::GtdLookupRetry {
-                        intent_id,
-                        detail,
-                        remaining_seconds: remaining.num_seconds(),
-                    })
-                }
-                Ok(OrchestrateOutcome::Rejected) => {
-                    let reason: Option<String> = sqlx::query_scalar(
-                        "SELECT rejection_reason FROM copy_intents WHERE id = ?",
-                    )
-                    .bind(intent_id)
-                    .fetch_one(&self.deps.pool)
-                    .await
-                    .unwrap_or(None);
-                    report.events.push(RunnerEvent::Rejected {
-                        intent_id,
-                        reason: reason.unwrap_or_default(),
-                    });
-                    if !is_poll {
-                        immediate_retry |= super::orchestrate::immediate_crossing_retry(
-                            &self.deps.pool,
-                            intent_id,
-                        )
-                        .await
-                        .map_err(|error| RunnerError::Other(error.to_string()))?;
-                    }
-                }
-                Ok(OrchestrateOutcome::Expired | OrchestrateOutcome::NotClaimed) => {
-                    report.events.push(RunnerEvent::NonSubmitted { intent_id })
-                }
-                Ok(OrchestrateOutcome::Blocked(reason))
-                | Ok(OrchestrateOutcome::NeedsReconcile(reason)) => {
-                    report.events.push(RunnerEvent::Blocked {
-                        intent_id,
-                        reason: reason.to_owned(),
-                    });
-                    open_runtime_fuse(&self.deps.pool, self.deps.settings.account_id, reason)
-                        .await?;
-                    report.stop = Some(StopReason::FuseOpen);
-                    return Ok(report);
-                }
-                Ok(OrchestrateOutcome::Uncertain) => {
-                    open_runtime_fuse(
-                        &self.deps.pool,
-                        self.deps.settings.account_id,
-                        "uncertain submission",
-                    )
+        match step {
+            Step::Hot {
+                shard,
+                intent_id,
+                result,
+            } => {
+                state.busy_shards.remove(&shard);
+                self.handle_outcome(state, intent_id, unwrap_join(result, "lane task"), false)
                     .await?;
-                    report.stop = Some(StopReason::FuseOpen);
-                    return Ok(report);
-                }
-                Err(OrchestrateError::Persistent(PersistentError::DecisionExpired))
-                    if !is_poll =>
-                {
-                    report.events.push(RunnerEvent::NonSubmitted { intent_id })
-                }
-                Err(OrchestrateError::Persistent(PersistentError::FuseOpen)) => {
-                    report.events.push(RunnerEvent::FuseLatched {
-                        intent_id: None,
-                        reason: "fuse already open".to_owned(),
-                    });
-                    report.stop = Some(StopReason::FuseOpen);
-                    return Ok(report);
-                }
-                Err(OrchestrateError::Persistent(error)) => {
-                    if is_poll {
-                        open_runtime_fuse(
-                            &self.deps.pool,
-                            self.deps.settings.account_id,
-                            &error.to_string(),
-                        )
-                        .await?;
-                        report.stop = Some(StopReason::FuseOpen);
-                        return Ok(report);
+            }
+            Step::Poll {
+                intent_id,
+                result,
+            } => {
+                self.handle_outcome(state, intent_id, result, true).await?;
+            }
+            Step::Redispatch => {}
+        }
+        Ok(())
+    }
+
+    /// Turns one operation's outcome into events, and applies the fuse rules.
+    #[allow(clippy::too_many_lines)]
+    async fn handle_outcome(
+        &self,
+        state: &mut Scheduler,
+        intent_id: i64,
+        outcome: Result<OrchestrateOutcome, OrchestrateError>,
+        is_poll: bool,
+    ) -> Result<(), RunnerError> {
+        match outcome {
+            Ok(OrchestrateOutcome::Filled { filled_qty }) => {
+                state.events.push(RunnerEvent::Filled {
+                    intent_id,
+                    filled_qty: filled_qty.to_string(),
+                });
+            }
+            Ok(OrchestrateOutcome::Resting) => {
+                state.events.push(RunnerEvent::Resting { intent_id });
+            }
+            Ok(OrchestrateOutcome::GtdLookupRetry { detail, remaining }) => {
+                state.events.push(RunnerEvent::GtdLookupRetry {
+                    intent_id,
+                    detail,
+                    remaining_seconds: remaining.num_seconds(),
+                });
+            }
+            Ok(OrchestrateOutcome::Rejected) => {
+                let reason: Option<String> = sqlx::query_scalar(
+                    "SELECT rejection_reason FROM copy_intents WHERE id = ?",
+                )
+                .bind(intent_id)
+                .fetch_one(&self.deps.pool)
+                .await
+                .unwrap_or(None);
+                state.events.push(RunnerEvent::Rejected {
+                    intent_id,
+                    reason: reason.unwrap_or_default(),
+                });
+                if !is_poll {
+                    // A crossing retry is an immediate, one-shot decision the
+                    // orchestrator already owns; it is not a new dispatch.
+                    if super::orchestrate::immediate_crossing_retry(&self.deps.pool, intent_id)
+                        .await
+                        .map_err(|error| RunnerError::Other(error.to_string()))?
+                    {
+                        state.immediate_retry = true;
                     }
-                    // A budget refusal is a limit doing its job: the ledger is
-                    // consistent and no operator is needed, so it stops this
-                    // run without latching the fuse that would block the next
-                    // one. `OrderNotionalExceeded` is deliberately absent: it
-                    // is intercepted by `submit_prepared` long before this
-                    // point, so reaching it means the interception regressed.
-                    if !matches!(
-                        error,
-                        PersistentError::BudgetExceeded { .. }
-                            | PersistentError::LeaderBudgetExhausted { .. }
-                            | PersistentError::AccountBudgetExhausted { .. }
-                    ) {
-                        open_runtime_fuse(
-                            &self.deps.pool,
-                            self.deps.settings.account_id,
-                            &error.to_string(),
-                        )
-                        .await?;
-                        report.events.push(RunnerEvent::FuseLatched {
-                            intent_id: Some(intent_id),
-                            reason: error.to_string(),
-                        });
-                        report.stop = Some(StopReason::FuseOpen);
-                        return Ok(report);
-                    }
-                    return Err(RunnerError::Persistent(error));
                 }
-                Err(error) => {
+            }
+            Ok(OrchestrateOutcome::Expired | OrchestrateOutcome::NotClaimed) => {
+                state.events.push(RunnerEvent::NonSubmitted { intent_id });
+            }
+            Ok(OrchestrateOutcome::NotAdmitted) => {
+                // Refused at the boundary, not failed. The intent is still in
+                // the ledger and the gate says why, so the operator sees the
+                // stop rather than a per-order error.
+                state.events.push(RunnerEvent::NonSubmitted { intent_id });
+            }
+            Ok(OrchestrateOutcome::Blocked(reason))
+            | Ok(OrchestrateOutcome::NeedsReconcile(reason)) => {
+                state.events.push(RunnerEvent::Blocked {
+                    intent_id,
+                    reason: reason.to_owned(),
+                });
+                open_runtime_fuse(&self.deps.pool, self.deps.settings.account_id, reason).await?;
+                self.deps.gate.latch_breaker();
+                state.stop = Some(StopReason::FuseOpen);
+            }
+            Ok(OrchestrateOutcome::Uncertain) => {
+                open_runtime_fuse(
+                    &self.deps.pool,
+                    self.deps.settings.account_id,
+                    "uncertain submission",
+                )
+                .await?;
+                self.deps.gate.latch_breaker();
+                state.stop = Some(StopReason::FuseOpen);
+            }
+            Err(OrchestrateError::Persistent(PersistentError::DecisionExpired))
+                if !is_poll =>
+            {
+                state.events.push(RunnerEvent::NonSubmitted { intent_id });
+            }
+            Err(OrchestrateError::Persistent(PersistentError::FuseOpen)) => {
+                state.events.push(RunnerEvent::FuseLatched {
+                    intent_id: None,
+                    reason: "fuse already open".to_owned(),
+                });
+                self.deps.gate.latch_breaker();
+                state.stop = Some(StopReason::FuseOpen);
+            }
+            Err(OrchestrateError::Persistent(error)) => {
+                if is_poll {
                     open_runtime_fuse(
                         &self.deps.pool,
                         self.deps.settings.account_id,
                         &error.to_string(),
                     )
                     .await?;
-                    report.events.push(RunnerEvent::FuseLatched {
+                    self.deps.gate.latch_breaker();
+                    state.stop = Some(StopReason::FuseOpen);
+                } else if !matches!(
+                    error,
+                    // A budget refusal is a limit doing its job: the ledger is
+                    // consistent and no operator is needed, so it stops this
+                    // run without latching the fuse that would block the next
+                    // one. `OrderNotionalExceeded` is deliberately absent: it
+                    // is intercepted by `submit_prepared` long before this
+                    // point, so reaching it means the interception regressed.
+                    PersistentError::BudgetExceeded { .. }
+                        | PersistentError::LeaderBudgetExhausted { .. }
+                        | PersistentError::AccountBudgetExhausted { .. }
+                ) {
+                    open_runtime_fuse(
+                        &self.deps.pool,
+                        self.deps.settings.account_id,
+                        &error.to_string(),
+                    )
+                    .await?;
+                    state.events.push(RunnerEvent::FuseLatched {
                         intent_id: Some(intent_id),
                         reason: error.to_string(),
                     });
-                    report.stop = Some(StopReason::FuseOpen);
-                    return Ok(report);
+                    self.deps.gate.latch_breaker();
+                    state.stop = Some(StopReason::FuseOpen);
+                } else {
+                    state.fatal = Some(RunnerError::Persistent(error));
                 }
             }
-            if !is_poll {
-                report.executed.push(intent_id);
+            Err(error) => {
+                open_runtime_fuse(
+                    &self.deps.pool,
+                    self.deps.settings.account_id,
+                    &error.to_string(),
+                )
+                .await?;
+                state.events.push(RunnerEvent::FuseLatched {
+                    intent_id: Some(intent_id),
+                    reason: error.to_string(),
+                });
+                self.deps.gate.latch_breaker();
+                state.stop = Some(StopReason::FuseOpen);
             }
         }
+        if !is_poll {
+            state.executed.push(intent_id);
+        }
+        Ok(())
+    }
 
-        let remaining = if !report.executed.is_empty() && !immediate_retry {
+    /// Ends one cycle: reconcile the drain decision and hand back the report.
+    async fn finish_cycle(&self, state: &mut Scheduler) -> Result<RoundReport, RunnerError> {
+        let executed = std::mem::take(&mut state.executed);
+        let mut events = std::mem::take(&mut state.events);
+        let immediate_retry = state.immediate_retry;
+        let remaining = if !executed.is_empty() && !immediate_retry {
             match retry_local_busy("remaining_runnable_intents", || {
                 count_remaining_work(&self.deps.pool, &self.deps.settings)
             })
@@ -731,7 +908,7 @@ where
             {
                 Ok(remaining) => remaining,
                 Err(error) if is_sqlite_busy(&error.to_string()) => {
-                    report.events.push(RunnerEvent::Busy {
+                    events.push(RunnerEvent::Busy {
                         operation: "remaining_runnable_intents",
                         detail: error.to_string(),
                     });
@@ -742,28 +919,57 @@ where
         } else {
             0
         };
-        report.remaining_work = remaining;
-        report.skip_wait = should_skip_wait_by_count(
-            !report.executed.is_empty(),
+        let skip_wait = should_skip_wait_by_count(
+            !executed.is_empty(),
             remaining,
             immediate_retry,
-            *consecutive,
+            state.consecutive,
         );
-        *consecutive = if report.skip_wait {
-            consecutive.saturating_add(1)
+        state.consecutive = if skip_wait {
+            state.consecutive.saturating_add(1)
         } else {
             0
         };
-        Ok(report)
+        state.immediate_retry = false;
+        Ok(RoundReport {
+            executed,
+            events,
+            remaining_work: remaining,
+            skip_wait,
+            stop: state.stop,
+        })
     }
+}
 
-    /// A single scheduling round, exposed for tests that need to step the
-    /// runner deterministically instead of sleeping.
-    pub async fn run_round(&self) -> Result<RoundReport, RunnerError> {
-        let mut consecutive = 0_u32;
-        let mut last_polls = None;
-        self.run_round_inner(&mut consecutive, &mut last_polls).await
-    }
+/// What one `complete_next` pass resolved to.
+enum Step {
+    Hot {
+        shard: i64,
+        intent_id: i64,
+        result: Result<Result<OrchestrateOutcome, OrchestrateError>, tokio::task::JoinError>,
+    },
+    Poll {
+        intent_id: i64,
+        result: Result<OrchestrateOutcome, OrchestrateError>,
+    },
+    /// Nothing completed within the tick-paced window: go re-read the ledger
+    /// so an idle lane can pick up work that arrived while the others were
+    /// busy.
+    Redispatch,
+}
+
+/// A panicked worker must not be mistaken for a completed one: the intent
+/// keeps its ledger state and the failure is surfaced, never swallowed as a
+/// silent no-op.
+fn unwrap_join<T>(
+    result: Result<Result<T, OrchestrateError>, tokio::task::JoinError>,
+    what: &str,
+) -> Result<T, OrchestrateError> {
+    result.unwrap_or_else(|join_error| {
+        Err(OrchestrateError::Execute(ExecuteError::Database(format!(
+            "{what} did not complete: {join_error}"
+        ))))
+    })
 }
 
 /// Runs one hot intent under its unique owner, the token serialization guard
@@ -804,20 +1010,17 @@ where
     let token_guard = deps.registry.token_guard(identity.account_id, &identity.token_id);
     let _token = token_guard.lock().await;
 
-    let market_guard = if identity.balance_within_market {
-        Some(
-            deps.registry
-                .market_guard(identity.account_id, identity.leader_id, &identity.condition_id),
-        )
-    } else {
-        None
-    };
-    // Acquired, not yet awaited: the market guard is held across the same
-    // operation that reads and writes the confirmed lots it protects.
-    let _market = match &market_guard {
-        Some(guard) => Some(guard.lock().await),
-        None => None,
-    };
+    // The same-market guard is taken unconditionally. Tying it to *this*
+    // intent's own `balance_within_market` snapshot was wrong: an intent
+    // planned while the flag was off -- an older resting order, a SELL, a poll
+    // apply -- would write the opposite token's lots without the guard while a
+    // new balancing intent held it and was sizing from the same rows. The
+    // resource is the confirmed-lot group, so every writer of that group
+    // takes it, whatever its own policy says.
+    let market_guard = deps
+        .registry
+        .market_guard(identity.account_id, identity.leader_id, &identity.condition_id);
+    let _market = market_guard.lock().await;
 
     super::timing::record_queue_wait(intent_id, queued_at.elapsed());
 
@@ -852,14 +1055,23 @@ where
         envelopes: Arc<F>,
         history: Arc<H>,
     ) -> Self {
-        Self::new(
+        // One gate for the scheduler and the marker. Handing the marker its
+        // own, or none, would leave the boundary unenforced for this marker
+        // type -- and an unenforced boundary is exactly what makes a stopped
+        // order keep reaching the venue.
+        let gate = Arc::new(SupervisorGate::new());
+        Self::with_wakeup_and_gate(
             pool,
             settings,
             balance,
             execution,
             envelopes,
             history,
-            Arc::new(super::orchestrate::StandardSubmitAttemptMarker),
+            Arc::new(super::orchestrate::StandardSubmitAttemptMarker {
+                gate: Some(Arc::clone(&gate)),
+            }),
+            Arc::new(ImmediateWakeup),
+            gate,
         )
     }
 }
@@ -899,19 +1111,12 @@ where
                     let token_guard =
                         deps.registry.token_guard(identity.account_id, &identity.token_id);
                     let _token = token_guard.lock().await;
-                    let market_guard = if identity.balance_within_market {
-                        Some(deps.registry.market_guard(
-                            identity.account_id,
-                            identity.leader_id,
-                            &identity.condition_id,
-                        ))
-                    } else {
-                        None
-                    };
-                    let _market = match &market_guard {
-                        Some(guard) => Some(guard.lock().await),
-                        None => None,
-                    };
+                    let market_guard = deps.registry.market_guard(
+                        identity.account_id,
+                        identity.leader_id,
+                        &identity.condition_id,
+                    );
+                    let _market = market_guard.lock().await;
                     super::orchestrate::apply_gtd_status(&deps.pool, fetched, Utc::now()).await
                 }
             }
@@ -926,7 +1131,6 @@ struct IntentIdentity {
     leader_id: i64,
     token_id: String,
     condition_id: String,
-    balance_within_market: bool,
 }
 
 /// Reads the minimum identity the locks need. One round trip per hot intent,
@@ -935,8 +1139,8 @@ async fn load_intent_identity(
     pool: &SqlitePool,
     intent_id: i64,
 ) -> Result<Option<IntentIdentity>, OrchestrateError> {
-    let row: Option<(i64, i64, String, String, String)> = sqlx::query_as(
-        "SELECT ci.account_id, ci.leader_id, ci.token_id, le.condition_id, ci.config_snapshot_json \
+    let row: Option<(i64, i64, String, String)> = sqlx::query_as(
+        "SELECT ci.account_id, ci.leader_id, ci.token_id, le.condition_id \
          FROM copy_intents ci JOIN leader_events le ON le.id = ci.event_id WHERE ci.id = ?",
     )
     .bind(intent_id)
@@ -945,18 +1149,14 @@ async fn load_intent_identity(
     .map_err(|error| {
         OrchestrateError::Execute(super::execute::ExecuteError::Database(error.to_string()))
     })?;
-    let Some((account_id, leader_id, token_id, condition_id, snapshot_json)) = row else {
+    let Some((account_id, leader_id, token_id, condition_id)) = row else {
         return Ok(None);
     };
-    let balance_within_market = serde_json::from_str::<PolicySnapshot>(&snapshot_json)
-        .map(|snapshot| snapshot.balance_within_market)
-        .unwrap_or(false);
     Ok(Some(IntentIdentity {
         account_id,
         leader_id,
         token_id,
         condition_id,
-        balance_within_market,
     }))
 }
 
@@ -964,8 +1164,8 @@ async fn load_intent_identity(
 
 #[derive(Debug, Default)]
 struct WorkSelection {
-    /// One intent per active shard, in shard order.
-    hot_work: Vec<i64>,
+    /// One intent per active shard, with the shard it was persisted under.
+    hot_work: Vec<(i64, i64)>,
     polls: Vec<i64>,
 }
 
@@ -1040,7 +1240,7 @@ async fn hydrate(
 /// Within a shard, each token contributes only its queue head (lowest
 /// persisted id) so a later intent for the same token can never overtake an
 /// earlier one; between those heads the earliest deadline wins.
-fn pick_lane_heads(work: Vec<Candidate>, lane_count: u32) -> Vec<i64> {
+fn pick_lane_heads(work: Vec<Candidate>, lane_count: u32) -> Vec<(i64, i64)> {
     if work.is_empty() {
         return Vec::new();
     }
@@ -1059,7 +1259,7 @@ fn pick_lane_heads(work: Vec<Candidate>, lane_count: u32) -> Vec<i64> {
     }
 
     let mut heads = Vec::with_capacity(per_lane.len());
-    for (_, mut lane) in per_lane {
+    for (shard, mut lane) in per_lane {
         lane.sort_by_key(|candidate| candidate.intent_id);
         let mut token_heads: HashMap<String, Candidate> = HashMap::new();
         for candidate in lane {
@@ -1082,7 +1282,7 @@ fn pick_lane_heads(work: Vec<Candidate>, lane_count: u32) -> Vec<i64> {
                 key(left).cmp(&key(right))
             })
             .expect("a lane always has at least one candidate");
-        heads.push(head.intent_id);
+        heads.push((shard, head.intent_id));
     }
     heads.sort_unstable();
     heads
@@ -1215,7 +1415,7 @@ mod scheduling_tests {
         );
         // Lane 0 takes intent 1: it is token 900001's persisted head, even
         // though intent 2 has the earlier deadline.
-        assert_eq!(heads, vec![1, 3]);
+        assert_eq!(heads, vec![(0, 1), (1, 3)]);
     }
 
     #[test]
@@ -1227,7 +1427,7 @@ mod scheduling_tests {
             ],
             1,
         );
-        assert_eq!(heads, vec![2]);
+        assert_eq!(heads, vec![(0, 2)]);
     }
 
     #[test]
@@ -1239,7 +1439,7 @@ mod scheduling_tests {
             ],
             1,
         );
-        assert_eq!(heads, vec![2]);
+        assert_eq!(heads, vec![(0, 2)]);
     }
 
     #[test]
@@ -1251,7 +1451,7 @@ mod scheduling_tests {
             ],
             2,
         );
-        assert_eq!(heads, vec![2], "shard 7 is refused, not folded into lane 0");
+        assert_eq!(heads, vec![(0, 2)], "shard 7 is refused, not folded into lane 0");
     }
 
     #[tokio::test]
@@ -1263,6 +1463,6 @@ mod scheduling_tests {
             ],
             1,
         );
-        assert_eq!(heads, vec![4]);
+        assert_eq!(heads, vec![(0, 4)]);
     }
 }

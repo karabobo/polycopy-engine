@@ -46,6 +46,9 @@ pub mod reconcile;
 pub mod registry;
 
 #[cfg(all(feature = "execute", feature = "intl_clob"))]
+pub mod gate;
+
+#[cfg(all(feature = "execute", feature = "intl_clob"))]
 pub mod runner;
 
 #[cfg(all(feature = "execute", feature = "intl_clob"))]

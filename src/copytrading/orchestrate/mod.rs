@@ -4,7 +4,9 @@
 
 use chrono::{DateTime, Utc};
 use crate::copytrading::book_observation::{observe_book, BookObservation};
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, sync::Arc};
+
+use crate::copytrading::gate::SupervisorGate;
 
 use rust_decimal::Decimal;
 use sqlx::SqlitePool;
@@ -236,8 +238,16 @@ pub trait SubmitAttemptMarker {
     ) -> Pin<Box<dyn Future<Output = Result<(), OrchestrateError>> + Send + 'a>>;
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct StandardSubmitAttemptMarker;
+/// The marker for a caller with no budget reservation of its own.
+///
+/// It still honours the admission gate when it is given one: the gate is a
+/// property of "may this submission leave the process", not of "does this
+/// caller reserve a budget", so a runner that builds this marker must still
+/// be able to stop a submission that is already past dispatch.
+#[derive(Debug, Clone, Default)]
+pub struct StandardSubmitAttemptMarker {
+    pub gate: Option<Arc<SupervisorGate>>,
+}
 
 impl SubmitAttemptMarker for StandardSubmitAttemptMarker {
     fn mark_submitting<'a>(
@@ -248,6 +258,11 @@ impl SubmitAttemptMarker for StandardSubmitAttemptMarker {
         now: DateTime<Utc>,
     ) -> Pin<Box<dyn Future<Output = Result<(), OrchestrateError>> + Send + 'a>> {
         Box::pin(async move {
+            if self.gate.as_ref().is_some_and(|gate| !gate.admission_is_open()) {
+                return Err(OrchestrateError::Persistent(
+                    crate::copytrading::persistent::PersistentError::AdmissionClosed,
+                ));
+            }
             mark_attempt_submitting(pool, intent_id, attempt_id, now)
                 .await
                 .map_err(OrchestrateError::Reconcile)
@@ -270,6 +285,10 @@ pub enum OrchestrateOutcome {
     Rejected,
     Blocked(&'static str),
     NotClaimed,
+    /// The shared admission gate closed after this intent was dispatched but
+    /// before it reached the venue boundary. Nothing was submitted, no
+    /// reservation was taken, and the intent stays runnable.
+    NotAdmitted,
 }
 
 /// Retryable GTD lookup failures leave new work eligible; unknown venue truth
@@ -525,7 +544,7 @@ where
         execution,
         envelopes,
         trade_history,
-        &StandardSubmitAttemptMarker,
+        &StandardSubmitAttemptMarker::default(),
         intent_id,
         now,
     )
@@ -1658,6 +1677,27 @@ where
         .mark_submitting(pool, intent_id, attempt.id, now)
         .await
     {
+        // The supervisor closed admission while this intent was in flight --
+        // most often because the realtime link dropped or the circuit breaker
+        // opened while the order was waiting on a lock or a balance read. It
+        // is a refusal to act *now*: the attempt closes out, the intent stays
+        // runnable, and nothing is rejected, retried or fused. Treating it as
+        // a fault would be the opposite of what the gate is for.
+        if matches!(
+            error,
+            OrchestrateError::Persistent(
+                crate::copytrading::persistent::PersistentError::AdmissionClosed
+            )
+        ) {
+            release_pre_boundary_failure(
+                pool,
+                attempt.id,
+                "submission admission is closed",
+            )
+            .await?;
+            mark_attempt_rejected(pool, intent_id, attempt.id, &error.to_string()).await?;
+            return Ok(OrchestrateOutcome::NotAdmitted);
+        }
         if matches!(error, OrchestrateError::Persistent(
             crate::copytrading::persistent::PersistentError::DecisionExpired)) {
             cancel_expired_intent(pool, intent_id).await?;

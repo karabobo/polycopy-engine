@@ -19,7 +19,7 @@ use std::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -100,6 +100,12 @@ pub fn allowed_leaders() -> BTreeSet<i64> {
 
 /// Inserts one canonical leader event and plans it into a copy intent.
 /// Returns the intent id.
+/// Seeds one intent in the engine's default synthetic market.
+///
+/// Prefer [`seed_intent_in_condition`] whenever a test needs two intents to be
+/// able to run at the same time: execution holds the same-market lock for
+/// every writer of a Leader's confirmed lots in one market, so two intents
+/// sharing a condition cannot overlap even on different shards.
 pub async fn seed_intent(
     pool: &SqlitePool,
     token_id: &str,
@@ -107,6 +113,18 @@ pub async fn seed_intent(
     size: &str,
     price: &str,
     event_key: &str,
+) -> i64 {
+    seed_intent_in_condition(pool, token_id, side, size, price, event_key, "0xcond").await
+}
+
+pub async fn seed_intent_in_condition(
+    pool: &SqlitePool,
+    token_id: &str,
+    side: Side,
+    size: &str,
+    price: &str,
+    event_key: &str,
+    condition_id: &str,
 ) -> i64 {
     let side = match side {
         Side::Buy => "BUY",
@@ -117,9 +135,10 @@ pub async fn seed_intent(
         "INSERT INTO leader_events \
          (leader_id, canonical_event_key, condition_id, token_id, outcome_index, side, size, \
           price, occurred_at, observed_at) \
-         VALUES (1, ?, '0xcond', ?, 0, ?, ?, ?, ?, ?)",
+         VALUES (1, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
     )
     .bind(event_key)
+    .bind(condition_id)
     .bind(token_id)
     .bind(side)
     .bind(size)
@@ -257,7 +276,20 @@ pub async fn tokens_in_distinct_shards(pool: &SqlitePool, count: i64) -> Vec<Str
     let mut candidate = 900_000i64;
     while found.len() as i64 != count {
         let token = candidate.to_string();
-        let _ = seed_intent(pool, &token, Side::Buy, "20", "0.50", &format!("shard-{token}")).await;
+        // One market per token: the same-market guard is held by every writer
+        // of a Leader's confirmed lots in a market, so sharing a condition
+        // here would serialize the lanes and this fixture would stop proving
+        // what it exists to prove.
+        let _ = seed_intent_in_condition(
+            pool,
+            &token,
+            Side::Buy,
+            "20",
+            "0.50",
+            &format!("shard-{token}"),
+            &format!("0xcond-{token}"),
+        )
+        .await;
         let shard = shard_of(pool, &token).await;
         let mut clashes = false;
         for existing in &found {
@@ -310,6 +342,11 @@ pub struct VenueScript {
     pub submit_delay: Duration,
     /// Venue order-lookup latency, used to make a slow poll observable.
     pub lookup_delay: Duration,
+    /// When set, the strict collateral read parks on this notifier until the
+    /// test releases it. Unlike `balance_barrier` it needs no known number of
+    /// participants, which is what lets a test close the admission gate while
+    /// an order is provably parked *before* the venue boundary.
+    pub balance_release: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// When set, every submit waits on this barrier before completing. With
     /// N parties it cannot be satisfied unless N submits are genuinely in
     /// flight at once, which is what the lane test needs to prove.
@@ -338,6 +375,7 @@ impl VenueScript {
             position: dec("0"),
             submit_delay: Duration::ZERO,
             lookup_delay: Duration::ZERO,
+            balance_release: Mutex::new(None),
             submit_barrier: Mutex::new(None),
             balance_barrier: Mutex::new(None),
             submit_error: Mutex::new(None),
@@ -361,6 +399,10 @@ pub struct VenueLog {
     pub order_lookups: AtomicUsize,
     pub concurrent_lookups: AtomicUsize,
     pub max_concurrent_lookups: AtomicUsize,
+    /// `(token_id, submitted_at, replied_at)` per submit. Wall-clock overlap
+    /// between two windows is what distinguishes "two lanes ran at once"
+    /// from "two lanes ran one after another", which a counter cannot tell.
+    pub submit_windows: Mutex<Vec<(String, Instant, Instant)>>,
 }
 
 impl VenueLog {
@@ -370,6 +412,19 @@ impl VenueLog {
 
     pub fn submit_tokens(&self) -> Vec<String> {
         self.submits.lock().expect("log lock").clone()
+    }
+
+    /// True when some submit started before `token` had replied. Uses
+    /// `submitted_at < replied_at` strictly, so two submits that merely
+    /// interleave at the same instant do not count as concurrent.
+    pub fn overlapped_a_slow_submit(&self, token: &str) -> bool {
+        let windows = self.submit_windows.lock().expect("log lock");
+        let Some((_, _, slow_replied_at)) = windows.iter().find(|w| w.0 == token) else {
+            return false;
+        };
+        windows
+            .iter()
+            .any(|w| w.1 < *slow_replied_at && w.0 != token)
     }
 }
 
@@ -422,6 +477,10 @@ impl StrictAccountBalanceReader for FakeVenue {
         let barrier = { self.script.balance_barrier.lock().expect("script lock").clone() };
         if let Some(barrier) = barrier {
             barrier.wait().await;
+        }
+        let release = { self.script.balance_release.lock().expect("script lock").clone() };
+        if let Some(release) = release {
+            release.notified().await;
         }
         Ok(*self.script.balance.lock().expect("script lock"))
     }
@@ -483,7 +542,14 @@ impl CopyExecution for FakeVenue {
         envelope: &PreparedOrderEnvelope,
     ) -> Result<OrderReceipt, SubmitError> {
         self.enter_submit();
+        let submitted_at = Instant::now();
         let outcome = self.submit_inner(envelope).await;
+        let replied_at = Instant::now();
+        self.log
+            .submit_windows
+            .lock()
+            .expect("log lock")
+            .push((envelope.token_id.clone(), submitted_at, replied_at));
         self.log.live_submits.fetch_sub(1, Ordering::SeqCst);
         outcome
     }
