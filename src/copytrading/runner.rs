@@ -243,6 +243,12 @@ struct Scheduler {
     /// lane was busy, so the loop cannot spin on a wakeup that reports
     /// nothing.
     last_select: Option<tokio::time::Instant>,
+    /// When the supervision timer last fired. The supervisor itself is
+    /// called at the top of every loop iteration; the timer arm exists
+    /// only to wake `complete_next` when every lane is busy, so a WS drop
+    /// during that window reaches `supervise()` within a tick rather than
+    /// after the next in-flight completion.
+    last_supervise: Option<tokio::time::Instant>,
     immediate_retry: bool,
     stop: Option<StopReason>,
     fatal: Option<RunnerError>,
@@ -709,9 +715,21 @@ where
             .last_select
             .map(|last| last + self.deps.settings.tick)
             .unwrap_or_else(tokio::time::Instant::now);
-let step = if allow_redispatch && has_idle_lane {
+        // The supervision arm must run regardless of whether a lane is free.
+        // With every lane busy, the previous implementation only had a
+        // timer in the idle-lane branch; a slow submit, a balance read
+        // that hangs, or a lock-holding peer would pin every lane, and
+        // during that whole window a WS drop could not reach
+        // `supervise()`. The arm fires at most one tick from now and
+        // yields `Step::Supervise`; the match arm below calls
+        // `supervise()` directly so the gate closes inside this call,
+        // not after the next completion.
+        let supervise_at = tokio::time::Instant::now() + self.deps.settings.tick;
+        let step = if allow_redispatch && has_idle_lane {
             let wakeup = tokio::time::sleep_until(next_select_at);
+            let supervise_tick = tokio::time::sleep_until(supervise_at);
             tokio::pin!(wakeup);
+            tokio::pin!(supervise_tick);
             tokio::select! {
                 biased;
                 Some((shard, intent_id, result)) = state.hot.next() => {
@@ -721,8 +739,11 @@ let step = if allow_redispatch && has_idle_lane {
                     Step::Poll { intent_id, result }
                 }
                 _ = &mut wakeup => Step::Redispatch,
+                _ = &mut supervise_tick => Step::Supervise,
             }
         } else {
+            let supervise_tick = tokio::time::sleep_until(supervise_at);
+            tokio::pin!(supervise_tick);
             tokio::select! {
                 biased;
                 Some((shard, intent_id, result)) = state.hot.next() => {
@@ -731,6 +752,7 @@ let step = if allow_redispatch && has_idle_lane {
                 Some((intent_id, result)) = state.polls.next() => {
                     Step::Poll { intent_id, result }
                 }
+                _ = &mut supervise_tick => Step::Supervise,
             }
         };
 
@@ -751,6 +773,12 @@ let step = if allow_redispatch && has_idle_lane {
                 self.handle_outcome(state, intent_id, result, true).await?;
             }
             Step::Redispatch => {}
+            Step::Supervise => {
+                state.last_supervise = Some(tokio::time::Instant::now());
+                if let Some(stop) = self.supervise(state).await? {
+                    state.stop = Some(stop);
+                }
+            }
         }
         Ok(())
     }
@@ -966,6 +994,12 @@ enum Step {
     /// so an idle lane can pick up work that arrived while the others were
     /// busy.
     Redispatch,
+    /// The supervision timer fired. The scheduler's `select!` would otherwise
+    /// only wake on completions; with every lane busy, a WS drop during that
+    /// window would not reach `supervise()` until the next completion. The
+    /// outer loop calls `supervise()` at the top of every iteration, so
+    /// returning here is enough -- no work to do.
+    Supervise,
 }
 
 /// A panicked worker must not be mistaken for a completed one: the intent

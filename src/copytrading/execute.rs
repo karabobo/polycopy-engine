@@ -349,6 +349,13 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     // concurrent lane could have changed.
     let mut balancing_applied = false;
     let mut sellable_basis: Option<Decimal> = None;
+    // BUY-only: the snapshot applier filters unproven spends by
+    // `created_at <= observed_at`. Capture the timestamp *before* the
+    // network read so a spend committed during the read window cannot be
+    // attributed to the read's drop. SELL does not consult this filter,
+    // so `reverify_admission` only reads it in the BUY arm.
+    let observed_at: String =
+        chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
     let (qty, limit_price, buy_budget) = match claimed.side {
         Side::Sell => {
             let lot = load_position_lot(
@@ -558,6 +565,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                 strict_collateral,
                 strict_allowance,
                 collateral_read_sequence,
+                &observed_at,
             )
             .await?;
             let available_collateral = candidate_collateral.available;
@@ -780,6 +788,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         planned_fee,
         balancing_applied,
         sellable_basis,
+        &observed_at,
     )
     .await?
     {
@@ -1266,6 +1275,7 @@ async fn read_collateral_atomically(
     balance: Decimal,
     allowance: Decimal,
     read_sequence: i64,
+    observed_at: &str,
 ) -> Result<super::funds::CollateralState, ExecuteError> {
     let mut tx = pool
         .begin_with("BEGIN IMMEDIATE")
@@ -1278,6 +1288,7 @@ async fn read_collateral_atomically(
         allowance,
         None,
         read_sequence,
+        observed_at,
     )
     .await?;
     tx.commit()
@@ -1306,6 +1317,7 @@ async fn reverify_admission(
     planned_fee: Decimal,
     balancing_applied: bool,
     sellable_basis: Option<Decimal>,
+    observed_at: &str,
 ) -> Result<Option<&'static str>, ExecuteError> {
     match claimed.side {
         Side::Buy => {
@@ -1321,6 +1333,7 @@ async fn reverify_admission(
                 allowance,
                 Some(claimed.intent_id),
                 read_sequence,
+                observed_at,
             )
             .await?;
             let required = planned_principal + planned_fee;

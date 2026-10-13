@@ -346,20 +346,18 @@ impl From<crate::copytrading::persistent::PersistentError> for OrchestrateError 
 /// bypass the runnable-work reconciliation filter so a locked GTD fails
 /// closed instead of disappearing while new work proceeds.
 ///
-/// Each candidate's most recent poll is recorded on `order_attempts.last_polled_at`.
-/// Excluding intents polled in the last second and ordering by `last_polled_at
-/// NULLS FIRST, ci.id` rotates the queue: a perpetually resting order that has
-/// already been queried does not get re-queried every round while a never-seen
-/// order starves. The exact cooldown is small and fixed here; the production
-/// runner has its own tick for hot work and uses this list for parallelism,
-/// not for the value of the cooldown itself.
-const POLL_COOLDOWN_MS: i64 = 1_000;
-
+/// Every intent with an accepted GTD attempt belongs in the poll bucket;
+/// the cooldown is now a sort order, not a filter. Excluding a freshly
+/// polled intent from the polls list would put it back into the hot
+/// queue, where `walk_existing_attempt` re-issues the lookup from the
+/// submission path and silently doubles the per-round query budget
+/// (`max_gtd_queries`). The runner still throttles poll dispatches via
+/// `polls_are_due` and `poll_room`, so the orchestrator's only job is
+/// to surface every candidate; the runner picks the next two per tick.
 pub async fn list_runnable_intents_by_phase(
     pool: &SqlitePool,
     account_id: i64,
 ) -> Result<(Vec<i64>, Vec<i64>), OrchestrateError> {
-    let now_ms: i64 = chrono::Utc::now().timestamp_millis();
     let polls: Vec<i64> = sqlx::query_scalar(
         "SELECT ci.id FROM copy_intents ci JOIN order_attempts oa ON oa.intent_id = ci.id \
          WHERE ci.account_id = ? AND ci.status = 'in_progress' \
@@ -367,13 +365,9 @@ pub async fn list_runnable_intents_by_phase(
            AND json_extract(oa.envelope_json, '$.order_type') = 'GTD' \
            AND oa.attempt_number = (SELECT MAX(latest.attempt_number) FROM order_attempts latest \
                                     WHERE latest.intent_id = ci.id) \
-           AND (oa.last_polled_at IS NULL \
-                OR (CAST(strftime('%s', oa.last_polled_at) AS INTEGER) * 1000) <= ? - ?) \
          ORDER BY oa.last_polled_at IS NOT NULL, oa.last_polled_at ASC, ci.id ASC",
     )
     .bind(account_id)
-    .bind(now_ms)
-    .bind(POLL_COOLDOWN_MS)
     .fetch_all(pool)
     .await
     .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;

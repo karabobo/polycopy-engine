@@ -122,6 +122,7 @@ pub async fn record_snapshot_and_read_collateral(
     allowance: Decimal,
     exclude_intent_id: Option<i64>,
     read_sequence: i64,
+    observed_at: &str,
 ) -> Result<CollateralState, ExecuteError> {
     if balance < Decimal::ZERO || allowance < Decimal::ZERO {
         return Err(ExecuteError::Database(
@@ -180,28 +181,22 @@ pub async fn record_snapshot_and_read_collateral(
         };
         // The "observed at" time the venue figure is anchored to. A spend
         // whose `created_at` is later than this could not have caused the
-        // decrease and is not eligible for attribution. Using `Utc::now()`
-        // matches the same value the UPDATE below writes into
-        // `observed_at`; under `BEGIN IMMEDIATE` the visible unproven
-        // spends are exactly those committed before this transaction, so
-        // their `created_at` is naturally in the past -- this filter is the
-        // defence-in-depth check that keeps a spend inserted *concurrently*
-        // from being credited with an unrelated drop, and rejects rows whose
-        // `created_at` was written by another tool.
-        // The `created_at` column is populated by SQLite's
-        // `strftime('%Y-%m-%dT%H:%M:%fZ','now')` (note the literal `Z`),
-        // which lexicographically sorts after `+00:00`. Match the format
-        // exactly so the `created_at < observed_at` filter sorts the
-        // intended way; mixing the two would either admit every spend
-        // (filter always true) or none (filter always false).
-        let observed_at = chrono::Utc::now()
-            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string();
+        // decrease and is not eligible for attribution. The caller captures
+        // this timestamp *before* issuing the venue read (the actual
+        // network round-trip happens in `collateral_balance_strict`), so a
+        // spend committed by another writer during the read window has
+        // `created_at > observed_at` and is correctly rejected. Capturing
+        // it inside this function would mean `observed_at` is generated
+        // *after* the read returned -- still past any spend committed
+        // during the window, so the filter would admit it. The format is
+        // the SQLite `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')` literal `Z`
+        // (which sorts lexicographically after `+00:00`); the caller uses
+        // the exact same format so the `<=` comparison is well-defined.
         let unattributed = retire_unproven_with_decrease(
             conn,
             account_id,
             decrease,
-            &observed_at,
+            observed_at,
         )
         .await?;
 
@@ -558,6 +553,22 @@ mod protocol_tests {
         allowance: &str,
         read_sequence: i64,
     ) -> CollateralState {
+        // Existing tests are not about the read-window race; capturing
+        // `observed_at` at call time is the equivalent of the old
+        // apply-time semantics. Tests that need to control it (the
+        // P2-5 read-window test) call `record_snapshot_and_read_collateral`
+        // directly.
+        let observed_at = now_observed_at();
+        snapshot_at_with_observed_at(pool, balance, allowance, read_sequence, &observed_at).await
+    }
+
+    async fn snapshot_at_with_observed_at(
+        pool: &SqlitePool,
+        balance: &str,
+        allowance: &str,
+        read_sequence: i64,
+        observed_at: &str,
+    ) -> CollateralState {
         let mut conn = pool.acquire().await.expect("connection");
         let state = record_snapshot_and_read_collateral(
             &mut conn,
@@ -566,10 +577,15 @@ mod protocol_tests {
             allowance.parse().expect("decimal"),
             None,
             read_sequence,
+            observed_at,
         )
         .await;
         drop(conn);
         state.expect("snapshot")
+    }
+
+    fn now_observed_at() -> String {
+        chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
     }
 
     #[tokio::test]
@@ -840,12 +856,20 @@ snapshot(&pool, "90", "100").await;
         // matching drop available to (mis-)attribute.
         spend(&pool, 2, "20").await;
 
-        // Apply the snapshot. With apply-time `observed_at`, the function's
-        // internal `Utc::now()` is later than the spend's `created_at`, the
-        // spend passes the `created_at <= observed_at` filter, and the 20
-        // USDC drop retires it -- even though the spend did not exist when
-        // the read happened.
-        snapshot(&pool, "80", "100").await;
+        // Apply the snapshot using the read-time `observed_at` the caller
+        // captured *before* the venue read returned. With apply-time
+        // `observed_at`, the function's internal `Utc::now()` is later than
+        // the spend's `created_at`, the spend passes the
+        // `created_at <= observed_at` filter, and the 20 USDC drop retires
+        // it -- even though the spend did not exist when the read happened.
+        snapshot_at_with_observed_at(
+            &pool,
+            "80",
+            "100",
+            next_read_sequence(&pool).await,
+            &read_started_at,
+        )
+        .await;
 
         let retired_during_read: String = sqlx::query_scalar(
             "SELECT retired_usdc FROM unproven_collateral_spends WHERE order_attempt_id = 2",

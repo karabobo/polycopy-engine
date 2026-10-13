@@ -1452,6 +1452,9 @@ async fn funds_an_unattributed_balance_drop_never_becomes_spending_power_later()
             dec("1000000"),
             None,
             next_read_sequence(&pool).await,
+            &chrono::Utc::now()
+                .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                .to_string(),
         )
         .await
         .expect("baseline snapshot");
@@ -2253,15 +2256,26 @@ async fn runner_ws_disconnect_closes_the_gate_while_every_lane_is_busy() {
         ..base_settings
     };
     let wakeup = Arc::new(TogglingWakeup::new(true));
-    let runner = Runner::new_standard(
+    // Build the gate first so the submit marker can hold the *same* one
+    // -- a marker holding a second copy would be a gate the scheduler
+    // could close and the submission would never see.
+    let gate = Arc::new(polycopy_engine::copytrading::runner::SupervisorGate::new());
+    let marker = Arc::new(
+        polycopy_engine::copytrading::orchestrate::StandardSubmitAttemptMarker {
+            gate: Some(Arc::clone(&gate)),
+        },
+    );
+    let runner = Runner::with_wakeup_and_gate(
         pool.clone(),
         settings,
         venue.clone(),
         venue.clone(),
         venue.clone(),
         venue.clone(),
+        marker,
+        Arc::clone(&wakeup) as Arc<dyn polycopy_engine::copytrading::runner::RunnerWakeup>,
+        Arc::clone(&gate),
     );
-    let gate = runner.gate();
 
     let observer_gate = Arc::clone(&gate);
     let runner_task = tokio::spawn(async move {
