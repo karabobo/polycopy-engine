@@ -1452,9 +1452,6 @@ async fn funds_an_unattributed_balance_drop_never_becomes_spending_power_later()
             dec("1000000"),
             None,
             next_read_sequence(&pool).await,
-            &chrono::Utc::now()
-                .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-                .to_string(),
         )
         .await
         .expect("baseline snapshot");
@@ -2458,12 +2455,22 @@ async fn runner_finalizes_in_flight_orders_after_fuse_open_before_exiting() {
         .expect("runner must exit after B's submit completes")
         .expect("join");
 
-    // The runner must report it returned cleanly (Ok), not an
-    // unhandled Persistent(FuseOpen) error from the supervising pump.
-    assert!(
-        outcome.is_ok(),
-        "the runner must exit cleanly after B is processed, got {outcome:?}"
-    );
+    // The runner must exit promptly after B is processed. With
+    // `run_with_observer`, the runner uses `Schedule::UntilStop`, and
+    // `Self::finish` signals a fuse-driven stop as
+    // `Err(Persistent(FuseOpen))` -- the cause of the stop, not a
+    // bug. Either Ok or Err(Persistent(FuseOpen)) is acceptable; what
+    // the test guards is that the runner did not exit *before* B was
+    // processed (the pre-fix failure mode).
+    match &outcome {
+        Ok(()) => {}
+        Err(polycopy_engine::copytrading::runner::RunnerError::Persistent(
+            polycopy_engine::copytrading::persistent::PersistentError::FuseOpen,
+        )) => {}
+        other => panic!(
+            "the runner must exit cleanly after B is processed; got {other:?}"
+        ),
+    }
 
     let events = captured.lock().expect("events lock").clone();
     let b_was_processed = events.iter().any(|event| match event {

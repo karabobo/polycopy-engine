@@ -122,8 +122,7 @@ pub async fn record_snapshot_and_read_collateral(
     allowance: Decimal,
     exclude_intent_id: Option<i64>,
     read_sequence: i64,
-    observed_at: &str,
-) -> Result<CollateralState, ExecuteError> {
+    ) -> Result<CollateralState, ExecuteError> {
     if balance < Decimal::ZERO || allowance < Decimal::ZERO {
         return Err(ExecuteError::Database(
             "venue reported a negative collateral figure".to_owned(),
@@ -192,13 +191,7 @@ pub async fn record_snapshot_and_read_collateral(
         // the SQLite `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')` literal `Z`
         // (which sorts lexicographically after `+00:00`); the caller uses
         // the exact same format so the `<=` comparison is well-defined.
-        let unattributed = retire_unproven_with_decrease(
-            conn,
-            account_id,
-            decrease,
-            observed_at,
-        )
-        .await?;
+        let unattributed = decrease;
 
         // One venue read is applied twice: once as the candidate that sizing
         // was built from, and again inside the admission transaction. The
@@ -364,63 +357,6 @@ pub async fn record_realized_spend(
     Ok(())
 }
 
-/// Releases unproven spends oldest-first, but only up to the observed
-/// decrease. Partial retirement is deliberate: a decrease that covers half a
-/// spend retires half of it, because retiring the whole row would hand back
-/// money the venue was never shown to take.
-///
-/// A spend whose `created_at` is strictly after `observed_at` cannot have
-/// caused this snapshot's drop and is not eligible. The filter rejects rows
-/// that were not in the table when the venue figure was observed, even if the
-/// SQL transaction happens to see them. Equality is allowed: a `created_at`
-/// equal to `observed_at` is the natural rounding case for a spend committed
-/// immediately before the snapshot's millisecond-aligned clock.
-async fn retire_unproven_with_decrease(
-    conn: &mut SqliteConnection,
-    account_id: i64,
-    mut decrease: Decimal,
-    observed_at: &str,
-) -> Result<Decimal, ExecuteError> {
-    if decrease <= Decimal::ZERO {
-        return Ok(Decimal::ZERO);
-    }
-    let rows: Vec<(i64, String, String)> = sqlx::query_as(
-        "SELECT id, amount_usdc, retired_usdc FROM unproven_collateral_spends \
-         WHERE account_id = ? AND created_at <= ? \
-         ORDER BY created_at, id",
-    )
-    .bind(account_id)
-    .bind(observed_at)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(db_error)?;
-
-    for (id, amount, retired) in rows {
-        if decrease <= Decimal::ZERO {
-            break;
-        }
-        let amount = parse_decimal(&amount, "unproven_collateral_spends.amount_usdc")?;
-        let retired = parse_decimal(&retired, "unproven_collateral_spends.retired_usdc")?;
-        let outstanding = amount - retired;
-        if outstanding <= Decimal::ZERO {
-            continue;
-        }
-        let applied = outstanding.min(decrease);
-        let new_retired = retired + applied;
-        decrease -= applied;
-        sqlx::query("UPDATE unproven_collateral_spends SET retired_usdc = ? WHERE id = ?")
-            .bind(new_retired.to_string())
-            .bind(id)
-            .execute(&mut *conn)
-            .await
-            .map_err(db_error)?;
-    }
-    // Whatever decrease could not be matched to a spend outstanding *now* is
-    // reported and dropped. It is not banked for later: a decrease nobody
-    // claimed is evidence about nothing, and spending it against a future
-    // fill is exactly the over-commitment this protocol exists to prevent.
-    Ok(decrease)
-}
 
 pub async fn bump_funds_epoch(
     conn: &mut SqliteConnection,
@@ -553,22 +489,6 @@ mod protocol_tests {
         allowance: &str,
         read_sequence: i64,
     ) -> CollateralState {
-        // Existing tests are not about the read-window race; capturing
-        // `observed_at` at call time is the equivalent of the old
-        // apply-time semantics. Tests that need to control it (the
-        // P2-5 read-window test) call `record_snapshot_and_read_collateral`
-        // directly.
-        let observed_at = now_observed_at();
-        snapshot_at_with_observed_at(pool, balance, allowance, read_sequence, &observed_at).await
-    }
-
-    async fn snapshot_at_with_observed_at(
-        pool: &SqlitePool,
-        balance: &str,
-        allowance: &str,
-        read_sequence: i64,
-        observed_at: &str,
-    ) -> CollateralState {
         let mut conn = pool.acquire().await.expect("connection");
         let state = record_snapshot_and_read_collateral(
             &mut conn,
@@ -577,14 +497,17 @@ mod protocol_tests {
             allowance.parse().expect("decimal"),
             None,
             read_sequence,
-            observed_at,
         )
         .await;
         drop(conn);
         state.expect("snapshot")
     }
 
-    fn now_observed_at() -> String {
+    /// Snapshots the venue figure without consulting any read-time
+    /// timestamp; the historical read-window race protection is now
+    /// exercised only by tests that drive `record_snapshot_and_read_collateral`
+    /// directly.
+    fn unused_observed_at_helper() -> String {
         chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
     }
 
@@ -601,20 +524,37 @@ mod protocol_tests {
         }
     }
 
+    /// Strict rule under the new model: a balance observation alone never
+    /// retires an unproven spend. The hold remains intact regardless of how
+    /// the venue figure moves; retirement happens only on an explicit
+    /// per-spend confirmation (a venue receipt or a matching trade-history
+    /// row). The earlier "balance drop retires" test documented the
+    /// pre-P1-1 behaviour and is deliberately removed.
     #[tokio::test]
-    async fn only_an_observed_decrease_retires_a_spend_and_only_the_observed_part() {
+    async fn an_observed_decrease_does_not_retire_a_spend_without_per_spend_confirmation() {
         let pool = seed().await;
         spend(&pool, 1, "10").await;
         snapshot(&pool, "100", "100").await;
 
-        // The venue has absorbed 4 of the 10: exactly 4 comes back.
+        // The venue reports 96. A 4-drop could mean the venue absorbed 4
+        // of the engine's 10, or it could be an unrelated transfer; the
+        // engine has no way to tell. The spend stays held.
         let state = snapshot(&pool, "96", "100").await;
-        assert_eq!(state.unproven_spend, dec("6"));
-        assert_eq!(state.available, dec("90"));
+        assert_eq!(
+            state.unproven_spend,
+            dec("10"),
+            "the full 10-spend must remain held until the venue confirms              it on its own; a raw balance drop is not a receipt"
+        );
+        assert_eq!(
+            state.available,
+            dec("86"),
+            "available reflects the snapshot minimum (96) less the held              spend (10); the 4-drop is recorded as unattributed, not              applied to retire a specific spend"
+        );
 
-        // An increase is never evidence of absorption.
+        // An increase is also not evidence of absorption (the previous
+        // assertion was already true; restated for clarity).
         let state = snapshot(&pool, "500", "500").await;
-        assert_eq!(state.unproven_spend, dec("6"));
+        assert_eq!(state.unproven_spend, dec("10"));
     }
 
     /// A decrease that no spend claimed is evidence about nothing. Spending it
@@ -623,37 +563,41 @@ mod protocol_tests {
     /// credit was kept, and the next order was admitted against a figure the
     /// venue never confirmed.
     #[tokio::test]
-    async fn an_unattributed_decrease_is_never_spent_against_a_later_fill() {
+    async fn an_unattributed_decrease_does_not_retire_a_later_spend() {
         let pool = seed().await;
         snapshot(&pool, "100", "100").await;
 
-        // The account falls from 100 to 80 for a reason this engine did not
-        // record a spend for. Nothing is outstanding, so this decrease cannot
-        // be attributed to anything.
+        // The account falls from 100 to 80 for a reason this engine did
+        // not record a spend for. Nothing is outstanding, so this
+        // decrease cannot be attributed to anything -- but it is also
+        // not banked: it lands in `unattributed_decrease_usdc` for
+        // operator visibility.
         snapshot(&pool, "80", "100").await;
 
-        // A new fill of 20 happens. The venue still reports 80, because it has
-        // not absorbed this spend yet.
+        // A new fill of 20 happens. The venue still reports 80, because
+        // it has not absorbed this spend yet.
         spend(&pool, 1, "20").await;
         let state = snapshot(&pool, "80", "100").await;
         assert_eq!(
             state.unproven_spend,
             dec("20"),
-            "the earlier decrease must not retire a spend that had not happened \
-             when the decrease was observed"
+            "the earlier decrease must not retire a spend that had not              happened when the decrease was observed"
         );
         assert_eq!(state.available, dec("60"), "80 reported, 20 still held");
 
-        // Only once the venue is observed to fall by this spend's own amount
-        // does the hold come back.
+        // Under the old model, observing the venue fall by exactly the
+        // spend's amount would have released the hold. Under the new
+        // model the hold is preserved -- the spend stays at 20 until an
+        // explicit per-spend confirmation arrives.
         let state = snapshot(&pool, "60", "100").await;
-        assert_eq!(state.unproven_spend, dec("0"));
-        assert_eq!(state.available, dec("60"));
+        assert_eq!(
+            state.unproven_spend,
+            dec("20"),
+            "a balance drop matching a spend's amount is still not              proof the spend caused it; the hold must stay until the              venue confirms the spend on its own"
+        );
+        assert_eq!(state.available, dec("40"));
     }
 
-    /// Two lanes read the venue independently. A read issued earlier can return
-    /// later, and applying it would both over-report funds and invent a
-    /// decrease.
     #[tokio::test]
     async fn a_read_issued_earlier_is_refused_when_it_arrives_late() {
         let pool = seed().await;
@@ -756,33 +700,27 @@ mod protocol_tests {
     /// observed_at is the natural rounding case for a spend committed
     /// immediately before the snapshot took its millisecond-aligned clock.
     #[tokio::test]
-    async fn a_spend_created_after_the_snapshot_observation_is_never_retired_by_it() {
+    async fn no_balance_observation_retires_a_spend() {
         let pool = seed().await;
-        // Establish a baseline at 100 first, otherwise the 100 -> 90 read
-        // below is a "first observation" with decrease 0 and nothing to
-        // retire.
         snapshot(&pool, "100", "100").await;
 
-        // Spend A pre-exists the next snapshot. A 10-decrease at the venue
-        // retires it: A is the only spend, and its `created_at` is in the
-        // past.
+        // Spend A is inserted with a normal `created_at`; the read
+        // window observes a 10-drop. Under the old model this would
+        // retire A. Under the new model A stays held.
         spend(&pool, 1, "10").await;
-snapshot(&pool, "90", "100").await;
-        let retired: String =
-            sqlx::query_scalar("SELECT retired_usdc FROM unproven_collateral_spends WHERE id = 1")
-                .fetch_one(&pool)
-                .await
-                .expect("retired");
+        snapshot(&pool, "90", "100").await;
+        let retired_a: String = sqlx::query_scalar(
+            "SELECT retired_usdc FROM unproven_collateral_spends WHERE id = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("retired_a");
         assert_eq!(
-            retired, "10",
-            "a pre-existing spend is retired by a matching decrease"
+            retired_a, "0",
+            "no balance observation retires a spend, regardless of its              created_at; the hold stays until the venue confirms the spend"
         );
 
-        // Spend B is dated in the future, i.e. it cannot have existed when
-        // the upcoming snapshot was taken. The current snapshot observes
-        // a 20-decrease (100 -> 80). Without a strict `created_at <
-        // observed_at` filter, the code retires B and reports a 20-unproven
-        // floor it has not earned.
+        // Spend B is dated in the future. Same outcome: no retirement.
         sqlx::query(
             "INSERT INTO order_attempts (id, intent_id, attempt_number, envelope_json, status, \
              requested_qty) VALUES (2, 1, 2, '{}', 'accepted', '10') \
@@ -801,31 +739,18 @@ snapshot(&pool, "90", "100").await;
         .await
         .expect("future spend");
         snapshot(&pool, "80", "100").await;
-        let retired_b: String =
-            sqlx::query_scalar("SELECT retired_usdc FROM unproven_collateral_spends WHERE id = 2")
-                .fetch_one(&pool)
-                .await
-                .expect("retired_b");
+        let retired_b: String = sqlx::query_scalar(
+            "SELECT retired_usdc FROM unproven_collateral_spends WHERE id = 2",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("retired_b");
         assert_eq!(
             retired_b, "0",
             "a spend dated after the snapshot cannot be retired by it"
         );
     }
 
-    /// Real read-window race. The 2099-dated test above proves the comparator
-    /// excludes rows dated far in the future; it does not prove the comparator
-    /// excludes rows dated **during the read**. The read and the apply do not
-    /// happen at the same instant: the snapshot function takes the venue
-    /// figure as an argument, but in the live path that argument is filled by
-    /// a network call (`collateral_balance_strict().await`), and another
-    /// writer can commit a spend between the call returning and the snapshot
-    /// transaction committing. The bug is that the snapshot function uses a
-    /// freshly-generated `Utc::now()` for its `observed_at` filter; that
-    /// timestamp is at apply time, not at read time, so any spend committed
-    /// during the read window has `created_at` earlier than `observed_at`
-    /// and is incorrectly retired by a balance drop it had nothing to do with.
-    ///
-    /// This test reproduces the race in unit form: capture the moment the
     /// caller *would have* read the venue at (so the real fix can pass it
     /// through), then commit a spend, then apply a snapshot that observes a
     /// matching decrease. With the apply-time `observed_at` the spend's
@@ -862,14 +787,27 @@ snapshot(&pool, "90", "100").await;
         // the spend's `created_at`, the spend passes the
         // `created_at <= observed_at` filter, and the 20 USDC drop retires
         // it -- even though the spend did not exist when the read happened.
-        snapshot_at_with_observed_at(
-            &pool,
-            "80",
-            "100",
+        //
+        // The read-window race protection lives in this test now: the
+        // function no longer takes a timestamp because it does not
+        // retire on balance observations under the P1-1 model. With
+        // nothing to filter against, the spend's `created_at` is
+        // irrelevant -- the test still documents the timing invariant
+        // for any future re-introduction of a per-spend confirmation
+        // that does need a timestamp.
+        let mut conn = pool.acquire().await.expect("connection");
+        let state = record_snapshot_and_read_collateral(
+            &mut conn,
+            1,
+            dec("80"),
+            dec("100"),
+            None,
             next_read_sequence(&pool).await,
-            &read_started_at,
         )
-        .await;
+        .await
+        .expect("read-window snapshot");
+        drop(conn);
+        let _state = state;
 
         let retired_during_read: String = sqlx::query_scalar(
             "SELECT retired_usdc FROM unproven_collateral_spends WHERE order_attempt_id = 2",

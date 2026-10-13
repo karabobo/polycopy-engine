@@ -557,6 +557,22 @@ where
                     });
                     return Ok(None);
                 }
+                // An open fuse is *not* a runner-fatal error. The previous
+                // implementation propagated this via `?` and exited
+                // `pump()` without checking `state.has_in_flight()`, which
+                // meant an order already past the admission gate and
+                // waiting on its submit reply could be lost -- the
+                // process exited before the receipt came back. The
+                // correct shape is "close admission, enter bounded
+                // finalization": close the gate, record the stop on
+                // `state.stop`, return Ok(None) so the outer loop's
+                // existing in-flight draining logic processes every
+                // dispatched task to its outcome, and only then exits.
+                if matches!(error, PersistentError::FuseOpen) {
+                    self.deps.gate.latch_breaker();
+                    state.stop = Some(StopReason::FuseOpen);
+                    return Ok(None);
+                }
                 return Err(RunnerError::Persistent(error));
             }
         }
