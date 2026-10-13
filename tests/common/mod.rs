@@ -409,6 +409,17 @@ pub struct VenueScript {
     /// once and is then cleared, so a single failing query can be scripted
     /// without poisoning the next read.
     pub trade_query_error: Mutex<Option<String>>,
+    /// When set, the strict trade-history query parks on this notifier
+    /// instead of returning. A test that wants to prove "the runner
+    /// never blocks on a stuck history lookup" parks every query here
+    /// and asserts the runner keeps dispatching and the deadline still
+    /// fires.
+    pub history_park: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// Atomic counter for how many times `trades_for_token_between` has
+    /// been called. A retry-after-Filled test sets the canned response
+    /// after the first call so a later periodic reconciliation pass
+    /// observes fresh evidence.
+    pub history_call_count: std::sync::atomic::AtomicUsize,
     /// When set, `submit_exact_envelope` returns this transport failure once.
     pub submit_error: Mutex<Option<String>>,
     pub resting_status: String,
@@ -436,6 +447,8 @@ impl VenueScript {
             submit_park: Mutex::new(None),
             trades_by_token: Mutex::new(std::collections::HashMap::new()),
             trade_query_error: Mutex::new(None),
+            history_park: Mutex::new(None),
+            history_call_count: std::sync::atomic::AtomicUsize::new(0),
             submit_error: Mutex::new(None),
             resting_status: "LIVE".to_owned(),
             resting_matched: Mutex::new(Decimal::ZERO),
@@ -465,6 +478,11 @@ pub struct VenueLog {
     /// resting intent was queried at least once, not just the first N in
     /// insertion order.
     pub order_lookups_by_token: Mutex<std::collections::HashMap<String, usize>>,
+    /// Total number of strict trade-history queries the venue has served.
+    /// Used by retry tests that want to confirm a periodic reconciliation
+    /// pass issued a second query after the Filled event had already
+    /// completed.
+    pub history_calls: AtomicUsize,
 }
 
 impl VenueLog {
@@ -619,6 +637,22 @@ impl StrictTradeHistoryReader for FakeVenue {
         _after: chrono::DateTime<chrono::Utc>,
         _before: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<AccountTrade>, StrictTradeHistoryError> {
+        self.log
+            .history_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.script
+            .history_call_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let park = {
+            self.script
+                .history_park
+                .lock()
+                .expect("script lock")
+                .clone()
+        };
+        if let Some(park) = park {
+            park.notified().await;
+        }
         let canned = self
             .script
             .trades_by_token

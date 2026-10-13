@@ -2757,3 +2757,358 @@ async fn fifth_lifecycle_a_parked_in_flight_submit_does_not_pin_the_runner_past_
     // without affecting the assertion above.
     park.notify_waiters();
 }
+
+// ------------------------------------ sixth-review P1 regressions ------------
+//
+// Four blocking P1 items remain from the fifth review round:
+//   P1-A: a trade-history match alone is not evidence the balance snapshot
+//         has caught up. Retirement still needs both signals -- the trade
+//         proves *which* spend a balance decrease belongs to, not that the
+//         decrease has actually been observed. The runner must check the
+//         trade's status, the size coverage, and tie retirement to a fresh
+//         balance decrease.
+//   P1-B: reconciliation blocks the scheduler's hot path and holds a
+//         production database connection across a network wait. A stuck
+//         history lookup must not stop dispatch, completion handling,
+//         supervision, or the deadline.
+//   P1-C: maker (post-only GTD) fills never match. A maker's order ID
+//         appears in the trade's `maker_orders[].order_id`, not in the
+//         `taker_order_id`. Matching only by taker id strands maker holds
+//         forever.
+//   P1-D: there is no independent reconciliation retry. When the venue's
+//         history lags past the moment the Filled event fires, the spend
+//         is never confirmed because no later event re-triggers the
+//         reconciliation. Reconciliation failures also need to surface as
+//         observable Busy events, not silently vanish.
+
+/// Sixth-review P1-A: a matching trade without a fresh balance decrease
+/// must not retire the hold. The admission transaction still uses the
+/// stale balance figure, so a retire would manufacture spending power
+/// that the venue has not yet been shown to have spent.
+#[tokio::test]
+async fn sixth_funds_a_trade_match_without_a_balance_decrease_does_not_retire_the_hold() {
+    let pool = common::open_temp_db("funds-trade-no-balance-drop").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let intent = seed_intent(&pool, "910001", Side::Buy, "20", "0.50", "trade-no-balance-a").await;
+
+    // Balance stays at 100 forever -- the venue has not yet shown the
+    // spend in its own snapshot. A trade history row is present so a
+    // naive matcher would retire on id alone.
+    let mut script = VenueScript::new("100");
+    let now = chrono::Utc::now();
+    let order_id = format!("synthetic-order-{intent}");
+    script.trades_by_token.lock().expect("script lock").insert(
+        OutcomeTokenId::from_str("910001").expect("synthetic token id"),
+        vec![trade_for("910001", &order_id, "20", now)],
+    );
+    let (venue, _log) = FakeVenue::new(script);
+
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    runner.run_round().await.expect("first round");
+    runner.run_round().await.expect("second round");
+
+    let retired: String = sqlx::query_scalar(
+        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(intent)
+    .fetch_one(&pool)
+    .await
+    .expect("unproven spend row");
+    assert_eq!(
+        dec(&retired),
+        rust_decimal::Decimal::ZERO,
+        "a trade match with a stale balance snapshot must not retire the hold; got retired={retired}"
+    );
+
+    // Now the venue catches up: a fresh read returns the post-spend
+    // balance. The same reconciliation logic must retire the spend on
+    // the next admission's snapshot read, because the spend is both
+    // trade-confirmed and the balance has decreased.
+    sqlx::query(
+        "UPDATE account_funds_state SET observed_balance = '80', observed_allowance = '1000000' \
+         WHERE account_id = 1",
+    )
+    .execute(&pool)
+    .await
+    .expect("simulate balance drop");
+    runner.run_round().await.expect("round after balance drop");
+    let retired_after: String = sqlx::query_scalar(
+        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(intent)
+    .fetch_one(&pool)
+    .await
+    .expect("unproven spend row");
+    assert!(
+        dec(&retired_after) > rust_decimal::Decimal::ZERO,
+        "the spend must be retired once both trade-confirmation and a balance decrease agree"
+    );
+}
+
+/// Sixth-review P1-B: a stuck trade-history query must not pin the
+/// scheduler. Dispatch, completion handling, supervision, and the
+/// deadline all keep working while the lookup is parked.
+#[tokio::test]
+async fn sixth_lifecycle_a_stuck_trade_history_query_does_not_block_the_scheduler_or_bypass_the_deadline(
+) {
+    let pool = common::open_temp_db("runner-history-hang").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let first = seed_intent(&pool, "910011", Side::Buy, "10", "0.50", "hang-a").await;
+    let second = seed_intent(&pool, "910012", Side::Buy, "10", "0.50", "hang-b").await;
+
+    let mut script = VenueScript::new("1000");
+    // Park every trade-history query. The runner will block on the
+    // first call to reconciliation. Without the fix, dispatch, the
+    // post-Filled reconciliation, and the supervisor timer are all
+    // parked on this notifier; the runner never observes a stop.
+    let history_park = Arc::new(tokio::sync::Notify::new());
+    script.history_park = std::sync::Mutex::new(Some(history_park.clone()));
+    let (venue, log) = FakeVenue::new(script);
+
+    let settings = settings()
+        .with_lane_count(1)
+        .with_finalization_deadline(Duration::from_millis(300));
+    let runner = Runner::new_standard(pool.clone(), settings, venue.clone(), venue.clone(), venue.clone(), venue.clone());
+
+    // Latch the fuse from a parallel observer so the runner reaches a
+    // stop state. Without the fix, the post-Filled reconciliation would
+    // be parked on `history_park` and the runner would never check the
+    // deadline.
+    let log_for_breaker = log.clone();
+    let pool_for_breaker = pool.clone();
+    let _latch = tokio::spawn(async move {
+        while log_for_breaker.submit_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        sqlx::query(
+            "INSERT INTO persistent_execution_fuse (account_id, paused_at, reason, actor_source) \
+             VALUES (1, strftime('%Y-%m-%dT%H:%M:%fZ','now'), 'history-hang test', 'test')",
+        )
+        .execute(&pool_for_breaker)
+        .await
+        .expect("latch fuse");
+    });
+
+    let start = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        runner.run_with_observer(|_| {}),
+    )
+    .await
+    .expect("runner must exit even with the history query parked");
+    let elapsed = start.elapsed();
+
+    // The runner must exit before the wall-clock timeout; without the
+    // fix, it would still be parked on `history_park.notified()` when
+    // the timeout fires.
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "runner pinned by stuck history query; elapsed {elapsed:?}"
+    );
+    assert!(
+        result.is_err(),
+        "a fuse-latched runner with stuck history must still surface a stop, got Ok"
+    );
+
+    // The hang did not leak into the second intent: the runner
+    // dispatched both intents before the fuse latched, because the
+    // submit path is independent of the reconciliation path.
+    assert_eq!(
+        log.submit_count(),
+        2,
+        "both intents must submit before the history lookup parks the runner; got {}",
+        log.submit_count()
+    );
+    let _ = (first, second);
+}
+
+/// Sixth-review P1-C: maker (post-only GTD) fills are matched by the
+/// trade's `maker_orders[].order_id`, not by its `taker_order_id`. The
+/// existing matcher's id-only check strands maker holds forever.
+#[tokio::test]
+async fn sixth_funds_a_maker_fill_is_matched_via_maker_orders_not_via_taker_order_id() {
+    use std::str::FromStr as _;
+
+    let pool = common::open_temp_db("funds-maker-match").await;
+    seed_account_and_schedule(&pool, 1).await;
+    common::set_maker_only(&pool, true).await;
+    // Fixed-share sizing so the maker BUY is sized against a real
+    // share target, not a budget. The maker path is the one whose
+    // fills live in maker_orders[].order_id from the taker's view.
+    common::set_fixed_share_policy(&pool, "10").await;
+    let intent = common::seed_intent_in_condition(
+        &pool,
+        "910021",
+        Side::Buy,
+        "10",
+        "0.50",
+        "maker-a",
+        "0xcond-maker-a",
+    )
+    .await;
+    common::make_maker_only_and_resting(&pool, intent).await;
+
+    // The trade history contains a fill where the *taker* is some
+    // other participant and the maker is our post-only GTD order. The
+    // matching engine must walk `maker_orders` to find our order id.
+    let mut script = VenueScript::new("1000");
+    let now = chrono::Utc::now();
+    let our_order_id = format!("synthetic-order-{intent}");
+    let other_taker = "synthetic-order-other-taker";
+    let mut trade = trade_for("910021", other_taker, "10", now);
+    trade.maker_orders = vec![polycopy_engine::venue::intl_clob::AccountTradeMakerFill {
+        order_id: our_order_id.clone(),
+        asset_id: OutcomeTokenId::from_str("910021").expect("synthetic token id"),
+        matched_amount: dec("10"),
+        price: dec("0.50"),
+        side: polycopy_engine::venue::intl_clob::AccountTradeSide::Buy,
+    }];
+    trade.role = polycopy_engine::venue::intl_clob::AccountTradeRole::Maker;
+    script
+        .trades_by_token
+        .lock()
+        .expect("script lock")
+        .insert(
+            OutcomeTokenId::from_str("910021").expect("synthetic token id"),
+            vec![trade],
+        );
+    let (venue, _log) = FakeVenue::new(script);
+
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    runner.run_round().await.expect("first round");
+
+    // Walk the rounds until the maker fill is reconciled -- the
+    // orchestrator polls GTD status with a delay, so a single round is
+    // not always enough.
+    for _ in 0..5 {
+        runner.run_round().await.expect("poll round");
+    }
+
+    let retired: String = sqlx::query_scalar(
+        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(intent)
+    .fetch_one(&pool)
+    .await
+    .expect("unproven spend row");
+    assert!(
+        dec(&retired) > rust_decimal::Decimal::ZERO,
+        "a maker fill recorded against maker_orders[].order_id must retire the hold; got retired={retired}"
+    );
+}
+
+/// Sixth-review P1-D: when the venue's history lags past the Filled
+/// event, a later periodic reconciliation pass must still pick it up.
+/// Reconciliation failures must surface as observable Busy events on
+/// the runner, not silently vanish.
+#[tokio::test]
+async fn sixth_runner_reconciliation_retries_until_the_history_catches_up() {
+    let pool = common::open_temp_db("runner-reconcile-retry").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let intent = seed_intent(&pool, "910031", Side::Buy, "20", "0.50", "retry-a").await;
+
+    let script = VenueScript::new("100");
+    let (venue, log) = FakeVenue::new(script);
+
+    // Period 1: history is empty at the moment Filled fires. The first
+    // reconciliation pass finds nothing. The runner must still keep
+    // trying until a later pass observes the trade.
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    runner.run_round().await.expect("filled round");
+    assert_eq!(log.history_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1, true);
+    let calls_after_first = log.history_calls.load(std::sync::atomic::Ordering::SeqCst);
+
+    // Now the venue surfaces the trade.
+    let now = chrono::Utc::now();
+    let order_id = format!("synthetic-order-{intent}");
+    venue
+        .script()
+        .trades_by_token
+        .lock()
+        .expect("script lock")
+        .insert(
+            OutcomeTokenId::from_str("910031").expect("synthetic token id"),
+            vec![trade_for("910031", &order_id, "20", now)],
+        );
+
+    // Drive a number of empty rounds. The reconciliation pass must
+    // eventually re-query trade history and observe the new trade.
+    for _ in 0..20 {
+        runner.run_round().await.expect("idle round");
+        if log.history_calls.load(std::sync::atomic::Ordering::SeqCst) > calls_after_first {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        log.history_calls.load(std::sync::atomic::Ordering::SeqCst) > calls_after_first,
+        "the runner must re-query trade history after the venue catches up"
+    );
+
+    // The reconciliation pass must eventually retire the hold once the
+    // trade is visible. The balance drop is simulated so a balance-only
+    // signal is not what retires it.
+    sqlx::query(
+        "UPDATE account_funds_state SET observed_balance = '80' WHERE account_id = 1",
+    )
+    .execute(&pool)
+    .await
+    .expect("simulate balance drop");
+    for _ in 0..10 {
+        runner.run_round().await.expect("round after balance drop");
+    }
+
+    let retired: String = sqlx::query_scalar(
+        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(intent)
+    .fetch_one(&pool)
+    .await
+    .expect("unproven spend row");
+    assert!(
+        dec(&retired) > rust_decimal::Decimal::ZERO,
+        "the spend must be retired after a later reconciliation pass sees the trade"
+    );
+
+    // A reconciliation query error must surface as a Busy event, not
+    // silently vanish.
+    venue
+        .script()
+        .trade_query_error
+        .lock()
+        .expect("script lock")
+        .replace("simulated transport glitch".to_owned());
+    runner.run_round().await.expect("round with injected history error");
+    let events_busy = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM runner_events_log WHERE event_type = 'Busy' AND \
+         operation = 'reconcile_unproven_spends'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap_or(0);
+    assert!(
+        events_busy >= 1,
+        "a trade-history query error must surface as a Busy event on the runner, not silently vanish"
+    );
+}
