@@ -47,6 +47,7 @@
 //! the funds held and admission refused, which is the correct answer when
 //! the engine cannot prove the money came back.
 
+use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -222,6 +223,25 @@ pub async fn record_snapshot_and_read_collateral(
         .execute(&mut *conn)
         .await
         .map_err(db_error)?;
+
+        // Attribute the fresh decrease to trade-confirmed spends first.
+        // A spend is only eligible for retirement once the venue's
+        // history has named its order id AND the venue's own balance
+        // snapshot has caught up; matching either alone is not
+        // sufficient. The earlier review retired on trade match only
+        // and manufactured spending power when the balance had not yet
+        // dropped.
+        let remaining = retire_trade_confirmed_spends(conn, account_id, decrease).await?;
+        if !remaining.is_zero() {
+            sqlx::query(
+                "UPDATE account_funds_state SET unattributed_decrease_usdc = ? WHERE account_id = ?",
+            )
+            .bind(remaining.to_string())
+            .bind(account_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_error)?;
+        }
     }
 
     let reserved = sum_active_buy_reservation(conn, account_id, exclude_intent_id).await?;
@@ -259,6 +279,60 @@ pub async fn record_snapshot_and_read_collateral(
         unproven_spend: unproven,
         available: (snapshot_min - reserved - unproven).max(Decimal::ZERO),
     })
+}
+
+/// Attributes a fresh balance decrease to trade-confirmed unproven
+/// spends, oldest first. A spend is eligible only when
+/// `trade_confirmed = 1`, which is set by the per-attempt trade-history
+/// pass and which means the venue has named its order id. Without that
+/// confirmation an external transfer of the same amount could not be
+/// distinguished from our spend.
+///
+/// Returns the leftover decrease that could not be attributed, so the
+/// caller can persist it as `unattributed_decrease_usdc` for the next
+/// pass.
+async fn retire_trade_confirmed_spends(
+    conn: &mut SqliteConnection,
+    account_id: i64,
+    mut decrease: Decimal,
+) -> Result<Decimal, ExecuteError> {
+    if decrease <= Decimal::ZERO {
+        return Ok(Decimal::ZERO);
+    }
+    type Row = (i64, String, String);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, amount_usdc, retired_usdc FROM unproven_collateral_spends \
+         WHERE account_id = ? AND trade_confirmed = 1 \
+         AND CAST(amount_usdc AS REAL) > CAST(retired_usdc AS REAL) \
+         ORDER BY id",
+    )
+    .bind(account_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_error)?;
+    for (spend_id, amount_text, retired_text) in rows {
+        if decrease <= Decimal::ZERO {
+            break;
+        }
+        let amount = parse_decimal(&amount_text, "unproven_collateral_spends.amount_usdc")?;
+        let retired = parse_decimal(&retired_text, "unproven_collateral_spends.retired_usdc")?;
+        let remaining = (amount - retired).max(Decimal::ZERO);
+        if remaining <= Decimal::ZERO {
+            continue;
+        }
+        let consume = remaining.min(decrease);
+        let next_retired = retired + consume;
+        sqlx::query(
+            "UPDATE unproven_collateral_spends SET retired_usdc = ? WHERE id = ?",
+        )
+        .bind(next_retired.to_string())
+        .bind(spend_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_error)?;
+        decrease -= consume;
+    }
+    Ok(decrease)
 }
 
 /// Sums principal plus fees reserved by in-flight BUY intents.
@@ -418,80 +492,188 @@ pub async fn retire_spend_with_evidence(
     Ok(())
 }
 
-/// Reconciles one attempt's held spend against the venue's authenticated
-/// trade history.
+/// Reconciles every still-held unproven spend against the venue's
+/// authenticated trade history. Marks `trade_confirmed = 1` on rows whose
+/// attempt has a matching fill in the history; **does not retire**, so
+/// retirement has to wait for a balance-decrease signal to come in
+/// through the admission path.
 ///
-/// The rule is fail-closed: a retire happens only when the venue's query
-/// returns a trade whose `taker_order_id` equals the attempt's
-/// `expected_taker_order_id` and whose `size` is non-zero. Amount alone
-/// is not evidence -- the red-team case is an external transfer that
-/// drops the balance by the same number; matching by id removes that
-/// ambiguity.
+/// The matching rules are deliberately strict and cover both sides of
+/// the trade:
 ///
-/// Returns `Ok(())` even when no trade matches, so the caller can keep
-/// the rest of its transaction alive. An uncertain submission must keep
-/// the spend held so the next round can retry.
-pub async fn reconcile_unproven_spend_with_trade_history<R>(
+///   * `status` must be `Matched` -- `Mined` is the venue's optimistic
+///     pre-confirmation state and is excluded because it can still be
+///     rolled back.
+///   * `taker_order_id` may match a taker-style post-only order.
+///   * any `maker_orders[].order_id` may match a maker-style post-only
+///     order -- without this the maker side of a fill is invisible
+///     because the trade's top-level `taker_order_id` belongs to the
+///     other participant.
+///   * `size` must be strictly greater than zero; a zero-size entry is
+///     not a fill.
+///
+/// Trade-history query errors are surfaced as `ReconciliationError` so
+/// the caller can record a `Busy` event and retry on a later pass;
+/// silently swallowing the error would mask a stuck venue and freeze the
+/// hold forever.
+pub enum ReconciliationError {
+    /// The trade-history query failed. Caller records a Busy event and
+    /// retries on a later pass.
+    HistoryQuery(StrictTradeHistoryError),
+    /// The venue returned a row whose envelope we could not deserialize.
+    InvalidEnvelope(String),
+}
+
+impl fmt::Display for ReconciliationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HistoryQuery(error) => write!(formatter, "trade-history query: {error}"),
+            Self::InvalidEnvelope(detail) => write!(formatter, "invalid envelope: {detail}"),
+        }
+    }
+}
+
+pub async fn list_unconfirmed_spend_envelopes(
     conn: &mut SqliteConnection,
-    history: &R,
-    window_after: DateTime<Utc>,
-    now: DateTime<Utc>,
-) -> Result<(), ExecuteError>
-where
-    R: StrictTradeHistoryReader + ?Sized,
-{
-    type Row = (i64, String);
-    let rows: Vec<Row> = sqlx::query_as(
+) -> Result<Vec<UnconfirmedSpendEnvelope>, ReconciliationError> {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
         "SELECT oa.id, oa.envelope_json FROM order_attempts oa \
          WHERE oa.id IN (SELECT s.order_attempt_id FROM unproven_collateral_spends s \
-                         WHERE CAST(s.amount_usdc AS REAL) > CAST(s.retired_usdc AS REAL))",
+                         WHERE s.trade_confirmed = 0)",
     )
     .fetch_all(&mut *conn)
     .await
-    .map_err(db_error)?;
+    .map_err(|error| ReconciliationError::InvalidEnvelope(error.to_string()))?;
+    let mut out: Vec<UnconfirmedSpendEnvelope> = Vec::with_capacity(rows.len());
     for (order_attempt_id, envelope_json) in rows {
         let envelope: crate::venue::execution_contract::PreparedOrderEnvelope =
-            serde_json::from_str(&envelope_json).map_err(|error| {
-                ExecuteError::Database(format!(
-                    "invalid attempt envelope for order_attempt_id={order_attempt_id}: {error}"
-                ))
-            })?;
-        let expected_id = envelope.expected_taker_order_id;
+            match serde_json::from_str(&envelope_json) {
+                Ok(value) => value,
+                Err(error) => {
+                    return Err(ReconciliationError::InvalidEnvelope(format!(
+                        "order_attempt_id={order_attempt_id}: {error}"
+                    )));
+                }
+            };
         let token_id = match OutcomeTokenId::from_str(&envelope.token_id) {
             Ok(id) => id,
             Err(_) => continue,
         };
-        // The window starts at the caller's submission boundary, not the
-        // spend's `created_at`: a trade whose `match_time` is earlier
-        // than our submission could not have been caused by our order.
-        let trades = match history
-            .trades_for_token_between(&token_id, window_after, now)
+        out.push(UnconfirmedSpendEnvelope {
+            order_attempt_id,
+            expected_taker_order_id: envelope.expected_taker_order_id,
+            token_id,
+        });
+    }
+    Ok(out)
+}
+
+/// One candidate unproven spend ready to be matched against the venue's
+/// authenticated trade history. The matcher walks both the trade's
+/// `taker_order_id` and any `maker_orders[].order_id` so a post-only
+/// GTD maker fill is visible too.
+#[derive(Debug, Clone)]
+pub struct UnconfirmedSpendEnvelope {
+    pub order_attempt_id: i64,
+    pub expected_taker_order_id: String,
+    pub token_id: OutcomeTokenId,
+}
+
+/// Marks a single spend as trade-confirmed. Idempotent: only flips 0 -> 1.
+pub async fn mark_spend_trade_confirmed(
+    conn: &mut SqliteConnection,
+    order_attempt_id: i64,
+) -> Result<(), ReconciliationError> {
+    sqlx::query(
+        "UPDATE unproven_collateral_spends SET trade_confirmed = 1 \
+         WHERE order_attempt_id = ? AND trade_confirmed = 0",
+    )
+    .bind(order_attempt_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(|error| ReconciliationError::InvalidEnvelope(error.to_string()))?;
+    Ok(())
+}
+
+/// Walks every unconfirmed spend, matches it against the venue's trade
+/// history, and flips the matching rows to `trade_confirmed = 1`.
+///
+/// The signature is intentionally separated from the database connection:
+/// `list_unconfirmed_spend_envelopes` reads and releases the connection,
+/// `trades_for_token_between` runs the network-bound lookup without
+/// holding any production DB resource, and `mark_spend_trade_confirmed`
+/// re-acquires a fresh connection only for the small `UPDATE` per
+/// match. A query that hangs on a stuck venue therefore stops blocking
+/// every other caller of the production pool.
+/// Walks every unconfirmed spend, matches it against the venue's trade
+/// history, and flips the matching rows to `trade_confirmed = 1`.
+///
+/// Takes a [`SqlitePool`] (not a single connection) so the database
+/// connection is released **between** the candidate-list query and the
+/// network-bound trade-history lookup. A stuck history query that
+/// parks the runner would previously have held the pool's only
+/// connection across the network wait, blocking dispatch / supervision
+/// / finalization; with this split, the network step runs on a pool
+/// with no checkouts and the runner's hot path stays free.
+pub async fn confirm_unproven_spend_via_trade_history<R>(
+    pool: &sqlx::SqlitePool,
+    history: &R,
+    window_after: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<(), ReconciliationError>
+where
+    R: StrictTradeHistoryReader + ?Sized,
+{
+    let candidates = {
+        let mut conn = pool
+            .acquire()
             .await
-        {
-            Ok(trades) => trades,
-            Err(_) => {
-                let _ = StrictTradeHistoryError::InvalidWindow;
-                return Ok(());
-            }
-        };
-        if trades.into_iter().any(|trade: AccountTrade| {
-            trade.taker_order_id == expected_id && trade.size > Decimal::ZERO
-        }) {
-            let row: Option<(String,)> = sqlx::query_as(
-                "SELECT amount_usdc FROM unproven_collateral_spends WHERE order_attempt_id = ?",
-            )
-            .bind(order_attempt_id)
-            .fetch_optional(&mut *conn)
+            .map_err(|error| ReconciliationError::InvalidEnvelope(error.to_string()))?;
+        list_unconfirmed_spend_envelopes(&mut conn).await?
+    };
+    // No DB connection is held during this loop; a parked trade-history
+    // query cannot block any other caller of the pool.
+    let mut matched: Vec<i64> = Vec::with_capacity(candidates.len());
+    for envelope in &candidates {
+        let trades = history
+            .trades_for_token_between(&envelope.token_id, window_after, now)
             .await
-            .map_err(db_error)?;
-            if let Some((amount_text,)) = row {
-                let amount =
-                    parse_decimal(&amount_text, "unproven_collateral_spends.amount_usdc")?;
-                retire_spend_with_evidence(conn, order_attempt_id, amount).await?;
-            }
+            .map_err(ReconciliationError::HistoryQuery)?;
+        if trade_matches(&envelope.expected_taker_order_id, &trades) {
+            matched.push(envelope.order_attempt_id);
         }
     }
+    drop(candidates);
+    if matched.is_empty() {
+        return Ok(());
+    }
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|error| ReconciliationError::InvalidEnvelope(error.to_string()))?;
+    for order_attempt_id in matched {
+        mark_spend_trade_confirmed(&mut conn, order_attempt_id).await?;
+    }
     Ok(())
+}
+
+/// Returns `true` iff at least one of `trades` is a Matched fill of size >
+/// zero that names `expected_id` either as the taker (its
+/// `expected_taker_order_id`) or as a maker (one of its
+/// `maker_orders[].order_id`). A post-only maker fill lives in
+/// `maker_orders` from the taker's view, so an id check that only
+/// inspects `taker_order_id` strands maker holds forever.
+fn trade_matches(expected_id: &str, trades: &[AccountTrade]) -> bool {
+    use crate::venue::intl_clob::AccountTradeStatus;
+    trades.iter().any(|trade| {
+        trade.size > Decimal::ZERO
+            && trade.status == AccountTradeStatus::Matched
+            && (trade.taker_order_id == expected_id
+                || trade
+                    .maker_orders
+                    .iter()
+                    .any(|maker| maker.order_id == expected_id))
+    })
 }
 
 

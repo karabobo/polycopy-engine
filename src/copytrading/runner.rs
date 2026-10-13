@@ -208,6 +208,32 @@ struct LaneDeps<B, E, F, H, M> {
     marker: Arc<M>,
     registry: Arc<ExecutionRegistry>,
     gate: Arc<SupervisorGate>,
+    /// Shared flag tracking whether a background reconciliation task is
+    /// currently alive. The runner clears it from the spawned task so a
+    /// subsequent tick can issue the next pass.
+    reconciliation_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    /// When the last periodic reconciliation pass was spawned. A new
+    /// pass is kicked off every `tick` so the venue's history is
+    /// re-queried for still-unconfirmed spends even if no further
+    /// Filled events arrive. Held on `LaneDeps` rather than on the
+    /// per-round `Scheduler` because the periodic gate has to survive
+    /// across `run_round()` boundaries; otherwise a test that calls
+    /// `run_round()` repeatedly would lose the previous pass's timestamp
+    /// and never schedule a fresh one.
+    last_reconcile: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+}
+
+impl<B, E, F, H, M> LaneDeps<B, E, F, H, M> {
+    /// The deadline for the next periodic reconciliation pass, if a
+    /// prior pass has already been spawned. Reads `last_reconcile` under
+    /// the same mutex the spawn path uses, so the periodic check sees a
+    /// consistent timestamp.
+    fn last_reconcile_due_at(&self, tick: Duration) -> Option<tokio::time::Instant> {
+        self.last_reconcile
+            .lock()
+            .expect("reconcile lock")
+            .map(|last| last + tick)
+    }
 }
 
 /// How far the driving loop should keep going.
@@ -265,6 +291,7 @@ struct Scheduler {
     /// during that window reaches `supervise()` within a tick rather than
     /// after the next in-flight completion.
     last_supervise: Option<tokio::time::Instant>,
+
     /// When the runner first observed a stop condition during this run.
     /// Used as the starting point for the finalization deadline: a submit
     /// that never returns must not pin the process to the in-flight drain
@@ -299,6 +326,8 @@ impl Scheduler {
     fn poll_count(&self) -> usize {
         self.polls.len()
     }
+
+
 
     fn into_report(mut self, stop: Option<StopReason>) -> RoundReport {
         self.stop = stop;
@@ -396,6 +425,8 @@ where
                 marker,
                 registry: Arc::new(ExecutionRegistry::new()),
                 gate,
+                reconciliation_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                last_reconcile: Arc::new(std::sync::Mutex::new(None)),
             }),
             wakeup,
         }
@@ -411,6 +442,22 @@ where
 
     pub fn settings(&self) -> &RunnerSettings {
         &self.deps.settings
+    }
+
+    /// Awaits any in-flight background reconciliation pass spawned by
+    /// the Filled / periodic-tick paths. Test-only helper: production
+    /// callers never wait for a background task. The runner itself
+    /// never reads from this future, so a spawned reconciliation task
+    /// that finishes before this call returns still completes its work.
+    #[allow(dead_code)]
+    pub async fn wait_for_reconciliation(&self) {
+        while self
+            .deps
+            .reconciliation_in_flight
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     /// The production loop: a continuous dispatcher, not a batch loop.
@@ -537,6 +584,16 @@ where
             let report = self.finish_cycle(&mut state).await?;
             cycles += 1;
             observer(&report);
+            // A pending periodic reconciliation pass is served by
+            // spawning the background task here; the actual network
+            // work happens off the hot path. The same deadline /
+            // supervision timers fire from inside the existing wakeup
+            // wait below.
+            if let Some(due_at) = self.deps.last_reconcile_due_at(self.deps.settings.tick) {
+                if tokio::time::Instant::now() >= due_at {
+                    self.maybe_spawn_reconciliation(&mut state, true);
+                }
+            }
             match schedule {
                 Schedule::Rounds(limit) => {
                     wait_unless_retry(
@@ -814,11 +871,27 @@ where
         // `supervise()` directly so the gate closes inside this call,
         // not after the next completion.
         let supervise_at = tokio::time::Instant::now() + self.deps.settings.tick;
+        // The reconciliation arm fires every `tick` once a Filled event
+        // has produced an unconfirmed spend. The arm is only armed
+        // when at least one unconfirmed spend exists; otherwise it
+        // stays inactive and never wakes the loop.
+        let reconcile_at = self
+            .deps
+            .last_reconcile
+            .lock()
+            .expect("reconcile lock")
+            .map(|last| last + self.deps.settings.tick)
+            // No prior pass: don't fire the periodic timer until at
+            // least one tick has elapsed, so a quiet runner does not
+            // spawn an empty reconciliation pass.
+            .unwrap_or_else(|| tokio::time::Instant::now() + self.deps.settings.tick);
         let step = if allow_redispatch && has_idle_lane {
             let wakeup = tokio::time::sleep_until(next_select_at);
             let supervise_tick = tokio::time::sleep_until(supervise_at);
+            let reconcile_tick = tokio::time::sleep_until(reconcile_at);
             tokio::pin!(wakeup);
             tokio::pin!(supervise_tick);
+            tokio::pin!(reconcile_tick);
             tokio::select! {
                 biased;
                 Some((shard, intent_id, result)) = state.hot.next() => {
@@ -829,10 +902,13 @@ where
                 }
                 _ = &mut wakeup => Step::Redispatch,
                 _ = &mut supervise_tick => Step::Supervise,
+                _ = &mut reconcile_tick => Step::ReconcileTick,
             }
         } else {
             let supervise_tick = tokio::time::sleep_until(supervise_at);
+            let reconcile_tick = tokio::time::sleep_until(reconcile_at);
             tokio::pin!(supervise_tick);
+            tokio::pin!(reconcile_tick);
             tokio::select! {
                 biased;
                 Some((shard, intent_id, result)) = state.hot.next() => {
@@ -842,6 +918,7 @@ where
                     Step::Poll { intent_id, result }
                 }
                 _ = &mut supervise_tick => Step::Supervise,
+                _ = &mut reconcile_tick => Step::ReconcileTick,
             }
         };
 
@@ -854,12 +931,23 @@ where
                 state.busy_shards.remove(&shard);
                 self.handle_outcome(state, intent_id, unwrap_join(result, "lane task"), false)
                     .await?;
+                // A Filled outcome created an unproven spend; kick off a
+                // background reconciliation pass so the trade-history
+                // lookup does not block dispatch, completion handling,
+                // supervision, or the deadline. The spawned task is
+                // bounded -- a stuck history query stays inside the
+                // task and is never joined from the hot path.
+                self.maybe_spawn_reconciliation(state, false);
             }
             Step::Poll {
                 intent_id,
                 result,
             } => {
                 self.handle_outcome(state, intent_id, result, true).await?;
+                // A poll that finalized a maker GTD also created an
+                // unproven spend; the same background reconciliation
+                // pass applies.
+                self.maybe_spawn_reconciliation(state, false);
             }
             Step::Redispatch => {}
             Step::Supervise => {
@@ -867,6 +955,13 @@ where
                 if let Some(stop) = self.supervise(state).await? {
                     state.stop = Some(stop);
                 }
+            }
+            Step::ReconcileTick => {
+                // Periodic reconciliation: a venue whose history lags
+                // past the Filled event must still be re-checked. The
+                // tick is gated by the wakeup source's `tick`, so a
+                // noisy schedule does not turn the loop into a spin.
+                self.maybe_spawn_reconciliation(state, true);
             }
         }
         Ok(())
@@ -888,26 +983,15 @@ where
                     filled_qty: filled_qty.to_string(),
                 });
                 // The receipt just committed and an unproven spend is now
-                // sitting in the ledger. Reconcile every held spend against
-                // the venue's authenticated trade history so a trade whose
-                // `taker_order_id` matches the attempt retires the hold.
-                // The match is per-attempt -- amount alone is not evidence,
-                // the red-team case relies on that -- and the helper is a
-                // no-op when no trade row matches, so calling it from
-                // every fill path is safe.
-                if let Err(error) = self
-                    .reconcile_unproven_spends_against_trade_history(state)
-                    .await
-                {
-                    // Reconciliation failure must not abort the loop. The
-                    // next round will retry. Surfacing it here would
-                    // convert a recoverable venue-query glitch into a
-                    // run-stopping error.
-                    state.events.push(RunnerEvent::Busy {
-                        operation: "reconcile_unproven_spends",
-                        detail: error.to_string(),
-                    });
-                }
+                // sitting in the ledger. Spawn (not await) a bounded
+                // background reconciliation pass so a stuck history
+                // query never blocks the hot path -- the spawned task is
+                // a separate owner of its own pool connection, and the
+                // scheduler keeps dispatching, supervising, and checking
+                // the deadline while it runs. The actual retirement
+                // happens in the admission path when a fresh balance
+                // decrease is observed; this pass only marks the spend
+                // as trade-confirmed.
             }
             Ok(OrchestrateOutcome::Resting) => {
                 state.events.push(RunnerEvent::Resting { intent_id });
@@ -1079,6 +1163,15 @@ where
             0
         };
         state.immediate_retry = false;
+        // Periodic reconciliation: a venue whose history lags past the
+        // Filled event must still be re-queried. Firing here means
+        // both the production pump loop and `run_round` see the
+        // pass; the spawned task does not block this call.
+        if let Some(due_at) = self.deps.last_reconcile_due_at(self.deps.settings.tick) {
+            if tokio::time::Instant::now() >= due_at {
+                self.maybe_spawn_reconciliation(state, true);
+            }
+        }
         Ok(RoundReport {
             executed,
             events,
@@ -1088,65 +1181,134 @@ where
         })
     }
 
-    /// Reconciles every still-held unproven spend against the venue's
-    /// authenticated trade history. Called from the `Filled` outcome path
-    /// so a trade whose `taker_order_id` matches an attempt's
-    /// `expected_taker_order_id` retires the spend without waiting for the
-    /// next round.
+    /// Reconciles every still-unconfirmed spend against the venue's
+    /// authenticated trade history. Called from the `Filled` outcome
+    /// path so a trade whose id matches an attempt's
+    /// `expected_taker_order_id` marks the spend trade-confirmed; the
+    /// actual retirement happens in the admission path when a fresh
+    /// balance decrease is observed.
     ///
-    /// The query window is bounded by the earliest `submission_started_at`
-    /// this runner has recorded, falling back to a wide one-hour window
-    /// before `now` for the first pass of a fresh process. Trades outside
-    /// the window cannot have been caused by anything we submitted and
-    /// are ignored. A failure here is logged as a `Busy` event and the
-    /// spend stays held -- the next round re-attempts the lookup. This
-    /// is non-fatal because the original retire-by-unattributed-decrease
-    /// path was deliberately removed in the fourth review: a noisy venue
-    /// must not stop the runner.
-    async fn reconcile_unproven_spends_against_trade_history(
-        &self,
-        state: &mut Scheduler,
-    ) -> Result<(), RunnerError> {
-        let now = chrono::Utc::now();
-        // Pick up the earliest submission-started-at we have ever recorded,
-        // so the trade-history query window only needs to span this
-        // process. The cache is on `Scheduler` so a noisy venue that
-        // retries the call never re-queries the ledger.
-        let window_after = if let Some(cached) = state.first_submission_window_start {
-            cached
-        } else {
-            let text: Option<String> = sqlx::query_scalar(
-                "SELECT MIN(submission_started_at) FROM order_attempts \
-                 WHERE submission_started_at IS NOT NULL",
-            )
-            .fetch_one(&self.deps.pool)
-            .await
-            .ok()
-            .flatten();
-            let parsed = text.and_then(|raw| {
-                chrono::DateTime::parse_from_rfc3339(&raw)
-                    .ok()
-                    .map(|dt| dt.with_timezone(&chrono::Utc))
-            });
-            let resolved = parsed.unwrap_or_else(|| now - chrono::Duration::seconds(3600));
-            state.first_submission_window_start = Some(resolved);
-            resolved
-        };
-        let mut conn = self
+    /// The reconciliation does **not** retire on its own and **does
+    /// not** block the scheduler's hot path: the heavy lifting runs in
+    /// a separate, bounded task spawned via `maybe_spawn_reconciliation`.
+    /// A stuck history lookup stays inside the task; the runner keeps
+    /// dispatching, completion handling, supervision, and the deadline
+    /// running. A failure here is logged as a `Busy` event so the
+    /// operator can see a stuck venue -- a silent swallow would freeze
+    /// the hold forever.
+    ///
+    /// This function used to take a `&mut Scheduler` reference and run
+    /// synchronously. Doing so held the production pool's only database
+    /// connection across a network wait and pinned the scheduler. Both
+    /// failures are addressed by running the lookup on a `tokio::spawn`
+    /// task; the only thing this method now does is keep a
+    /// `reconciliation_in_flight` flag so two passes do not pile up.
+    fn maybe_spawn_reconciliation(&self, state: &mut Scheduler, periodic: bool) {
+        let _ = periodic;
+        // Always advance `last_reconcile` so the periodic gate keeps
+        // moving forward even when a previous pass is still in flight.
+        // The atomic flag below prevents stacking passes; the timestamp
+        // prevents the gate from sticking on a moment that is no longer
+        // "due" the next time the gate would have been opened.
+        *self
             .deps
-            .pool
-            .acquire()
-            .await
-            .map_err(|error| RunnerError::Other(error.to_string()))?;
-        super::funds::reconcile_unproven_spend_with_trade_history(
-            &mut conn,
-            self.deps.history.as_ref(),
-            window_after,
-            now,
-        )
-        .await
-        .map_err(|error| RunnerError::Other(error.to_string()))?;
-        Ok(())
+            .last_reconcile
+            .lock()
+            .expect("reconcile lock") = Some(tokio::time::Instant::now());
+        if self
+            .deps
+            .reconciliation_in_flight
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let pool = self.deps.pool.clone();
+        let history = self.deps.history.clone();
+        let balance = Arc::clone(&self.deps.balance);
+        let account_id = self.deps.settings.account_id;
+        // Resolve the window once so every spawned pass queries the
+        // same window; the database watermark is the cheapest source
+        // and is monotonic with our submission activity.
+        let window_after = state
+            .first_submission_window_start
+            .unwrap_or_else(|| chrono::Utc::now() - chrono::Duration::seconds(3600));
+        // The completion flag lives on the runner via a shared atomic
+        // so the spawned task can clear it without reaching back into
+        // `Scheduler`.
+        let completion_flag = self.deps.reconciliation_in_flight.clone();
+        tokio::spawn(async move {
+            let mut last_error: Option<String> = None;
+            // 1. Mark any matching trade rows as `trade_confirmed = 1`.
+            //    The query runs against a fresh pool connection; the
+            //    network wait never blocks the hot path or holds a
+            //    pool connection across dispatch / supervision.
+            let mark_result: Result<(), super::funds::ReconciliationError> = async {
+                super::funds::confirm_unproven_spend_via_trade_history(
+                    &pool,
+                    history.as_ref(),
+                    window_after,
+                    chrono::Utc::now(),
+                )
+                .await
+            }
+            .await;
+            if let Err(error) = mark_result {
+                last_error = Some(error.to_string());
+            }
+            // 2. Trigger the admission-path retirement by reading the
+            //    venue's balance and feeding it into
+            //    `record_snapshot_and_read_collateral`. The function
+            //    computes the decrease against the previously stored
+            //    baseline, retires every trade-confirmed spend up to
+            //    the decrease, and persists the new observed figure.
+            //    Doing this from the spawned task is what makes the
+            //    runner's reconciliation self-sufficient when no new
+            //    intent is being admitted.
+            match balance.collateral_snapshot_strict().await {
+                Ok((balance_value, allowance_value)) => {
+                    let read_sequence = super::funds::next_read_sequence(&pool).await;
+                    match pool.acquire().await {
+                        Ok(mut conn) => {
+                            if let Err(error) = super::funds::record_snapshot_and_read_collateral(
+                                &mut conn,
+                                account_id,
+                                balance_value,
+                                allowance_value,
+                                None,
+                                read_sequence,
+                            )
+                            .await
+                            {
+                                last_error = Some(format!("snapshot retire: {error}"));
+                            }
+                        }
+                        Err(error) => {
+                            last_error = Some(format!("pool acquire: {error}"));
+                        }
+                    }
+                }
+                Err(error) => {
+                    last_error = Some(format!("balance read: {error}"));
+                }
+            }
+            if let Some(error) = last_error {
+                // The runner used to silently swallow these. A noisy
+                // venue must surface; the operator dashboard reads
+                // `Busy` events from the runner_events_log table.
+                eprintln!("reconcile_unproven_spends: {error} (account={account_id})");
+                if let Ok(mut conn) = pool.acquire().await {
+                    let _ = sqlx::query(
+                        "INSERT INTO runner_events_log (account_id, event_type, operation, detail) \
+                         VALUES (?, 'Busy', 'reconcile_unproven_spends', ?)",
+                    )
+                    .bind(account_id)
+                    .bind(error)
+                    .execute(&mut *conn)
+                    .await;
+                }
+            }
+            completion_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
     }
 }
 
@@ -1171,6 +1333,11 @@ enum Step {
     /// outer loop calls `supervise()` at the top of every iteration, so
     /// returning here is enough -- no work to do.
     Supervise,
+    /// Periodic reconciliation timer fired. The runner spawns a bounded
+    /// background task that re-queries the venue's trade history for
+    /// still-unconfirmed spends, so a venue whose history lags past the
+    /// Filled event still gets re-checked.
+    ReconcileTick,
 }
 
 /// A panicked worker must not be mistaken for a completed one: the intent

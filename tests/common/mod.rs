@@ -614,7 +614,9 @@ impl StrictAccountBalanceReader for FakeVenue {
         if let Some(release) = release {
             release.notified().await;
         }
-        Ok(*self.script.balance.lock().expect("script lock"))
+        let balance = *self.script.balance.lock().expect("script lock");
+        eprintln!("FakeVenue::collateral_balance_strict -> {}", balance);
+        Ok(balance)
     }
 
     async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError> {
@@ -652,6 +654,19 @@ impl StrictTradeHistoryReader for FakeVenue {
         };
         if let Some(park) = park {
             park.notified().await;
+        }
+        let query_error = {
+            self.script
+                .trade_query_error
+                .lock()
+                .expect("script lock")
+                .clone()
+        };
+        if let Some(detail) = query_error {
+            return Err(StrictTradeHistoryError::Query {
+                token_id: token_id.clone(),
+                source: polymarket_client_sdk_v2::error::Error::validation(detail),
+            });
         }
         let canned = self
             .script
