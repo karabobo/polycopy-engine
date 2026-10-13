@@ -3649,3 +3649,262 @@ async fn seventh_funds_a_confirmed_status_must_match_the_per_attempt_rule() {
         "a Confirmed fill must retire the hold through the per-attempt rule; got retired={retired}"
     );
 }
+
+/// Eighth-review P1 #2a: when the venue's balance drops in pieces --
+/// neither piece alone covering a trade-confirmed spend -- retirement
+/// must still fire once the cumulative drop covers the spend. The
+/// pre-fix shape only consumed the per-observation decrease; the
+/// unattributed pool never accumulated, so a 5 + 6 sequence against a
+/// 10.2 spend left both observations below the per-attempt threshold
+/// and the hold unretired forever.
+#[tokio::test]
+async fn eighth_funds_cumulative_partial_balance_drops_must_retire_a_trade_confirmed_spend() {
+    use std::str::FromStr as _;
+
+    let pool = common::open_temp_db("funds-cumulative-partial").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let intent = seed_intent(&pool, "950001", Side::Buy, "20", "0.50", "cumulative-a").await;
+
+    let script = VenueScript::new("100");
+    let now = chrono::Utc::now();
+    let order_id = "synthetic-order-950001".to_owned();
+    script.trades_by_token.lock().expect("script lock").insert(
+        OutcomeTokenId::from_str("950001").expect("synthetic token id"),
+        vec![trade_for("950001", &order_id, "20", now)],
+    );
+
+    let (venue, _log) = FakeVenue::new(script);
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    runner.run_round().await.expect("first round");
+    runner.wait_for_reconciliation().await;
+
+    // First partial drop: 5 USDC, well below the 10.2 realised spend.
+    {
+        let mut balance = venue.script().balance.lock().expect("script lock");
+        *balance = dec("95");
+    }
+    for _ in 0..10 {
+        runner.run_round().await.expect("round after first partial drop");
+        runner.wait_for_reconciliation().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let retired_after_first: String = sqlx::query_scalar(
+        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(intent)
+    .fetch_one(&pool)
+    .await
+    .expect("unproven spend row");
+    assert_eq!(
+        dec(&retired_after_first),
+        rust_decimal::Decimal::ZERO,
+        "a 5-USDC drop is too small to retire a 10.2-USDC spend; got {retired_after_first}"
+    );
+
+    // Second partial drop: 6 more USDC, cumulative drop is 11 USDC
+    // which covers the 10.2 spend. The cumulative pool must retire.
+    {
+        let mut balance = venue.script().balance.lock().expect("script lock");
+        *balance = dec("89");
+    }
+    for _ in 0..10 {
+        runner.run_round().await.expect("round after second partial drop");
+        runner.wait_for_reconciliation().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let retired_after_second: String = sqlx::query_scalar(
+        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(intent)
+    .fetch_one(&pool)
+    .await
+    .expect("unproven spend row");
+    assert!(
+        dec(&retired_after_second) > rust_decimal::Decimal::ZERO,
+        "cumulative 11-USDC drop must retire the 10.2-USDC spend; got {retired_after_second}"
+    );
+}
+
+/// Eighth-review P1 #2b: the venue's balance may drop *before* its
+/// trade history names our order. The pre-fix shape only retired on
+/// the per-observation decrease, so a drop that landed while our
+/// spend was still trade_confirmed=0 was overwritten on the next
+/// observation and the spend stayed held forever. The fix has to
+/// accumulate unattributed decreases across observations and consume
+/// from the pool once trade_confirmed flips to 1.
+#[tokio::test]
+async fn eighth_funds_a_balance_drop_before_history_must_credit_when_history_arrives() {
+    use std::str::FromStr as _;
+
+    let pool = common::open_temp_db("funds-balance-first").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let intent = seed_intent(&pool, "950011", Side::Buy, "20", "0.50", "balance-first-a").await;
+
+    let script = VenueScript::new("100");
+    let (venue, _log) = FakeVenue::new(script);
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    runner.run_round().await.expect("first round");
+    runner.wait_for_reconciliation().await;
+
+    // Venue balance drops 10.2 USDC before its trade history names our
+    // order. trade_confirmed is still 0; the unattributed pool must
+    // accumulate the drop.
+    {
+        let mut balance = venue.script().balance.lock().expect("script lock");
+        *balance = dec("89.8");
+    }
+    for _ in 0..10 {
+        runner.run_round().await.expect("round after pre-history drop");
+        runner.wait_for_reconciliation().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let retired_before_history: String = sqlx::query_scalar(
+        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(intent)
+    .fetch_one(&pool)
+    .await
+    .expect("unproven spend row");
+    assert_eq!(
+        dec(&retired_before_history),
+        rust_decimal::Decimal::ZERO,
+        "trade_confirmed is still 0; no retirement until history arrives; got {retired_before_history}"
+    );
+
+    // History arrives and names our order. The accumulated pool must
+    // now retire the spend even though no further balance drop is
+    // observed.
+    let now = chrono::Utc::now();
+    let order_id = "synthetic-order-950011".to_owned();
+    venue
+        .script()
+        .trades_by_token
+        .lock()
+        .expect("script lock")
+        .insert(
+            OutcomeTokenId::from_str("950011").expect("synthetic token id"),
+            vec![trade_for("950011", &order_id, "20", now)],
+        );
+    for _ in 0..10 {
+        runner.run_round().await.expect("round after history arrives");
+        runner.wait_for_reconciliation().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let retired_after_history: String = sqlx::query_scalar(
+        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(intent)
+    .fetch_one(&pool)
+    .await
+    .expect("unproven spend row");
+    assert!(
+        dec(&retired_after_history) > rust_decimal::Decimal::ZERO,
+        "the accumulated pre-history drop must retire the now-trade-confirmed spend; got {retired_after_history}"
+    );
+}
+
+/// Eighth-review P2: a batch of history queries can take longer than
+/// the spawned-task network budget. The pre-fix shape collected every
+/// match in a `Vec` and only persisted them after the loop, so a
+/// timeout that fired mid-batch discarded the matches that had
+/// already been found; the next pass had to redo the work from
+/// scratch. The fix has to write each match as soon as it is found so
+/// the next pass can continue from where the previous one stopped.
+#[tokio::test]
+async fn eighth_lifecycle_partial_match_progress_must_be_persisted_across_timeouts() {
+    use std::str::FromStr as _;
+
+    let pool = common::open_temp_db("funds-batched-progress").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let intent_a = seed_intent(&pool, "950021", Side::Buy, "20", "0.50", "batch-a").await;
+    let intent_b = seed_intent(&pool, "950022", Side::Buy, "20", "0.50", "batch-b").await;
+
+    let script = VenueScript::new("1000");
+    let now = chrono::Utc::now();
+    let order_id_a = "synthetic-order-950021".to_owned();
+    let order_id_b = "synthetic-order-950022".to_owned();
+    script.trades_by_token.lock().expect("script lock").insert(
+        OutcomeTokenId::from_str("950021").expect("synthetic token id"),
+        vec![trade_for("950021", &order_id_a, "20", now)],
+    );
+    script.trades_by_token.lock().expect("script lock").insert(
+        OutcomeTokenId::from_str("950022").expect("synthetic token id"),
+        vec![trade_for("950022", &order_id_b, "20", now)],
+    );
+
+    // Pre-arm the history-park notify with exactly one permit. The
+    // first history query consumes the permit and returns immediately
+    // (so its candidate's trade is matched and -- with the fix --
+    // written). The second history query parks forever, and the
+    // spawned-task 5 s network budget fires before any further work
+    // happens.
+    let park = Arc::new(tokio::sync::Notify::new());
+    *script.history_park.lock().expect("script lock") = Some(park.clone());
+    park.notify_one();
+
+    let (venue, _log) = FakeVenue::new(script);
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    runner.run_round().await.expect("first intent round");
+    runner.run_round().await.expect("second intent round");
+
+    // Wait long enough for the spawned task to fire, find one match,
+    // time out on the second, and clear its in-flight flag.
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while runner.reconciliation_in_flight() {
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "spawned reconciliation did not clear the in-flight flag within the bound"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // With per-match persistence, the spend the spawned task reached
+    // first is already trade_confirmed=1. The other spend's history
+    // query never returned, so its row stays at 0.
+    let confirmed_a: i64 = sqlx::query_scalar(
+        "SELECT trade_confirmed FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(intent_a)
+    .fetch_one(&pool)
+    .await
+    .expect("spend a");
+    let confirmed_b: i64 = sqlx::query_scalar(
+        "SELECT trade_confirmed FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(intent_b)
+    .fetch_one(&pool)
+    .await
+    .expect("spend b");
+    let matched_first = confirmed_a == 1 || confirmed_b == 1;
+    let unmatched_stays = confirmed_a == 0 || confirmed_b == 0;
+    assert!(
+        matched_first,
+        "the spend the spawned task matched first must be persisted; got a={confirmed_a} b={confirmed_b}"
+    );
+    assert!(
+        unmatched_stays,
+        "the spend the spawned task never reached must stay at trade_confirmed=0; got a={confirmed_a} b={confirmed_b}"
+    );
+}
