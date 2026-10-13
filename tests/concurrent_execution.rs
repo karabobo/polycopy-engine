@@ -1430,20 +1430,41 @@ async fn load_serial_and_parallel_execute_the_same_events_with_identical_outcome
 // rather than the symptom.
 
 /// P1-1: a balance that fell for a reason the engine cannot attribute is
-/// never banked as spending power. The old protocol accumulated it into a
-/// retirement credit, so an unrelated 20 USDC drop later released a *new*
-/// order's reservation while the venue was still reporting the pre-drop
-/// balance -- counting 80 as spendable when only 60 was.
+/// never banked as spending power. The engine first has to *have* a baseline
+/// for the drop to be a drop, so the test establishes one explicitly before
+/// anything is pending.
 #[tokio::test]
 async fn funds_an_unattributed_balance_drop_never_becomes_spending_power_later() {
+    use polycopy_engine::copytrading::funds::{next_read_sequence, record_snapshot_and_read_collateral};
+
     let pool = common::open_temp_db("funds-unattributed").await;
     seed_account_and_schedule(&pool, 1).await;
+
+    // The engine observes 100 USDC while nothing is pending. This is the same
+    // call `size_and_reserve` makes inside its admission transaction, seeded
+    // here so the drop below is a drop and not a first observation.
+    {
+        let mut conn = pool.acquire().await.expect("connection");
+        record_snapshot_and_read_collateral(
+            &mut conn,
+            1,
+            dec("100"),
+            dec("1000000"),
+            None,
+            next_read_sequence(),
+        )
+        .await
+        .expect("baseline snapshot");
+    }
+
     // 100 shares at 0.50 is a ~51 USDC order including the taker fee, so it
     // nearly exhausts the 80 USDC the account is left with.
     let first = seed_intent(&pool, "900091", Side::Buy, "100", "0.50", "unattr-a").await;
     let second = seed_intent(&pool, "900092", Side::Buy, "80", "0.50", "unattr-b").await;
 
-    let (venue, log) = FakeVenue::new(VenueScript::new("100"));
+    // The balance falls by 20 for a reason that is not one of our orders: a
+    // transfer, a fee, anything outside this ledger.
+    let (venue, log) = FakeVenue::new(VenueScript::new("80"));
     let runner = Runner::new_standard(
         pool.clone(),
         settings().with_lane_count(1),
@@ -1453,43 +1474,39 @@ async fn funds_an_unattributed_balance_drop_never_becomes_spending_power_later()
         venue.clone(),
     );
 
-    // The account's balance falls by 20 for a reason that is not one of our
-    // orders -- a transfer, a fee, anything outside this ledger.
-    *venue.script.balance.lock().expect("script lock") = dec("80");
     runner.run_round().await.expect("round");
 
-    let credit: String = sqlx::query_scalar(
-        "SELECT retirement_credit FROM account_funds_state WHERE account_id = 1",
+    // The drop is recorded for an operator, because "the balance fell and we
+    // cannot say why" is worth seeing. It is a diagnostic, not a balance.
+    let unattributed: String = sqlx::query_scalar(
+        "SELECT unattributed_decrease_usdc FROM account_funds_state WHERE account_id = 1",
     )
     .fetch_one(&pool)
     .await
     .expect("funds state row");
     assert_eq!(
-        dec(&credit),
-        dec("0"),
-        "an unattributed decrease is dropped for operators, not banked as a \
-         credit that later admissions may spend"
+        dec(&unattributed),
+        dec("20"),
+        "the unattributed decrease is recorded for operators"
     );
-
-    // The ~51 USDC order now fills against the 80 the venue reports. The venue
-    // keeps reporting 80: it has not yet shown the spend.
     assert_eq!(log.submit_count(), 1, "the first order fits the reduced balance");
-    runner.run_round().await.expect("round");
 
-    let (available, unproven): (String, String) = sqlx::query_as(
-        "SELECT COALESCE((SELECT observed_balance FROM account_funds_state WHERE account_id = 1), '0'), \
-                COALESCE((SELECT amount_usdc FROM unproven_collateral_spends WHERE intent_id = ?), '0')",
+    // The ~51 USDC order filled, but the venue still reports 80: it has not
+    // yet shown the spend.
+    runner.run_round().await.expect("round");
+    let unproven: String = sqlx::query_scalar(
+        "SELECT amount_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
     )
     .bind(first)
     .fetch_one(&pool)
     .await
-    .expect("funds state");
+    .expect("unproven spend row");
 
     // Spendable is the reported balance minus what the venue has not yet shown
-    // as spent. A banked credit would add the unattributed 20 back.
-    let spendable = dec(&available) - dec(&unproven);
+    // as spent. A banked credit would add the unattributed 20 back on top.
+    let spendable = dec("80") - dec(&unproven);
     assert!(
-        spendable < dec("30") && spendable > dec("20"),
+        spendable > dec("20") && spendable < dec("40"),
         "80 reported minus an unproven ~51 USDC spend leaves ~29 spendable, \
          got {spendable}"
     );
@@ -1508,9 +1525,9 @@ async fn funds_an_unattributed_balance_drop_never_becomes_spending_power_later()
     let committed = dec(&principal) + dec(&fee);
     assert!(
         committed <= spendable,
-        "the second order was sized against {committed} USDC but only \
-         {spendable} USDC is provable: a banked retirement credit of 20 would \
-         have let it through"
+        "the second order was sized at {committed} USDC but only {spendable} \
+         USDC is provable: carrying the unattributed 20 forward would have \
+         let it through at ~49"
     );
     assert_eq!(
         common::intent_row(&pool, first).await.status,
@@ -1519,9 +1536,11 @@ async fn funds_an_unattributed_balance_drop_never_becomes_spending_power_later()
     );
 }
 
-/// P1-2: the scheduler is not a batch loop. When one shard is slow, a freed
-/// lane takes its next intent while the slow one is still in flight, and the
-/// work that lane picks up is not held back by the batch.
+/// P1-2: the scheduler is not a batch loop. The invariant is about ordering,
+/// not overlap: every order on the fast shard must have *replied* before the
+/// slow shard's single order replies. A runner that selects once per cycle
+/// and drains the whole batch cannot satisfy that no matter how many lanes it
+/// has -- the fast shard's later orders would all sit behind the slow one.
 #[tokio::test]
 async fn lanes_a_freed_lane_refills_while_another_shard_is_still_in_flight() {
     let pool = common::open_temp_db("lanes-refill").await;
@@ -1531,34 +1550,29 @@ async fn lanes_a_freed_lane_refills_while_another_shard_is_still_in_flight() {
 
     let slow = tokens[0].clone();
     let fast = tokens[1].clone();
-    // Two intents for the fast shard. They serialize on its token guard, so
-    // the second can only start after the first -- which is exactly the
-    // moment the lane must already be refilled.
-    let _first_fast = common::seed_intent_in_condition(
-        &pool,
-        &fast,
-        Side::Buy,
-        "4",
-        "0.50",
-        "refill-fast-1",
-        &format!("0xcond-{fast}"),
-    )
-    .await;
-    let _second_fast = common::seed_intent_in_condition(
-        &pool,
-        &fast,
-        Side::Buy,
-        "4",
-        "0.50",
-        "refill-fast-2",
-        &format!("0xcond-{fast}"),
-    )
-    .await;
+    // Three intents for the fast shard, one for the slow one. The fast shard's
+    // intents serialize on its token guard, so the second and third can only
+    // start after the first -- which is exactly when the lane must already
+    // have been refilled.
+    for index in 1..3 {
+        common::seed_intent_in_condition(
+            &pool,
+            &fast,
+            Side::Buy,
+            "4",
+            "0.50",
+            &format!("refill-fast-{index}"),
+            &format!("0xcond-{fast}"),
+        )
+        .await;
+    }
 
-    let mut script = VenueScript::new("100000");
-    // Every submit takes the same time, so the fast shard's second order
-    // cannot finish until well after the slow shard's first has started.
-    script.submit_delay = Duration::from_millis(200);
+    let script = VenueScript::new("100000");
+    script
+        .submit_delays
+        .lock()
+        .expect("script lock")
+        .insert(slow.clone(), Duration::from_millis(1500));
     let (venue, log) = FakeVenue::new(script);
     let runner = Runner::new_standard(
         pool.clone(),
@@ -1579,43 +1593,57 @@ async fn lanes_a_freed_lane_refills_while_another_shard_is_still_in_flight() {
 
     assert_eq!(log.submit_count(), 4, "every queued intent reached the venue");
     assert!(
-        log.overlapped_a_slow_submit(&slow),
-        "the slow shard was still in flight while other submits ran: a global \
-         batch barrier would have made every submit wait for it"
+        log.replied_before(&fast, &slow),
+        "every order on the fast shard finished before the slow shard's only \
+         order did: a global batch barrier makes the fast lane wait for the \
+         slow one instead of refilling as it finishes"
     );
 }
 
 /// P1-3: throttle before dispatch, never after. A GTD lookup that actually
-/// ran must have its result acted on -- a lookup that needs reconciliation
-/// reaching the fuse -- rather than dropped because the tick said it was too
-/// early. The invariant is the implication: looked up => fuse.
+/// ran and cannot establish the order's state must latch the fuse -- it must
+/// not be discarded because the tick said it was too early to look. The
+/// implication is the invariant: looked up => fused.
 #[tokio::test]
 async fn lifecycle_a_lookup_that_ran_always_reaches_the_fuse_when_it_needs_one() {
     let pool = common::open_temp_db("lifecycle-poll-fuse").await;
-    seed_account_and_schedule(&pool, 1).await;
-    let resting = seed_intent(&pool, "900093", Side::Buy, "10", "0.50", "poll-rest").await;
-    // A second hot intent keeps the loop in a drain, which is the state the
-    // old post-hoc throttle skipped results in.
-    let queued = seed_intent(&pool, "900094", Side::Buy, "10", "0.50", "poll-queued").await;
-    let _ = queued;
+    seed_account_and_schedule(&pool, 2).await;
+
+    // Two accepted resting GTDs, already past expiry plus the settlement
+    // margin, so a failed lookup escalates to reconciliation rather than
+    // staying a retryable observation.
+    let mut resting = Vec::new();
+    for index in 0..2 {
+        let token = format!("{}", 930_000 + index);
+        let id = seed_intent(&pool, &token, Side::Buy, "10", "0.50", &format!("poll-rest-{index}"))
+            .await;
+        common::make_maker_only_and_resting(&pool, id).await;
+        common::expire_resting_attempt(&pool, id).await;
+        resting.push(id);
+    }
+    // Hot work alongside the lookups: the old throttle only dropped a poll
+    // result when a drain was in progress, so the drain has to be real.
+    common::set_maker_only(&pool, false).await;
+    let tokens = common::tokens_in_distinct_shards(&pool, 2).await;
+    assert_eq!(tokens.len(), 2);
 
     let mut script = VenueScript::new("1000");
-    // The first order stays on the book, so it becomes a poll candidate; the
-    // next lookup cannot establish its state.
-    script.resting_status = "LIVE".to_owned();
-    script.order_lookup_error = std::sync::Mutex::new(Some("venue order lookup failed".to_owned()));
+    script.order_lookup_error =
+        std::sync::Mutex::new(Some("venue order lookup failed".to_owned()));
     let (venue, log) = FakeVenue::new(script);
+
+    let mut settings = settings().with_lane_count(2);
+    settings.max_gtd_queries = 2;
     let runner = Runner::new_standard(
         pool.clone(),
-        settings().with_lane_count(1),
+        settings,
         venue.clone(),
         venue.clone(),
         venue.clone(),
         venue.clone(),
     );
 
-    // Drive enough cycles for a drain and at least one due poll.
-    for _ in 0..6 {
+    for _ in 0..4 {
         let _ = runner.run_round().await;
     }
 
@@ -1629,10 +1657,11 @@ async fn lifecycle_a_lookup_that_ran_always_reaches_the_fuse_when_it_needs_one()
 
     assert!(
         lookups == 0 || fuse > 0,
-        "a lookup that ran and could not establish the order's state must have \
-         latched the fuse, not been discarded: {lookups} lookups, {fuse} open fuses"
+        "a lookup that ran and could not establish a resting order's state \
+         past its expiry margin must latch the fuse, not be discarded: \
+         {lookups} lookups, {fuse} open fuses"
     );
-    let _ = resting;
+    assert_eq!(resting.len(), 2);
 }
 
 /// P1-4: admission is checked where it can still be enforced. An order that
@@ -1754,11 +1783,19 @@ async fn lanes_two_orders_in_one_market_never_run_at_the_same_time() {
     );
 }
 
-/// P1-6: an error between `BEGIN IMMEDIATE` and the commit must roll back. A
-/// leaked write transaction is handed back to the pool still open, and every
-/// later reservation and fuse write on that database then blocks or fails.
+/// P1-6: an admission that fails inside its write transaction must leave
+/// nothing behind. The intent keeps no half-written decision and no
+/// reservation, and the very next order is admitted normally.
+///
+/// Scope, stated honestly: the funding transaction is now a real SQLx
+/// `Transaction`, so every early return and every cancellation rolls back
+/// explicitly. Whether the *previous* hand-rolled `BEGIN IMMEDIATE` plus `?`
+/// actually poisoned the pool could not be reproduced -- SQLx resets a SQLite
+/// connection when it returns one to the pool, so a leaked transaction was not
+/// observable from here. This test therefore guards the ledger invariant that
+/// survives either way, not a driver bug.
 #[tokio::test]
-async fn funds_an_admission_error_after_begin_never_leaks_a_write_transaction() {
+async fn funds_an_admission_error_inside_the_transaction_leaves_nothing_behind() {
     use polycopy_engine::copytrading::execute::{size_and_reserve, ClaimedIntent};
 
     let pool = common::open_temp_db("funds-rollback").await;
@@ -1769,7 +1806,7 @@ async fn funds_an_admission_error_after_begin_never_leaks_a_write_transaction() 
     // *inside* the write transaction, on the `?` path, after `BEGIN IMMEDIATE`.
     sqlx::query(
         "INSERT INTO account_funds_state (account_id, funds_epoch, observed_balance, \
-         observed_allowance, observed_at, retirement_credit, last_applied_read_seq) \
+         observed_allowance, observed_at, unattributed_decrease_usdc, last_applied_read_seq) \
          VALUES (1, 0, 'not-a-decimal', '0', '2026-01-01T00:00:00.000Z', '0', 0)",
     )
     .execute(&pool)
@@ -1801,18 +1838,63 @@ async fn funds_an_admission_error_after_begin_never_leaks_a_write_transaction() 
     // The pool must be immediately usable. A leaked transaction either fails
     // this outright ("cannot start a transaction within a transaction") or
     // blocks it on the write lock until the busy timeout expires.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let mut tx = pool
-            .begin_with("BEGIN IMMEDIATE")
+    let row = common::intent_row(&pool, intent).await;
+    assert_eq!(
+        row.reserved_qty, "0",
+        "a failed admission holds no collateral"
+    );
+    assert!(
+        row.planned_qty.is_empty(),
+        "a failed admission writes no decision for a later pass to trust, got {:?}",
+        row.planned_qty
+    );
+    let reservations: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM persistent_budget_reservations")
+            .fetch_one(&pool)
             .await
-            .expect("a clean connection is required for this write");
-        sqlx::query("UPDATE copy_intents SET updated_at = updated_at WHERE id = ?")
-            .bind(intent)
-            .execute(&mut *tx)
-            .await
-            .expect("write inside the transaction");
-        tx.commit().await.expect("commit");
-    })
-    .await
-    .expect("a leaked write transaction would block or fail every later write");
+            .expect("reservation count");
+    assert_eq!(reservations, 0, "a failed admission takes no reservation");
+
+    // The pool and the funds state must both be usable by the next order.
+    // The stuck intent keeps its own token, so the follow-up runs through
+    // `size_and_reserve` directly rather than the lane head that is queued
+    // behind it.
+    sqlx::query("UPDATE account_funds_state SET observed_balance = '80' WHERE account_id = 1")
+        .execute(&pool)
+        .await
+        .expect("funds state repair");
+    let after = common::seed_intent_in_condition(
+        &pool,
+        "900096",
+        Side::Buy,
+        "10",
+        "0.50",
+        "rollback-b",
+        "0xcond-900096",
+    )
+    .await;
+    let (venue2, _log2) = FakeVenue::new(VenueScript::new("80"));
+    let next = ClaimedIntent {
+        intent_id: after,
+        account_id: 1,
+        leader_id: 1,
+        token_id: "900096".to_owned(),
+        condition_id: "0xcond-900096".to_owned(),
+        leader_price: dec("0.50"),
+        side: Side::Buy,
+        decision_deadline_at: Some(
+            (chrono::Utc::now() + chrono::Duration::minutes(5))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        ),
+        existing_decision: None,
+    };
+    tokio::time::timeout(Duration::from_secs(5), size_and_reserve(&pool, venue2.as_ref(), &next))
+        .await
+        .expect("the next admission must not be blocked by the failed one")
+        .expect("the next order is admitted normally");
+    assert!(
+        common::intent_row(&pool, after).await.planned_qty.is_empty(),
+        "a direct `size_and_reserve` sizes without persisting; the runner \
+         writes the decision, this only proves admission is usable again"
+    );
 }

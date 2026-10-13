@@ -9,12 +9,13 @@ Hand-off specifications live with the owner's reviewer; the file name is given w
 | Item | Owner | Branch | Notes |
 |---|---|---|---|
 | Concurrent execution, first phase | reviewer | `codex/concurrent-execution` | Lane dispatcher, atomic funding admission, GTD fetch/apply split and the observability they need, built on `efa7047`. Design, protocol and residual risks: `docs/CONCURRENT_EXECUTION.md`. **Concurrency stays disabled**: `execution_schedule.lane_count` is still 1 and enabling it is an owner decision after review. |
+| First-phase review: six P1s | reviewer | `abfb065`, `cf7fb21` | The first review returned six P1s and a do-not-merge verdict. All six are addressed; each has a named regression test, and five of the six were confirmed to fail with their fix reverted. P1-6's specific failure mode (a leaked write transaction poisoning the pool) could **not** be reproduced: SQLx resets a SQLite connection when it returns one to the pool. The transaction is now a real `Transaction` anyway, so rollback is explicit and covers cancellation. Awaiting re-review. |
 
 ## Waiting for an owner decision
 
 | Item | Notes |
 |---|---|
-| Approve enabling multi-lane execution | Requires the reviewer's verdict on `codex/concurrent-execution`. Before switching `lane_count`, the account must be drained of non-terminal intents, and the owner must accept the residual risk in `docs/CONCURRENT_EXECUTION.md`: unproven collateral spend stays held until the venue is *observed* to fall by that amount, so a venue that lags blocks admission rather than overcommitting. |
+| Approve enabling multi-lane execution | Requires a re-review verdict on `codex/concurrent-execution` after the six P1 fixes. Before switching `lane_count`, the account must be drained of non-terminal intents, and the owner must accept the residual risk in `docs/CONCURRENT_EXECUTION.md`: unproven collateral spend stays held until the venue is *observed* to fall by that amount, so a venue that lags blocks admission rather than overcommitting. Note the same-market guard is now unconditional: two intents for one Leader in one market serialize even on different shards. That is correct, but it means distinct-market throughput is what `lane_count` buys. |
 | Rollback plan for migration 0023 | The added funding tables are unknown to the older binary. Rolling back means deploying the previous binary *and* deciding what to do with `account_funds_state` / `unproven_collateral_spends`; switching the symlink alone is not a rollback. Until this is settled, the safe rollback target is this release running with `lane_count = 1`. |
 | Proportional SELL following | `fix/proportional-sell`: SELL follows event shares × persisted size_ratio, capped by attributed lot and strict available balance. Maker-only applies to BUY; new and resumed SELL decisions use FAK. Awaiting review/release. |
 | Run the share-capped FAK canary | Tool ships in `release/sell-canary`. Procedure in `docs/PHASE_0_5_CANARY_REPORT.md` (≤ 5 USDC, owner runs it from their own shell). |
@@ -26,6 +27,7 @@ Hand-off specifications live with the owner's reviewer; the file name is given w
 | Remaining code-review items (Medium/Low beyond M1, M2, M5) | Triaged once the full review report is available. |
 | Re-measure `tick_wait` after `release/runner-drain` | Compare p90/p95 from the `timing:` lines with the baseline in `RELEASES.md` after 1–2 days. |
 | Reliability batch test gaps | H2 replays crash-left state rather than real kill points; H3 has no end-to-end startup test; H4 is not a full command matrix. The concurrency work added crash-left and replay tests but still not a real process kill/restart. |
+| Confirm the venue's balance-read lag in the field | Unproven collateral spend is released only when an observed decrease can be attributed to it. On a venue that never converges, admission blocks rather than overcommits -- the safe direction, but it means a live run should confirm the venue does reflect spend. No canary has been run for this branch; nothing has been deployed. |
 | Leader 2/3/4 trade-by-trade review | After several days on the current settings: sizing vs 20 %, slippage vs the leader, fees, latency, sell following, P&L. |
 
 ## Recently closed

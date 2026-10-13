@@ -41,7 +41,7 @@ CREATE TABLE account_funds_state (
     -- a stale venue reading into an over-commitment: a balance that fell for
     -- some other reason bankrolls the next order, and a venue still reporting
     -- the old figure never contradicts it.
-    retirement_credit TEXT NOT NULL DEFAULT '0',
+    unattributed_decrease_usdc TEXT NOT NULL DEFAULT '0',
     -- Highest local read sequence whose observation has been accepted. A read
     -- older than this describes an earlier moment, so applying it would
     -- over-report spendable funds and could invent or erase a decrease.

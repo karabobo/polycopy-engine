@@ -40,9 +40,18 @@ interchangeable and none replaces another.
    regardless of leader, shard or lane. Held across the venue call, because
    two orders for one token must not overlap at the venue either.
 3. **Same-market protection.** `(account_id, leader_id, condition_id)`,
-   taken by every operation that can change the confirmed lots a
-   `balance_within_market` decision reads -- BUY, SELL and poll apply alike
-   -- not only by the BUY whose policy turned the flag on.
+   taken unconditionally by every operation that can change that Leader's
+   confirmed lots in that market -- BUY, SELL and poll apply alike. It is
+   deliberately *not* tied to any intent's own `balance_within_market`
+   snapshot: an intent planned while the flag was off (an older resting order,
+   a SELL, a poll apply) would otherwise write the opposite token's lots
+   without the guard, while a new balancing intent held it and was sizing from
+   the same rows. The resource is the confirmed-lot group, so every writer of
+   that group takes it, whatever its own policy says.
+
+   The cost is throughput, not correctness: two intents for one Leader in one
+   market serialize even on different shards. Distinct-market work is what
+   `lane_count` actually buys.
 
 Lock order is fixed and total: **ownership, then token, then market.**
 Nothing acquires them out of order, so no lane can hold one guard while
@@ -68,10 +77,24 @@ bearing: a test that violates the rule deadlocks rather than passes slowly.
   two intents could be taken out of persisted order. The specification
   requires the persisted-order rule so a later SELL cannot overtake an
   earlier related BUY.
-* One executable operation per lane per round. Because the candidate set
+* One executable operation per lane at a time. Because the candidate set
   holds at most one intent per shard and the shard count is the lane count,
   the bound is structural rather than a queue policed at runtime. An intent a
-  lane declines stays in the ledger for a later round; nothing is dropped.
+  lane declines stays in the ledger for a later pass; nothing is dropped.
+* **The dispatcher is continuous, not a batch.** Each operation is held as a
+  future; whichever finishes first is handled first, and the next dispatch
+  happens on the very next iteration. A slow shard therefore holds back
+  nothing: an idle lane takes its next intent as soon as it frees, and a
+  signal that arrived mid-flight is picked up by an idle lane instead of
+  waiting for a whole round to drain.
+* The ledger is re-read only when re-reading can admit something: an idle
+  lane, or a GTD lookup that has become due. With every lane busy, dispatch
+  is a no-op, so draining costs one select per freed lane rather than one
+  per completed intent.
+* An idle lane also races a `tick`-paced re-read against the next completion.
+  That is what lets work queued while every other lane was busy reach an idle
+  lane without waiting for the slow one. The pacing is what stops a wakeup
+  that finds nothing from turning the loop into a spin.
 * Each lane builds its own short-lived collateral cache. A cache shared by
   all workers would serve a figure the account has since moved past.
 * The execution ceiling is read from the persisted `execution_schedule`. It
@@ -90,6 +113,10 @@ behind a SELL, and the confirmed lots behind a balancing BUY. A deferred
 `BEGIN` takes its read snapshot lazily, so a read-modify-write under it can
 read state, lose the race and write on top of the winner.
 
+That `BEGIN IMMEDIATE` is a real SQLx `Transaction` (`Pool::begin_with`),
+not a hand-rolled `BEGIN` plus `?`, so every early return and every
+cancellation rolls back and returns the connection clean.
+
 The admission check **refuses rather than resizes.** Silently shrinking a
 fixed-share or balancing order would reintroduce exactly the drift those
 policies exist to prevent, so the intent is rejected and recomputed on a
@@ -104,6 +131,20 @@ reading the balance, B can commit against money already spent.
 No local signal can detect that. A quiet local epoch proves nothing changed
 locally; a repeated read of the same number proves nothing about the venue.
 Neither is evidence of absorption, and neither is used.
+
+A decrease may only retire spend that was **already outstanding when the
+decrease was observed**. Whatever cannot be attributed at that moment is
+dropped and recorded in `account_funds_state.unattributed_decrease_usdc` for
+operators. It is never banked: carrying an unattributed decrease forward and
+spending it against a later fill turns a stale venue reading into an
+over-commitment, because a balance that fell for some other reason bankrolls
+the next order and a venue still reporting the old figure never contradicts
+it.
+
+Concurrent reads can also arrive out of order, so every read carries a
+monotonic local sequence taken *before* it is issued. A read older than the
+last applied one is refused outright: it neither updates the baseline nor
+retires spend, and availability falls back to the newest stored snapshot.
 
 So a completed spend is recorded as an **unproven collateral spend** and
 stays held until a later venue read is *observed to fall* by at least that
@@ -169,16 +210,40 @@ observation for a superseded attempt is not discarded silently -- it stays
 with the existing attempt-scoped reconciliation path.
 
 Lookups run on a bounded pool separate from the hot lanes, holding a permit
-only across the venue call; the apply half takes the token (and, when the
-policy needs it, the same-market) guard and is short. A resting order waiting
-for the venue therefore does not occupy an execution slot.
+only across the venue call; the apply half takes the token and the same-market
+guard and is short. A resting order waiting for the venue therefore does not
+occupy an execution slot.
+
+The tick throttle is applied **before** a lookup is dispatched, never after.
+A throttle applied after dispatch discards the result of a lookup that has
+already run -- including a NeedsReconcile or an uncertain outcome that has to
+reach the fuse. Once dispatched, a lookup's result is always handled.
 
 ## Circuit breaker and shutdown
 
-`SupervisorGate` is the linearization point. Closing admission refuses at
-dispatch, so a closed gate admits no new work at all rather than claiming an
-intent and reporting it as executed. Work already in flight keeps its ledger
-state and finishes; work not yet admitted stays queued. A request that
+`copytrading::gate::SupervisorGate` is the linearization point, and it is
+checked in two places, not one.
+
+**At dispatch**, so a closed gate admits no new work at all rather than
+claiming an intent and reporting it as executed.
+
+**At `mark_submitting`**, which is the last step before the venue boundary and
+the only point that is still enforceable. An intent that was dispatched and
+then parked on the token lock, the same-market lock or a collateral read is
+past every decision the dispatcher could have made, by an unbounded time.
+Both submit markers carry the gate and refuse there. That refusal is a
+refusal to act *now*: nothing is submitted, no budget reservation is taken,
+the attempt closes out, and the intent stays runnable. A closed gate never
+rejects an order.
+
+The gate holds two bits, not one. A realtime reconnect closes and reopens
+admission on an **observed healthy link**. A latched breaker does not reopen:
+"the websocket came back" is not evidence that an uncertain submission, a
+needs-reconcile outcome or a broken budget state resolved itself. With one
+boolean, the first successful reconnect would have silently reopened
+submission after a fuse event.
+
+Work already in flight keeps its ledger state and finishes. A request that
 already crossed the network boundary is never retracted and never has its
 reservation released on the strength of a local failure. A stop request ends
 the loop without losing queued work. A panicked worker is surfaced as a
@@ -202,6 +267,29 @@ contains a real identifier.
 
 Assertions build interleavings with barriers, controlled futures and
 controlled clock latency rather than by hoping a short sleep is long enough.
+
+### Regression tests for the first review
+
+The first review returned six P1s. Each has a test named for the issue it
+guards, and five of the six were confirmed to **fail with their fix
+reverted**, so they are known to discriminate:
+
+| Issue | Test |
+|---|---|
+| P1-1 an unattributed balance decrease became spending power | `funds_an_unattributed_balance_drop_never_becomes_spending_power_later` |
+| P1-2 global batch barrier between rounds | `lanes_a_freed_lane_refills_while_another_shard_is_still_in_flight` |
+| P1-3 GTD throttling after dispatch dropped results | `lifecycle_a_lookup_that_ran_always_reaches_the_fuse_when_it_needs_one` |
+| P1-4 admission gate not consulted at the boundary | `lifecycle_a_closed_gate_stops_an_order_that_is_already_past_dispatch` |
+| P1-5 same-market guard only for balancing intents | `lanes_two_orders_in_one_market_never_run_at_the_same_time` |
+
+P1-6 (the funding transaction) is the exception. The reported failure mode --
+a leaked write transaction poisoning every later reservation and fuse write
+-- **could not be reproduced**: SQLx resets a SQLite connection when it
+returns one to the pool, so a hand-rolled `BEGIN IMMEDIATE` left open was not
+observable from outside. The transaction is a real `Transaction` now, so
+rollback is explicit and covers cancellation, but
+`funds_an_admission_error_inside_the_transaction_leaves_nothing_behind`
+guards the ledger invariant rather than a driver bug.
 
 ## Not proven here
 

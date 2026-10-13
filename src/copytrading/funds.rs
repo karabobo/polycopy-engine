@@ -103,7 +103,7 @@ pub async fn record_snapshot_and_read_collateral(
         ));
     }
     let state = sqlx::query(
-        "SELECT funds_epoch, observed_balance, retirement_credit, last_applied_read_seq \
+        "SELECT funds_epoch, observed_balance, unattributed_decrease_usdc, last_applied_read_seq \
          FROM account_funds_state \
          WHERE account_id = ?",
     )
@@ -120,7 +120,7 @@ pub async fn record_snapshot_and_read_collateral(
         None => {
             sqlx::query(
                 "INSERT INTO account_funds_state (account_id, funds_epoch, observed_balance, \
-                 observed_allowance, observed_at, retirement_credit, last_applied_read_seq) \
+                 observed_allowance, observed_at, unattributed_decrease_usdc, last_applied_read_seq) \
                  VALUES (?, 0, NULL, NULL, strftime('%Y-%m-%dT%H:%M:%fZ','now'), '0', 0)",
             )
             .bind(account_id)
@@ -154,14 +154,23 @@ pub async fn record_snapshot_and_read_collateral(
         };
         let unattributed = retire_unproven_with_decrease(conn, account_id, decrease).await?;
 
+        // One venue read is applied twice: once as the candidate that sizing
+        // was built from, and again inside the admission transaction. The
+        // second pass sees no decrease, because the first already moved the
+        // baseline, so writing its zero here would erase the record of the
+        // decrease an operator needs to see. The column therefore keeps the
+        // most recent non-zero value rather than the most recent pass.
         sqlx::query(
             "UPDATE account_funds_state SET funds_epoch = funds_epoch + 1, \
-             observed_balance = ?, observed_allowance = ?, retirement_credit = ?, \
+             observed_balance = ?, observed_allowance = ?, \
+             unattributed_decrease_usdc = CASE WHEN ? = 1 THEN ? \
+             ELSE unattributed_decrease_usdc END, \
              last_applied_read_seq = ?, \
              observed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE account_id = ?",
         )
         .bind(balance.to_string())
         .bind(allowance.to_string())
+        .bind(i64::from(!unattributed.is_zero()))
         .bind(unattributed.to_string())
         .bind(read_sequence)
         .bind(account_id)

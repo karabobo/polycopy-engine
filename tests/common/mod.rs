@@ -236,6 +236,23 @@ pub async fn make_maker_only_and_resting(pool: &SqlitePool, intent_id: i64) {
     .expect("attempt row");
 }
 
+/// Backdates a resting order's `expires_at` past the settlement margin.
+///
+/// A failed lookup before that margin is a retryable observation, not a
+/// reconciliation case. To exercise the escalation that must reach the fuse,
+/// the order has to already be past it.
+pub async fn expire_resting_attempt(pool: &SqlitePool, intent_id: i64) {
+    sqlx::query(
+        "UPDATE order_attempts SET envelope_json = \
+         json_set(envelope_json, '$.expires_at', '2020-01-01T00:00:00Z') \
+         WHERE intent_id = ?",
+    )
+    .bind(intent_id)
+    .execute(pool)
+    .await
+    .expect("attempt envelope update");
+}
+
 /// Turns a maker-only policy back off for leaders that should use the plain
 /// marketable path.
 pub async fn set_maker_only(pool: &SqlitePool, enabled: bool) {
@@ -340,6 +357,11 @@ pub struct VenueScript {
     pub allowance: Decimal,
     pub position: Decimal,
     pub submit_delay: Duration,
+    /// Per-token submit latency, taking precedence over `submit_delay`. A
+    /// test needs one shard to be genuinely slow and another genuinely fast;
+    /// a single global delay cannot express that, and without it "did the
+    /// other lane finish first" is not observable.
+    pub submit_delays: Mutex<std::collections::HashMap<String, Duration>>,
     /// Venue order-lookup latency, used to make a slow poll observable.
     pub lookup_delay: Duration,
     /// When set, the strict collateral read parks on this notifier until the
@@ -374,6 +396,7 @@ impl VenueScript {
             allowance: dec("1000000"),
             position: dec("0"),
             submit_delay: Duration::ZERO,
+            submit_delays: Mutex::new(std::collections::HashMap::new()),
             lookup_delay: Duration::ZERO,
             balance_release: Mutex::new(None),
             submit_barrier: Mutex::new(None),
@@ -412,6 +435,27 @@ impl VenueLog {
 
     pub fn submit_tokens(&self) -> Vec<String> {
         self.submits.lock().expect("log lock").clone()
+    }
+
+    /// True when every submit of `early` had replied before the first submit
+    /// of `late` did. Strictly stronger than overlap: a scheduler that waits
+    /// for a whole batch before starting the next one cannot satisfy it.
+    pub fn replied_before(&self, early: &str, late: &str) -> bool {
+        let windows = self.submit_windows.lock().expect("log lock");
+        let last_early = windows
+            .iter()
+            .filter(|w| w.0 == early)
+            .map(|w| w.2)
+            .max();
+        let first_late = windows
+            .iter()
+            .filter(|w| w.0 == late)
+            .map(|w| w.2)
+            .min();
+        match (last_early, first_late) {
+            (Some(last_early), Some(first_late)) => last_early < first_late,
+            _ => false,
+        }
     }
 
     /// True when some submit started before `token` had replied. Uses
@@ -566,8 +610,17 @@ impl FakeVenue {
         if let Some(barrier) = barrier {
             barrier.wait().await;
         }
-        if !self.script.submit_delay.is_zero() {
-            tokio::time::sleep(self.script.submit_delay).await;
+        let token_delay = {
+            self.script
+                .submit_delays
+                .lock()
+                .expect("script lock")
+                .get(&envelope.token_id)
+                .copied()
+                .unwrap_or(self.script.submit_delay)
+        };
+        if !token_delay.is_zero() {
+            tokio::time::sleep(token_delay).await;
         }
         let injected = { self.script.submit_error.lock().expect("script lock").take() };
         if let Some(detail) = injected {
