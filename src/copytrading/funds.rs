@@ -146,9 +146,10 @@ pub async fn record_snapshot_and_read_collateral(
     .await
     .map_err(db_error)?;
 
-    let (previous_balance, last_applied_seq) = match state {
+    let (previous_balance, previous_unattributed, last_applied_seq) = match state {
         Some(row) => (
             row.get::<Option<String>, _>("observed_balance"),
+            row.get::<Option<String>, _>("unattributed_decrease_usdc"),
             row.get::<i64, _>("last_applied_read_seq"),
         ),
         None => {
@@ -161,7 +162,7 @@ pub async fn record_snapshot_and_read_collateral(
             .execute(&mut *conn)
             .await
             .map_err(db_error)?;
-            (None, 0i64)
+            (None, None, 0i64)
         }
     };
 
@@ -176,9 +177,12 @@ pub async fn record_snapshot_and_read_collateral(
         // Only a decrease can retire a spend, and only against spends that
         // were *already outstanding when the decrease was observed*. The
         // first observation has nothing to compare against and proves
-        // nothing. Whatever cannot be attributed right now is dropped, never
-        // banked: an unattributed decrease says nothing about a fill that has
-        // not happened yet.
+        // nothing. Whatever cannot be attributed right now is *banked*
+        // into the unattributed pool: the venue may drop balance before
+        // its trade history names our order, in which case the spend
+        // has `trade_confirmed = 0` at the moment of the drop and the
+        // only way to attribute the figure later is to keep it in the
+        // pool until a spend is confirmed and consumes it.
         let decrease = match previous_balance.as_deref() {
             Some(previous) => {
                 let previous = parse_decimal(previous, "account_funds_state.observed_balance")?;
@@ -186,63 +190,51 @@ pub async fn record_snapshot_and_read_collateral(
             }
             None => Decimal::ZERO,
         };
-        // The "observed at" time the venue figure is anchored to. A spend
-        // whose `created_at` is later than this could not have caused the
-        // decrease and is not eligible for attribution. The caller captures
-        // this timestamp *before* issuing the venue read (the actual
-        // network round-trip happens in `collateral_balance_strict`), so a
-        // spend committed by another writer during the read window has
-        // `created_at > observed_at` and is correctly rejected. Capturing
-        // it inside this function would mean `observed_at` is generated
-        // *after* the read returned -- still past any spend committed
-        // during the window, so the filter would admit it. The format is
-        // the SQLite `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')` literal `Z`
-        // (which sorts lexicographically after `+00:00`); the caller uses
-        // the exact same format so the `<=` comparison is well-defined.
-        let unattributed = decrease;
+        let prior_pool = previous_unattributed
+            .as_deref()
+            .map(|value| parse_decimal(value, "account_funds_state.unattributed_decrease_usdc"))
+            .transpose()?
+            .unwrap_or(Decimal::ZERO);
+        // Cumulative pool: bank the per-observation decrease on top of
+        // anything still left from prior observations. The retirement
+        // pass below consumes from this pool FIFO across trade-
+        // confirmed spends, so a spend whose order id the venue has not
+        // yet named is still retired once its confirmation lands and
+        // the pool happens to cover the remaining portion -- which is
+        // exactly what a venue lag of any duration looks like.
+        let pool = prior_pool + decrease;
+
+        // Attribute the accumulated decrease to trade-confirmed spends
+        // first. A spend is only eligible for retirement once the
+        // venue's history has named its order id; matching the
+        // cumulative pool alone is not sufficient. The earlier review
+        // retired on the per-observation decrease only and a spend
+        // whose confirmation arrived after a balance drop stayed held
+        // forever; banking the pool across observations closes that
+        // gap.
+        let remaining_pool = retire_trade_confirmed_spends(conn, account_id, pool).await?;
 
         // One venue read is applied twice: once as the candidate that sizing
         // was built from, and again inside the admission transaction. The
         // second pass sees no decrease, because the first already moved the
         // baseline, so writing its zero here would erase the record of the
         // decrease an operator needs to see. The column therefore keeps the
-        // most recent non-zero value rather than the most recent pass.
+        // leftover pool rather than resetting to zero on every pass.
         sqlx::query(
             "UPDATE account_funds_state SET funds_epoch = funds_epoch + 1, \
              observed_balance = ?, observed_allowance = ?, \
-             unattributed_decrease_usdc = CASE WHEN ? = 1 THEN ? \
-             ELSE unattributed_decrease_usdc END, \
+             unattributed_decrease_usdc = ?, \
              last_applied_read_seq = ?, \
              observed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE account_id = ?",
         )
         .bind(balance.to_string())
         .bind(allowance.to_string())
-        .bind(i64::from(!unattributed.is_zero()))
-        .bind(unattributed.to_string())
+        .bind(remaining_pool.to_string())
         .bind(read_sequence)
         .bind(account_id)
         .execute(&mut *conn)
         .await
         .map_err(db_error)?;
-
-        // Attribute the fresh decrease to trade-confirmed spends first.
-        // A spend is only eligible for retirement once the venue's
-        // history has named its order id AND the venue's own balance
-        // snapshot has caught up; matching either alone is not
-        // sufficient. The earlier review retired on trade match only
-        // and manufactured spending power when the balance had not yet
-        // dropped.
-        let remaining = retire_trade_confirmed_spends(conn, account_id, decrease).await?;
-        if !remaining.is_zero() {
-            sqlx::query(
-                "UPDATE account_funds_state SET unattributed_decrease_usdc = ? WHERE account_id = ?",
-            )
-            .bind(remaining.to_string())
-            .bind(account_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(db_error)?;
-        }
     }
 
     let reserved = sum_active_buy_reservation(conn, account_id, exclude_intent_id).await?;
@@ -289,15 +281,30 @@ pub async fn record_snapshot_and_read_collateral(
 /// confirmation an external transfer of the same amount could not be
 /// distinguished from our spend.
 ///
-/// Returns the leftover decrease that could not be attributed, so the
-/// caller can persist it as `unattributed_decrease_usdc` for the next
-/// pass.
+/// Walks every still-trade-confirmed spend in FIFO order and consumes
+/// `pool` against each spend's unretired portion. The function is
+/// fed the *cumulative* unattributed pool (prior banked decrease
+/// plus this observation's drop), so a spend whose confirmation
+/// landed after the venue's balance dropped is retired as soon as
+/// the pool covers it -- not stranded until the next decrease that
+/// happens to be large enough on its own.
+///
+/// Returns the leftover pool that could not be attributed, so the
+/// caller can persist it as `unattributed_decrease_usdc` for the
+/// next observation to consume from.
+///
+/// `pool` is consumed in FIFO order across spends but is never
+/// partially split against a single spend -- if the pool is short
+/// of a spend's remaining portion the function stops, the spend is
+/// held, and the pool carries over. Splitting would manufacture
+/// credit on a coincidental drop that happens to match a spend's
+/// amount exactly.
 async fn retire_trade_confirmed_spends(
     conn: &mut SqliteConnection,
     account_id: i64,
-    mut decrease: Decimal,
+    mut pool: Decimal,
 ) -> Result<Decimal, ExecuteError> {
-    if decrease <= Decimal::ZERO {
+    if pool <= Decimal::ZERO {
         return Ok(Decimal::ZERO);
     }
     type Row = (i64, String, String);
@@ -312,7 +319,7 @@ async fn retire_trade_confirmed_spends(
     .await
     .map_err(db_error)?;
     for (spend_id, amount_text, retired_text) in rows {
-        if decrease <= Decimal::ZERO {
+        if pool <= Decimal::ZERO {
             break;
         }
         let amount = parse_decimal(&amount_text, "unproven_collateral_spends.amount_usdc")?;
@@ -321,15 +328,13 @@ async fn retire_trade_confirmed_spends(
         if remaining <= Decimal::ZERO {
             continue;
         }
-        // The trade-confirmation proof is necessary but not sufficient:
-        // a smaller-than-remaining balance drop *cannot* be our full
-        // spend, so the most likely explanation is an unrelated
-        // external transfer. Retire only when the drop is at least
-        // large enough to cover the unretired portion of *this*
-        // spend. Any leftover decrease below the next spend's
-        // remaining is left unattributed; the next observation has
-        // to confirm it.
-        if decrease < remaining {
+        // A smaller-than-remaining pool cannot retire this spend:
+        // either an external transfer is consuming the pool, or this
+        // spend's drop has not fully landed yet. Either way, do not
+        // partial-retire -- a partial retirement would create
+        // committed credit on evidence that does not cover the full
+        // spend. Wait for more unattributed balance to land.
+        if pool < remaining {
             break;
         }
         let consume = remaining;
@@ -342,9 +347,9 @@ async fn retire_trade_confirmed_spends(
         .execute(&mut *conn)
         .await
         .map_err(db_error)?;
-        decrease -= consume;
+        pool -= consume;
     }
-    Ok(decrease)
+    Ok(pool)
 }
 
 /// Sums principal plus fees reserved by in-flight BUY intents.
@@ -692,27 +697,49 @@ where
         list_unconfirmed_spend_envelopes(&mut conn).await?
     };
     // No DB connection is held during this loop; a parked trade-history
-    // query cannot block any other caller of the pool.
-    let mut matched: Vec<i64> = Vec::with_capacity(candidates.len());
+    // query cannot block any other caller of the pool. Each successful
+    // match is written to the database as soon as it is found, so a
+    // batch that runs longer than the spawned-task network budget
+    // still persists whatever it had already verified: the next pass
+    // picks up where this one left off instead of redoing the entire
+    // batch from scratch.
+    let mut last_query_error: Option<ReconciliationError> = None;
     for envelope in &candidates {
-        let trades = history
+        let trades = match history
             .trades_for_token_between(&envelope.token_id, window_after, now)
             .await
-            .map_err(ReconciliationError::HistoryQuery)?;
+        {
+            Ok(trades) => trades,
+            Err(error) => {
+                last_query_error = Some(ReconciliationError::HistoryQuery(error));
+                break;
+            }
+        };
         if trade_matches(&envelope.expected_taker_order_id, &trades) {
-            matched.push(envelope.order_attempt_id);
+            // Each match gets its own short-lived connection so a
+            // single mark_spend_trade_confirmed never blocks another
+            // caller of the pool and a write the size of the smallest
+            // possible increment survives a batch-wide timeout.
+            let mut conn = match pool.acquire().await {
+                Ok(conn) => conn,
+                Err(error) => {
+                    last_query_error = Some(ReconciliationError::InvalidEnvelope(
+                        error.to_string(),
+                    ));
+                    break;
+                }
+            };
+            if let Err(error) =
+                mark_spend_trade_confirmed(&mut conn, envelope.order_attempt_id).await
+            {
+                last_query_error = Some(error);
+                break;
+            }
         }
     }
     drop(candidates);
-    if matched.is_empty() {
-        return Ok(());
-    }
-    let mut conn = pool
-        .acquire()
-        .await
-        .map_err(|error| ReconciliationError::InvalidEnvelope(error.to_string()))?;
-    for order_attempt_id in matched {
-        mark_spend_trade_confirmed(&mut conn, order_attempt_id).await?;
+    if let Some(error) = last_query_error {
+        return Err(error);
     }
     Ok(())
 }
