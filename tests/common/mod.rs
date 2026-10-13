@@ -636,8 +636,8 @@ impl StrictTradeHistoryReader for FakeVenue {
     async fn trades_for_token_between(
         &self,
         token_id: &OutcomeTokenId,
-        _after: chrono::DateTime<chrono::Utc>,
-        _before: chrono::DateTime<chrono::Utc>,
+        after: chrono::DateTime<chrono::Utc>,
+        before: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<AccountTrade>, StrictTradeHistoryError> {
         self.log
             .history_calls
@@ -675,7 +675,14 @@ impl StrictTradeHistoryReader for FakeVenue {
             .expect("script lock")
             .get(token_id)
             .cloned();
-        Ok(canned.unwrap_or_default())
+        // A real venue only returns trades whose match_time is inside
+        // the requested window. Mirror that so a too-narrow caller
+        // window (e.g. a "now - 1h" fallback) actually drops a row.
+        Ok(canned
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|trade| trade.match_time > after && trade.match_time <= before)
+            .collect())
     }
 }
 

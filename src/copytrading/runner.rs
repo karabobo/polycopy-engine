@@ -460,6 +460,17 @@ where
         }
     }
 
+    /// Test-only: true while a background reconciliation task is
+    /// currently alive. Tests use this to prove the spawned task clears
+    /// the in-flight flag within a bounded wait even when the history
+    /// query parks forever.
+    #[allow(dead_code)]
+    pub fn reconciliation_in_flight(&self) -> bool {
+        self.deps
+            .reconciliation_in_flight
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// The production loop: a continuous dispatcher, not a batch loop.
     ///
     /// A lane is refilled the moment its current operation finishes, so one

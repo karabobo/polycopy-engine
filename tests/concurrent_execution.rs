@@ -3219,3 +3219,421 @@ async fn sixth_runner_reconciliation_retries_until_the_history_catches_up() {
         "the spend must be retired after a later reconciliation pass sees the trade"
     );
 }
+
+/// Seventh-review P1 #1: a small external transfer that lands after
+/// our trade is visible must not retire the hold. Trade history
+/// proves "the fill is ours"; the balance drop is what proves "this
+/// specific drop is ours" -- the two have to agree by *amount* as well
+/// as by *order id*. The pre-fix shape retired on every decrease once
+/// `trade_confirmed = 1`, so an unrelated 5-USDC transfer plus a
+/// trade-confirmed spend with a 10-USDC notional retired 5 of 10.
+#[tokio::test]
+async fn seventh_funds_an_external_transfer_after_the_trade_is_visible_must_not_retire_the_hold() {
+    use std::str::FromStr as _;
+
+    let pool = common::open_temp_db("funds-external-pre-trade").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let intent = seed_intent(&pool, "920001", Side::Buy, "20", "0.50", "external-pre-trade-a").await;
+
+    let script = VenueScript::new("100");
+    let (venue, _log) = FakeVenue::new(script);
+
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    runner.run_round().await.expect("first round");
+    runner.wait_for_reconciliation().await;
+
+    // The trade is visible before any balance drop. The matcher flips
+    // `trade_confirmed = 1` so the hold is eligible for retirement,
+    // but no drop has been observed yet.
+    let now = chrono::Utc::now();
+    let order_id = "synthetic-order-920001".to_owned();
+    venue
+        .script()
+        .trades_by_token
+        .lock()
+        .expect("script lock")
+        .insert(
+            OutcomeTokenId::from_str("920001").expect("synthetic token id"),
+            vec![trade_for("920001", &order_id, "20", now)],
+        );
+    for _ in 0..10 {
+        runner.run_round().await.expect("round after trade becomes visible");
+        runner.wait_for_reconciliation().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    // An unrelated 5-USDC transfer lands at the venue. The realised
+    // notional is ~10 USDC; the 5-USDC drop is too small to be our
+    // spend, so the hold must remain fully reserved.
+    {
+        let mut balance = venue.script().balance.lock().expect("script lock");
+        *balance = dec("95");
+    }
+    for _ in 0..10 {
+        runner.run_round().await.expect("round after external transfer");
+        runner.wait_for_reconciliation().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let retired_after_external: String = sqlx::query_scalar(
+        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(intent)
+    .fetch_one(&pool)
+    .await
+    .expect("unproven spend row");
+    assert_eq!(
+        dec(&retired_after_external),
+        rust_decimal::Decimal::ZERO,
+        "an unrelated 5-USDC drop must not retire a 10-USDC hold; got {retired_after_external}"
+    );
+
+    // The venue reflects our realised spend (full 10 USDC). This is
+    // the only signal that can retire the hold.
+    {
+        let mut balance = venue.script().balance.lock().expect("script lock");
+        *balance = dec("85");
+    }
+    for _ in 0..10 {
+        runner.run_round().await.expect("round after our spend reflects");
+        runner.wait_for_reconciliation().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let retired_after_real: String = sqlx::query_scalar(
+        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(intent)
+    .fetch_one(&pool)
+    .await
+    .expect("unproven spend row");
+    assert!(
+        dec(&retired_after_real) > rust_decimal::Decimal::ZERO,
+        "our realised spend (10 USDC drop) must retire the hold; got {retired_after_real}"
+    );
+}
+
+/// Seventh-review P1 #2: the spawned reconciliation's read sequence
+/// must be taken *before* the venue read, the same way the admission
+/// path takes it. The pre-fix shape captured the sequence *after* the
+/// network round-trip returned, so a slow spawned read could get a
+/// higher sequence number than a newer admission read and overwrite a
+/// strictly-newer snapshot with an older one. The same regression the
+/// admission path already protects against must hold for the
+/// background pass.
+#[tokio::test]
+async fn seventh_lifecycle_a_slow_background_balance_read_must_not_overwrite_a_newer_snapshot() {
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        seventh_lifecycle_a_slow_background_balance_read_must_not_overwrite_a_newer_snapshot_inner(),
+    )
+    .await;
+    if result.is_err() {
+        panic!(
+            "test timed out: the spawned reconciliation hangs forever because its network read has no deadline"
+        );
+    }
+    result.expect("inner");
+}
+
+async fn seventh_lifecycle_a_slow_background_balance_read_must_not_overwrite_a_newer_snapshot_inner() {
+    let pool = common::open_temp_db("runner-bg-seq").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let intent = seed_intent(&pool, "920011", Side::Buy, "20", "0.50", "bg-seq-a").await;
+
+    let mut script = VenueScript::new("100");
+    // Park every balance read on a notifier so we can interleave the
+    // spawned pass and the admission path deterministically.
+    let release = Arc::new(tokio::sync::Notify::new());
+    *script.balance_release.lock().expect("script lock") = Some(release.clone());
+    let (venue, _log) = FakeVenue::new(script);
+
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    runner.run_round().await.expect("first round");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        runner.reconciliation_in_flight(),
+        "the spawned reconciliation must have raised the in-flight flag while parked"
+    );
+
+    // The "admission" path runs in the test thread. It takes its
+    // sequence *before* its read and applies the result -- exactly
+    // the order the admission path uses.
+    let admitted_seq = polycopy_engine::copytrading::funds::next_read_sequence(&pool).await;
+    let mut conn = pool.acquire().await.expect("pool");
+    sqlx::query(
+        "UPDATE account_funds_state SET observed_balance = ?, observed_allowance = ?, \
+         last_applied_read_seq = ?, observed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') \
+         WHERE account_id = 1",
+    )
+    .bind("90")
+    .bind("1000000")
+    .bind(admitted_seq)
+    .execute(&mut *conn)
+    .await
+    .expect("admission snapshot");
+    drop(conn);
+
+    // Release the spawned read. Pre-fix the spawned task captures
+    // its read sequence *after* the network wait, so its sequence is
+    // strictly greater than the admission's. The spawned snapshot
+    // overwrites the admission's value (90) with the current script
+    // balance (100) and bumps `last_applied_read_seq` past the
+    // admission's -- silently destroying the newer snapshot. With
+    // the fix in place the spawned sequence was taken before the
+    // wait and is therefore lower; the spawned read is rejected as
+    // stale.
+    release.notify_one();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if !runner.reconciliation_in_flight() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "spawned reconciliation left reconciliation_in_flight true forever after release"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let observed: String = sqlx::query_scalar(
+        "SELECT observed_balance FROM account_funds_state WHERE account_id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("observed_balance");
+    assert_eq!(
+        observed, "90",
+        "the spawned read must not overwrite a snapshot whose read sequence is strictly newer; observed={observed}"
+    );
+    let _ = intent;
+}
+
+/// Seventh-review P1 #3: the spawned reconciliation task itself must
+/// have a bounded lifetime. The pre-fix shape parked on the history
+/// notifier forever, which left `reconciliation_in_flight` permanently
+/// true and stopped every periodic retry. The main scheduler no longer
+/// blocks, but the spend never reconciles. The fix wraps the network
+/// step in a `tokio::time::timeout` and clears the flag regardless.
+#[tokio::test]
+async fn seventh_lifecycle_a_history_query_that_parks_forever_must_clear_the_in_flight_flag() {
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        seventh_lifecycle_a_history_query_that_parks_forever_must_clear_the_in_flight_flag_inner(),
+    )
+    .await;
+    if result.is_err() {
+        panic!(
+            "test timed out: the spawned reconciliation hangs forever because its network read has no deadline"
+        );
+    }
+    result.expect("inner");
+}
+
+async fn seventh_lifecycle_a_history_query_that_parks_forever_must_clear_the_in_flight_flag_inner() {
+    use std::sync::atomic::Ordering;
+
+    let pool = common::open_temp_db("runner-bg-timeout").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let intent = seed_intent(&pool, "920021", Side::Buy, "20", "0.50", "bg-timeout-a").await;
+    let (venue, log) = FakeVenue::new(VenueScript::new("100"));
+    // Park every history read forever.
+    *venue
+        .script()
+        .history_park
+        .lock()
+        .expect("script lock") = Some(Arc::new(tokio::sync::Notify::new()));
+
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    runner.run_round().await.expect("first round");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let in_flight_during_park = runner.reconciliation_in_flight();
+    assert!(
+        in_flight_during_park,
+        "spawned reconciliation must have raised the in-flight flag while parked"
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if !runner.reconciliation_in_flight() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "spawned reconciliation left reconciliation_in_flight true forever; the background task has no deadline"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        log.history_calls.load(Ordering::SeqCst) >= 1,
+        "the parked spawned task must still issue the history query before timing out"
+    );
+    let _ = intent;
+}
+
+/// Seventh-review P2 #4: the trade-history query window for the
+/// background reconciliation must be anchored to the earliest unproven
+/// attempt's submission time, not to "now - 1 hour". The pre-fix
+/// shape fell back to a one-hour lookback whenever
+/// `first_submission_window_start` had not been populated, so after a
+/// process restart or a venue lag longer than an hour the spend would
+/// be silently missed forever.
+#[tokio::test]
+async fn seventh_lifecycle_the_history_window_must_include_a_restarted_unproven_attempt() {
+    use std::str::FromStr as _;
+
+    let pool = common::open_temp_db("runner-window-restart").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let intent = seed_intent(&pool, "920031", Side::Buy, "20", "0.50", "bg-window-a").await;
+    // Backdate the attempt's submission time well outside the default
+    // one-hour lookback. A restarted process should still be able to
+    // reconcile the spend once the venue catches up.
+    sqlx::query(
+        "UPDATE order_attempts SET submission_started_at = '2026-01-01T00:00:00Z' WHERE intent_id = ?",
+    )
+    .bind(intent)
+    .execute(&pool)
+    .await
+    .expect("backdate submission_started_at");
+
+    let script = VenueScript::new("100");
+    let (venue, _log) = FakeVenue::new(script);
+
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    runner.run_round().await.expect("first round");
+    runner.wait_for_reconciliation().await;
+
+    // The trade was filled a long time ago -- well outside the default
+    // one-hour lookback. A "now - 1 hour" fallback would silently
+    // skip this row. The matcher must use the earliest unproven
+    // attempt's submission time as the window floor instead.
+    let old_match_time = chrono::DateTime::parse_from_rfc3339("2026-01-02T00:00:00Z")
+        .expect("old match time")
+        .with_timezone(&chrono::Utc);
+    let order_id = "synthetic-order-920031".to_owned();
+    venue
+        .script()
+        .trades_by_token
+        .lock()
+        .expect("script lock")
+        .insert(
+            OutcomeTokenId::from_str("920031").expect("synthetic token id"),
+            vec![trade_for("920031", &order_id, "20", old_match_time)],
+        );
+    for _ in 0..10 {
+        runner.run_round().await.expect("round after late trade");
+        runner.wait_for_reconciliation().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    let trade_confirmed: i64 = sqlx::query_scalar(
+        "SELECT trade_confirmed FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(intent)
+    .fetch_one(&pool)
+    .await
+    .expect("unproven spend row");
+    assert_eq!(
+        trade_confirmed, 1,
+        "the matcher must observe a trade whose match_time is older than the runtime's start-of-window heuristic"
+    );
+}
+
+/// Seventh-review compat gap: the trade-history matcher currently only
+/// accepts `Matched`. The orchestrator's maker recovery path also
+/// accepts `Mined`, `Confirmed`, `Filled`, etc. If the venue returns
+/// `Confirmed` for our fill, the matcher would leave the spend
+/// unretired forever. The fix widens the accepted set to the same one
+/// the orchestrator uses as terminal.
+#[tokio::test]
+async fn seventh_funds_a_confirmed_status_must_match_the_per_attempt_rule() {
+    use std::str::FromStr as _;
+    use polycopy_engine::venue::intl_clob::{
+        AccountTradeRole, AccountTradeSide, AccountTradeStatus,
+    };
+
+    let pool = common::open_temp_db("funds-confirmed-status").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let intent = seed_intent(&pool, "920041", Side::Buy, "20", "0.50", "confirmed-a").await;
+
+    let mut script = VenueScript::new("1000");
+    let _ = &mut script;
+    let (venue, _log) = FakeVenue::new(script);
+
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    runner.run_round().await.expect("first round");
+    runner.wait_for_reconciliation().await;
+
+    // The orchestrator accepts the broader terminal set; the matcher
+    // must at least keep up with `Confirmed`.
+    let now = chrono::Utc::now();
+    let order_id = "synthetic-order-920041".to_owned();
+    let mut trade = trade_for("920041", &order_id, "20", now);
+    trade.status = AccountTradeStatus::Confirmed;
+    trade.role = AccountTradeRole::Taker;
+    let _ = AccountTradeSide::Buy;
+    venue
+        .script()
+        .trades_by_token
+        .lock()
+        .expect("script lock")
+        .insert(
+            OutcomeTokenId::from_str("920041").expect("synthetic token id"),
+            vec![trade],
+        );
+    {
+        let mut balance = venue.script().balance.lock().expect("script lock");
+        *balance = dec("990");
+    }
+    for _ in 0..10 {
+        runner.run_round().await.expect("round after Confirmed fill");
+        runner.wait_for_reconciliation().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let retired: String = sqlx::query_scalar(
+        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(intent)
+    .fetch_one(&pool)
+    .await
+    .expect("unproven spend row");
+    assert!(
+        dec(&retired) > rust_decimal::Decimal::ZERO,
+        "a Confirmed fill must retire the hold through the per-attempt rule; got retired={retired}"
+    );
+}
