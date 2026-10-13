@@ -227,13 +227,25 @@ pub async fn make_maker_only_and_resting(pool: &SqlitePool, intent_id: i64) {
         "INSERT INTO order_attempts (intent_id, attempt_number, envelope_json, status, requested_qty) \
          VALUES (?, 1, ?, 'accepted', '10')",
     )
+    // Embed the token in the order id so the FakeVenue's poll log can
+    // attribute lookups back to the token. The format matches
+    // `FakeVenue::prepare`, which the live poller would also see.
     .bind(intent_id)
     .bind(resting_gtd_envelope_json(&format!(
-        "synthetic-resting-{intent_id}"
+        "synthetic-order-{token_id}",
+        token_id = token_id_for(pool, intent_id).await
     )))
     .execute(pool)
     .await
     .expect("attempt row");
+}
+
+async fn token_id_for(pool: &SqlitePool, intent_id: i64) -> String {
+    sqlx::query_scalar::<_, String>("SELECT token_id FROM copy_intents WHERE id = ?")
+        .bind(intent_id)
+        .fetch_one(pool)
+        .await
+        .expect("token id for intent")
 }
 
 /// Backdates a resting order's `expires_at` past the settlement margin.
@@ -357,6 +369,12 @@ pub struct VenueScript {
     pub allowance: Decimal,
     pub position: Decimal,
     pub submit_delay: Duration,
+    /// Fired inside `enter_submit`, before the submit hits its barrier or
+    /// sleep. A test that races new signals against a slow submit needs a
+    /// reliable "the slow submit is now in flight" signal -- otherwise a
+    /// `time::sleep` masquerades as one and the test passes for the wrong
+    /// reason whenever the slow submit has not yet started.
+    pub submit_started_notify: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Per-token submit latency, taking precedence over `submit_delay`. A
     /// test needs one shard to be genuinely slow and another genuinely fast;
     /// a single global delay cannot express that, and without it "did the
@@ -397,6 +415,7 @@ impl VenueScript {
             position: dec("0"),
             submit_delay: Duration::ZERO,
             submit_delays: Mutex::new(std::collections::HashMap::new()),
+            submit_started_notify: Mutex::new(None),
             lookup_delay: Duration::ZERO,
             balance_release: Mutex::new(None),
             submit_barrier: Mutex::new(None),
@@ -426,6 +445,10 @@ pub struct VenueLog {
     /// between two windows is what distinguishes "two lanes ran at once"
     /// from "two lanes ran one after another", which a counter cannot tell.
     pub submit_windows: Mutex<Vec<(String, Instant, Instant)>>,
+    /// Order-lookup counts keyed by token. A fairness test asserts every
+    /// resting intent was queried at least once, not just the first N in
+    /// insertion order.
+    pub order_lookups_by_token: Mutex<std::collections::HashMap<String, usize>>,
 }
 
 impl VenueLog {
@@ -435,6 +458,16 @@ impl VenueLog {
 
     pub fn submit_tokens(&self) -> Vec<String> {
         self.submits.lock().expect("log lock").clone()
+    }
+
+    /// The number of lookups a specific token has had.
+    pub fn lookups_for(&self, token: &str) -> usize {
+        self.order_lookups_by_token
+            .lock()
+            .expect("log lock")
+            .get(token)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// True when every submit of `early` had replied before the first submit
@@ -491,6 +524,16 @@ impl FakeVenue {
         let live = self.log.live_submits.fetch_add(1, Ordering::SeqCst) + 1;
         self.log.max_live_submits.fetch_max(live, Ordering::SeqCst);
         self.log.submit_arrivals.fetch_add(1, Ordering::SeqCst);
+        let notify = {
+            self.script
+                .submit_started_notify
+                .lock()
+                .expect("script lock")
+                .clone()
+        };
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
     }
 }
 
@@ -570,6 +613,17 @@ impl CopyExecution for FakeVenue {
                 size_matched: *self.script.resting_matched.lock().expect("script lock"),
             }),
         };
+        // The order id has the form `synthetic-order-<token>`; key the
+        // per-token counter by the trailing token so a test can ask
+        // `lookups_for(<token>)`.
+        let token = order_id.0.rsplit_once('-').map(|(_, t)| t.to_owned()).unwrap_or(order_id.0.clone());
+        self.log
+            .order_lookups_by_token
+            .lock()
+            .expect("log lock")
+            .entry(token)
+            .and_modify(|c| *c += 1)
+            .or_insert(1);
         self.log.concurrent_lookups.fetch_sub(1, Ordering::SeqCst);
         outcome
     }

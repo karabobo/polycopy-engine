@@ -1451,7 +1451,7 @@ async fn funds_an_unattributed_balance_drop_never_becomes_spending_power_later()
             dec("100"),
             dec("1000000"),
             None,
-            next_read_sequence(),
+            next_read_sequence(&pool).await,
         )
         .await
         .expect("baseline snapshot");
@@ -1896,5 +1896,197 @@ async fn funds_an_admission_error_inside_the_transaction_leaves_nothing_behind()
         common::intent_row(&pool, after).await.planned_qty.is_empty(),
         "a direct `size_and_reserve` sizes without persisting; the runner \
          writes the decision, this only proves admission is usable again"
+    );
+}
+
+// --------------------------------------- second-review P1 regressions ----
+
+/// P2-2: an idle lane picks up new work while another lane is in flight.
+/// A scheduler that only watches its in-flight futures has no way to notice
+/// that more work just landed, so a signal inserted mid-drain waits for the
+/// slow lane to finish. The race is against a `tick` timer that has to be
+/// the third arm of the same `select!`, not a flag computed after it.
+///
+/// The runner is driven through the *continuous* loop here (`run_with_observer`
+/// with a stop request from the test). `run_round` is "select once, drain",
+/// and on a fast shard the new intent is the only one queued; the slow shard
+/// is the lane the test races against.
+#[tokio::test]
+async fn runner_a_mid_drain_signal_reaches_an_idle_lane_before_the_slow_one_finishes() {
+    use tokio::sync::Notify;
+
+    let pool = common::open_temp_db("runner-mid-drain").await;
+    seed_account_and_schedule(&pool, 2).await;
+    common::set_allow_repeated_market_direction(&pool).await;
+
+    // The two tokens the test actually needs, in two distinct shards, with
+    // exactly one queued intent each. `tokens_in_distinct_shards` would also
+    // seed its own throwaway intent per token, which would be a third
+    // submission and a false-pass.
+    let slow_token = "900010".to_owned();
+    let fast_token = "900011".to_owned();
+    let _ = common::seed_intent_in_condition(
+        &pool,
+        &slow_token,
+        Side::Buy,
+        "4",
+        "0.50",
+        "mid-drain-slow",
+        &format!("0xcond-{slow_token}"),
+    )
+    .await;
+    let _ = common::seed_intent_in_condition(
+        &pool,
+        &fast_token,
+        Side::Buy,
+        "4",
+        "0.50",
+        "mid-drain-fast",
+        &format!("0xcond-{fast_token}"),
+    )
+    .await;
+
+    let started = Arc::new(Notify::new());
+    let mut script = VenueScript::new("100000");
+    script
+        .submit_delays
+        .lock()
+        .expect("script lock")
+        .insert(slow_token.clone(), Duration::from_millis(1500));
+    script.submit_started_notify = std::sync::Mutex::new(Some(Arc::clone(&started)));
+    let (venue, log) = FakeVenue::new(script);
+
+    let base_settings = settings().with_lane_count(2);
+    let settings = polycopy_engine::copytrading::runner::RunnerSettings {
+        tick: Duration::from_millis(100),
+        ..base_settings
+    };
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings,
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    let gate = runner.gate();
+
+    // Drive the runner until it has submitted the slow intent and the new
+    // fast intent, then ask it to stop. The runner's `run_with_observer`
+    // keeps the timer-based re-dispatch active throughout; a one-shot
+    // `run_round` would drain the slow one before re-reading the ledger.
+    let observer_log = Arc::clone(&log);
+    let runner_task = tokio::spawn({
+        let runner_gate = Arc::clone(&gate);
+        async move {
+            runner
+                .run_with_observer(move |_report| {
+                    if observer_log.submit_count() >= 3 {
+                        runner_gate.request_stop();
+                    }
+                })
+                .await
+        }
+    });
+
+    // Wait until the slow submit is in flight before inserting the new
+    // signal: otherwise the new intent can be picked up by the lane that
+    // would have taken the slow one, and the test is not testing the timer.
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("the slow submit must start within the first cycle");
+
+    // Yield once so the slow submit is observably in `submit_windows` and
+    // its started_at is fixed; then drop the new signal.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let _ = common::seed_intent_in_condition(
+        &pool,
+        &fast_token,
+        Side::Buy,
+        "4",
+        "0.50",
+        "mid-drain-fast-2",
+        &format!("0xcond-{fast_token}"),
+    )
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(20), runner_task)
+        .await
+        .expect("the runner must finish within the deadline")
+        .expect("join")
+        .expect("runner returned cleanly after the stop request");
+
+    assert_eq!(
+        log.submit_count(),
+        3,
+        "the mid-drain signal is eventually picked up"
+    );
+    assert!(
+        log.replied_before(&fast_token, &slow_token),
+        "the new fast intent must reply while the slow one is still in flight; \
+         a scheduler that only watches its in-flight futures would wait for the \
+         slow one to reply first"
+    );
+}
+
+/// P2-3: a GTD poll queue must not starve. With `max_gtd_queries = 2` and
+/// five perpetually resting intents, the first two by ID get queried
+/// every round and the rest are never observed. Fair rotation across the
+/// candidates (or a per-intent cooldown) is required.
+#[tokio::test]
+async fn lifecycle_gtd_polls_rotate_instead_of_starving_later_intents() {
+    let pool = common::open_temp_db("lifecycle-poll-fairness").await;
+    seed_account_and_schedule(&pool, 1).await;
+
+    let mut tokens = Vec::new();
+    for index in 0..5 {
+        let token = format!("{}", 940_000 + index);
+        let id = seed_intent(
+            &pool,
+            &token,
+            Side::Buy,
+            "10",
+            "0.50",
+            &format!("fair-rest-{index}"),
+        )
+        .await;
+        common::make_maker_only_and_resting(&pool, id).await;
+        // Live, but the venue lookup will be slow enough that no order
+        // finalises within the test window; the question is which order(s)
+        // get queried.
+        tokens.push(token);
+    }
+    let mut script = VenueScript::new("1000");
+    script.lookup_delay = Duration::from_millis(50);
+    let (venue, log) = FakeVenue::new(script);
+
+    let mut settings = settings().with_lane_count(1);
+    settings.max_gtd_queries = 2;
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings,
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+
+    for _ in 0..4 {
+        let _ = runner.run_round().await;
+    }
+
+    eprintln!("all lookups: {:?}", log.order_lookups_by_token.lock().unwrap());
+    let mut not_queried = Vec::new();
+    for token in &tokens {
+        if log.lookups_for(token) == 0 {
+            not_queried.push(token.clone());
+        }
+    }
+    assert!(
+        not_queried.is_empty(),
+        "every resting intent must be queried within a few rounds; a poll \
+         queue that takes the first N by id would leave {} of them stuck: {:?}",
+        not_queried.len(),
+        not_queried
     );
 }

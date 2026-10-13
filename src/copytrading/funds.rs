@@ -687,6 +687,115 @@ mod protocol_tests {
         assert_eq!(state.available, dec("40"));
     }
 
+
+    /// Restart safety for the read sequence. The `READ_SEQUENCE` counter
+    /// resets on every process start; the persisted `last_applied_read_seq`
+    /// does not. The watermark in the database is the highest sequence any
+    /// previous process ever applied, so the first sequence this process
+    /// issues has to be **above** it, not above 1. A sequence below the
+    /// watermark is stale and the snapshot that carries it is refused
+    /// outright, so a slow startup would block admission for a number of
+    /// reads equal to the gap.
+    #[tokio::test]
+    async fn the_first_read_sequence_issued_after_restart_exceeds_the_persisted_watermark() {
+        let pool = seed().await;
+        // A prior run reached sequence 5000 and applied it; the database
+        // remembers that, the in-process counter does not.
+        sqlx::query(
+            "INSERT INTO account_funds_state \
+             (account_id, funds_epoch, observed_balance, observed_allowance, observed_at, \
+              unattributed_decrease_usdc, last_applied_read_seq) \
+             VALUES (1, 0, '100', '1000000', '2026-01-01T00:00:00.000Z', '0', 5000) \
+             ON CONFLICT (account_id) DO UPDATE SET last_applied_read_seq = 5000",
+        )
+        .execute(&pool)
+        .await
+        .expect("funds state with watermark");
+
+        // The first sequence the new "process" issues must be above 5000,
+        // not 1. We can observe the consequence without changing the API:
+        // a snapshot that carries a sequence below the watermark is refused
+        // and does not move `last_applied_read_seq`.
+        let seq = next_read_sequence(&pool).await;
+        let _state = snapshot_at(&pool, "100", "100", seq).await;
+        let last_applied: i64 = sqlx::query_scalar(
+            "SELECT last_applied_read_seq FROM account_funds_state WHERE account_id = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("watermark");
+        assert!(
+            last_applied > 5000,
+            "the new read's sequence must exceed the watermark so the snapshot \
+             is accepted; got sequence {seq}, watermark stays at {last_applied}"
+        );
+    }
+
+    /// Strict attribution rule. A balance decrease can only retire a spend
+    /// that was already in the ledger when the venue figure was observed;
+    /// a spend whose `created_at` is strictly after the snapshot's
+    /// `observed_at` cannot have caused the drop, and attributing the
+    /// decrease to it would hand back money the venue never took. A spend
+    /// at-or-before the observed time is eligible: a created_at equal to
+    /// observed_at is the natural rounding case for a spend committed
+    /// immediately before the snapshot took its millisecond-aligned clock.
+    #[tokio::test]
+    async fn a_spend_created_after_the_snapshot_observation_is_never_retired_by_it() {
+        let pool = seed().await;
+        // Establish a baseline at 100 first, otherwise the 100 -> 90 read
+        // below is a "first observation" with decrease 0 and nothing to
+        // retire.
+        snapshot(&pool, "100", "100").await;
+
+        // Spend A pre-exists the next snapshot. A 10-decrease at the venue
+        // retires it: A is the only spend, and its `created_at` is in the
+        // past.
+        spend(&pool, 1, "10").await;
+snapshot(&pool, "90", "100").await;
+        let retired: String =
+            sqlx::query_scalar("SELECT retired_usdc FROM unproven_collateral_spends WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("retired");
+        assert_eq!(
+            retired, "10",
+            "a pre-existing spend is retired by a matching decrease"
+        );
+
+        // Spend B is dated in the future, i.e. it cannot have existed when
+        // the upcoming snapshot was taken. The current snapshot observes
+        // a 20-decrease (100 -> 80). Without a strict `created_at <
+        // observed_at` filter, the code retires B and reports a 20-unproven
+        // floor it has not earned.
+        sqlx::query(
+            "INSERT INTO order_attempts (id, intent_id, attempt_number, envelope_json, status, \
+             requested_qty) VALUES (2, 1, 2, '{}', 'accepted', '10') \
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .execute(&pool)
+        .await
+        .expect("attempt 2");
+        sqlx::query(
+            "INSERT INTO unproven_collateral_spends \
+             (account_id, intent_id, order_attempt_id, amount_usdc, funds_epoch, created_at) \
+             VALUES (1, 1, 2, '20', 0, '2099-01-01T00:00:00.000Z') \
+             ON CONFLICT(order_attempt_id) DO NOTHING",
+        )
+        .execute(&pool)
+        .await
+        .expect("future spend");
+        snapshot(&pool, "80", "100").await;
+        let retired_b: String =
+            sqlx::query_scalar("SELECT retired_usdc FROM unproven_collateral_spends WHERE id = 2")
+                .fetch_one(&pool)
+                .await
+                .expect("retired_b");
+        assert_eq!(
+            retired_b, "0",
+            "a spend dated after the snapshot cannot be retired by it"
+        );
+    }
+
     fn dec(value: &str) -> Decimal {
         value.parse().expect("decimal")
     }
