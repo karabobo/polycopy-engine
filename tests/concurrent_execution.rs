@@ -2090,3 +2090,230 @@ async fn lifecycle_gtd_polls_rotate_instead_of_starving_later_intents() {
         not_queried
     );
 }
+
+/// P2-6: a GTD intent in cooldown must not re-enter the hot queue. The
+/// previous round added `last_polled_at` to the *poll* selection but left
+/// `work = all_runnable - polls`, so a perpetually resting intent that has
+/// just been queried was still handed to a hot lane, which then called
+/// `walk_existing_attempt` and re-issued the lookup from a hot submission
+/// path. That bypasses the per-round `max_gtd_queries` budget and is a
+/// separate throttle hole from the one P2-3 closed on the poll side.
+///
+/// The fix has to keep **all** intents with an accepted GTD attempt in the
+/// poll bucket, not just the ones whose cooldown has expired -- the
+/// cooldown is now a sort order, not a filter. The runner still throttles
+/// poll dispatches via `polls_are_due` and `poll_room`, so removing the
+/// cooldown filter from the orchestrator does not turn it into an open
+/// query stream. The hot queue must be empty for the GTD intents.
+#[tokio::test]
+async fn orchestrate_a_cooldown_gtd_intent_is_never_returned_in_the_hot_queue() {
+    use polycopy_engine::copytrading::orchestrate::list_runnable_intents_by_phase;
+
+    let pool = common::open_temp_db("orchestrate-cooldown-gtd").await;
+    seed_account_and_schedule(&pool, 1).await;
+
+    // Three intents, each with an accepted GTD attempt and a freshly-set
+    // `last_polled_at`. All three are in cooldown.
+    let mut intent_ids = Vec::new();
+    for index in 0..3 {
+        let token = format!("{}", 960_000 + index);
+        let id = seed_intent(
+            &pool,
+            &token,
+            Side::Buy,
+            "10",
+            "0.50",
+            &format!("cooldown-rest-{index}"),
+        )
+        .await;
+        common::make_maker_only_and_resting(&pool, id).await;
+        intent_ids.push(id);
+    }
+    let now = chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    for id in &intent_ids {
+        sqlx::query("UPDATE order_attempts SET last_polled_at = ? \
+                     WHERE intent_id = ? AND attempt_number = 1")
+            .bind(&now)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("mark polled");
+    }
+
+    let (polls, work) = list_runnable_intents_by_phase(&pool, 1)
+        .await
+        .expect("list runnable");
+
+    // The runner still throttles per-round via `poll_room`; the orchestrator
+    // just has to surface every resting GTD so the throttling happens in one
+    // place. With the cooldown-as-filter behaviour, `polls` is empty here and
+    // all three intents are pushed into the hot queue, which re-issues the
+    // lookup from the submission path and silently doubles the per-round
+    // query budget.
+    assert_eq!(
+        polls.len(),
+        intent_ids.len(),
+        "every resting GTD belongs in the poll bucket; the cooldown is a sort \
+         order, not a filter. got polls={polls:?}, work={work:?}"
+    );
+    for id in &intent_ids {
+        assert!(
+            polls.contains(id),
+            "intent {id} must be queued for polling regardless of cooldown"
+        );
+    }
+    assert!(
+        work.is_empty(),
+        "no GTD intent may re-enter the hot queue: walk_existing_attempt \
+         would re-issue its lookup from the submission path and bypass \
+         `max_gtd_queries`. got work={work:?}"
+    );
+}
+
+/// P2-7: WS supervision must run even when every lane is busy. The previous
+/// round made the `tick` timer a real `select!` participant, but only inside
+/// the "idle lane" branch. With every lane waiting on a slow submit, balance
+/// read or admission lock, the scheduler's `select!` had no timer arm at all:
+/// the only way for `supervise()` to be called again was for an in-flight
+/// worker to complete. A venue that hangs, a balance read that never
+/// returns, or a lock-holding peer lane can pin every lane indefinitely, and
+/// during that whole window the gate stays open even though the WebSocket
+/// has dropped. Orders already past the admission guard still flow through
+/// the submit marker.
+///
+/// The supervision timer must be a permanent arm of the scheduler's select,
+/// independent of whether a lane is free. A disconnect flips the wakeup's
+/// `realtime_connected` to false; the test asserts the gate closes within a
+/// few ticks, even though no lane has freed.
+#[tokio::test]
+async fn runner_ws_disconnect_closes_the_gate_while_every_lane_is_busy() {
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use std::time::{Duration, Instant};
+
+    struct TogglingWakeup {
+        connected: AtomicBool,
+    }
+    impl TogglingWakeup {
+        fn new(connected: bool) -> Self {
+            Self {
+                connected: AtomicBool::new(connected),
+            }
+        }
+        fn set_connected(&self, value: bool) {
+            self.connected.store(value, AtomicOrdering::SeqCst);
+        }
+    }
+    #[async_trait::async_trait]
+    impl polycopy_engine::copytrading::runner::RunnerWakeup for TogglingWakeup {
+        fn realtime_connected(&self) -> bool {
+            self.connected.load(AtomicOrdering::SeqCst)
+        }
+        fn realtime_finished(&self) -> bool {
+            false
+        }
+        fn wait_for_work(
+            &self,
+            tick: Duration,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            Box::pin(async move { tokio::time::sleep(tick).await })
+        }
+    }
+
+    let pool = common::open_temp_db("runner-supervision-busy").await;
+    seed_account_and_schedule(&pool, 1).await;
+    common::set_allow_repeated_market_direction(&pool).await;
+
+    let slow_token = "950010".to_owned();
+    let _ = common::seed_intent_in_condition(
+        &pool,
+        &slow_token,
+        Side::Buy,
+        "4",
+        "0.50",
+        "ws-supervision",
+        &format!("0xcond-{slow_token}"),
+    )
+    .await;
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let mut script = VenueScript::new("100000");
+    script
+        .submit_delays
+        .lock()
+        .expect("script lock")
+        .insert(slow_token.clone(), Duration::from_millis(1500));
+    script.submit_started_notify = std::sync::Mutex::new(Some(Arc::clone(&started)));
+    let (venue, _log) = FakeVenue::new(script);
+
+    let base_settings = settings().with_lane_count(1);
+    let settings = polycopy_engine::copytrading::runner::RunnerSettings {
+        tick: Duration::from_millis(100),
+        ..base_settings
+    };
+    let wakeup = Arc::new(TogglingWakeup::new(true));
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings,
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    let gate = runner.gate();
+
+    let observer_gate = Arc::clone(&gate);
+    let runner_task = tokio::spawn(async move {
+        runner
+            .run_with_observer(move |_report| {
+                // Bail out once admission has been closed for a while;
+                // the test stops us via the gate, not via stop_is_requested.
+                if !observer_gate.admission_is_open() && observer_gate.stop_is_requested() {
+                    // intentionally empty
+                }
+            })
+            .await
+    });
+
+    // Wait for the slow submit to be in flight. Until then, the lane is
+    // still free and a supervision timer would race the wrong thing.
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("the slow submit must start within the first cycle");
+
+    // Now flip the wakeup. With every lane busy, the old `select!` only
+    // wakes on completion futures, so the gate would stay open for the
+    // full 1.5 s of the slow submit. The fix has the supervision timer in
+    // a permanent arm, so the gate closes within a tick or two.
+    wakeup.set_connected(false);
+    let flip_at = Instant::now();
+
+    // Poll the gate. Allow a comfortable bound (1 s ≫ 100 ms tick × 5) so a
+    // timing-sensitive scheduler still passes, but tight enough that the
+    // "stuck until the slow submit completes" bug would fail.
+    let closed_within = loop {
+        if !gate.admission_is_open() {
+            break Instant::now().duration_since(flip_at);
+        }
+        if Instant::now().duration_since(flip_at) > Duration::from_secs(1) {
+            break Duration::from_secs(1);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    gate.request_stop();
+    tokio::time::timeout(Duration::from_secs(5), runner_task)
+        .await
+        .expect("the runner must exit after the stop request")
+        .expect("join")
+        .expect("runner returned cleanly");
+
+    assert!(
+        closed_within < Duration::from_millis(500),
+        "the gate must close within a few ticks of the WS drop, even with \
+         every lane busy; took {closed_within:?} (a scheduler without an \
+         always-on supervision arm would wait for the slow submit to \
+         complete first)"
+    );
+}

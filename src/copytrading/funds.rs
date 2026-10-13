@@ -796,6 +796,72 @@ snapshot(&pool, "90", "100").await;
         );
     }
 
+    /// Real read-window race. The 2099-dated test above proves the comparator
+    /// excludes rows dated far in the future; it does not prove the comparator
+    /// excludes rows dated **during the read**. The read and the apply do not
+    /// happen at the same instant: the snapshot function takes the venue
+    /// figure as an argument, but in the live path that argument is filled by
+    /// a network call (`collateral_balance_strict().await`), and another
+    /// writer can commit a spend between the call returning and the snapshot
+    /// transaction committing. The bug is that the snapshot function uses a
+    /// freshly-generated `Utc::now()` for its `observed_at` filter; that
+    /// timestamp is at apply time, not at read time, so any spend committed
+    /// during the read window has `created_at` earlier than `observed_at`
+    /// and is incorrectly retired by a balance drop it had nothing to do with.
+    ///
+    /// This test reproduces the race in unit form: capture the moment the
+    /// caller *would have* read the venue at (so the real fix can pass it
+    /// through), then commit a spend, then apply a snapshot that observes a
+    /// matching decrease. With the apply-time `observed_at` the spend's
+    /// `created_at` is in the past relative to the filter and the spend is
+    /// retired. With a read-time `observed_at` it is in the future and the
+    /// spend is correctly rejected.
+    #[tokio::test]
+    async fn a_spend_committed_during_the_read_window_is_not_retired_by_the_resulting_snapshot() {
+        let pool = seed().await;
+        // Baseline so the next read is a real "decrease" rather than the
+        // very first observation (which has nothing to compare against).
+        snapshot(&pool, "100", "100").await;
+
+        // The instant the caller would have captured *before* issuing the
+        // venue read. Anything committed after this timestamp cannot have
+        // caused the read's return value.
+        let read_started_at =
+            chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+
+        // Wait one millisecond so the next spend's `created_at` (millisecond
+        // precision) is strictly greater than `read_started_at`. Without
+        // the wait the two timestamps can collide on the same millisecond
+        // and the test would only prove the rounding case, not the race.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+        // A 20-USDC spend committed while the read was in flight. The
+        // snapshot observes a 20-USDC decrease (100 -> 80) so there is a
+        // matching drop available to (mis-)attribute.
+        spend(&pool, 2, "20").await;
+
+        // Apply the snapshot. With apply-time `observed_at`, the function's
+        // internal `Utc::now()` is later than the spend's `created_at`, the
+        // spend passes the `created_at <= observed_at` filter, and the 20
+        // USDC drop retires it -- even though the spend did not exist when
+        // the read happened.
+        snapshot(&pool, "80", "100").await;
+
+        let retired_during_read: String = sqlx::query_scalar(
+            "SELECT retired_usdc FROM unproven_collateral_spends WHERE order_attempt_id = 2",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("retired_during_read");
+        assert_eq!(
+            retired_during_read, "0",
+            "a spend committed after the read started ({read_started_at}) must not be \
+             retired by the snapshot's 20-USDC drop; got retired_usdc={retired_during_read}. \
+             The snapshot function generated its `observed_at` at apply time rather than at \
+             read time, so the filter accepted a row the venue figure could not have known about"
+        );
+    }
+
     fn dec(value: &str) -> Decimal {
         value.parse().expect("decimal")
     }
