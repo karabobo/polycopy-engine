@@ -3270,8 +3270,9 @@ async fn seventh_funds_an_external_transfer_after_the_trade_is_visible_must_not_
     }
 
     // An unrelated 5-USDC transfer lands at the venue. The realised
-    // notional is ~10 USDC; the 5-USDC drop is too small to be our
-    // spend, so the hold must remain fully reserved.
+    // notional is ~10.2 USDC (Buy 20 @ 0.50 + taker fee); the 5-USDC
+    // drop is too small to be our spend, so the hold must remain fully
+    // reserved.
     {
         let mut balance = venue.script().balance.lock().expect("script lock");
         *balance = dec("95");
@@ -3291,14 +3292,14 @@ async fn seventh_funds_an_external_transfer_after_the_trade_is_visible_must_not_
     assert_eq!(
         dec(&retired_after_external),
         rust_decimal::Decimal::ZERO,
-        "an unrelated 5-USDC drop must not retire a 10-USDC hold; got {retired_after_external}"
+        "an unrelated 5-USDC drop must not retire a 10.2-USDC hold; got {retired_after_external}"
     );
 
-    // The venue reflects our realised spend (full 10 USDC). This is
+    // The venue reflects our realised spend (full 10.2 USDC). This is
     // the only signal that can retire the hold.
     {
         let mut balance = venue.script().balance.lock().expect("script lock");
-        *balance = dec("85");
+        *balance = dec("84.8");
     }
     for _ in 0..10 {
         runner.run_round().await.expect("round after our spend reflects");
@@ -3314,7 +3315,7 @@ async fn seventh_funds_an_external_transfer_after_the_trade_is_visible_must_not_
     .expect("unproven spend row");
     assert!(
         dec(&retired_after_real) > rust_decimal::Decimal::ZERO,
-        "our realised spend (10 USDC drop) must retire the hold; got {retired_after_real}"
+        "our realised spend (10.2 USDC drop) must retire the hold; got {retired_after_real}"
     );
 }
 
@@ -3346,11 +3347,19 @@ async fn seventh_lifecycle_a_slow_background_balance_read_must_not_overwrite_a_n
     seed_account_and_schedule(&pool, 1).await;
     let intent = seed_intent(&pool, "920011", Side::Buy, "20", "0.50", "bg-seq-a").await;
 
-    let mut script = VenueScript::new("100");
+    let script = VenueScript::new("100");
     // Park every balance read on a notifier so we can interleave the
-    // spawned pass and the admission path deterministically.
+    // spawned pass and the admission path deterministically. The
+    // admission path uses the tick-collateral cache so its first read
+    // proceeds immediately with a pre-armed permit, and the spawned
+    // path uses `Arc<B>` directly so its read consumes the second
+    // permit once the test thread has written the newer snapshot.
     let release = Arc::new(tokio::sync::Notify::new());
     *script.balance_release.lock().expect("script lock") = Some(release.clone());
+    // Arm one permit *before* `run_round` so the admission path's
+    // cached first read proceeds; the spawned task's direct read will
+    // park and need a second notify below.
+    release.notify_one();
     let (venue, _log) = FakeVenue::new(script);
 
     let runner = Runner::new_standard(
@@ -3506,16 +3515,6 @@ async fn seventh_lifecycle_the_history_window_must_include_a_restarted_unproven_
     let pool = common::open_temp_db("runner-window-restart").await;
     seed_account_and_schedule(&pool, 1).await;
     let intent = seed_intent(&pool, "920031", Side::Buy, "20", "0.50", "bg-window-a").await;
-    // Backdate the attempt's submission time well outside the default
-    // one-hour lookback. A restarted process should still be able to
-    // reconcile the spend once the venue catches up.
-    sqlx::query(
-        "UPDATE order_attempts SET submission_started_at = '2026-01-01T00:00:00Z' WHERE intent_id = ?",
-    )
-    .bind(intent)
-    .execute(&pool)
-    .await
-    .expect("backdate submission_started_at");
 
     let script = VenueScript::new("100");
     let (venue, _log) = FakeVenue::new(script);
@@ -3530,6 +3529,19 @@ async fn seventh_lifecycle_the_history_window_must_include_a_restarted_unproven_
     );
     runner.run_round().await.expect("first round");
     runner.wait_for_reconciliation().await;
+
+    // Backdate the attempt's submission time well outside the default
+    // one-hour lookback. A restarted process should still be able to
+    // reconcile the spend once the venue catches up. The backdate has
+    // to happen *after* `run_round` so the runner does not overwrite
+    // it with `now` when it marks the attempt `submitting`.
+    sqlx::query(
+        "UPDATE order_attempts SET submission_started_at = '2026-01-01T00:00:00Z' WHERE intent_id = ?",
+    )
+    .bind(intent)
+    .execute(&pool)
+    .await
+    .expect("backdate submission_started_at");
 
     // The trade was filled a long time ago -- well outside the default
     // one-hour lookback. A "now - 1 hour" fallback would silently
@@ -3618,7 +3630,7 @@ async fn seventh_funds_a_confirmed_status_must_match_the_per_attempt_rule() {
         );
     {
         let mut balance = venue.script().balance.lock().expect("script lock");
-        *balance = dec("990");
+        *balance = dec("989.8");
     }
     for _ in 0..10 {
         runner.run_round().await.expect("round after Confirmed fill");
