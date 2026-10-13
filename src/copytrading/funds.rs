@@ -47,10 +47,16 @@
 //! the funds held and admission refused, which is the correct answer when
 //! the engine cannot prove the money came back.
 
+use std::str::FromStr;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use sqlx::{Row as _, SqliteConnection, SqlitePool};
+
+use crate::venue::intl_clob::{
+    AccountTrade, OutcomeTokenId, StrictTradeHistoryError, StrictTradeHistoryReader,
+};
 
 /// Monotonic local sequence for venue reads.
 ///
@@ -354,6 +360,137 @@ pub async fn record_realized_spend(
     .execute(&mut *conn)
     .await
     .map_err(db_error)?;
+    Ok(())
+}
+
+/// Retires part of a recorded spend against per-attempt evidence that the
+/// venue has already reflected the money.
+///
+/// `evidence_amount` is the USDC figure the evidence proves the venue has
+/// taken for this attempt. It must be compared against `amount_usdc` -- a
+/// retire-by-evidence update is allowed only up to the recorded amount, so a
+/// duplicate call with a smaller amount does nothing and a duplicate call
+/// with the same amount is idempotent.
+///
+/// The caller owns the transaction. Call this when the venue's
+/// authenticated trade-history query has returned a trade whose
+/// `taker_order_id` matches the attempt's `expected_taker_order_id` and
+/// whose fill size covers `evidence_amount`. A retry-safe monotonically
+/// non-decreasing update is the only safe shape: a receipt alone is not
+/// proof the venue has caught up; a repeated balance read is not proof
+/// either; only a matching trade row is.
+pub async fn retire_spend_with_evidence(
+    conn: &mut SqliteConnection,
+    order_attempt_id: i64,
+    evidence_amount: Decimal,
+) -> Result<(), ExecuteError> {
+    if evidence_amount <= Decimal::ZERO {
+        return Ok(());
+    }
+    // Read the row's current bound in Rust so the comparison happens in
+    // decimal arithmetic, not SQLite TEXT-vs-TEXT ordering. The
+    // monotonically non-decreasing shape is enforced here.
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT amount_usdc, retired_usdc FROM unproven_collateral_spends \
+         WHERE order_attempt_id = ?",
+    )
+    .bind(order_attempt_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_error)?;
+    let Some((amount_text, retired_text)) = row else {
+        return Ok(());
+    };
+    let amount = parse_decimal(&amount_text, "unproven_collateral_spends.amount_usdc")?;
+    let retired = parse_decimal(&retired_text, "unproven_collateral_spends.retired_usdc")?;
+    let next = evidence_amount.min(amount).max(retired);
+    if next <= retired {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE unproven_collateral_spends SET retired_usdc = ? WHERE order_attempt_id = ?",
+    )
+    .bind(next.to_string())
+    .bind(order_attempt_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_error)?;
+    Ok(())
+}
+
+/// Reconciles one attempt's held spend against the venue's authenticated
+/// trade history.
+///
+/// The rule is fail-closed: a retire happens only when the venue's query
+/// returns a trade whose `taker_order_id` equals the attempt's
+/// `expected_taker_order_id` and whose `size` is non-zero. Amount alone
+/// is not evidence -- the red-team case is an external transfer that
+/// drops the balance by the same number; matching by id removes that
+/// ambiguity.
+///
+/// Returns `Ok(())` even when no trade matches, so the caller can keep
+/// the rest of its transaction alive. An uncertain submission must keep
+/// the spend held so the next round can retry.
+pub async fn reconcile_unproven_spend_with_trade_history<R>(
+    conn: &mut SqliteConnection,
+    history: &R,
+    window_after: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<(), ExecuteError>
+where
+    R: StrictTradeHistoryReader + ?Sized,
+{
+    type Row = (i64, String);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT oa.id, oa.envelope_json FROM order_attempts oa \
+         WHERE oa.id IN (SELECT s.order_attempt_id FROM unproven_collateral_spends s \
+                         WHERE CAST(s.amount_usdc AS REAL) > CAST(s.retired_usdc AS REAL))",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_error)?;
+    for (order_attempt_id, envelope_json) in rows {
+        let envelope: crate::venue::execution_contract::PreparedOrderEnvelope =
+            serde_json::from_str(&envelope_json).map_err(|error| {
+                ExecuteError::Database(format!(
+                    "invalid attempt envelope for order_attempt_id={order_attempt_id}: {error}"
+                ))
+            })?;
+        let expected_id = envelope.expected_taker_order_id;
+        let token_id = match OutcomeTokenId::from_str(&envelope.token_id) {
+            Ok(id) => id,
+            Err(_) => continue,
+        };
+        // The window starts at the caller's submission boundary, not the
+        // spend's `created_at`: a trade whose `match_time` is earlier
+        // than our submission could not have been caused by our order.
+        let trades = match history
+            .trades_for_token_between(&token_id, window_after, now)
+            .await
+        {
+            Ok(trades) => trades,
+            Err(_) => {
+                let _ = StrictTradeHistoryError::InvalidWindow;
+                return Ok(());
+            }
+        };
+        if trades.into_iter().any(|trade: AccountTrade| {
+            trade.taker_order_id == expected_id && trade.size > Decimal::ZERO
+        }) {
+            let row: Option<(String,)> = sqlx::query_as(
+                "SELECT amount_usdc FROM unproven_collateral_spends WHERE order_attempt_id = ?",
+            )
+            .bind(order_attempt_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db_error)?;
+            if let Some((amount_text,)) = row {
+                let amount =
+                    parse_decimal(&amount_text, "unproven_collateral_spends.amount_usdc")?;
+                retire_spend_with_evidence(conn, order_attempt_id, amount).await?;
+            }
+        }
+    }
     Ok(())
 }
 

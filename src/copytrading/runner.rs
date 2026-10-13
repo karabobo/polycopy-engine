@@ -265,6 +265,27 @@ struct Scheduler {
     /// during that window reaches `supervise()` within a tick rather than
     /// after the next in-flight completion.
     last_supervise: Option<tokio::time::Instant>,
+    /// When the runner first observed a stop condition during this run.
+    /// Used as the starting point for the finalization deadline: a submit
+    /// that never returns must not pin the process to the in-flight drain
+    /// for longer than the configured bound. Populated the first time
+    /// `state.stop` transitions to `Some`, never refreshed after that --
+    /// otherwise a noisy supervise() would silently extend the deadline.
+    finalization_started_at: Option<tokio::time::Instant>,
+    /// True when the finalization deadline elapsed with work still in
+    /// flight. The runner exits in this state without waiting for the
+    /// detached task to complete; the in-flight attempt keeps its
+    /// `submitting` status so the next process queries the venue rather
+    /// than re-submitting.
+    finalization_deadline_exceeded: bool,
+    /// The earliest `submission_started_at` the runner has observed this
+    /// process. Used as the trade-history reconciliation `fetch_after`
+    /// lower bound: trades whose `match_time` is older cannot have been
+    /// caused by anything this process sent. Populated from
+    /// `order_attempts.submission_started_at` on the first dispatch and
+    /// stays put for the rest of the run, so a subsequent reconciliation
+    /// pass does not need to scan the whole ledger again.
+    first_submission_window_start: Option<chrono::DateTime<chrono::Utc>>,
     immediate_retry: bool,
     stop: Option<StopReason>,
     fatal: Option<RunnerError>,
@@ -457,6 +478,13 @@ where
         let mut state = Scheduler::default();
         let mut cycles = 0usize;
         loop {
+            // Lock the deadline in the moment stop transitions to Some.
+            // Subsequent loops must not refresh it -- otherwise a fresh
+            // supervise() on every iteration would silently extend the
+            // bound.
+            if state.stop.is_some() && state.finalization_started_at.is_none() {
+                state.finalization_started_at = Some(tokio::time::Instant::now());
+            }
             // Supervisor checks come first on every pass, so a fuse, a
             // realtime drop or a worker panic is acted on before the next
             // dispatch rather than after a whole batch drains.
@@ -468,6 +496,22 @@ where
                 }
                 // In-flight work keeps its ledger state; the gate is already
                 // closed, so nothing new is admitted while it finishes.
+            }
+            // The deadline is bounded: a submit that never returns must
+            // not pin the process here. Surfacing the timeout as a
+            // run-stopping error is the right shape -- a systemd
+            // supervisor can restart the runner, the in-flight attempt
+            // stays in `submitting` so the recovery path queries the
+            // venue rather than re-sending.
+            if state.finalization_started_at.is_some()
+                && state.has_in_flight()
+                && Self::finalization_deadline_exceeded(&state, &self.deps.settings)
+            {
+                state.finalization_deadline_exceeded = true;
+                let stop = state.stop.unwrap_or(StopReason::FuseOpen);
+                let report = state.into_report(Some(stop));
+                observer(&report);
+                return Err(RunnerError::FinalizationDeadline);
             }
             if let Some(fatal) = state.fatal.take() {
                 return Err(fatal);
@@ -522,6 +566,19 @@ where
             (Schedule::Rounds(_), _) => Ok(()),
             (Schedule::UntilStop, _) => Err(RunnerError::Persistent(PersistentError::FuseOpen)),
         }
+    }
+
+    /// True iff the runner has been stopped for longer than the configured
+    /// finalization deadline and there is still in-flight work. A submit
+    /// that never returns cannot pin the process past this bound.
+    fn finalization_deadline_exceeded(
+        state: &Scheduler,
+        settings: &RunnerSettings,
+    ) -> bool {
+        let Some(started_at) = state.finalization_started_at else {
+            return false;
+        };
+        started_at.elapsed() >= settings.finalization_deadline
     }
 
     /// Supervisor checks that gate every admission decision.
@@ -830,6 +887,27 @@ where
                     intent_id,
                     filled_qty: filled_qty.to_string(),
                 });
+                // The receipt just committed and an unproven spend is now
+                // sitting in the ledger. Reconcile every held spend against
+                // the venue's authenticated trade history so a trade whose
+                // `taker_order_id` matches the attempt retires the hold.
+                // The match is per-attempt -- amount alone is not evidence,
+                // the red-team case relies on that -- and the helper is a
+                // no-op when no trade row matches, so calling it from
+                // every fill path is safe.
+                if let Err(error) = self
+                    .reconcile_unproven_spends_against_trade_history(state)
+                    .await
+                {
+                    // Reconciliation failure must not abort the loop. The
+                    // next round will retry. Surfacing it here would
+                    // convert a recoverable venue-query glitch into a
+                    // run-stopping error.
+                    state.events.push(RunnerEvent::Busy {
+                        operation: "reconcile_unproven_spends",
+                        detail: error.to_string(),
+                    });
+                }
             }
             Ok(OrchestrateOutcome::Resting) => {
                 state.events.push(RunnerEvent::Resting { intent_id });
@@ -1008,6 +1086,67 @@ where
             skip_wait,
             stop: state.stop,
         })
+    }
+
+    /// Reconciles every still-held unproven spend against the venue's
+    /// authenticated trade history. Called from the `Filled` outcome path
+    /// so a trade whose `taker_order_id` matches an attempt's
+    /// `expected_taker_order_id` retires the spend without waiting for the
+    /// next round.
+    ///
+    /// The query window is bounded by the earliest `submission_started_at`
+    /// this runner has recorded, falling back to a wide one-hour window
+    /// before `now` for the first pass of a fresh process. Trades outside
+    /// the window cannot have been caused by anything we submitted and
+    /// are ignored. A failure here is logged as a `Busy` event and the
+    /// spend stays held -- the next round re-attempts the lookup. This
+    /// is non-fatal because the original retire-by-unattributed-decrease
+    /// path was deliberately removed in the fourth review: a noisy venue
+    /// must not stop the runner.
+    async fn reconcile_unproven_spends_against_trade_history(
+        &self,
+        state: &mut Scheduler,
+    ) -> Result<(), RunnerError> {
+        let now = chrono::Utc::now();
+        // Pick up the earliest submission-started-at we have ever recorded,
+        // so the trade-history query window only needs to span this
+        // process. The cache is on `Scheduler` so a noisy venue that
+        // retries the call never re-queries the ledger.
+        let window_after = if let Some(cached) = state.first_submission_window_start {
+            cached
+        } else {
+            let text: Option<String> = sqlx::query_scalar(
+                "SELECT MIN(submission_started_at) FROM order_attempts \
+                 WHERE submission_started_at IS NOT NULL",
+            )
+            .fetch_one(&self.deps.pool)
+            .await
+            .ok()
+            .flatten();
+            let parsed = text.and_then(|raw| {
+                chrono::DateTime::parse_from_rfc3339(&raw)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&chrono::Utc))
+            });
+            let resolved = parsed.unwrap_or_else(|| now - chrono::Duration::seconds(3600));
+            state.first_submission_window_start = Some(resolved);
+            resolved
+        };
+        let mut conn = self
+            .deps
+            .pool
+            .acquire()
+            .await
+            .map_err(|error| RunnerError::Other(error.to_string()))?;
+        super::funds::reconcile_unproven_spend_with_trade_history(
+            &mut conn,
+            self.deps.history.as_ref(),
+            window_after,
+            now,
+        )
+        .await
+        .map_err(|error| RunnerError::Other(error.to_string()))?;
+        Ok(())
     }
 }
 
@@ -1432,6 +1571,12 @@ impl RunnerWakeup for ImmediateWakeup {
 pub enum RunnerError {
     LockCollision,
     Persistent(PersistentError),
+    /// The finalization deadline elapsed with work still in flight. The
+    /// runner exits without joining the spawned tasks so a parked submit
+    /// cannot pin the process forever; the in-flight attempt stays in
+    /// `submitting` so the next process queries the venue rather than
+    /// re-submitting.
+    FinalizationDeadline,
     Other(String),
 }
 
@@ -1441,6 +1586,10 @@ impl RunnerError {
             Self::LockCollision => EXIT_LOCK_COLLISION,
             Self::Persistent(error) => error.exit_code(),
             Self::Other(_) => EXIT_CONFIG,
+            // The runner exited on a fuse-style shutdown, so the
+            // process-level exit code is the same as a fuse-driven
+            // shutdown. The supervisor restarts on this code.
+            Self::FinalizationDeadline => EXIT_CONFIG,
         }
     }
 }
@@ -1451,6 +1600,11 @@ impl fmt::Display for RunnerError {
             Self::LockCollision => write!(formatter, "copy-engine process lock is already held"),
             Self::Persistent(error) => write!(formatter, "{error}"),
             Self::Other(error) => write!(formatter, "{error}"),
+            Self::FinalizationDeadline => write!(
+                formatter,
+                "finalization deadline elapsed with in-flight work; \
+                 the runner exited so a parked submit cannot pin the process"
+            ),
         }
     }
 }

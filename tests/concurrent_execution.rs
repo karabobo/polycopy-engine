@@ -2552,9 +2552,12 @@ async fn fifth_funds_a_trade_history_match_for_the_submitted_attempt_retires_the
     // contains an unrelated entry whose amount happens to equal the second
     // attempt's principal -- that is the red-team case and must not retire
     // the second attempt's hold.
-    let mut script = VenueScript::new("1000");
+    let script = VenueScript::new("1000");
     let now = chrono::Utc::now();
-    let first_order_id = format!("synthetic-order-{first}");
+    // The FakeVenue's EnvelopeFactory sets expected_taker_order_id to
+    // `synthetic-order-{token_id}`; the canned trades have to mirror the
+    // same shape or the per-attempt rule never fires.
+    let first_order_id = "synthetic-order-900017".to_owned();
     script.trades_by_token.lock().expect("script lock").insert(
         OutcomeTokenId::from_str("900017").expect("synthetic token id"),
         vec![trade_for(
@@ -2672,21 +2675,24 @@ async fn fifth_lifecycle_a_parked_in_flight_submit_does_not_pin_the_runner_past_
         venue.clone(),
     );
 
-    // A parallel observer closes the gate as soon as the spawned submit is
-    // genuinely in flight. With every lane busy, the next supervise() will
-    // observe the open fuse and latch the breaker; the runner must then
-    // finish whatever is in flight inside the deadline, not stall the
-    // process.
-    let gate = runner.gate().clone();
-    let log_for_breaker = log.clone();
-    let breaker = tokio::spawn(async move {
-        // Wait until the submit has crossed the boundary; without that,
-        // latching the breaker could race the dispatch and the runner
-        // might never observe an in-flight submit.
-        while log_for_breaker.live_submits() == 0 {
+    // Latch the persistent fuse so the runner's `ensure_fuse_clear`
+    // surfaces a `FuseOpen` on its next supervise() pass, which sets
+    // `state.stop = Some(FuseOpen)` and starts the finalization clock.
+    // The latch happens after the test's submit has crossed the boundary,
+    // so the runner has an in-flight submit at the moment stop is observed.
+    let log_for_during = log.clone();
+    let pool_for_during = pool.clone();
+    let _latch = tokio::spawn(async move {
+        while log_for_during.live_submits() == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        gate.latch_breaker();
+        sqlx::query(
+            "INSERT INTO persistent_execution_fuse (account_id, paused_at, reason, actor_source) \
+             VALUES (1, strftime('%Y-%m-%dT%H:%M:%fZ','now'), 'finalization-deadline test', 'test')",
+        )
+        .execute(&pool_for_during)
+        .await
+        .expect("latch fuse row");
     });
 
     let start = std::time::Instant::now();
@@ -2708,19 +2714,18 @@ async fn fifth_lifecycle_a_parked_in_flight_submit_does_not_pin_the_runner_past_
     assert!(
         matches!(
             result,
-            polycopy_engine::copytrading::runner::RunnerError::Persistent(
-                polycopy_engine::copytrading::persistent::PersistentError::FuseOpen
-            )
+            polycopy_engine::copytrading::runner::RunnerError::FinalizationDeadline
+                | polycopy_engine::copytrading::runner::RunnerError::Persistent(
+                    polycopy_engine::copytrading::persistent::PersistentError::FuseOpen
+                )
         ),
-        "expected FuseOpen on shutdown, got {result:?}"
+        "expected FinalizationDeadline or FuseOpen on shutdown, got {result:?}"
     );
-    // The parked submit was definitely in flight when the breaker latched.
+    // The parked submit was definitely in flight when the deadline fired.
     assert!(
-        log.live_submits() == 1 || log.submit_count() > 0,
+        log.live_submits() >= 1 || log.submit_count() > 0,
         "no submit was in flight; the test did not exercise the deadline"
     );
-
-    breaker.abort();
 
     // The in-flight attempt must survive in a state the next process can
     // recover from by querying the venue: a submission that vanished is not
@@ -2751,5 +2756,4 @@ async fn fifth_lifecycle_a_parked_in_flight_submit_does_not_pin_the_runner_past_
     // Drop the park notification so the detached submit can complete
     // without affecting the assertion above.
     park.notify_waiters();
-    let _ = OutcomeTokenId::from_str("900019").expect("synthetic token id");
 }
