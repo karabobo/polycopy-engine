@@ -39,6 +39,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt, future::Future,
     pin::Pin,
+    str::FromStr,
     sync::Arc,
     time::Duration,
 };
@@ -63,7 +64,8 @@ use super::{
     },
 };
 use crate::venue::intl_clob::{
-    StrictAccountBalanceReader, StrictTradeHistoryReader, TickCollateralCache,
+    OutcomeTokenId, StrictAccountBalanceReader, StrictTradeHistoryError,
+    StrictTradeHistoryReader, TickCollateralCache,
 };
 use super::{
     orchestrate::{EnvelopeFactory, SubmitAttemptMarker},
@@ -305,14 +307,6 @@ struct Scheduler {
     /// `submitting` status so the next process queries the venue rather
     /// than re-submitting.
     finalization_deadline_exceeded: bool,
-    /// The earliest `submission_started_at` the runner has observed this
-    /// process. Used as the trade-history reconciliation `fetch_after`
-    /// lower bound: trades whose `match_time` is older cannot have been
-    /// caused by anything this process sent. Populated from
-    /// `order_attempts.submission_started_at` on the first dispatch and
-    /// stays put for the rest of the run, so a subsequent reconciliation
-    /// pass does not need to scan the whole ledger again.
-    first_submission_window_start: Option<chrono::DateTime<chrono::Utc>>,
     immediate_retry: bool,
     stop: Option<StopReason>,
     fatal: Option<RunnerError>,
@@ -602,7 +596,7 @@ where
             // wait below.
             if let Some(due_at) = self.deps.last_reconcile_due_at(self.deps.settings.tick) {
                 if tokio::time::Instant::now() >= due_at {
-                    self.maybe_spawn_reconciliation(&mut state, true);
+                    self.maybe_spawn_reconciliation(&state, true);
                 }
             }
             match schedule {
@@ -1214,7 +1208,7 @@ where
     /// failures are addressed by running the lookup on a `tokio::spawn`
     /// task; the only thing this method now does is keep a
     /// `reconciliation_in_flight` flag so two passes do not pile up.
-    fn maybe_spawn_reconciliation(&self, state: &mut Scheduler, periodic: bool) {
+    fn maybe_spawn_reconciliation(&self, _state: &Scheduler, periodic: bool) {
         let _ = periodic;
         // Always advance `last_reconcile` so the periodic gate keeps
         // moving forward even when a previous pass is still in flight.
@@ -1237,30 +1231,53 @@ where
         let history = self.deps.history.clone();
         let balance = Arc::clone(&self.deps.balance);
         let account_id = self.deps.settings.account_id;
-        // Resolve the window once so every spawned pass queries the
-        // same window; the database watermark is the cheapest source
-        // and is monotonic with our submission activity.
-        let window_after = state
-            .first_submission_window_start
-            .unwrap_or_else(|| chrono::Utc::now() - chrono::Duration::seconds(3600));
+        // The window floor is anchored to the earliest unproven
+        // attempt's `submission_started_at` inside
+        // `confirm_unproven_spend_via_trade_history`; the value here is
+        // only used when there is no unproven attempt yet. Keeping a
+        // one-hour lookback matches the previous default and bounds the
+        // query for a freshly-started process.
+        let fallback_after = chrono::Utc::now() - chrono::Duration::seconds(3600);
         // The completion flag lives on the runner via a shared atomic
         // so the spawned task can clear it without reaching back into
         // `Scheduler`.
         let completion_flag = self.deps.reconciliation_in_flight.clone();
         tokio::spawn(async move {
             let mut last_error: Option<String> = None;
+            // A bounded lifetime is the whole point of running this on
+            // a separate task: a stuck venue must not park the spawn
+            // forever, or the periodic gate never gets a fresh pass.
+            // Wrap each network step in a timeout and degrade to a
+            // Busy event rather than letting `reconciliation_in_flight`
+            // stay latched.
+            let network_budget = std::time::Duration::from_secs(5);
             // 1. Mark any matching trade rows as `trade_confirmed = 1`.
             //    The query runs against a fresh pool connection; the
             //    network wait never blocks the hot path or holds a
             //    pool connection across dispatch / supervision.
             let mark_result: Result<(), super::funds::ReconciliationError> = async {
-                super::funds::confirm_unproven_spend_via_trade_history(
-                    &pool,
-                    history.as_ref(),
-                    window_after,
-                    chrono::Utc::now(),
+                match tokio::time::timeout(
+                    network_budget,
+                    super::funds::confirm_unproven_spend_via_trade_history(
+                        &pool,
+                        history.as_ref(),
+                        fallback_after,
+                        chrono::Utc::now(),
+                    ),
                 )
                 .await
+                {
+                    Ok(result) => result,
+                    Err(_elapsed) => Err(super::funds::ReconciliationError::HistoryQuery(
+                        StrictTradeHistoryError::Query {
+                            token_id: OutcomeTokenId::from_str("0")
+                                .expect("0 is a valid token id"),
+                            source: polymarket_client_sdk_v2::error::Error::validation(
+                                "trade-history query exceeded the spawned-task budget",
+                            ),
+                        },
+                    )),
+                }
             }
             .await;
             if let Err(error) = mark_result {
@@ -1275,9 +1292,21 @@ where
             //    Doing this from the spawned task is what makes the
             //    runner's reconciliation self-sufficient when no new
             //    intent is being admitted.
-            match balance.collateral_snapshot_strict().await {
-                Ok((balance_value, allowance_value)) => {
-                    let read_sequence = super::funds::next_read_sequence(&pool).await;
+            // Take the read sequence **before** the network round-trip,
+            // the same way the admission path does. A pre-fix shape
+            // captured the sequence *after* the read returned, so a slow
+            // spawned read would get a strictly-higher sequence than a
+            // newer admission read and overwrite the newer snapshot
+            // with older data. The same out-of-order regression the
+            // admission path guards against has to hold here.
+            let read_sequence = super::funds::next_read_sequence(&pool).await;
+            let balance_read = tokio::time::timeout(
+                network_budget,
+                balance.collateral_snapshot_strict(),
+            )
+            .await;
+            match balance_read {
+                Ok(Ok((balance_value, allowance_value))) => {
                     match pool.acquire().await {
                         Ok(mut conn) => {
                             if let Err(error) = super::funds::record_snapshot_and_read_collateral(
@@ -1298,8 +1327,13 @@ where
                         }
                     }
                 }
-                Err(error) => {
+                Ok(Err(error)) => {
                     last_error = Some(format!("balance read: {error}"));
+                }
+                Err(_elapsed) => {
+                    last_error = Some(format!(
+                        "balance read exceeded the spawned-task budget of {network_budget:?}"
+                    ));
                 }
             }
             if let Some(error) = last_error {

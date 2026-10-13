@@ -101,6 +101,7 @@ pub async fn next_read_sequence(pool: &SqlitePool) -> i64 {
 }
 
 use super::execute::ExecuteError;
+use super::reconcile::TRADE_HISTORY_TIMESTAMP_SKEW_SECONDS;
 
 /// What the engine knows about spendable collateral at one instant, as read
 /// inside the admission transaction.
@@ -320,7 +321,18 @@ async fn retire_trade_confirmed_spends(
         if remaining <= Decimal::ZERO {
             continue;
         }
-        let consume = remaining.min(decrease);
+        // The trade-confirmation proof is necessary but not sufficient:
+        // a smaller-than-remaining balance drop *cannot* be our full
+        // spend, so the most likely explanation is an unrelated
+        // external transfer. Retire only when the drop is at least
+        // large enough to cover the unretired portion of *this*
+        // spend. Any leftover decrease below the next spend's
+        // remaining is left unattributed; the next observation has
+        // to confirm it.
+        if decrease < remaining {
+            break;
+        }
+        let consume = remaining;
         let next_retired = retired + consume;
         sqlx::query(
             "UPDATE unproven_collateral_spends SET retired_usdc = ? WHERE id = ?",
@@ -595,6 +607,47 @@ pub async fn mark_spend_trade_confirmed(
     Ok(())
 }
 
+/// Returns the earliest `submission_started_at` among attempts that
+/// still hold an unproven, un-confirmed spend, or `fallback` when no
+/// such attempt exists. Used as the lower bound of the trade-history
+/// reconciliation window so a process restart or a venue lag longer
+/// than the runtime's uptime does not silently push a real spend out
+/// of the window and strand the hold forever.
+///
+/// The query is the only place the floor is set: it is anchored to
+/// the *attempt* (not the caller's wall clock) and is read at the
+/// moment of the reconciliation pass, so a restarted process has the
+/// same answer a long-lived one would. The same one-second skew
+/// tolerance that the admission-path reconciliation uses for its
+/// strict trade-history window is applied here too, so a trade whose
+/// `match_time` is a fraction of a second before the recorded
+/// `submission_started_at` (clock skew between runner and venue) is
+/// still considered a candidate.
+pub async fn earliest_unproven_window_floor(
+    pool: &sqlx::SqlitePool,
+    fallback: DateTime<Utc>,
+) -> Result<DateTime<Utc>, ReconciliationError> {
+    let row: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT MIN(oa.submission_started_at) FROM order_attempts oa \
+         JOIN unproven_collateral_spends s ON s.order_attempt_id = oa.id \
+         WHERE s.trade_confirmed = 0",
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| ReconciliationError::InvalidEnvelope(error.to_string()))?;
+    let Some((Some(stamp),)) = row else {
+        return Ok(fallback);
+    };
+    let stamp = DateTime::parse_from_rfc3339(&stamp)
+        .map(|value| value.with_timezone(&Utc))
+        .map_err(|error| {
+            ReconciliationError::InvalidEnvelope(format!(
+                "earliest submission_started_at not RFC3339: {stamp}: {error}"
+            ))
+        })?;
+    Ok(stamp - chrono::Duration::seconds(TRADE_HISTORY_TIMESTAMP_SKEW_SECONDS))
+}
+
 /// Walks every unconfirmed spend, matches it against the venue's trade
 /// history, and flips the matching rows to `trade_confirmed = 1`.
 ///
@@ -615,15 +668,22 @@ pub async fn mark_spend_trade_confirmed(
 /// connection across the network wait, blocking dispatch / supervision
 /// / finalization; with this split, the network step runs on a pool
 /// with no checkouts and the runner's hot path stays free.
+///
+/// `fallback_after` is the window lower bound to use when no unproven
+/// attempt exists yet; the real floor is always anchored to the
+/// earliest unproven attempt's `submission_started_at` so a restart or
+/// a venue lag longer than the runtime's uptime still includes the
+/// spend.
 pub async fn confirm_unproven_spend_via_trade_history<R>(
     pool: &sqlx::SqlitePool,
     history: &R,
-    window_after: DateTime<Utc>,
+    fallback_after: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<(), ReconciliationError>
 where
     R: StrictTradeHistoryReader + ?Sized,
 {
+    let window_after = earliest_unproven_window_floor(pool, fallback_after).await?;
     let candidates = {
         let mut conn = pool
             .acquire()
@@ -657,17 +717,32 @@ where
     Ok(())
 }
 
-/// Returns `true` iff at least one of `trades` is a Matched fill of size >
-/// zero that names `expected_id` either as the taker (its
+/// Returns `true` iff at least one of `trades` is a fill in the
+/// accepted terminal set (`Matched`, `Confirmed`) of size > zero that
+/// names `expected_id` either as the taker (its
 /// `expected_taker_order_id`) or as a maker (one of its
 /// `maker_orders[].order_id`). A post-only maker fill lives in
 /// `maker_orders` from the taker's view, so an id check that only
 /// inspects `taker_order_id` strands maker holds forever.
+///
+/// The accepted status set is the CLOB-side counterpart of the
+/// orchestrator's terminal GTD status set: `Matched` and `Confirmed`
+/// are the venue-confirmed fills. `Mined` is the venue's optimistic
+/// pre-confirmation state and is excluded because it can still be
+/// rolled back; `Retrying` is excluded because the venue has not yet
+/// decided whether the fill will land. Widening from `Matched`-only
+/// was driven by a compatibility gap: when the venue reported
+/// `Confirmed` for our fill, the matcher left the hold unretired
+/// forever even though the orchestrator's own recovery path already
+/// accepted the same row.
 fn trade_matches(expected_id: &str, trades: &[AccountTrade]) -> bool {
     use crate::venue::intl_clob::AccountTradeStatus;
     trades.iter().any(|trade| {
         trade.size > Decimal::ZERO
-            && trade.status == AccountTradeStatus::Matched
+            && matches!(
+                trade.status,
+                AccountTradeStatus::Matched | AccountTradeStatus::Confirmed
+            )
             && (trade.taker_order_id == expected_id
                 || trade
                     .maker_orders
