@@ -104,6 +104,7 @@ mod live {
             tick: config.tick,
             lane_count,
             max_gtd_queries: 2,
+            finalization_deadline: Duration::from_secs(30),
         };
 
         let adapter = IntlClobCopyAdapter::from_env()

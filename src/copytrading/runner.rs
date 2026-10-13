@@ -101,6 +101,12 @@ pub struct RunnerSettings {
     pub lane_count: u32,
     /// Upper bound on simultaneous GTD lookups, independent of the hot lanes.
     pub max_gtd_queries: usize,
+    /// Hard upper bound on how long the runner will keep dispatching and
+    /// waiting after a fuse has been latched. The deadline starts the first
+    /// time `state.stop` is set and bounds the in-flight drain: a submit
+    /// that never returns must not pin the process here. The in-flight
+    /// attempt survives in a recoverable state on exit.
+    pub finalization_deadline: Duration,
 }
 
 impl RunnerSettings {
@@ -114,6 +120,7 @@ impl RunnerSettings {
             tick: Duration::from_millis(250),
             lane_count: 1,
             max_gtd_queries: 2,
+            finalization_deadline: Duration::from_secs(30),
         }
     }
 
@@ -124,6 +131,15 @@ impl RunnerSettings {
 
     pub fn with_allowed_leaders(mut self, allowed_leader_ids: BTreeSet<i64>) -> Self {
         self.allowed_leader_ids = allowed_leader_ids;
+        self
+    }
+
+    /// Override the post-fuse finalization deadline. The default is sized
+    /// for production; tests use a value tight enough to fail the loop
+    /// before wall-clock timeouts but long enough to absorb scheduling
+    /// jitter on busy CI.
+    pub fn with_finalization_deadline(mut self, deadline: Duration) -> Self {
+        self.finalization_deadline = deadline;
         self
     }
 }

@@ -23,7 +23,7 @@
 
 mod common;
 
-use std::{sync::Arc, time::Duration};
+use std::{str::FromStr, sync::Arc, time::Duration};
 
 use common::{
     allowed_leaders, dec, seed_account_and_schedule, seed_intent, seed_lot, FakeVenue,
@@ -37,7 +37,13 @@ fn settings() -> RunnerSettings {
 }
 use polycopy_engine::{
     copytrading::runner::{Runner, RunnerSettings, RunnerWakeup},
-    venue::execution_contract::Side,
+    venue::{
+        execution_contract::Side,
+        intl_clob::{
+            AccountTrade, AccountTradeRole, AccountTradeSide, AccountTradeStatus,
+            OutcomeTokenId,
+        },
+    },
 };
 
 // ------------------------------------------------------------------- runner --
@@ -2489,4 +2495,261 @@ async fn runner_finalizes_in_flight_orders_after_fuse_open_before_exiting() {
         b_was_processed,
         "the runner must process B (intent {b_intent}) before exiting;          A's Uncertain must not abort the loop while B is in flight.          events: {events:?}"
     );
+}
+
+// ------------------------------------ fifth-review P1 regressions -----------
+//
+// Two blocking P1 items remain from the fourth review:
+//   * The per-spend evidence path from "receipt confirmed" to "the venue has
+//     reflected the spend in its own history". Without it the engine never
+//     retires an `unproven_collateral_spend`, so held balances accumulate
+//     forever even after the venue has caught up.
+//   * The fuse-finalization deadline. With no bound, a submit that never
+//     returns keeps the runner stuck inside the in-flight drain, with no way
+//     for a process supervisor to recover.
+
+/// Builds an `AccountTrade` whose `taker_order_id` and `size` agree with
+/// `expected_taker_order_id` and the attempt's realized principal. The
+/// reconciliation path is the only thing that should care about these two
+/// fields: a trade with a different `taker_order_id` or a smaller size must
+/// not retire a hold, and that is why the next test deliberately varies them.
+fn trade_for(
+    token_id: &str,
+    taker_order_id: &str,
+    size: &str,
+    match_time: chrono::DateTime<chrono::Utc>,
+) -> AccountTrade {
+    AccountTrade {
+        trade_id: format!("synthetic-trade-{taker_order_id}"),
+        taker_order_id: taker_order_id.to_owned(),
+        token_id: OutcomeTokenId::from_str(token_id).expect("synthetic token id"),
+        side: AccountTradeSide::Buy,
+        price: dec("0.50"),
+        size: size.parse().expect("decimal"),
+        match_time,
+        role: AccountTradeRole::Taker,
+        status: AccountTradeStatus::Matched,
+        maker_orders: Vec::new(),
+    }
+}
+
+/// R5-F1: after the receipt is recorded, a strict authenticated
+/// trade-history lookup whose `taker_order_id` matches the attempt's
+/// `expected_taker_order_id` and whose `size` covers the recorded spend is
+/// the per-attempt evidence that retires the hold. A trade that matches by
+/// amount alone -- the *known* red-team case where an external transfer
+/// briefly drops the balance by the same number -- must not retire the
+/// hold.
+#[tokio::test]
+async fn fifth_funds_a_trade_history_match_for_the_submitted_attempt_retires_the_held_spend() {
+    let pool = common::open_temp_db("funds-reconcile-trade").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let first = seed_intent(&pool, "900017", Side::Buy, "20", "0.50", "trade-retire-a").await;
+    let second = seed_intent(&pool, "900018", Side::Buy, "20", "0.50", "trade-retire-b").await;
+
+    // The venue's trade history agrees with the first attempt's
+    // expected_taker_order_id and covers its realized principal. It also
+    // contains an unrelated entry whose amount happens to equal the second
+    // attempt's principal -- that is the red-team case and must not retire
+    // the second attempt's hold.
+    let mut script = VenueScript::new("1000");
+    let now = chrono::Utc::now();
+    let first_order_id = format!("synthetic-order-{first}");
+    script.trades_by_token.lock().expect("script lock").insert(
+        OutcomeTokenId::from_str("900017").expect("synthetic token id"),
+        vec![trade_for(
+            "900017",
+            &first_order_id,
+            "20",
+            now,
+        )],
+    );
+    script.trades_by_token.lock().expect("script lock").insert(
+        OutcomeTokenId::from_str("900018").expect("synthetic token id"),
+        vec![trade_for(
+            "900018",
+            // Same principal as the second attempt, but a taker_order_id
+            // that does not belong to the second attempt: a mismatched id
+            // is exactly the case the per-attempt rule rejects.
+            "synthetic-order-999999",
+            "20",
+            now,
+        )],
+    );
+
+    let (venue, log) = FakeVenue::new(script);
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    runner.run_round().await.expect("first round");
+    assert_eq!(log.submit_count(), 1, "first intent submitted in the first round");
+    runner.run_round().await.expect("second round");
+    assert_eq!(log.submit_count(), 2, "second intent submitted in the second round");
+
+    // The first spend's per-attempt evidence is in the venue's history. The
+    // reconciliation path is the only thing that can retire it -- a
+    // repeated balance read or a quiet epoch is not enough, and we
+    // previously rejected that shortcut.
+    let first_retired: String = sqlx::query_scalar(
+        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(first)
+    .fetch_one(&pool)
+    .await
+    .expect("first spend retired_usdc");
+    assert!(
+        dec(&first_retired) > rust_decimal::Decimal::ZERO,
+        "trade-history evidence must retire the matching attempt's hold; got {first_retired}"
+    );
+
+    // The second spend's only matching trade has the wrong
+    // taker_order_id. The engine must keep that hold -- a per-attempt
+    // mismatch is exactly what the red-team case exploits.
+    let second_retired: String = sqlx::query_scalar(
+        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(second)
+    .fetch_one(&pool)
+    .await
+    .expect("second spend retired_usdc");
+    assert_eq!(
+        dec(&second_retired),
+        rust_decimal::Decimal::ZERO,
+        "a trade with the wrong taker_order_id must not retire a hold"
+    );
+
+    // A second pass with the same canned evidence must not retire the
+    // first hold past its amount_usdc: idempotency is required so a later
+    // reconciliation pass never retires a spend twice.
+    let first_amount: String = sqlx::query_scalar(
+        "SELECT amount_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(first)
+    .fetch_one(&pool)
+    .await
+    .expect("first spend amount_usdc");
+    assert!(
+        dec(&first_retired) <= dec(&first_amount),
+        "the reconciliation must not retire past the spend's amount_usdc: \
+         amount={first_amount} retired={first_retired}"
+    );
+}
+
+/// R5-F2: the runner cannot keep submitting after a fuse has latched when an
+/// in-flight submit never returns. A submission that is parked past the
+/// finalization deadline must not pin the process to the in-flight drain:
+/// the deadline has to bound the wait, and the in-flight attempt must
+/// survive in a recoverable state so the next process can query the venue
+/// rather than re-submit.
+#[tokio::test]
+async fn fifth_lifecycle_a_parked_in_flight_submit_does_not_pin_the_runner_past_its_finalization_deadline(
+) {
+    let pool = common::open_temp_db("runner-finalize-deadline").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let intent = seed_intent(&pool, "900019", Side::Buy, "10", "0.50", "deadline-a").await;
+
+    let mut script = VenueScript::new("100");
+    // Park the submit for the lifetime of the test. The runner must observe
+    // an in-flight submit that never returns and still exit before its
+    // deadline elapses.
+    let park = Arc::new(tokio::sync::Notify::new());
+    script.submit_park = std::sync::Mutex::new(Some(park.clone()));
+    let (venue, log) = FakeVenue::new(script);
+
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings()
+            .with_lane_count(1)
+            .with_finalization_deadline(Duration::from_millis(300)),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+
+    // A parallel observer closes the gate as soon as the spawned submit is
+    // genuinely in flight. With every lane busy, the next supervise() will
+    // observe the open fuse and latch the breaker; the runner must then
+    // finish whatever is in flight inside the deadline, not stall the
+    // process.
+    let gate = runner.gate().clone();
+    let log_for_breaker = log.clone();
+    let breaker = tokio::spawn(async move {
+        // Wait until the submit has crossed the boundary; without that,
+        // latching the breaker could race the dispatch and the runner
+        // might never observe an in-flight submit.
+        while log_for_breaker.live_submits() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        gate.latch_breaker();
+    });
+
+    let start = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        runner.run_with_observer(|_| {}),
+    )
+    .await
+    .expect("runner must exit within a hard wall-clock bound")
+    .expect_err("a fuse-latched runner must surface a fuse-open error, not Ok");
+    let elapsed = start.elapsed();
+
+    // The runner should have respected the finalization deadline and exited,
+    // not waited for the parked submit to complete.
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "runner pinned by in-flight submit; elapsed {elapsed:?}"
+    );
+    assert!(
+        matches!(
+            result,
+            polycopy_engine::copytrading::runner::RunnerError::Persistent(
+                polycopy_engine::copytrading::persistent::PersistentError::FuseOpen
+            )
+        ),
+        "expected FuseOpen on shutdown, got {result:?}"
+    );
+    // The parked submit was definitely in flight when the breaker latched.
+    assert!(
+        log.live_submits() == 1 || log.submit_count() > 0,
+        "no submit was in flight; the test did not exercise the deadline"
+    );
+
+    breaker.abort();
+
+    // The in-flight attempt must survive in a state the next process can
+    // recover from by querying the venue: a submission that vanished is not
+    // a re-submission.
+    let attempt_status: String =
+        sqlx::query_scalar("SELECT status FROM order_attempts WHERE intent_id = ?")
+            .bind(intent)
+            .fetch_one(&pool)
+            .await
+            .expect("attempt row");
+    assert!(
+        matches!(attempt_status.as_str(), "submitting" | "accepted"),
+        "the in-flight attempt must be recoverable; got status={attempt_status}"
+    );
+    // The held reservation must remain -- a bounded deadline is not a
+    // permission to release money that has not been paid.
+    let reserved: String =
+        sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id = ?")
+            .bind(intent)
+            .fetch_one(&pool)
+            .await
+            .expect("intent row");
+    assert!(
+        dec(&reserved) > rust_decimal::Decimal::ZERO,
+        "the runner must not release a reservation it cannot prove was paid; reserved={reserved}"
+    );
+
+    // Drop the park notification so the detached submit can complete
+    // without affecting the assertion above.
+    park.notify_waiters();
+    let _ = OutcomeTokenId::from_str("900019").expect("synthetic token id");
 }

@@ -396,6 +396,19 @@ pub struct VenueScript {
     /// before any of them admits, which is exactly the window a
     /// read-outside-the-transaction design loses.
     pub balance_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    /// When set, `submit_inner` parks on this notifier instead of returning
+    /// a receipt. The runner therefore observes a permanently in-flight
+    /// submit, which is what the bounded-finalization test needs to prove.
+    pub submit_park: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// Per-token canned responses for the strict trade-history query. Each
+    /// entry holds the trades to return when the orchestrator asks about
+    /// that token within the recovery window; missing tokens yield the
+    /// empty list, the strict reader's honest "no evidence" answer.
+    pub trades_by_token: Mutex<std::collections::HashMap<OutcomeTokenId, Vec<AccountTrade>>>,
+    /// When set, every `trades_for_token_between` call observes this error
+    /// once and is then cleared, so a single failing query can be scripted
+    /// without poisoning the next read.
+    pub trade_query_error: Mutex<Option<String>>,
     /// When set, `submit_exact_envelope` returns this transport failure once.
     pub submit_error: Mutex<Option<String>>,
     pub resting_status: String,
@@ -420,6 +433,9 @@ impl VenueScript {
             balance_release: Mutex::new(None),
             submit_barrier: Mutex::new(None),
             balance_barrier: Mutex::new(None),
+            submit_park: Mutex::new(None),
+            trades_by_token: Mutex::new(std::collections::HashMap::new()),
+            trade_query_error: Mutex::new(None),
             submit_error: Mutex::new(None),
             resting_status: "LIVE".to_owned(),
             resting_matched: Mutex::new(Decimal::ZERO),
@@ -454,6 +470,13 @@ pub struct VenueLog {
 impl VenueLog {
     pub fn submit_count(&self) -> usize {
         self.submits.lock().expect("log lock").len()
+    }
+
+    /// Current in-flight submit count, taken directly from the atomic that
+    /// `enter_submit`/`leave_release` touch. Tests use it to know when a spawn
+    /// has provably crossed the boundary rather than racing the dispatch.
+    pub fn live_submits(&self) -> usize {
+        self.live_submits.load(Ordering::SeqCst)
     }
 
     pub fn submit_tokens(&self) -> Vec<String> {
@@ -511,6 +534,10 @@ pub struct FakeVenue {
 }
 
 impl FakeVenue {
+    pub fn script(&self) -> &VenueScript {
+        &self.script
+    }
+
     pub fn new(script: VenueScript) -> (Arc<Self>, Arc<VenueLog>) {
         let log = Arc::new(VenueLog::default());
         let venue = Arc::new(Self {
@@ -588,11 +615,18 @@ impl StrictAccountBalanceReader for FakeVenue {
 impl StrictTradeHistoryReader for FakeVenue {
     async fn trades_for_token_between(
         &self,
-        _token_id: &OutcomeTokenId,
+        token_id: &OutcomeTokenId,
         _after: chrono::DateTime<chrono::Utc>,
         _before: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<AccountTrade>, StrictTradeHistoryError> {
-        Ok(Vec::new())
+        let canned = self
+            .script
+            .trades_by_token
+            .lock()
+            .expect("script lock")
+            .get(token_id)
+            .cloned();
+        Ok(canned.unwrap_or_default())
     }
 }
 
@@ -663,6 +697,26 @@ impl FakeVenue {
         let barrier = { self.script.submit_barrier.lock().expect("script lock").clone() };
         if let Some(barrier) = barrier {
             barrier.wait().await;
+        }
+        let park = { self.script.submit_park.lock().expect("script lock").clone() };
+        if let Some(park) = park {
+            park.notified().await;
+            // The parked submit must look like a permanently in-flight call,
+            // not a slow one. After release it still has to complete with a
+            // receipt so the spawned task can resolve with whatever state the
+            // orchestrator expects from a real network round-trip.
+            let token_delay = {
+                self.script
+                    .submit_delays
+                    .lock()
+                    .expect("script lock")
+                    .get(&envelope.token_id)
+                    .copied()
+                    .unwrap_or(self.script.submit_delay)
+            };
+            if !token_delay.is_zero() {
+                tokio::time::sleep(token_delay).await;
+            }
         }
         let token_delay = {
             self.script
