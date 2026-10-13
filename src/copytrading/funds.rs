@@ -50,7 +50,7 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use rust_decimal::Decimal;
-use sqlx::{Row as _, SqliteConnection};
+use sqlx::{Row as _, SqliteConnection, SqlitePool};
 
 /// Monotonic local sequence for venue reads.
 ///
@@ -59,12 +59,38 @@ use sqlx::{Row as _, SqliteConnection};
 /// orders *local observation attempts*, not venue state: it exists so a slow
 /// read that started earlier cannot be applied after a faster one that
 /// started later and would otherwise look like a decrease.
+///
+/// The counter is *bootstrapped against the database watermark* on every
+/// call. A fresh process starts at 1 in memory, and `next_read_sequence`
+/// raises the floor to `MAX(last_applied_read_seq) + 1` so a restart cannot
+/// issue a sequence that overlaps an already-applied read. The query is a
+/// single tiny indexed read; the production hot path can cache the result
+/// on `LaneDeps` if profiling shows it is a bottleneck.
 static READ_SEQUENCE: AtomicI64 = AtomicI64::new(1);
 
 /// Take a sequence number **before** issuing a venue read, and pass it to
 /// [`record_snapshot_and_read_collateral`] with the result.
-pub fn next_read_sequence() -> i64 {
-    READ_SEQUENCE.fetch_add(1, Ordering::SeqCst)
+pub async fn next_read_sequence(pool: &SqlitePool) -> i64 {
+    let watermark: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(last_applied_read_seq), 0) FROM account_funds_state",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+    let next = READ_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
+    let min_required = watermark + 1;
+    if next < min_required {
+        // Another lane or the cache has issued a lower number than the
+        // database has ever persisted. Bump the counter to the watermark
+        // and hand out a fresh number above it.
+        READ_SEQUENCE.fetch_max(min_required, Ordering::SeqCst);
+        let bumped = READ_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
+        if bumped > next {
+            return bumped;
+        }
+        return min_required;
+    }
+    next
 }
 
 use super::execute::ExecuteError;
@@ -152,7 +178,32 @@ pub async fn record_snapshot_and_read_collateral(
             }
             None => Decimal::ZERO,
         };
-        let unattributed = retire_unproven_with_decrease(conn, account_id, decrease).await?;
+        // The "observed at" time the venue figure is anchored to. A spend
+        // whose `created_at` is later than this could not have caused the
+        // decrease and is not eligible for attribution. Using `Utc::now()`
+        // matches the same value the UPDATE below writes into
+        // `observed_at`; under `BEGIN IMMEDIATE` the visible unproven
+        // spends are exactly those committed before this transaction, so
+        // their `created_at` is naturally in the past -- this filter is the
+        // defence-in-depth check that keeps a spend inserted *concurrently*
+        // from being credited with an unrelated drop, and rejects rows whose
+        // `created_at` was written by another tool.
+        // The `created_at` column is populated by SQLite's
+        // `strftime('%Y-%m-%dT%H:%M:%fZ','now')` (note the literal `Z`),
+        // which lexicographically sorts after `+00:00`. Match the format
+        // exactly so the `created_at < observed_at` filter sorts the
+        // intended way; mixing the two would either admit every spend
+        // (filter always true) or none (filter always false).
+        let observed_at = chrono::Utc::now()
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        let unattributed = retire_unproven_with_decrease(
+            conn,
+            account_id,
+            decrease,
+            &observed_at,
+        )
+        .await?;
 
         // One venue read is applied twice: once as the candidate that sizing
         // was built from, and again inside the admission transaction. The
@@ -322,19 +373,29 @@ pub async fn record_realized_spend(
 /// decrease. Partial retirement is deliberate: a decrease that covers half a
 /// spend retires half of it, because retiring the whole row would hand back
 /// money the venue was never shown to take.
+///
+/// A spend whose `created_at` is strictly after `observed_at` cannot have
+/// caused this snapshot's drop and is not eligible. The filter rejects rows
+/// that were not in the table when the venue figure was observed, even if the
+/// SQL transaction happens to see them. Equality is allowed: a `created_at`
+/// equal to `observed_at` is the natural rounding case for a spend committed
+/// immediately before the snapshot's millisecond-aligned clock.
 async fn retire_unproven_with_decrease(
     conn: &mut SqliteConnection,
     account_id: i64,
     mut decrease: Decimal,
+    observed_at: &str,
 ) -> Result<Decimal, ExecuteError> {
     if decrease <= Decimal::ZERO {
         return Ok(Decimal::ZERO);
     }
     let rows: Vec<(i64, String, String)> = sqlx::query_as(
         "SELECT id, amount_usdc, retired_usdc FROM unproven_collateral_spends \
-         WHERE account_id = ? ORDER BY id",
+         WHERE account_id = ? AND created_at <= ? \
+         ORDER BY created_at, id",
     )
     .bind(account_id)
+    .bind(observed_at)
     .fetch_all(&mut *conn)
     .await
     .map_err(db_error)?;
@@ -488,7 +549,7 @@ mod protocol_tests {
 
     /// Observes a venue snapshot and returns the resulting state.
     async fn snapshot(pool: &SqlitePool, balance: &str, allowance: &str) -> CollateralState {
-        snapshot_at(pool, balance, allowance, next_read_sequence()).await
+        snapshot_at(pool, balance, allowance, next_read_sequence(pool).await).await
     }
 
     async fn snapshot_at(
@@ -580,8 +641,8 @@ mod protocol_tests {
     #[tokio::test]
     async fn a_read_issued_earlier_is_refused_when_it_arrives_late() {
         let pool = seed().await;
-        let early = next_read_sequence();
-        let late = next_read_sequence();
+        let early = next_read_sequence(&pool).await;
+        let late = next_read_sequence(&pool).await;
         assert!(early < late, "sequences are monotonic");
 
         let state = snapshot_at(&pool, "100", "100", late).await;

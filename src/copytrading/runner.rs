@@ -694,14 +694,24 @@ where
     ) -> Result<(), RunnerError> {
         // Hot work wins a tie so a steady stream of resting-order lookups
         // cannot starve submissions.
-        let wakeup_due = allow_redispatch
-            && (state.busy_shards.len() as u32) < self.deps.settings.lane_count
-            && state.last_select.is_none_or(|last| {
-                tokio::time::Instant::now().saturating_duration_since(last)
-                    >= self.deps.settings.tick
-            });
-
-        let step = if wakeup_due {
+        //
+        // When at least one lane is idle the select races the next completion
+        // against a `tick`-paced re-read of the ledger. Without the timer
+        // arm, a slow in-flight submit would block the loop from noticing a
+        // signal that arrived mid-drain: the select would only wake on the
+        // slow submit's reply. With it, the idle lane re-reads on every tick
+        // and picks up the new signal even if the slow one is still in
+        // flight. The `tick` keeps a wakeup that finds nothing new from
+        // turning into a spin.
+        let has_idle_lane =
+            (state.busy_shards.len() as u32) < self.deps.settings.lane_count;
+        let next_select_at = state
+            .last_select
+            .map(|last| last + self.deps.settings.tick)
+            .unwrap_or_else(tokio::time::Instant::now);
+let step = if allow_redispatch && has_idle_lane {
+            let wakeup = tokio::time::sleep_until(next_select_at);
+            tokio::pin!(wakeup);
             tokio::select! {
                 biased;
                 Some((shard, intent_id, result)) = state.hot.next() => {
@@ -710,7 +720,7 @@ where
                 Some((intent_id, result)) = state.polls.next() => {
                     Step::Poll { intent_id, result }
                 }
-                else => Step::Redispatch,
+                _ = &mut wakeup => Step::Redispatch,
             }
         } else {
             tokio::select! {

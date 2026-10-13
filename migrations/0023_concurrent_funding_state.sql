@@ -76,3 +76,10 @@ CREATE TABLE intent_wait_observations (
     waited_ms INTEGER NOT NULL,
     observed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
+
+-- The time the most recent accepted GTD poll ran for this attempt. A poll
+-- scheduler that selects candidates by `id` would always pick the same
+-- first N perpetually resting intents, starving every other one. Filtering
+-- here on `last_polled_at < now - tick` (handled by the orchestrator query)
+-- and ordering by `last_polled_at NULLS FIRST, id` makes the queue rotate.
+ALTER TABLE order_attempts ADD COLUMN last_polled_at TEXT;

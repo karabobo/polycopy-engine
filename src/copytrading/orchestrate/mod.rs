@@ -345,10 +345,21 @@ impl From<crate::copytrading::persistent::PersistentError> for OrchestrateError 
 /// Divide read-only accepted GTD polling from work that may submit. Polls
 /// bypass the runnable-work reconciliation filter so a locked GTD fails
 /// closed instead of disappearing while new work proceeds.
+///
+/// Each candidate's most recent poll is recorded on `order_attempts.last_polled_at`.
+/// Excluding intents polled in the last second and ordering by `last_polled_at
+/// NULLS FIRST, ci.id` rotates the queue: a perpetually resting order that has
+/// already been queried does not get re-queried every round while a never-seen
+/// order starves. The exact cooldown is small and fixed here; the production
+/// runner has its own tick for hot work and uses this list for parallelism,
+/// not for the value of the cooldown itself.
+const POLL_COOLDOWN_MS: i64 = 1_000;
+
 pub async fn list_runnable_intents_by_phase(
     pool: &SqlitePool,
     account_id: i64,
 ) -> Result<(Vec<i64>, Vec<i64>), OrchestrateError> {
+    let now_ms: i64 = chrono::Utc::now().timestamp_millis();
     let polls: Vec<i64> = sqlx::query_scalar(
         "SELECT ci.id FROM copy_intents ci JOIN order_attempts oa ON oa.intent_id = ci.id \
          WHERE ci.account_id = ? AND ci.status = 'in_progress' \
@@ -356,9 +367,13 @@ pub async fn list_runnable_intents_by_phase(
            AND json_extract(oa.envelope_json, '$.order_type') = 'GTD' \
            AND oa.attempt_number = (SELECT MAX(latest.attempt_number) FROM order_attempts latest \
                                     WHERE latest.intent_id = ci.id) \
-         ORDER BY ci.id",
+           AND (oa.last_polled_at IS NULL \
+                OR (CAST(strftime('%s', oa.last_polled_at) AS INTEGER) * 1000) <= ? - ?) \
+         ORDER BY oa.last_polled_at IS NOT NULL, oa.last_polled_at ASC, ci.id ASC",
     )
     .bind(account_id)
+    .bind(now_ms)
+    .bind(POLL_COOLDOWN_MS)
     .fetch_all(pool)
     .await
     .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
@@ -511,6 +526,18 @@ pub async fn apply_gtd_status(
     if status.as_deref() != Some("in_progress") {
         return Ok(OrchestrateOutcome::NotClaimed);
     }
+    // Record this attempt's poll time so the next selection round does not
+    // re-query it before its cooldown has elapsed. The apply half is the
+    // authoritative point: a fetch that the orchestrator drops (e.g. on
+    // attempt-identity mismatch) does not deserve a cooldown credit.
+    sqlx::query(
+        "UPDATE order_attempts SET last_polled_at = ? WHERE id = ?",
+    )
+    .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    .bind(attempt.id)
+    .execute(pool)
+    .await
+    .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
     poll_resting_gtd(pool, fetched, attempt, now).await
 }
 

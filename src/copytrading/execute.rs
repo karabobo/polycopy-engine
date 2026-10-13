@@ -343,7 +343,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     let mut collateral_read: Option<(Decimal, Decimal, i64)> = None;
     // Taken before the venue read is issued, not after it returns, so the
     // order of observations is the order they were taken.
-    let collateral_read_sequence = super::funds::next_read_sequence();
+    let collateral_read_sequence = super::funds::next_read_sequence(pool).await;
     // Which sizing branch produced this decision, and the strict sellable
     // read it used. Both are re-checked at admission against the state a
     // concurrent lane could have changed.
