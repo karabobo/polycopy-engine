@@ -47,8 +47,25 @@
 //! the funds held and admission refused, which is the correct answer when
 //! the engine cannot prove the money came back.
 
+use std::sync::atomic::{AtomicI64, Ordering};
+
 use rust_decimal::Decimal;
 use sqlx::{Row as _, SqliteConnection};
+
+/// Monotonic local sequence for venue reads.
+///
+/// One engine process per database (enforced by `engine_lock`), so a process
+/// local counter orders reads correctly across every lane and poll task. It
+/// orders *local observation attempts*, not venue state: it exists so a slow
+/// read that started earlier cannot be applied after a faster one that
+/// started later and would otherwise look like a decrease.
+static READ_SEQUENCE: AtomicI64 = AtomicI64::new(1);
+
+/// Take a sequence number **before** issuing a venue read, and pass it to
+/// [`record_snapshot_and_read_collateral`] with the result.
+pub fn next_read_sequence() -> i64 {
+    READ_SEQUENCE.fetch_add(1, Ordering::SeqCst)
+}
 
 use super::execute::ExecuteError;
 
@@ -69,15 +86,16 @@ pub struct CollateralState {
 /// Records a strict venue read and returns what is safe to commit against it.
 ///
 /// Must be called inside the same short write transaction that admits the
-/// decision, for two reasons: the snapshot's retirement credit must not be
-/// computed against a concurrent writer's row, and the availability it
-/// returns must describe the state the decision is actually written into.
+/// decision: the spend set it retires against must not be read alongside a
+/// concurrent writer's new row, and the availability it returns must describe
+/// the state the decision is actually written into.
 pub async fn record_snapshot_and_read_collateral(
     conn: &mut SqliteConnection,
     account_id: i64,
     balance: Decimal,
     allowance: Decimal,
     exclude_intent_id: Option<i64>,
+    read_sequence: i64,
 ) -> Result<CollateralState, ExecuteError> {
     if balance < Decimal::ZERO || allowance < Decimal::ZERO {
         return Err(ExecuteError::Database(
@@ -85,7 +103,8 @@ pub async fn record_snapshot_and_read_collateral(
         ));
     }
     let state = sqlx::query(
-        "SELECT funds_epoch, observed_balance, retirement_credit FROM account_funds_state \
+        "SELECT funds_epoch, observed_balance, retirement_credit, last_applied_read_seq \
+         FROM account_funds_state \
          WHERE account_id = ?",
     )
     .bind(account_id)
@@ -93,57 +112,93 @@ pub async fn record_snapshot_and_read_collateral(
     .await
     .map_err(db_error)?;
 
-    let (_epoch, previous_balance, mut credit) = match state {
+    let (previous_balance, last_applied_seq) = match state {
         Some(row) => (
-            row.get::<i64, _>("funds_epoch"),
             row.get::<Option<String>, _>("observed_balance"),
-            parse_decimal(
-                &row.get::<String, _>("retirement_credit"),
-                "account_funds_state.retirement_credit",
-            )?,
+            row.get::<i64, _>("last_applied_read_seq"),
         ),
         None => {
             sqlx::query(
                 "INSERT INTO account_funds_state (account_id, funds_epoch, observed_balance, \
-                 observed_allowance, observed_at, retirement_credit) \
-                 VALUES (?, 0, NULL, NULL, strftime('%Y-%m-%dT%H:%M:%fZ','now'), '0')",
+                 observed_allowance, observed_at, retirement_credit, last_applied_read_seq) \
+                 VALUES (?, 0, NULL, NULL, strftime('%Y-%m-%dT%H:%M:%fZ','now'), '0', 0)",
             )
             .bind(account_id)
             .execute(&mut *conn)
             .await
             .map_err(db_error)?;
-            (0i64, None, Decimal::ZERO)
+            (None, 0i64)
         }
     };
 
-    // Only a decrease can retire a spend. The first ever observation has
-    // nothing to compare against and therefore proves nothing.
-    if let Some(previous) = previous_balance.as_deref() {
-        let previous = parse_decimal(previous, "account_funds_state.observed_balance")?;
-        if previous > balance {
-            credit += previous - balance;
-        }
+    // Concurrent lanes read the venue independently, so two reads can be
+    // applied out of order. An older read describes an earlier moment, so it
+    // over-reports spendable funds and can manufacture or destroy a
+    // decrease. A stale read is refused outright: it neither updates the
+    // baseline nor contributes to retirement.
+    let accepted = read_sequence >= last_applied_seq;
+
+    if accepted {
+        // Only a decrease can retire a spend, and only against spends that
+        // were *already outstanding when the decrease was observed*. The
+        // first observation has nothing to compare against and proves
+        // nothing. Whatever cannot be attributed right now is dropped, never
+        // banked: an unattributed decrease says nothing about a fill that has
+        // not happened yet.
+        let decrease = match previous_balance.as_deref() {
+            Some(previous) => {
+                let previous = parse_decimal(previous, "account_funds_state.observed_balance")?;
+                (previous - balance).max(Decimal::ZERO)
+            }
+            None => Decimal::ZERO,
+        };
+        let unattributed = retire_unproven_with_decrease(conn, account_id, decrease).await?;
+
+        sqlx::query(
+            "UPDATE account_funds_state SET funds_epoch = funds_epoch + 1, \
+             observed_balance = ?, observed_allowance = ?, retirement_credit = ?, \
+             last_applied_read_seq = ?, \
+             observed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE account_id = ?",
+        )
+        .bind(balance.to_string())
+        .bind(allowance.to_string())
+        .bind(unattributed.to_string())
+        .bind(read_sequence)
+        .bind(account_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_error)?;
     }
 
-    credit = retire_unproven_with_credit(conn, account_id, credit).await?;
-
-    sqlx::query(
-        "UPDATE account_funds_state SET funds_epoch = funds_epoch + 1, \
-         observed_balance = ?, observed_allowance = ?, retirement_credit = ?, \
-         observed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE account_id = ?",
-    )
-    .bind(balance.to_string())
-    .bind(allowance.to_string())
-    .bind(credit.to_string())
-    .bind(account_id)
-    .execute(&mut *conn)
-    .await
-    .map_err(db_error)?;
-
-    let reserved =
-        sum_active_buy_reservation(conn, account_id, exclude_intent_id).await?;
+    let reserved = sum_active_buy_reservation(conn, account_id, exclude_intent_id).await?;
     let unproven = unproven_spend_total(conn, account_id).await?;
-    let snapshot_min = balance.min(allowance);
+    // When this read was refused as stale, fall back to the newest stored
+    // figure rather than the older one the caller happened to receive.
+    let snapshot_min = if accepted {
+        balance.min(allowance)
+    } else {
+        let (stored_balance, stored_allowance): (Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT observed_balance, observed_allowance FROM account_funds_state \
+                 WHERE account_id = ?",
+            )
+            .bind(account_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db_error)?;
+        match (stored_balance, stored_allowance) {
+            (Some(stored_balance), Some(stored_allowance)) => parse_decimal(
+                &stored_balance,
+                "account_funds_state.observed_balance",
+            )?
+            .min(parse_decimal(
+                &stored_allowance,
+                "account_funds_state.observed_allowance",
+            )?),
+            // Nothing newer has ever been stored: refuse to invent one.
+            _ => Decimal::ZERO,
+        }
+    };
     Ok(CollateralState {
         snapshot_min,
         reserved_by_others: reserved,
@@ -258,12 +313,12 @@ pub async fn record_realized_spend(
 /// decrease. Partial retirement is deliberate: a decrease that covers half a
 /// spend retires half of it, because retiring the whole row would hand back
 /// money the venue was never shown to take.
-async fn retire_unproven_with_credit(
+async fn retire_unproven_with_decrease(
     conn: &mut SqliteConnection,
     account_id: i64,
-    mut credit: Decimal,
+    mut decrease: Decimal,
 ) -> Result<Decimal, ExecuteError> {
-    if credit <= Decimal::ZERO {
+    if decrease <= Decimal::ZERO {
         return Ok(Decimal::ZERO);
     }
     let rows: Vec<(i64, String, String)> = sqlx::query_as(
@@ -276,7 +331,7 @@ async fn retire_unproven_with_credit(
     .map_err(db_error)?;
 
     for (id, amount, retired) in rows {
-        if credit <= Decimal::ZERO {
+        if decrease <= Decimal::ZERO {
             break;
         }
         let amount = parse_decimal(&amount, "unproven_collateral_spends.amount_usdc")?;
@@ -285,9 +340,9 @@ async fn retire_unproven_with_credit(
         if outstanding <= Decimal::ZERO {
             continue;
         }
-        let applied = outstanding.min(credit);
+        let applied = outstanding.min(decrease);
         let new_retired = retired + applied;
-        credit -= applied;
+        decrease -= applied;
         sqlx::query("UPDATE unproven_collateral_spends SET retired_usdc = ? WHERE id = ?")
             .bind(new_retired.to_string())
             .bind(id)
@@ -295,10 +350,11 @@ async fn retire_unproven_with_credit(
             .await
             .map_err(db_error)?;
     }
-    // Whatever decrease has not yet matched a spend is carried forward: it
-    // is decrease the venue has already shown, and discarding it would
-    // under-count a later absorption.
-    Ok(credit)
+    // Whatever decrease could not be matched to a spend outstanding *now* is
+    // reported and dropped. It is not banked for later: a decrease nobody
+    // claimed is evidence about nothing, and spending it against a future
+    // fill is exactly the over-commitment this protocol exists to prevent.
+    Ok(decrease)
 }
 
 pub async fn bump_funds_epoch(
@@ -423,12 +479,23 @@ mod protocol_tests {
 
     /// Observes a venue snapshot and returns the resulting state.
     async fn snapshot(pool: &SqlitePool, balance: &str, allowance: &str) -> CollateralState {
+        snapshot_at(pool, balance, allowance, next_read_sequence()).await
+    }
+
+    async fn snapshot_at(
+        pool: &SqlitePool,
+        balance: &str,
+        allowance: &str,
+        read_sequence: i64,
+    ) -> CollateralState {
         let mut conn = pool.acquire().await.expect("connection");
         let state = record_snapshot_and_read_collateral(
             &mut conn,
             1,
             balance.parse().expect("decimal"),
-            allowance.parse().expect("decimal"),            None,
+            allowance.parse().expect("decimal"),
+            None,
+            read_sequence,
         )
         .await;
         drop(conn);
@@ -464,25 +531,69 @@ mod protocol_tests {
         assert_eq!(state.unproven_spend, dec("6"));
     }
 
+    /// A decrease that no spend claimed is evidence about nothing. Spending it
+    /// against a *later* fill is precisely how a stale venue reading becomes
+    /// an over-commitment: the balance fell for an unrelated reason, bankrolled
+    /// credit was kept, and the next order was admitted against a figure the
+    /// venue never confirmed.
     #[tokio::test]
-    async fn unconsumed_credit_is_carried_forward_instead_of_lost() {
+    async fn an_unattributed_decrease_is_never_spent_against_a_later_fill() {
         let pool = seed().await;
         snapshot(&pool, "100", "100").await;
-        // The balance falls before any spend is recorded: a fill this process
-        // did not perform, or an account movement.
-        let state = snapshot(&pool, "80", "100").await;
-        assert_eq!(state.snapshot_min, dec("80"));
 
-        // The 20 of decrease already observed must still absorb a spend that
-        // only becomes known afterwards, rather than being discarded.
+        // The account falls from 100 to 80 for a reason this engine did not
+        // record a spend for. Nothing is outstanding, so this decrease cannot
+        // be attributed to anything.
+        snapshot(&pool, "80", "100").await;
+
+        // A new fill of 20 happens. The venue still reports 80, because it has
+        // not absorbed this spend yet.
         spend(&pool, 1, "20").await;
         let state = snapshot(&pool, "80", "100").await;
         assert_eq!(
             state.unproven_spend,
-            dec("0"),
-            "carried credit absorbs the spend"
+            dec("20"),
+            "the earlier decrease must not retire a spend that had not happened \
+             when the decrease was observed"
         );
-        assert_eq!(state.available, dec("80"));
+        assert_eq!(state.available, dec("60"), "80 reported, 20 still held");
+
+        // Only once the venue is observed to fall by this spend's own amount
+        // does the hold come back.
+        let state = snapshot(&pool, "60", "100").await;
+        assert_eq!(state.unproven_spend, dec("0"));
+        assert_eq!(state.available, dec("60"));
+    }
+
+    /// Two lanes read the venue independently. A read issued earlier can return
+    /// later, and applying it would both over-report funds and invent a
+    /// decrease.
+    #[tokio::test]
+    async fn a_read_issued_earlier_is_refused_when_it_arrives_late() {
+        let pool = seed().await;
+        let early = next_read_sequence();
+        let late = next_read_sequence();
+        assert!(early < late, "sequences are monotonic");
+
+        let state = snapshot_at(&pool, "100", "100", late).await;
+        assert_eq!(state.snapshot_min, dec("100"));
+
+        // The older read returns afterwards, reporting a stale 120.
+        let state = snapshot_at(&pool, "120", "120", early).await;
+        assert_eq!(
+            state.snapshot_min,
+            dec("100"),
+            "a stale read must not raise the figure funds are admitted against"
+        );
+
+        // And it cannot retire a spend either.
+        spend(&pool, 1, "20").await;
+        let state = snapshot_at(&pool, "0", "100", early).await;
+        assert_eq!(
+            state.unproven_spend,
+            dec("20"),
+            "a stale read is not evidence that the venue absorbed anything"
+        );
     }
 
     #[tokio::test]

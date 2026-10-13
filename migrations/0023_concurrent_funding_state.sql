@@ -33,10 +33,19 @@ CREATE TABLE account_funds_state (
     observed_balance TEXT,
     observed_allowance TEXT,
     observed_at TEXT,
-    -- Accumulated observed balance decreases that have not yet been used to
-    -- retire an unproven spend. Only a decrease ever adds to this; an
-    -- increase (a deposit, or any other upward move) never does.
-    retirement_credit TEXT NOT NULL DEFAULT '0'
+    -- The decrease the most recent snapshot could not attribute to a spend
+    -- outstanding at the time. Diagnostic only.
+    --
+    -- This is deliberately NOT a general-purpose credit balance. Carrying an
+    -- unattributed decrease forward and spending it against a later fill turns
+    -- a stale venue reading into an over-commitment: a balance that fell for
+    -- some other reason bankrolls the next order, and a venue still reporting
+    -- the old figure never contradicts it.
+    retirement_credit TEXT NOT NULL DEFAULT '0',
+    -- Highest local read sequence whose observation has been accepted. A read
+    -- older than this describes an earlier moment, so applying it would
+    -- over-report spendable funds and could invent or erase a decrease.
+    last_applied_read_seq INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE unproven_collateral_spends (

@@ -340,7 +340,10 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     // The fresh venue figures this sizing was built from, re-applied at the
     // admission transaction so the decision is written against the same
     // observation that justified it rather than a re-read that happened later.
-    let mut collateral_read: Option<(Decimal, Decimal)> = None;
+    let mut collateral_read: Option<(Decimal, Decimal, i64)> = None;
+    // Taken before the venue read is issued, not after it returns, so the
+    // order of observations is the order they were taken.
+    let collateral_read_sequence = super::funds::next_read_sequence();
     // Which sizing branch produced this decision, and the strict sellable
     // read it used. Both are re-checked at admission against the state a
     // concurrent lane could have changed.
@@ -548,12 +551,13 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             // *candidate*: `reverify_admission` re-derives it in the very
             // transaction that persists the decision, which is the only place
             // it can be trusted.
-            collateral_read = Some((strict_collateral, strict_allowance));
+            collateral_read = Some((strict_collateral, strict_allowance, collateral_read_sequence));
             let candidate_collateral = read_collateral_atomically(
                 pool,
                 claimed.account_id,
                 strict_collateral,
                 strict_allowance,
+                collateral_read_sequence,
             )
             .await?;
             let available_collateral = candidate_collateral.available;
@@ -751,12 +755,14 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     // and write on top of the winner. `BEGIN IMMEDIATE` takes the write lock
     // up front, matching the submit gate in `persistent.rs`.
     let admission_span = super::timing::span(super::timing::Stage::Admission);
-    let mut conn = pool
-        .acquire()
-        .await
-        .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    sqlx::query("BEGIN IMMEDIATE")
-        .execute(&mut *conn)
+    // `begin_with` gives a real SQLx transaction, so every early return and
+    // every cancellation after this line rolls back and returns the connection
+    // clean. Hand-rolled `BEGIN IMMEDIATE` + `?` did not: an error between the
+    // begin and the commit would hand the pool a connection with an open
+    // write transaction, which then poisons every later reservation and
+    // fuse write on that database.
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
     // Linearization point. Everything this decision depends on that another
@@ -764,7 +770,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     // lots a balancing decision reads -- is re-derived here, in the same
     // short write transaction that persists the decision.
     if let Some(reason) = reverify_admission(
-        &mut conn,
+        &mut tx,
         claimed,
         &policy,
         collateral_read,
@@ -777,8 +783,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     )
     .await?
     {
-        sqlx::query("ROLLBACK")
-            .execute(&mut *conn)
+        tx.rollback()
             .await
             .map_err(|error| ExecuteError::Database(error.to_string()))?;
         drop(admission_span);
@@ -800,11 +805,10 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     .bind(fees.map(|fee| i64::from(fee.exponent)))
     .bind(planned_fee.to_string())
     .bind(claimed.intent_id)
-    .execute(&mut *conn)
+    .execute(&mut *tx)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    sqlx::query("COMMIT")
-        .execute(&mut *conn)
+    tx.commit()
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
     drop(admission_span);
@@ -1261,28 +1265,25 @@ async fn read_collateral_atomically(
     account_id: i64,
     balance: Decimal,
     allowance: Decimal,
+    read_sequence: i64,
 ) -> Result<super::funds::CollateralState, ExecuteError> {
-    let mut conn = pool
-        .acquire()
-        .await
-        .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    sqlx::query("BEGIN IMMEDIATE")
-        .execute(&mut *conn)
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
     let state = super::funds::record_snapshot_and_read_collateral(
-        &mut conn,
+        &mut tx,
         account_id,
         balance,
         allowance,
         None,
+        read_sequence,
     )
-    .await;
-    sqlx::query("COMMIT")
-        .execute(&mut *conn)
+    .await?;
+    tx.commit()
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    state
+    Ok(state)
 }
 
 /// Re-derives every quantity another lane could have changed, inside the
@@ -1295,10 +1296,10 @@ async fn read_collateral_atomically(
 /// later round against fresh state.
 #[allow(clippy::too_many_arguments)]
 async fn reverify_admission(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     claimed: &ClaimedIntent,
     policy: &super::plan::PolicySnapshot,
-    collateral_read: Option<(Decimal, Decimal)>,
+    collateral_read: Option<(Decimal, Decimal, i64)>,
     planned_qty: Decimal,
     limit_price: Decimal,
     planned_principal: Decimal,
@@ -1308,7 +1309,7 @@ async fn reverify_admission(
 ) -> Result<Option<&'static str>, ExecuteError> {
     match claimed.side {
         Side::Buy => {
-            let Some((balance, allowance)) = collateral_read else {
+            let Some((balance, allowance, read_sequence)) = collateral_read else {
                 return Err(ExecuteError::Database(
                     "a BUY admission must carry its venue collateral read".to_owned(),
                 ));
@@ -1319,6 +1320,7 @@ async fn reverify_admission(
                 balance,
                 allowance,
                 Some(claimed.intent_id),
+                read_sequence,
             )
             .await?;
             let required = planned_principal + planned_fee;
@@ -1409,7 +1411,7 @@ async fn reverify_admission(
 }
 
 async fn position_lot_quantity(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     account_id: i64,
     leader_id: i64,
     token_id: &str,
@@ -1420,7 +1422,7 @@ async fn position_lot_quantity(
     .bind(account_id)
     .bind(leader_id)
     .bind(token_id)
-    .fetch_optional(&mut *conn)
+    .fetch_optional(&mut **conn)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
     match row {
@@ -1432,7 +1434,7 @@ async fn position_lot_quantity(
 }
 
 async fn active_token_reservation(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     account_id: i64,
     token_id: &str,
     exclude_intent_id: i64,
@@ -1444,7 +1446,7 @@ async fn active_token_reservation(
     .bind(account_id)
     .bind(token_id)
     .bind(exclude_intent_id)
-    .fetch_all(&mut *conn)
+    .fetch_all(&mut **conn)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
     let mut total = Decimal::ZERO;
@@ -1460,7 +1462,7 @@ async fn active_token_reservation(
 /// admission point where the read must see the same snapshot the decision is
 /// written against.
 async fn same_market_lot_quantities_with_conn(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     account_id: i64,
     leader_id: i64,
     token_id: &str,
@@ -1481,7 +1483,7 @@ async fn same_market_lot_quantities_with_conn(
     .bind(leader_id)
     .bind(intent_id)
     .bind(leader_id)
-    .fetch_all(&mut *conn)
+    .fetch_all(&mut **conn)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
 

@@ -703,3 +703,5 @@ mod tests {
         );
     }
 }
+
+// Touched so an edited migration is re-embedded; see build.rs.
