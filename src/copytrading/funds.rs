@@ -403,22 +403,39 @@ pub async fn record_realized_spend(
     Ok(())
 }
 
-/// Retires part of a recorded spend against per-attempt evidence that the
-/// venue has already reflected the money.
+/// Retires part of a recorded spend against evidence the caller has
+/// already established. The caller owns the transaction.
 ///
-/// `evidence_amount` is the USDC figure the evidence proves the venue has
-/// taken for this attempt. It must be compared against `amount_usdc` -- a
-/// retire-by-evidence update is allowed only up to the recorded amount, so a
-/// duplicate call with a smaller amount does nothing and a duplicate call
-/// with the same amount is idempotent.
+/// # This function establishes nothing on its own
 ///
-/// The caller owns the transaction. Call this when the venue's
-/// authenticated trade-history query has returned a trade whose
-/// `taker_order_id` matches the attempt's `expected_taker_order_id` and
-/// whose fill size covers `evidence_amount`. A retry-safe monotonically
-/// non-decreasing update is the only safe shape: a receipt alone is not
-/// proof the venue has caught up; a repeated balance read is not proof
-/// either; only a matching trade row is.
+/// It takes an amount from its caller, caps it at the recorded
+/// `amount_usdc`, and writes it monotonically non-decreasingly so a
+/// replayed call with a smaller or equal amount does nothing. That is the
+/// whole of what it does: it validates no evidence, consults no venue, and
+/// is bound to no balance snapshot.
+///
+/// **The caller must prove that this spend is already reflected in the
+/// balance snapshot the engine is admitting against.** That binding is the
+/// open design question, and it is not answered by any signal currently
+/// wired. In particular:
+///
+///   * A matching row in the venue's authenticated trade history is *not*
+///     sufficient on its own. It proves the venue named this order; it
+///     says nothing about whether the balance figure the engine just read
+///     already reflects it. The tenth review showed that charging a
+///     balance decrease to a confirmed spend cannot bridge that gap
+///     either -- a same-amount unrelated transfer is indistinguishable
+///     from the venue absorbing our fill, so the two facts never agree on
+///     attribution no matter how often they line up.
+///   * A receipt alone is not proof the venue has caught up.
+///   * A repeated balance read is not proof of anything.
+///   * An amount or time threshold on a balance decrease is not proof and
+///     must not be reintroduced.
+///
+/// Nothing in production calls this yet, and that is deliberate. Until the
+/// evidence contract above is decided and a caller can meet it, no hold is
+/// ever released; see [`record_snapshot_and_read_collateral`] for the
+/// resulting cost.
 pub async fn retire_spend_with_evidence(
     conn: &mut SqliteConnection,
     order_attempt_id: i64,

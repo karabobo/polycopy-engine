@@ -132,28 +132,35 @@ No local signal can detect that. A quiet local epoch proves nothing changed
 locally; a repeated read of the same number proves nothing about the venue.
 Neither is evidence of absorption, and neither is used.
 
-A decrease may only retire spend that was **already outstanding when the
-decrease was observed**. Whatever cannot be attributed at that moment is
-dropped and recorded in `account_funds_state.unattributed_decrease_usdc` for
-operators. It is never banked: carrying an unattributed decrease forward and
-spending it against a later fill turns a stale venue reading into an
-over-commitment, because a balance that fell for some other reason bankrolls
-the next order and a venue still reporting the old figure never contradicts
-it.
+A decrease is not evidence of absorption either, and this is the part that
+took the longest to get right. The venue exposes **one scalar**. A drop that
+equals a confirmed spend's amount is equally consistent with the venue
+absorbing our fill and with someone transferring the same figure out, and no
+amount of agreement between the two closes that gap. Three schemes were built
+and rejected in review for exactly this reason: charging the drop by amount
+coverage, bounding it by the outstanding spend set, and accumulating it across
+partial reflections. Each bounded *how much* could be released; none ever
+established *whose* money the decrease was.
+
+So a decrease releases nothing. It is recorded in
+`account_funds_state.unattributed_decrease_usdc` for operators -- the most
+recent decrease observed, not the last one applied, because one venue read is
+applied twice and the second pass would otherwise erase it -- and is never
+spent.
 
 Concurrent reads can also arrive out of order, so every read carries a
 monotonic local sequence taken *before* it is issued. A read older than the
 last applied one is refused outright: it neither updates the baseline nor
-retires spend, and availability falls back to the newest stored snapshot.
+touches the diagnostic, and availability falls back to the newest stored
+snapshot.
 
-So a completed spend is recorded as an **unproven collateral spend** and
-stays held until a later venue read is *observed to fall* by at least that
-amount:
+A completed spend is therefore recorded as an **unproven collateral spend** and
+stays held:
 
 ```text
 available = min(observed balance, observed allowance)
          - reservations held by other in-flight intents
-         - unproven spends not yet observed as absorbed
+         - unproven spends
 ```
 
 Every term is either read from the venue or an upper bound on money that may
@@ -161,11 +168,13 @@ already be gone, so `available` can lag reality but never lead it.
 
 Details that matter:
 
-* **Retirement is partial and FIFO.** A decrease that covers half a spend
-  retires half of it. Retiring a whole row with a partial decrease would
-  release funds the venue was never shown to take.
-* **Unused decrease carries forward.** A balance drop observed before the
-  spend it will eventually cover must still be available to absorb it.
+* **Nothing releases a hold yet.** `retire_spend_with_evidence` exists and has
+  the right shape -- cap at the recorded amount, monotonic, so replay is
+  idempotent -- but nothing in production calls it, because it validates
+  nothing and is bound to no balance snapshot. Its caller would have to prove
+  that the spend is already reflected in the snapshot being admitted against.
+  That proof is the open design question and is why this branch is not
+  enabled.
 * **A rise is never evidence.** Deposits and other upward moves retire
   nothing.
 * **Recording is idempotent per order attempt**, so replaying a receipt
@@ -179,25 +188,30 @@ Details that matter:
   nothing.
 * **Actual size, not planned size.** A real fill larger than planned is
   booked at its real size and is never refused to protect a plan; the
-  surplus simply stays held until the venue shows the decrease. A maker fill
-  with no principal in its receipt is charged at its signed limit price,
-  which over-states rather than under-states.
+  surplus simply stays held. A maker fill with no principal in its receipt is
+  charged at its signed limit price, which over-states rather than
+  under-states.
 * **Restart-safe.** Both tables are durable, so a restart cannot lose the
   hold.
-* **Cost when the venue lags.** If the venue never shows the decrease, the
-  funds stay held and admission is refused. That is the correct answer when
-  the engine cannot prove the money came back, and it is the one behaviour
-  an owner should watch after any venue change.
+* **The cost is not small and is deliberate.** With no release path wired,
+  every fill lowers `available` permanently and rows never leave
+  `unproven_collateral_spends`. An account that keeps trading will consume its
+  available collateral and then be refused. That is the safe direction to fail
+  in -- a number below reality rather than above it -- and it is an explicit
+  owner decision, not a defect awaiting review.
 
 ### Known residual risk
 
-Retirement credits an observed decrease to the oldest unproven spends. That
-is exact when this engine is the only actor on the account, which the process
-lock and the single-account configuration enforce. If the owner ever lets
-another process move this account's collateral, an external movement could be
-credited against this engine's spend. A per-attempt venue confirmation
-endpoint would remove the assumption; today it is an owner-level constraint,
-not a code-level guarantee.
+The retirement rule is absent rather than approximate, so there is no
+external-movement ambiguity to price: no decrease can reach a spend at all.
+The residual risk has moved. It is that the engine holds collateral it could
+recover, and that a live account is therefore liveness-limited by how much it
+has already spent. The open question is what venue fact -- a per-order
+settlement status, a position reconciliation, or something else -- proves a
+spend is *already inside the balance figure being admitted against*. Until
+that exists, any scheme that tries to infer it from a balance decrease will
+reintroduce the over-commitment this branch spent four review rounds
+removing.
 
 ## GTD queries
 
