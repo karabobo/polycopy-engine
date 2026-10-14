@@ -28,24 +28,36 @@
 //! this by asking whether its *local* state changed: a quiet local epoch only
 //! proves nothing changed locally, not that the venue has caught up.
 //!
-//! So no local signal is trusted. A completed spend is recorded as an
-//! **unproven** collateral spend and stays held until a *later* venue read is
-//! **observed to fall** by at least that much. A repeated read of the same
+//! So no local signal is trusted, and a completed spend is recorded as an
+//! **unproven** collateral spend that stays held. A repeated read of the same
 //! number, an idle epoch, or elapsed time never retire it.
+//!
+//! Nor does a *decrease*. The venue exposes one scalar, so a drop that
+//! equals a confirmed spend's amount is equally consistent with the venue
+//! absorbing our fill and with an unrelated transfer of the same size.
+//! Several attempts have tried to charge the drop to the right spend --
+//! bounded by the spend's amount, bounded by the outstanding set,
+//! accumulated across partial reflections -- and every one of them bounded
+//! only *how much* could be released, never *whose* money it was. So the
+//! balance observation is now diagnostic only: the decrease is recorded in
+//! `unattributed_decrease_usdc` for an operator and releases nothing.
 //!
 //! The resulting invariant, which is what makes concurrency safe:
 //!
 //! ```text
 //! available = min(observed balance, observed allowance)
 //!          - reservations held by other in-flight intents
-//!          - unproven spends not yet observed as absorbed
+//!          - unproven spends
 //! ```
 //!
 //! Every term is either read from the venue or a local upper bound on money
 //! that may already be gone, so `available` can lag reality but never lead
-//! it. The cost is deliberate: a venue that never shows the decrease leaves
-//! the funds held and admission refused, which is the correct answer when
-//! the engine cannot prove the money came back.
+//! it. The cost is deliberate and currently steep: with no retirement path
+//! wired, every fill lowers `available` permanently, so an account that
+//! trades will eventually refuse admission. That is the right direction to
+//! fail in -- a number below reality rather than above it -- and it is why
+//! choosing and wiring a per-spend evidence source is the open decision
+//! blocking this work.
 
 use std::fmt;
 use std::str::FromStr;
@@ -187,26 +199,27 @@ pub async fn record_snapshot_and_read_collateral(
     let accepted = read_sequence >= last_applied_seq;
 
     if accepted {
-        // A decrease may only be charged against a spend the venue had
-        // **already named** when the decrease was observed. The first
-        // observation has nothing to compare against and proves nothing.
+        // The decrease is recorded and nothing else happens with it.
         //
-        // The spend set is the whole point. A decrease that arrives while
-        // nothing trade-confirmed is outstanding is evidence about
-        // *something* -- an external transfer out, a larger transfer,
-        // another account's order -- but it is not evidence about any
-        // spend of this account. Banking it turns a stale venue reading
-        // into credit that a later fill can spend: two transfers of 6
-        // taken while the account held no orders leave 12 behind, and the
-        // next 10.2 fill is released from money the venue never took.
+        // An earlier shape banked it into a pool and spent the pool
+        // against venue-named spends. Every bound added to that pool --
+        // by size, by outstanding set, by accumulation across partial
+        // reflections -- bounded *how much* it could release without ever
+        // establishing *whose* money the decrease was. The venue exposes a
+        // single scalar, so a decrease that equals a confirmed spend's
+        // amount is equally consistent with the venue absorbing our fill
+        // and with someone transferring the same figure out. Charging the
+        // spend either way hands back collateral the venue never took and
+        // admits the next order against the difference.
         //
-        // The first observation has nothing to compare against and proves
-        // nothing. `eligible` is therefore read *before* the decrease is
-        // spent, and the pool is bounded by it: an entry can never be
-        // larger than the venue-named spend set it may be charged against,
-        // and it cannot outlive that set either -- a non-empty leftover
-        // means some spend still has a remaining portion, so the next
-        // observation recomputes it against whatever is still outstanding.
+        // So the balance observation stops releasing holds entirely. The
+        // cost is real and is not hidden: an unproven spend now stays
+        // held until a per-spend evidence source is chosen and wired, and
+        // `available` falls with every fill until then, which can refuse
+        // admission on a venue whose history or balance lags. That is the
+        // correct direction to fail in -- a lower number than reality
+        // rather than a higher one -- but it is a behavioural change an
+        // owner has to accept, not a free win.
         let decrease = match previous_balance.as_deref() {
             Some(previous) => {
                 let previous = parse_decimal(previous, "account_funds_state.observed_balance")?;
@@ -214,33 +227,26 @@ pub async fn record_snapshot_and_read_collateral(
             }
             None => Decimal::ZERO,
         };
-        let prior_pool = previous_unattributed
+        // The first observation has nothing to compare against, so it
+        // proves nothing and records nothing.
+        let previous_decrease = previous_unattributed
             .as_deref()
             .map(|value| parse_decimal(value, "account_funds_state.unattributed_decrease_usdc"))
             .transpose()?
             .unwrap_or(Decimal::ZERO);
-        let eligible = trade_confirmed_spend_total(conn, account_id).await?;
-        let pool = if eligible <= Decimal::ZERO {
-            // Nothing the venue has named is outstanding, so this
-            // observation funds nothing and the carried pool has nothing
-            // left to retire. Both are dropped rather than banked.
-            Decimal::ZERO
+        // One venue read is applied twice: once as the candidate that
+        // sizing was built from, and again inside the admission
+        // transaction. The second pass sees no decrease, because the
+        // first already moved the baseline, so recording that zero would
+        // erase the only record an operator has that the balance moved.
+        // The column therefore holds the most recent decrease *observed*,
+        // replaced by the next one, and never spent.
+        let recorded_decrease = if decrease > Decimal::ZERO {
+            decrease
         } else {
-            (prior_pool + decrease).min(eligible)
+            previous_decrease
         };
 
-        // Consume the pool against venue-named spends, oldest first. A
-        // spend is eligible for retirement only once the venue's history
-        // has named its order id; matching the pool's size alone is never
-        // sufficient.
-        let remaining_pool = retire_trade_confirmed_spends(conn, account_id, pool).await?;
-
-        // One venue read is applied twice: once as the candidate that sizing
-        // was built from, and again inside the admission transaction. The
-        // second pass sees no decrease, because the first already moved the
-        // baseline, so writing its zero here would erase the record of the
-        // decrease an operator needs to see. The column therefore keeps the
-        // leftover pool rather than resetting to zero on every pass.
         sqlx::query(
             "UPDATE account_funds_state SET funds_epoch = funds_epoch + 1, \
              observed_balance = ?, observed_allowance = ?, \
@@ -250,7 +256,7 @@ pub async fn record_snapshot_and_read_collateral(
         )
         .bind(balance.to_string())
         .bind(allowance.to_string())
-        .bind(remaining_pool.to_string())
+        .bind(recorded_decrease.to_string())
         .bind(read_sequence)
         .bind(account_id)
         .execute(&mut *conn)
@@ -293,111 +299,6 @@ pub async fn record_snapshot_and_read_collateral(
         unproven_spend: unproven,
         available: (snapshot_min - reserved - unproven).max(Decimal::ZERO),
     })
-}
-
-/// Total still-unretired amount of this account's **venue-named** spends.
-///
-/// This is the only spend set a balance decrease may ever be charged
-/// against, so it is what bounds the unattributed pool: a decrease taken
-/// while this is zero cannot be attributed to anything, and a pool entry
-/// is never larger than the set it may be spent against.
-async fn trade_confirmed_spend_total(
-    conn: &mut SqliteConnection,
-    account_id: i64,
-) -> Result<Decimal, ExecuteError> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT amount_usdc, retired_usdc FROM unproven_collateral_spends \
-         WHERE account_id = ? AND trade_confirmed = 1",
-    )
-    .bind(account_id)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(db_error)?;
-    let mut total = Decimal::ZERO;
-    for (amount, retired) in rows {
-        let amount = parse_decimal(&amount, "unproven_collateral_spends.amount_usdc")?;
-        let retired = parse_decimal(&retired, "unproven_collateral_spends.retired_usdc")?;
-        total += (amount - retired).max(Decimal::ZERO);
-    }
-    Ok(total)
-}
-
-/// Attributes a fresh balance decrease to trade-confirmed unproven
-/// spends, oldest first. A spend is eligible only when
-/// `trade_confirmed = 1`, which is set by the per-attempt trade-history
-/// pass and which means the venue has named its order id. Without that
-/// confirmation an external transfer of the same amount could not be
-/// distinguished from our spend.
-///
-/// Walks every still-trade-confirmed spend in FIFO order and consumes
-/// `pool` against each spend's unretired portion. `pool` is already
-/// bounded by the same spend set (see [`trade_confirmed_spend_total`]),
-/// so a spend whose confirmation landed *after* the venue's balance
-/// dropped is still retired once a later decrease covers it, while a
-/// decrease taken when nothing venue-named was outstanding is never
-/// banked at all.
-///
-/// Returns the leftover pool that could not be attributed, so the
-/// caller can persist it as `unattributed_decrease_usdc` for the
-/// next observation to consume from.
-///
-/// `pool` is consumed in FIFO order across spends but is never
-/// partially split against a single spend -- if the pool is short
-/// of a spend's remaining portion the function stops, the spend is
-/// held, and the pool carries over. Splitting would manufacture
-/// credit on a coincidental drop that happens to match a spend's
-/// amount exactly.
-async fn retire_trade_confirmed_spends(
-    conn: &mut SqliteConnection,
-    account_id: i64,
-    mut pool: Decimal,
-) -> Result<Decimal, ExecuteError> {
-    if pool <= Decimal::ZERO {
-        return Ok(Decimal::ZERO);
-    }
-    type Row = (i64, String, String);
-    let rows: Vec<Row> = sqlx::query_as(
-        "SELECT id, amount_usdc, retired_usdc FROM unproven_collateral_spends \
-         WHERE account_id = ? AND trade_confirmed = 1 \
-         AND CAST(amount_usdc AS REAL) > CAST(retired_usdc AS REAL) \
-         ORDER BY id",
-    )
-    .bind(account_id)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(db_error)?;
-    for (spend_id, amount_text, retired_text) in rows {
-        if pool <= Decimal::ZERO {
-            break;
-        }
-        let amount = parse_decimal(&amount_text, "unproven_collateral_spends.amount_usdc")?;
-        let retired = parse_decimal(&retired_text, "unproven_collateral_spends.retired_usdc")?;
-        let remaining = (amount - retired).max(Decimal::ZERO);
-        if remaining <= Decimal::ZERO {
-            continue;
-        }
-        // A smaller-than-remaining pool cannot retire this spend:
-        // either an external transfer is consuming the pool, or this
-        // spend's drop has not fully landed yet. Either way, do not
-        // partial-retire -- a partial retirement would create
-        // committed credit on evidence that does not cover the full
-        // spend. Wait for more unattributed balance to land.
-        if pool < remaining {
-            break;
-        }
-        let consume = remaining;
-        let next_retired = retired + consume;
-        sqlx::query(
-            "UPDATE unproven_collateral_spends SET retired_usdc = ? WHERE id = ?",
-        )
-        .bind(next_retired.to_string())
-        .bind(spend_id)
-        .execute(&mut *conn)
-        .await
-        .map_err(db_error)?;
-        pool -= consume;
-    }
-    Ok(pool)
 }
 
 /// Sums principal plus fees reserved by in-flight BUY intents.
@@ -1001,12 +902,12 @@ mod protocol_tests {
         }
     }
 
-    /// Strict rule under the new model: a balance observation alone never
-    /// retires an unproven spend. The hold remains intact regardless of how
-    /// the venue figure moves; retirement happens only on an explicit
-    /// per-spend confirmation (a venue receipt or a matching trade-history
-    /// row). The earlier "balance drop retires" test documented the
-    /// pre-P1-1 behaviour and is deliberately removed.
+    /// Strict rule: a balance observation never retires an unproven
+    /// spend, however far the venue figure moves. Not even a per-spend
+    /// confirmation does today -- trade history establishes that the
+    /// venue *named* our order, which is not the same as proving the
+    /// balance figure we admit against already reflects it. Until an
+    /// evidence source that bridges those two is chosen, the hold stays.
     #[tokio::test]
     async fn an_observed_decrease_does_not_retire_a_spend_without_per_spend_confirmation() {
         let pool = seed().await;
@@ -1168,14 +1069,11 @@ mod protocol_tests {
         );
     }
 
-    /// Strict attribution rule. A balance decrease can only retire a spend
-    /// that was already in the ledger when the venue figure was observed;
-    /// a spend whose `created_at` is strictly after the snapshot's
-    /// `observed_at` cannot have caused the drop, and attributing the
-    /// decrease to it would hand back money the venue never took. A spend
-    /// at-or-before the observed time is eligible: a created_at equal to
-    /// observed_at is the natural rounding case for a spend committed
-    /// immediately before the snapshot took its millisecond-aligned clock.
+    /// Strict attribution rule. No balance observation retires a spend, so
+    /// `created_at` no longer decides anything here: the drop is recorded
+    /// as a diagnostic and the hold stays whatever the ledger says. The
+    /// test keeps both a normally dated and a future-dated spend so the
+    /// assertion holds for the general case rather than one ordering.
     #[tokio::test]
     async fn no_balance_observation_retires_a_spend() {
         let pool = seed().await;

@@ -4005,17 +4005,18 @@ async fn ninth_funds_decreases_with_nothing_confirmed_outstanding_must_not_fund_
         *balance = dec("89.8");
     }
     drive_reconciliation(&runner, 4).await;
-    let opening_retired: String = sqlx::query_scalar(
-        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    let opening_confirmed: i64 = sqlx::query_scalar(
+        "SELECT trade_confirmed FROM unproven_collateral_spends WHERE intent_id = ?",
     )
     .bind(opening)
     .fetch_one(&pool)
     .await
     .expect("opening spend row");
-    assert!(
-        dec(&opening_retired) > rust_decimal::Decimal::ZERO,
-        "precondition: the venue-named spend must be fully retired by its own decrease, \
-         leaving nothing outstanding; got retired_usdc={opening_retired}"
+    assert_eq!(
+        opening_confirmed, 1,
+        "precondition: the opening spend must be venue-named, so the two external \
+         transfers below land while a venue-named spend is outstanding -- the case the \
+         ninth round's cap was supposed to cover"
     );
 
     // The balance now falls by 6 and then another 6 for reasons the engine
