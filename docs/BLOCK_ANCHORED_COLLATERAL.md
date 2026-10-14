@@ -24,9 +24,11 @@ to the reader:**
 - **Neither candidate approach is a proven precondition.** §6.3 demotes both to
   candidates with stated, undischarged limitations. Option A is a scan, not a
   proof. Option B's allowance check cannot establish exclusive control at all.
-- **Coverage arithmetic must not deduct twice.** §6.4 works one partial fill
-  through end to end, and requires deduplication by event identity rather than
-  by monotonicity.
+- **Coverage arithmetic must be one definition, applied once.** §6.4 works one
+  partial fill through end to end: coverage is deducted once, `proven` is a
+  cumulative set-sum rather than this round's additions, deduplication is by
+  event identity rather than by monotonicity, and an anomalous event is refused
+  before it reaches the arithmetic rather than capped inside it.
 
 ---
 
@@ -245,9 +247,10 @@ required, and each is a distinct obligation:
    Error, timeout or an inconsistent answer yields no coverage. It is never an
    empty result and never a "no fills found".
 
-The ancestry walk has a real cost — up to `CONFIRMATION_DEPTH` header fetches per
-verified event unless the engine keeps an incremental chain store. That cost is a
-design input to be sized, not an afterthought.
+The ancestry walk has a real cost — `B − event_block` header fetches per verified
+event, which is unbounded by the confirmation depth, unless the engine keeps an
+incremental chain store. That cost is a design input to be sized, not an
+afterthought.
 
 ### 5.3 What `B` buys
 
@@ -440,19 +443,43 @@ reports 2 held when 6 is correct. Coverage must be deducted **once**.
 **The rule.**
 
 ```text
-proven(attempt, B)    = Σ { event.amount
-                            : event ∈ verified-ancestors-of-B,
-                              event belongs to this attempt,
-                              event.id ∉ already_applied }
+proven(attempt, B) = Σ { event.amount
+                        : event ∈ E(attempt, B) }
 
-applied_coverage      = min(amount_usdc, max(previous_applied, proven(attempt, B)))
+  where E(attempt, B) is the persisted, deduplicated set of settlement
+  events that belong to this attempt and are verified ancestors of B
 
-held(attempt)         = amount_usdc − applied_coverage
+applied_coverage   = min(amount_usdc, proven(attempt, B))
+
+held(attempt)      = amount_usdc − applied_coverage
 ```
+
+`proven` is the **cumulative** sum over the whole event set, not the events
+added since the last pass. An earlier draft excluded `already_applied` from the
+sum and then took `max(previous_applied, proven)`; the two halves disagreed. With
+"new events only" in the numerator, batch 1 at 4.00 and a second batch at 6.00
+give `max(4.00, 6.00) = 6.00` and leave 4.00 held — not the 10.00 the worked
+example asserts. One definition, used consistently.
 
 `applied_coverage` **is** what the existing `retired_usdc` column holds. It is
 not an additional term beside `proven_usdc`; keeping both names and subtracting
 both is the bug. One number, subtracted once.
+
+**`max()` is deliberately absent.** Under normal forward progress the cumulative
+set only grows, so coverage rises without needing a guard. But if a rebuild
+finds *fewer* verified events than before — evidence lost its chain membership,
+or a membership error is found — `max(previous, proven)` would keep the old,
+higher value and release collateral that is no longer proven. That is the
+failure mode §5.4 exists to catch, and clamping would hide it. A coverage
+figure that decreases is therefore not clamped: it is routed into the §5.4
+reorg-recovery flow, which stops admission and rebuilds from scratch.
+
+**The `min()` in `applied_coverage` is a last-resort bound, not the anomaly
+handler.** The ordering matters: an event is validated *before* it enters
+`E(attempt, B)` at all, so an over-reporting or malformed event is stopped
+earlier and never reaches the arithmetic. If the cap is ever actually reached,
+that is a signal the validation step failed — not a routine outcome, and not a
+substitute for the reconciliation path below.
 
 **Worked example.**
 
@@ -462,7 +489,7 @@ both is the bug. One number, subtracted once.
 | Batch 1 settles | `e₁`, reports 4.00, verified ancestor of `B` | 4.00 | 4.00 | **6.00** |
 | Re-scan finds `e₁` again | `e₁`, duplicate | 4.00 | 4.00 | **6.00** |
 | Batch 2 settles | `e₂`, reports 6.00, verified ancestor of `B` | 10.00 | 10.00 | **0.00** |
-| Malformed stream reports 20.00 | `e₃`, over-reported | 20.00 | 10.00 (capped) | **0.00** |
+| On-chain deduction exceeds the ledger (a trusted event reporting 20.00 against a 10.00 booking) | `e₃`, verified but over-reported | 20.00 | not auto-applied — reconciliation opened, hold unchanged | **10.00** |
 
 The third row is why **deduplication is by event identity — transaction hash
 plus log index — and not by monotonicity.** "Monotonically non-decreasing, so
@@ -470,9 +497,23 @@ replay is idempotent" was the earlier justification, and it is wrong for an
 accumulating model: monotonicity stops a *smaller* value from winning, but a
 re-scan that adds per-event without tracking identity adds 4.00 twice and
 releases 8.00 against a 4.00 deduction. Coverage must be a set-sum over
-distinct event identities, with the persisted value acting as a cache and
-`max()` as the forward guard. The cap in the last row is what stops a malformed
-or duplicated stream from releasing more than the engine ever recorded.
+distinct event identities. The persisted value is a cache of that set, not an
+independent accumulator.
+
+**Anomalous evidence is refused, not capped.** The last row above was wrong and
+is worth separating carefully, because two different things look alike:
+
+- A **trusted** on-chain deduction that exceeds the local booking is a real
+  accounting discrepancy. The event enters the evidence set, the discrepancy is
+  surfaced for reconciliation, and the hold stays as it was. Applying a cap here
+  would quietly discard a genuine signal that the ledger disagrees with the
+  chain.
+- **Malformed input, an identity conflict between the venue and the chain, or a
+  decode failure does not enter the evidence set at all.** It is not evidence,
+  and no arithmetic on it is meaningful.
+
+A cap bounds the size of an update. It cannot make anomalous evidence
+trustworthy, and it must not be used as the handling rule for either case.
 
 **Fees.** `amount_usdc` is booked at realised size and includes the taker fee.
 Proven coverage counts only what the event itself evidences. If the on-chain
@@ -551,7 +592,7 @@ stands; "refused" means admission is impossible, not merely reduced.
 |---|---|---|---|
 | 1 | External withdrawal after block `B`, no local spend | Outflow netted if it is observed in `(B, H]`; anything after `H` is unhandled by design and must not be claimed as covered | Reporting the snapshot figure as current — there is no local hold to keep, so "held" is not an answer |
 | 1b | External withdrawal at `H+1`, before the engine submits | Not detectable locally; the venue is the only arbiter. Must be stated as an accepted limit, not modelled as solved | Claiming the scan makes `available` never overestimate |
-| 2 | External deposit after block B | Inflow netted in; never creates a hold | Treating a rise as absorption of anything |
+| 2 | External deposit after block `B` | Credited only once the inflow policy (§6.2) is chosen and satisfied; never creates a hold | Treating any observed rise as spendable, or as absorption |
 | 3 | New spend recorded during the confirmation wait | Held; its event is after `B` | Covering it because the clock moved on |
 | 4 | Taker fee not present in the on-chain event | The fee portion stays held; it is not assumed deducted | Understating proven coverage by the fee |
 | 5 | Partial fill, remaining order live | Proven coverage covers only the settled batches; the remainder stays held | Retiring the whole `amount_usdc` because one event was found |
