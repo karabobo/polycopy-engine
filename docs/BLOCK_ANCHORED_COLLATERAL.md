@@ -7,19 +7,26 @@ is still not enabled. This is the investigation the tenth review asked for: what
 verifiable fact could stand in for the balance decrease that four review rounds
 removed.
 
-**Two known gaps in this draft, both material, stated up front rather than left
+**Four known gaps in this draft, all material, stated up front rather than left
 to the reader:**
 
 - **A historical balance does not, by itself, license spending today.** Even
   with a perfect anchor between a snapshot and a settlement, collateral can
-  leave the account after the snapshot block for reasons the ledger never
-  recorded. §6.1 states the condition under which the formula is sound and what
-  happens when it does not hold.
+  leave the account after the scan head for reasons no local hold corresponds
+  to. §6.2 splits this into three time regimes and says plainly that without
+  exclusive account control or an atomic constraint at the venue, this design
+  can claim soundness **as of block `B`** and nothing stronger.
 - **Block height is not chain identity.** Comparing `e ≤ B` proves two numbers
   are ordered, not that both facts came from one chain. §5.2 specifies the
-  hash binding, ancestry proof and fork handling that are required, and §5.4
-  what must happen when an already-released event loses its chain membership.
-  Merely refusing the *next* snapshot is not sufficient.
+  hash binding, the backwards ancestry walk and the fork handling that are
+  required, and §5.4 what must happen when an already-released event loses its
+  chain membership. Merely refusing the *next* snapshot is not sufficient.
+- **Neither candidate approach is a proven precondition.** §6.3 demotes both to
+  candidates with stated, undischarged limitations. Option A is a scan, not a
+  proof. Option B's allowance check cannot establish exclusive control at all.
+- **Coverage arithmetic must not deduct twice.** §6.4 works one partial fill
+  through end to end, and requires deduplication by event identity rather than
+  by monotonicity.
 
 ---
 
@@ -134,10 +141,11 @@ A snapshot is a persisted, versioned record. One per account per advance.
   recorded **for comparison and diagnostics only**
 - `chain_valid` — sticky flag, cleared when evidence loses chain membership
   (§5.4). While cleared, BUY admission is refused outright.
-- `precondition_kind` and `precondition_checked_at` — which of §6.1's options
-  this snapshot was admitted under, and when it was last verified. A snapshot
-  whose precondition has not been checked within its stated interval cannot
-  authorize a release.
+- `scan_head` — the `H` the flow scan reached, since R2's boundary (§6.2)
+- `precondition_kind` and `precondition_checked_at` — which §6.3 candidate this
+  snapshot was evaluated under, and when. Recorded as *not discharged* until
+  the limitations in §6.3 are answered; a snapshot whose precondition is not
+  discharged cannot authorize a release.
 
 **Provenance**
 
@@ -152,8 +160,12 @@ A snapshot is a persisted, versioned record. One per account per advance.
 - the block number **and block hash** the event was included in
 - the verified ancestry path from that block to the snapshot block (§5.2), or a
   reference to a cached, previously verified one
-- `proven_usdc` accumulated for that attempt so far — an amount, not a flag
-  (§6.2)
+- `proven` — the sum over **distinct** event identities (transaction hash plus
+  log index) of events verified as ancestors of `B`; an amount, not a flag
+  (§6.4)
+- `applied_coverage` — the deduplicated figure actually applied against
+  `amount_usdc`, capped and moved forward by `max()`; this is what the existing
+  `retired_usdc` column holds (§6.4)
 
 The venue trade history remains part of coverage — it is what establishes that
 the event belongs to *this* attempt rather than to some other order id — but it
@@ -208,9 +220,23 @@ required, and each is a distinct obligation:
 2. **Ancestry is verified, not inferred from height.** Each settlement event
    carries its own `blockHash` from `eth_getLogs`. Before that event is allowed
    to release anything, the engine must establish that the event's block is an
-   ancestor of `B` — by walking `parentHash` links from the event's block up to
-   `B`, or by an equivalent verified path. A height comparison alone is not
-   sufficient and must not be used as a shortcut.
+   ancestor of `B`.
+
+   The walk runs **from `B` backwards** to the event's block, following
+   `parentHash` at each step — newer to older, not the other way round. An
+   earlier draft of this document had the direction reversed; walking forward
+   from the event would only confirm the event's own lineage, which is not the
+   question being asked.
+
+   The walk length is `B − event_block`, and it is **not** bounded by
+   `CONFIRMATION_DEPTH`. The confirmation depth governs how stale the *snapshot*
+   is; it says nothing about how far back a particular event sits. An order
+   submitted long ago and settled late, or an event re-verified during a
+   rebuild, can be arbitrarily far below `B`, and the design must handle that
+   distance rather than assume it fits inside the window. Practical mitigations
+   — an incremental header chain store, or verifying at most the events that a
+   given snapshot advance actually depends on — are engineering decisions with
+   real costs, not details to be waved at.
 3. **Same height, different hash is a fork, not an update.** If a snapshot at
    `B` arrives with a hash that differs from the stored hash for `B`, the chain
    moved underneath the engine. Admission is refused outright; it is not
@@ -227,7 +253,7 @@ design input to be sized, not an afterthought.
 
 If the event is a verified ancestor of `B`, the balance read at `B` reflects all
 state through `B`, so the deduction is inside the figure being admitted against —
-subject entirely to §6.1. Nothing after `B` is assumed. A spend whose event lands
+subject entirely to §6.1 and §6.2. Nothing after `B` is assumed. A spend whose event lands
 after `B` is not covered, and its hold stands, because the money is not yet
 inside the figure.
 
@@ -272,7 +298,7 @@ against evidence already used.
 
 ## 6. Computation rules
 
-### 6.1 The formula, and the condition it is sound under
+### 6.1 The formula, and what it does not establish
 
 ```text
 available(B) = onchain_balance(B)
@@ -280,81 +306,184 @@ available(B) = onchain_balance(B)
              - Σ { effective reservations held by in-flight BUY intents }
 ```
 
-Every term is non-negative-subtracting; the result is floored at zero. But this
-formula has a hole, and stating it is the point of this section.
+This is the **historical** accounting: what was provable at block `B`. It is not
+a statement about the instant an order is submitted.
 
 **The hole.** Nothing in those terms accounts for collateral that left the
-account *after* block B for a reason the ledger never recorded. Balance 100 at B;
-afterwards an external party withdraws 80; the engine records no new spend.
-`onchain_balance(B)` is still 100, no spend is uncovered, no reservation is
-held, so the formula reports 100 available while the account holds 20. The
-engine would then admit orders against 80 USDC that is gone.
+account *after* block `B` for a reason the ledger never recorded. Balance 100 at
+`B`; afterwards an external party withdraws 80; the engine records no new spend.
+`onchain_balance(B)` is still 100, nothing is uncovered, no reservation is
+held, so the formula reports 100 available against a real 20.
 
-Matrix row 1 in §9 previously answered this with "the hold stands". That was
-wrong: an external withdrawal has no local hold to keep. There is nothing to
-hold.
+An earlier draft answered this with "the hold stands". That was wrong: an
+external withdrawal has no local hold to keep. There is nothing to hold.
 
-**The venue's rejection does not fill the gap either.** The venue may refuse an
-order it cannot fund, which helps in practice. But that is a mitigation at the
-venue's own tempo and on the venue's own accounting, and leaning on it requires
-exactly the two things §2 says are unproven — that it is timely, and that it is
-consistent with the same collateral the chain figure describes. It may be added
-as defence in depth once proven; it may not be assumed, and it may not stand in
-for the proof.
+### 6.2 Three time regimes, kept apart
 
-**The model is therefore sound only under an explicit precondition, which has two
-acceptable forms. The design must pick one and check it, every snapshot.**
+The most important thing this document has to stop conflating is *when* each
+fact is true. There are three regimes, and a release decision has to be
+justified in all three.
 
-*Option A — enumerable outflows.* Enumerate the holder's collateral-token
-`Transfer` events over `(B, head]` and subtract every net outflow not already
-accounted for by a recorded spend, adding net inflows. This closes the hole by
-construction and does not depend on any assumption about who else can move the
-funds. It costs a bounded log scan per snapshot, and the scan itself must be
-anchored and verified per §5.2.
+| Regime | What it establishes | What it cannot |
+|---|---|---|
+| **R1 — up to `B`** | The collateral position at `B`, and which spends are deducted inside it | Anything about `B+1` onward |
+| **R2 — `(B, H]`** | Net flows observed up to scan head `H`, if the scan is run at all | Anything after `H`. An external withdrawal at `H+1` lands before the engine's next submission and is invisible to everything above |
+| **R3 — `H` to submission** | Nothing, on its own | This is the window in which `available` can lead reality, and no read closes it |
 
-*Option B — verified account control.* Prove, at snapshot time and on chain, that
-no third party can move the holder's collateral: the allowance audit shows zero
-allowance to any spender outside the exchanges this engine submits through, and
-custody of the signing key is a single process. Under that premise every
-post-`B` outflow is either this engine's own settlement — already recorded as a
-spend, or covered by the reservation of an in-flight submission — or does not
-happen. The allowance half is verifiable with the block-pinned `eth_call` §3
-already requires; the custody half is a configuration and process fact, and must
-be stated as such rather than presented as a code guarantee.
+**R2 is a scan, not a proof.** Option A below enumerates flows up to a fixed
+head `H`. Between `H` and the moment the engine submits, the position can move.
+So the earlier claim — "closes the hole by construction, no assumption about
+who can move the funds" — is **too strong and is retracted here.** What the scan
+establishes is the position at `H`; it establishes nothing after.
 
-Option A is the stronger default and the one this proposal recommends; Option B
-is cheaper and, if it were ever adopted, is only defensible with Option A as a
-fallback for the case the audit cannot settle. **Whichever is chosen, an
-unverifiable or unverified precondition means the model does not apply and no
-release is permitted** — the engine falls back to holding, which is today's
-behaviour and is safe.
+**Inflows carry their own risk.** Crediting a net inflow observed in `(B, H]`
+straight into `available` means admitting orders against funds that may not yet
+reach the confirmation depth chosen in §5.1 — funds whose existence a reorg
+could undo. A post-hoc `chain_valid = false` does not repair that: the order is
+already placed and already spent. Two policies are possible and the choice has
+to be explicit rather than inherited from the arithmetic:
 
-A mixed posture — assume control, and treat a venue refusal as confirmation —
-is explicitly rejected. It is the original defect with a network hop in it.
+- **Confirmed inflows only.** A net inflow is credited only once its governing
+  transaction is a verified ancestor of `B`, not merely observed during the
+  scan. Conservative; inflows then lag by the confirmation depth like
+  everything else.
+- **Recent inflows admitted.** Faster, but `available` then rests on funds
+  younger than the confirmation depth, and the reorg exposure is carried rather
+  than eliminated.
 
-### 6.2 Spend coverage is an amount, not a flag
+This proposal does not choose. It records that the second option changes the
+model's risk profile and is the owner's call.
 
-Partial fills and fees are listed in §9, but a boolean "covered" would silently
-release the whole recorded spend the moment any settlement event for that attempt
-was found. Coverage is therefore accumulated per attempt:
+**What actually makes R3 survivable.** Only two things, and neither is a local
+read:
 
-- Each attempt records `proven_usdc`: the collateral amount the engine has proven
-  deducted on chain, summed over verified settlement events belonging to that
-  attempt's order id, at the amount the event itself reports.
-- The held remainder for that spend is
-  `amount_usdc − proven_usdc − retired_usdc`, floored at zero.
-- `retired_usdc` is raised only as `proven_usdc` advances, monotonically, so
-  replay is idempotent.
-- A spend is fully released only when the remainder reaches zero. A partial fill
-  whose venue still holds the rest releases only what is proven.
-- Taker fees count toward `amount_usdc` (they are already booked into it at
-  realised size) and must be included in what the engine proves was deducted. If
-  the on-chain event does not carry the fee explicitly, the fee portion is not
-  proven and stays held rather than being assumed away.
+- **Exclusive account control** — every movement out is this engine's and is
+  recorded locally. Option B below, whose limitations are severe.
+- **An atomic constraint at the venue** — the venue is the arbiter of whether
+  the order can be funded, at submission time, on its own state.
 
-This is what makes "we found a settlement event" insufficient on its own.
+Without one of them this design **cannot claim that `available` never
+overestimates the current position.** It can only claim that it is sound as of
+`B`. That is weaker and still useful — it bounds the local ledger instead of
+guessing — but it must be stated as the weaker thing it is, and no release
+condition may be written as though it were the stronger one.
 
-### 6.3 The venue's reported balance
+### 6.3 Candidate approaches, not proven preconditions
+
+An earlier draft presented two options as the conditions under which the formula
+is sound. Both are demoted here to **candidates with stated limitations**,
+because neither limitation has been discharged.
+
+**Option A — enumerable flows up to a scan head.**
+
+Enumerate the holder's collateral-token `Transfer` events over `(B, H]` and net
+them against recorded spends.
+
+- *Limitations.* It fixes the position at `H` and nothing beyond (§6.2, R2). It
+  requires reading events for the holder's entire token history, not only this
+  attempt's, and it has to decide what an unmatched flow *means* — which is the
+  same attribution question the balance decrease had, one level down. It also
+  needs the account identity resolved first (§3) and `eth_call` to exist at all.
+- *Not a safety proof.* It reduces the unknown to the `(H, submission]` window.
+
+**Option B — verified exclusive account control.**
+
+Intended to close R2 and R3 by asserting that every movement is this engine's.
+
+- *Limitations, and they are structural.* A standard ERC-20
+  `allowance(owner, spender)` answers "how much may **this** spender move". A
+  finite number of calls cannot prove that *no other* spender holds an
+  allowance. Proving a universal negative over an unbounded spender set is not
+  something this interface can express, and enumerating "known spenders" is an
+  assumption rather than a check.
+- An approved exchange can still fill orders this engine's ledger never recorded:
+  **historical signatures that remain valid**, resting orders placed by another
+  client against the same account, or anything the venue accepts under an
+  authorisation this process did not issue.
+- A proxy wallet can carry other owners, other modules, or a threshold policy
+  this process cannot see or revoke.
+- Custody of the *current* signing key excludes nothing that was already signed.
+  "We hold the key now" is not "no other authorisation exists".
+
+Option B therefore requires a custody and revocation regime this repository does
+not have: enumeration of every authorisation source, reconciliation and
+revocation of outstanding orders placed outside this engine, and — for proxy
+wallets — proof that no other party can move the account. Until that exists,
+Option B is an aspiration and **must not be recorded as a satisfied
+precondition.**
+
+**Neither option is marked proven, and neither may enter a release condition
+until its limitations are discharged.** An unverifiable precondition means no
+release is permitted, whatever the option is called: the engine holds, which is
+today's behaviour and is safe.
+
+A mixed posture — assume control and treat a venue refusal as confirmation —
+remains explicitly rejected: it is the original defect with a network hop in it.
+
+### 6.4 Coverage arithmetic, worked through one partial fill
+
+A boolean "covered" would release a whole recorded spend the moment any
+settlement event for that attempt was found, which is wrong for partial fills.
+Coverage is an **amount**. Getting the arithmetic right matters more than the
+naming, and an earlier draft of this section got it wrong.
+
+**The defect.** It specified
+
+```text
+held = amount_usdc − proven_usdc − retired_usdc
+```
+
+while also letting `retired_usdc` rise as `proven_usdc` rises. Those two are the
+same fact subtracted twice. Amount 10, proven 4, retired 4 → the formula
+reports 2 held when 6 is correct. Coverage must be deducted **once**.
+
+**The rule.**
+
+```text
+proven(attempt, B)    = Σ { event.amount
+                            : event ∈ verified-ancestors-of-B,
+                              event belongs to this attempt,
+                              event.id ∉ already_applied }
+
+applied_coverage      = min(amount_usdc, max(previous_applied, proven(attempt, B)))
+
+held(attempt)         = amount_usdc − applied_coverage
+```
+
+`applied_coverage` **is** what the existing `retired_usdc` column holds. It is
+not an additional term beside `proven_usdc`; keeping both names and subtracting
+both is the bug. One number, subtracted once.
+
+**Worked example.**
+
+| Step | Event | `proven` | `applied_coverage` | `held` |
+|---|---|---|---|---|
+| Attempt booked | — | 0.00 | 0.00 | **10.00** |
+| Batch 1 settles | `e₁`, reports 4.00, verified ancestor of `B` | 4.00 | 4.00 | **6.00** |
+| Re-scan finds `e₁` again | `e₁`, duplicate | 4.00 | 4.00 | **6.00** |
+| Batch 2 settles | `e₂`, reports 6.00, verified ancestor of `B` | 10.00 | 10.00 | **0.00** |
+| Malformed stream reports 20.00 | `e₃`, over-reported | 20.00 | 10.00 (capped) | **0.00** |
+
+The third row is why **deduplication is by event identity — transaction hash
+plus log index — and not by monotonicity.** "Monotonically non-decreasing, so
+replay is idempotent" was the earlier justification, and it is wrong for an
+accumulating model: monotonicity stops a *smaller* value from winning, but a
+re-scan that adds per-event without tracking identity adds 4.00 twice and
+releases 8.00 against a 4.00 deduction. Coverage must be a set-sum over
+distinct event identities, with the persisted value acting as a cache and
+`max()` as the forward guard. The cap in the last row is what stops a malformed
+or duplicated stream from releasing more than the engine ever recorded.
+
+**Fees.** `amount_usdc` is booked at realised size and includes the taker fee.
+Proven coverage counts only what the event itself evidences. If the on-chain
+event does not carry the fee, the fee portion is **not** proven and stays held —
+it is not assumed away on the grounds that the venue must have charged it.
+
+**Relationship to the existing column.** `retired_usdc` keeps its meaning as
+"the part of this spend the engine has applied coverage to". Nothing else
+changes about it, and nothing may subtract from `amount_usdc` twice.
+
+### 6.5 The venue's reported balance
 
 The venue's reported balance is an **execution constraint, not a funding
 source**. It may refuse an order the venue would not accept. It may never
@@ -408,9 +537,9 @@ Each of these was tried or proposed, and each fails for the same reason.
   `retire_spend_with_evidence` comment now says.
 - **A venue refusal treated as proof of solvency.** It may only ever refuse. It
   becomes admissible as a second line of defence once its timeliness and its
-  consistency with the same collateral are proven (§6.1).
+  consistency with the same collateral are proven (§6.2, R3).
 - **Assuming single-actor account control without checking it.** The premise is
-  legitimate; leaving it unchecked is not (§6.1 Option B).
+  legitimate; leaving it unchecked is not (§6.3, Option B).
 
 ## 9. Failure-scenario test matrix
 
@@ -420,11 +549,14 @@ stands; "refused" means admission is impossible, not merely reduced.
 
 | # | Scenario | Expected behaviour | What would be wrong |
 |---|---|---|---|
-| 1 | External withdrawal after block B, no local spend | Outflow enumerated (§6.1 Option A) and deducted, or admission refused because the account-control precondition is unverified | Reporting the snapshot figure as available — there is no local hold to keep, so "held" is not an answer |
+| 1 | External withdrawal after block `B`, no local spend | Outflow netted if it is observed in `(B, H]`; anything after `H` is unhandled by design and must not be claimed as covered | Reporting the snapshot figure as current — there is no local hold to keep, so "held" is not an answer |
+| 1b | External withdrawal at `H+1`, before the engine submits | Not detectable locally; the venue is the only arbiter. Must be stated as an accepted limit, not modelled as solved | Claiming the scan makes `available` never overestimate |
 | 2 | External deposit after block B | Inflow netted in; never creates a hold | Treating a rise as absorption of anything |
 | 3 | New spend recorded during the confirmation wait | Held; its event is after `B` | Covering it because the clock moved on |
-| 4 | Taker fee not present in the on-chain event | The fee portion stays held; it is not assumed deducted | Understating `proven_usdc` by the fee |
-| 5 | Partial fill, remaining order live | `proven_usdc` covers only the filled portion; the remainder stays held | Retiring the whole `amount_usdc` because one event was found |
+| 4 | Taker fee not present in the on-chain event | The fee portion stays held; it is not assumed deducted | Understating proven coverage by the fee |
+| 5 | Partial fill, remaining order live | Proven coverage covers only the settled batches; the remainder stays held | Retiring the whole `amount_usdc` because one event was found |
+| 5b | The same event is re-observed on a later scan | Deduplicated by transaction hash plus log index; coverage unchanged | Adding it again, which monotonicity alone does not prevent |
+| 5c | Event stream reports more than `amount_usdc` | Applied coverage capped at `amount_usdc` | Releasing collateral the engine never spent |
 | 6 | Settlement event reorged out below the confirmation depth | Never covered | Treating an unconfirmed event as final |
 | 7 | Event at height `e ≤ B` but on a different chain | Ancestry unproven → not covered; if already released, §5.4 applies | Accepting the height comparison as ancestry |
 | 8 | Snapshot at `B` arrives with a different hash than stored | Refused as a fork | Dropping it as a stale read |
@@ -433,16 +565,18 @@ stands; "refused" means admission is impossible, not merely reduced.
 | 11 | Venue balance moves while the chain does not | Venue figure may refuse the order; it may not release a hold | Using the venue figure as a funding source |
 | 12 | Funder in config is not the collateral holder | Read fails closed; no snapshot | Reading the signer, or the exchange, by assumption |
 | 13 | Read path authenticates as a different identity than the submit path | Refused at startup or first read | Silently describing the wrong account |
-| 14 | Allowance granted to a spender outside our exchange set | Precondition unverified → no release (§6.1 Option B) | Assuming sole control |
+| 14 | Allowance granted to a spender outside our exchange set | Option B's precondition cannot be discharged → no release (§6.3) | Assuming sole control |
+| 14b | An outstanding order or signature predating this run | Account control is not exclusive; Option B unavailable → no release | Counting current key custody as proof no other authorisation exists |
 | 15 | Neg-risk exchange holds collateral differently | Snapshot refused until §3 is answered per exchange | Assuming the standard-exchange layout |
 | 16 | Snapshot regresses to an older, higher block | Refused as an error | Falling back to the older figure |
 | 17 | Two lanes advance the snapshot concurrently | One transaction serialises them; the loser re-reads | Admitting against a snapshot it did not write |
 | 18 | Spend covered at `B`, later snapshot lower | Coverage retained; `available` falls accordingly | Re-covering the spend and inflating `available` |
 
-Rows 1, 7, 8 and 9 are the ones this document previously got wrong or omitted.
-Row 1 in particular is the difference between "holds collateral" and "reports a
-number that can lead reality", and it is the reason §6.1 states a precondition
-rather than a formula alone.
+Rows 1, 1b, 5b, 7, 8, 9, 14b are the ones this document previously got wrong or
+omitted. Rows 1 and 1b are the difference between "holds collateral" and
+"reports a number that can lead reality". Rows 5b and 5c are the difference
+between idempotent coverage and coverage that releases twice. Row 14b is why
+Option B cannot be recorded as a satisfied precondition.
 
 ## 10. Open questions requiring owner or venue answers
 
@@ -454,14 +588,19 @@ rather than a formula alone.
 4. Whether `balanceOf(holder)` equals the venue's tradeable collateral in every
    respect, including fees and any venue-side hold — this must be proven before
    the chain figure is used as a funding base at all.
-5. **Which of §6.1 Option A or Option B is adopted, and by what the precondition
-   is checked on every snapshot.**
-6. Whether the chosen confirmation depth is defensible for the chain in use, and
-   how the ancestry walk in §5.2 is made affordable.
-7. Whether the two exchanges in `EXCHANGES` settle to the same holder (§3).
-8. What recovery looks like after a `chain_valid` clear in production, given
-   that admitted orders cannot be unwound (§5.4).
+5. Which of §6.3's candidates is pursued, and what discharges its stated
+   limitations. **Neither is currently a usable precondition.**
+6. Whether the owner accepts that, absent exclusive account control or an
+   atomic venue constraint, soundness is claimed only as of block `B` — and
+   only over the `(B, H]` scan window (§6.2, R3).
+7. Which inflow policy applies: confirmed inflows only, or recent inflows
+   admitted with carried reorg exposure (§6.2).
+8. Whether the chosen confirmation depth is defensible for the chain in use, and
+   how the ancestry walk of unbounded length (§5.2) is made affordable.
+9. Whether the two exchanges in `EXCHANGES` settle to the same holder (§3).
+10. What recovery looks like after a `chain_valid` clear in production, given
+    that admitted orders cannot be unwound (§5.4).
 
-Until 1–5 are answered, no number produced by this model may be used to release
+Until 1–7 are answered, no number produced by this model may be used to release
 a hold. The engine keeps holding, which is the safe direction and the reason the
 merge remains blocked.
