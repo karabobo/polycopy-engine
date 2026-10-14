@@ -75,6 +75,19 @@ use crate::venue::intl_clob::{
 /// on `LaneDeps` if profiling shows it is a bottleneck.
 static READ_SEQUENCE: AtomicI64 = AtomicI64::new(1);
 
+/// Which candidate the trade-history batch starts from, advanced once per
+/// pass.
+///
+/// Process-local for the same reason [`READ_SEQUENCE`] is: one engine
+/// process per database, and the value is only ever a starting *offset*,
+/// never a correctness input -- every candidate is visited exactly once
+/// per pass either way. It resets on restart, so the first pass after one
+/// re-visits the head; that pass still isolates per-candidate failures, and
+/// the second pass rotates off it again. Persisting it would buy one extra
+/// pass after a restart in exchange for a schema change on a live system,
+/// which is not a trade worth making.
+static ROTATION_PASS: AtomicI64 = AtomicI64::new(0);
+
 /// Take a sequence number **before** issuing a venue read, and pass it to
 /// [`record_snapshot_and_read_collateral`] with the result.
 pub async fn next_read_sequence(pool: &SqlitePool) -> i64 {
@@ -174,15 +187,26 @@ pub async fn record_snapshot_and_read_collateral(
     let accepted = read_sequence >= last_applied_seq;
 
     if accepted {
-        // Only a decrease can retire a spend, and only against spends that
-        // were *already outstanding when the decrease was observed*. The
-        // first observation has nothing to compare against and proves
-        // nothing. Whatever cannot be attributed right now is *banked*
-        // into the unattributed pool: the venue may drop balance before
-        // its trade history names our order, in which case the spend
-        // has `trade_confirmed = 0` at the moment of the drop and the
-        // only way to attribute the figure later is to keep it in the
-        // pool until a spend is confirmed and consumes it.
+        // A decrease may only be charged against a spend the venue had
+        // **already named** when the decrease was observed. The first
+        // observation has nothing to compare against and proves nothing.
+        //
+        // The spend set is the whole point. A decrease that arrives while
+        // nothing trade-confirmed is outstanding is evidence about
+        // *something* -- an external transfer out, a larger transfer,
+        // another account's order -- but it is not evidence about any
+        // spend of this account. Banking it turns a stale venue reading
+        // into credit that a later fill can spend: two transfers of 6
+        // taken while the account held no orders leave 12 behind, and the
+        // next 10.2 fill is released from money the venue never took.
+        //
+        // The first observation has nothing to compare against and proves
+        // nothing. `eligible` is therefore read *before* the decrease is
+        // spent, and the pool is bounded by it: an entry can never be
+        // larger than the venue-named spend set it may be charged against,
+        // and it cannot outlive that set either -- a non-empty leftover
+        // means some spend still has a remaining portion, so the next
+        // observation recomputes it against whatever is still outstanding.
         let decrease = match previous_balance.as_deref() {
             Some(previous) => {
                 let previous = parse_decimal(previous, "account_funds_state.observed_balance")?;
@@ -195,23 +219,20 @@ pub async fn record_snapshot_and_read_collateral(
             .map(|value| parse_decimal(value, "account_funds_state.unattributed_decrease_usdc"))
             .transpose()?
             .unwrap_or(Decimal::ZERO);
-        // Cumulative pool: bank the per-observation decrease on top of
-        // anything still left from prior observations. The retirement
-        // pass below consumes from this pool FIFO across trade-
-        // confirmed spends, so a spend whose order id the venue has not
-        // yet named is still retired once its confirmation lands and
-        // the pool happens to cover the remaining portion -- which is
-        // exactly what a venue lag of any duration looks like.
-        let pool = prior_pool + decrease;
+        let eligible = trade_confirmed_spend_total(conn, account_id).await?;
+        let pool = if eligible <= Decimal::ZERO {
+            // Nothing the venue has named is outstanding, so this
+            // observation funds nothing and the carried pool has nothing
+            // left to retire. Both are dropped rather than banked.
+            Decimal::ZERO
+        } else {
+            (prior_pool + decrease).min(eligible)
+        };
 
-        // Attribute the accumulated decrease to trade-confirmed spends
-        // first. A spend is only eligible for retirement once the
-        // venue's history has named its order id; matching the
-        // cumulative pool alone is not sufficient. The earlier review
-        // retired on the per-observation decrease only and a spend
-        // whose confirmation arrived after a balance drop stayed held
-        // forever; banking the pool across observations closes that
-        // gap.
+        // Consume the pool against venue-named spends, oldest first. A
+        // spend is eligible for retirement only once the venue's history
+        // has named its order id; matching the pool's size alone is never
+        // sufficient.
         let remaining_pool = retire_trade_confirmed_spends(conn, account_id, pool).await?;
 
         // One venue read is applied twice: once as the candidate that sizing
@@ -274,6 +295,33 @@ pub async fn record_snapshot_and_read_collateral(
     })
 }
 
+/// Total still-unretired amount of this account's **venue-named** spends.
+///
+/// This is the only spend set a balance decrease may ever be charged
+/// against, so it is what bounds the unattributed pool: a decrease taken
+/// while this is zero cannot be attributed to anything, and a pool entry
+/// is never larger than the set it may be spent against.
+async fn trade_confirmed_spend_total(
+    conn: &mut SqliteConnection,
+    account_id: i64,
+) -> Result<Decimal, ExecuteError> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT amount_usdc, retired_usdc FROM unproven_collateral_spends \
+         WHERE account_id = ? AND trade_confirmed = 1",
+    )
+    .bind(account_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_error)?;
+    let mut total = Decimal::ZERO;
+    for (amount, retired) in rows {
+        let amount = parse_decimal(&amount, "unproven_collateral_spends.amount_usdc")?;
+        let retired = parse_decimal(&retired, "unproven_collateral_spends.retired_usdc")?;
+        total += (amount - retired).max(Decimal::ZERO);
+    }
+    Ok(total)
+}
+
 /// Attributes a fresh balance decrease to trade-confirmed unproven
 /// spends, oldest first. A spend is eligible only when
 /// `trade_confirmed = 1`, which is set by the per-attempt trade-history
@@ -282,12 +330,12 @@ pub async fn record_snapshot_and_read_collateral(
 /// distinguished from our spend.
 ///
 /// Walks every still-trade-confirmed spend in FIFO order and consumes
-/// `pool` against each spend's unretired portion. The function is
-/// fed the *cumulative* unattributed pool (prior banked decrease
-/// plus this observation's drop), so a spend whose confirmation
-/// landed after the venue's balance dropped is retired as soon as
-/// the pool covers it -- not stranded until the next decrease that
-/// happens to be large enough on its own.
+/// `pool` against each spend's unretired portion. `pool` is already
+/// bounded by the same spend set (see [`trade_confirmed_spend_total`]),
+/// so a spend whose confirmation landed *after* the venue's balance
+/// dropped is still retired once a later decrease covers it, while a
+/// decrease taken when nothing venue-named was outstanding is never
+/// banked at all.
 ///
 /// Returns the leftover pool that could not be attributed, so the
 /// caller can persist it as `unattributed_decrease_usdc` for the
@@ -656,16 +704,6 @@ pub async fn earliest_unproven_window_floor(
 /// Walks every unconfirmed spend, matches it against the venue's trade
 /// history, and flips the matching rows to `trade_confirmed = 1`.
 ///
-/// The signature is intentionally separated from the database connection:
-/// `list_unconfirmed_spend_envelopes` reads and releases the connection,
-/// `trades_for_token_between` runs the network-bound lookup without
-/// holding any production DB resource, and `mark_spend_trade_confirmed`
-/// re-acquires a fresh connection only for the small `UPDATE` per
-/// match. A query that hangs on a stuck venue therefore stops blocking
-/// every other caller of the production pool.
-/// Walks every unconfirmed spend, matches it against the venue's trade
-/// history, and flips the matching rows to `trade_confirmed = 1`.
-///
 /// Takes a [`SqlitePool`] (not a single connection) so the database
 /// connection is released **between** the candidate-list query and the
 /// network-bound trade-history lookup. A stuck history query that
@@ -679,6 +717,9 @@ pub async fn earliest_unproven_window_floor(
 /// earliest unproven attempt's `submission_started_at` so a restart or
 /// a venue lag longer than the runtime's uptime still includes the
 /// spend.
+///
+/// Returns the first candidate failure after visiting the whole batch, so
+/// the caller still records a `Busy` event for a stuck venue.
 pub async fn confirm_unproven_spend_via_trade_history<R>(
     pool: &sqlx::SqlitePool,
     history: &R,
@@ -703,16 +744,33 @@ where
     // still persists whatever it had already verified: the next pass
     // picks up where this one left off instead of redoing the entire
     // batch from scratch.
-    let mut last_query_error: Option<ReconciliationError> = None;
-    for envelope in &candidates {
+    //
+    // The batch does not always start at the head. A candidate whose
+    // query hangs is killed by the caller's budget, not by this loop, so
+    // a fixed start order would re-park on the same candidate forever and
+    // the rows behind it would never be reached. The start offset advances
+    // once per pass -- *before* any query runs, so a pass that is killed
+    // mid-batch still leaves the next pass starting somewhere else -- and
+    // wraps. Per-pass isolation handles a candidate that fails; rotation
+    // handles one that never returns.
+    let start_offset = ROTATION_PASS.fetch_add(1, Ordering::SeqCst);
+    let mut first_error: Option<ReconciliationError> = None;
+    for step in 0..candidates.len() {
+        let envelope = &candidates[(start_offset as usize + step) % candidates.len()];
         let trades = match history
             .trades_for_token_between(&envelope.token_id, window_after, now)
             .await
         {
             Ok(trades) => trades,
             Err(error) => {
-                last_query_error = Some(ReconciliationError::HistoryQuery(error));
-                break;
+                // One candidate's failure is that candidate's problem.
+                // Aborting the batch here meant a permanently broken
+                // first row stranded every spend behind it, because every
+                // pass ended at the same place.
+                if first_error.is_none() {
+                    first_error = Some(ReconciliationError::HistoryQuery(error));
+                }
+                continue;
             }
         };
         if trade_matches(&envelope.expected_taker_order_id, &trades) {
@@ -723,22 +781,27 @@ where
             let mut conn = match pool.acquire().await {
                 Ok(conn) => conn,
                 Err(error) => {
-                    last_query_error = Some(ReconciliationError::InvalidEnvelope(
-                        error.to_string(),
-                    ));
-                    break;
+                    if first_error.is_none() {
+                        first_error = Some(ReconciliationError::InvalidEnvelope(error.to_string()));
+                    }
+                    continue;
                 }
             };
             if let Err(error) =
                 mark_spend_trade_confirmed(&mut conn, envelope.order_attempt_id).await
             {
-                last_query_error = Some(error);
-                break;
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+                continue;
             }
         }
     }
     drop(candidates);
-    if let Some(error) = last_query_error {
+    // The failures are still reported. Isolating one candidate must not
+    // turn a stuck venue into silence: the caller records a Busy event and
+    // retries on a later pass.
+    if let Some(error) = first_error {
         return Err(error);
     }
     Ok(())

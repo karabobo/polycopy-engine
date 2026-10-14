@@ -1307,23 +1307,49 @@ where
             .await;
             match balance_read {
                 Ok(Ok((balance_value, allowance_value))) => {
-                    match pool.acquire().await {
-                        Ok(mut conn) => {
-                            if let Err(error) = super::funds::record_snapshot_and_read_collateral(
-                                &mut conn,
+                    // Retirement, the pool debit and the baseline update
+                    // are one fact about one venue observation. On a plain
+                    // connection they were three autocommitted statements:
+                    // a failure or a process exit between them left the
+                    // spend already retired with the baseline still
+                    // reading the old figure, and the next healthy pass
+                    // observed the *same* decrease again and used it to
+                    // release a second spend. One short `BEGIN IMMEDIATE`
+                    // transaction makes the three writes atomic.
+                    //
+                    // Nothing inside the transaction waits on the network:
+                    // both venue reads have already returned above, and
+                    // every statement is a single-row write. The admission
+                    // path owns the other caller of
+                    // `record_snapshot_and_read_collateral` and brings its
+                    // own transaction, which is why the boundary is drawn
+                    // here rather than inside the shared function.
+                    match pool.begin_with("BEGIN IMMEDIATE").await {
+                        Ok(mut tx) => {
+                            let applied = super::funds::record_snapshot_and_read_collateral(
+                                &mut tx,
                                 account_id,
                                 balance_value,
                                 allowance_value,
                                 None,
                                 read_sequence,
                             )
-                            .await
-                            {
-                                last_error = Some(format!("snapshot retire: {error}"));
+                            .await;
+                            match applied {
+                                Ok(_) => {
+                                    if let Err(error) = tx.commit().await {
+                                        last_error =
+                                            Some(format!("funds transaction commit: {error}"));
+                                    }
+                                }
+                                Err(error) => {
+                                    let _ = tx.rollback().await;
+                                    last_error = Some(format!("snapshot retire: {error}"));
+                                }
                             }
                         }
                         Err(error) => {
-                            last_error = Some(format!("pool acquire: {error}"));
+                            last_error = Some(format!("funds transaction begin: {error}"));
                         }
                     }
                 }

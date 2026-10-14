@@ -1482,8 +1482,12 @@ async fn funds_an_unattributed_balance_drop_never_becomes_spending_power_later()
 
     runner.run_round().await.expect("round");
 
-    // The drop is recorded for an operator, because "the balance fell and we
-    // cannot say why" is worth seeing. It is a diagnostic, not a balance.
+    // The drop is not banked. Nothing the venue has named is outstanding,
+    // so it cannot be attributed to any spend of this account, and a banked
+    // entry is exactly what the ninth review rejected: two transfers of 6
+    // taken while the account held no orders accumulate 12, and the next
+    // 10.2 fill is then released from money the venue never took. The
+    // balance movement itself is still visible in `observed_balance`.
     let unattributed: String = sqlx::query_scalar(
         "SELECT unattributed_decrease_usdc FROM account_funds_state WHERE account_id = 1",
     )
@@ -1492,8 +1496,20 @@ async fn funds_an_unattributed_balance_drop_never_becomes_spending_power_later()
     .expect("funds state row");
     assert_eq!(
         dec(&unattributed),
-        dec("20"),
-        "the unattributed decrease is recorded for operators"
+        dec("0"),
+        "a decrease with no venue-named spend outstanding must not become credit; \
+         got {unattributed}"
+    );
+    let observed: String = sqlx::query_scalar(
+        "SELECT observed_balance FROM account_funds_state WHERE account_id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("funds state row");
+    assert_eq!(
+        dec(&observed),
+        dec("80"),
+        "the venue figure is still recorded, so the drop remains visible to an operator"
     );
     assert_eq!(log.submit_count(), 1, "the first order fits the reduced balance");
 
