@@ -409,6 +409,19 @@ pub struct VenueScript {
     /// once and is then cleared, so a single failing query can be scripted
     /// without poisoning the next read.
     pub trade_query_error: Mutex<Option<String>>,
+    /// When set for a token, every history query for *that* token fails with
+    /// this detail and the failure is never cleared. The global
+    /// `trade_query_error` cannot express "one permanently broken candidate
+    /// among healthy ones": it poisons whichever token is asked about
+    /// first, so a test cannot prove that the batch still reaches the
+    /// candidates behind it.
+    pub trade_query_error_by_token:
+        Mutex<std::collections::HashMap<OutcomeTokenId, String>>,
+    /// The tokens whose history was queried, in call order. A batch that
+    /// always visits the same head can never rotate past a poisoned or
+    /// parked candidate, and that is only observable from the order of the
+    /// queries themselves.
+    pub history_call_order: Mutex<Vec<OutcomeTokenId>>,
     /// When set, the strict trade-history query parks on this notifier
     /// instead of returning. A test that wants to prove "the runner
     /// never blocks on a stuck history lookup" parks every query here
@@ -447,6 +460,8 @@ impl VenueScript {
             submit_park: Mutex::new(None),
             trades_by_token: Mutex::new(std::collections::HashMap::new()),
             trade_query_error: Mutex::new(None),
+            trade_query_error_by_token: Mutex::new(std::collections::HashMap::new()),
+            history_call_order: Mutex::new(Vec::new()),
             history_park: Mutex::new(None),
             history_call_count: std::sync::atomic::AtomicUsize::new(0),
             submit_error: Mutex::new(None),
@@ -645,6 +660,11 @@ impl StrictTradeHistoryReader for FakeVenue {
         self.script
             .history_call_count
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.script
+            .history_call_order
+            .lock()
+            .expect("script lock")
+            .push(token_id.clone());
         let park = {
             self.script
                 .history_park
@@ -655,13 +675,20 @@ impl StrictTradeHistoryReader for FakeVenue {
         if let Some(park) = park {
             park.notified().await;
         }
-        let query_error = {
+        let token_error = self
+            .script
+            .trade_query_error_by_token
+            .lock()
+            .expect("script lock")
+            .get(token_id)
+            .cloned();
+        let query_error = token_error.or_else(|| {
             self.script
                 .trade_query_error
                 .lock()
                 .expect("script lock")
                 .clone()
-        };
+        });
         if let Some(detail) = query_error {
             return Err(StrictTradeHistoryError::Query {
                 token_id: token_id.clone(),

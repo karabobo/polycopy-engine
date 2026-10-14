@@ -3732,15 +3732,25 @@ async fn eighth_funds_cumulative_partial_balance_drops_must_retire_a_trade_confi
     );
 }
 
-/// Eighth-review P1 #2b: the venue's balance may drop *before* its
-/// trade history names our order. The pre-fix shape only retired on
-/// the per-observation decrease, so a drop that landed while our
-/// spend was still trade_confirmed=0 was overwritten on the next
-/// observation and the spend stayed held forever. The fix has to
-/// accumulate unattributed decreases across observations and consume
-/// from the pool once trade_confirmed flips to 1.
+/// Ninth-review P1 #1: the venue's balance may drop *before* its trade
+/// history names our order. The eighth round banked that drop into a
+/// cumulative pool and released the hold once the confirmation landed.
+/// This test asserted that release, and the ninth review rejected it.
+///
+/// The rejection is the same argument the unit tests in `funds.rs` already
+/// make for the `trade_confirmed = 0` case: a decrease that arrives while
+/// nothing the venue has named is outstanding is evidence about *something*
+/// -- an external transfer, a larger transfer, another account's order --
+/// but it is not evidence about *this* spend. Retiring on it hands back
+/// collateral the venue never took, and the engine admits the next order
+/// against the difference.
+///
+/// Without a per-spend evidence source that survives a confirmation lag,
+/// the correct answer is to keep holding. This test therefore pins the
+/// conservative behaviour: the pre-history drop must never fund the later
+/// confirmation.
 #[tokio::test]
-async fn eighth_funds_a_balance_drop_before_history_must_credit_when_history_arrives() {
+async fn ninth_funds_a_balance_drop_before_history_must_not_fund_the_confirmed_spend() {
     use std::str::FromStr as _;
 
     let pool = common::open_temp_db("funds-balance-first").await;
@@ -3761,8 +3771,8 @@ async fn eighth_funds_a_balance_drop_before_history_must_credit_when_history_arr
     runner.wait_for_reconciliation().await;
 
     // Venue balance drops 10.2 USDC before its trade history names our
-    // order. trade_confirmed is still 0; the unattributed pool must
-    // accumulate the drop.
+    // order. trade_confirmed is still 0, so nothing the venue has named is
+    // outstanding and this decrease cannot be attributed to anything.
     {
         let mut balance = venue.script().balance.lock().expect("script lock");
         *balance = dec("89.8");
@@ -3785,9 +3795,10 @@ async fn eighth_funds_a_balance_drop_before_history_must_credit_when_history_arr
         "trade_confirmed is still 0; no retirement until history arrives; got {retired_before_history}"
     );
 
-    // History arrives and names our order. The accumulated pool must
-    // now retire the spend even though no further balance drop is
-    // observed.
+    // History arrives and names our order. The spend becomes
+    // trade-confirmed, but no *new* decrease has been observed since the
+    // confirmation, so the drop that landed while nothing was confirmed
+    // must not be replayed against it. The hold stays.
     let now = chrono::Utc::now();
     let order_id = "synthetic-order-950011".to_owned();
     venue
@@ -3804,6 +3815,18 @@ async fn eighth_funds_a_balance_drop_before_history_must_credit_when_history_arr
         runner.wait_for_reconciliation().await;
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
+    let confirmed: i64 = sqlx::query_scalar(
+        "SELECT trade_confirmed FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(intent)
+    .fetch_one(&pool)
+    .await
+    .expect("unproven spend row");
+    assert_eq!(
+        confirmed, 1,
+        "the venue named the order, so the spend must be trade-confirmed"
+    );
+
     let retired_after_history: String = sqlx::query_scalar(
         "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
     )
@@ -3811,9 +3834,13 @@ async fn eighth_funds_a_balance_drop_before_history_must_credit_when_history_arr
     .fetch_one(&pool)
     .await
     .expect("unproven spend row");
-    assert!(
-        dec(&retired_after_history) > rust_decimal::Decimal::ZERO,
-        "the accumulated pre-history drop must retire the now-trade-confirmed spend; got {retired_after_history}"
+    assert_eq!(
+        dec(&retired_after_history),
+        rust_decimal::Decimal::ZERO,
+        "a decrease observed while no venue-named spend was outstanding must not be \
+         carried forward to fund a spend that had not happened yet; the eighth round \
+         released exactly this hold and the ninth review rejected it as an \
+         over-commitment; got retired_usdc={retired_after_history}"
     );
 }
 
@@ -3906,5 +3933,438 @@ async fn eighth_lifecycle_partial_match_progress_must_be_persisted_across_timeou
     assert!(
         unmatched_stays,
         "the spend the spawned task never reached must stay at trade_confirmed=0; got a={confirmed_a} b={confirmed_b}"
+    );
+}
+
+// --------------------------------- ninth-review regressions ----------------
+//
+// Three findings from the ninth review of the eighth round:
+//
+//   P1 #1  A balance decrease that no venue-named spend can claim was banked
+//          into a cumulative pool and spent against a *later* fill. Two
+//          external transfers out of 6 USDC each, taken while the account
+//          had no orders at all, accumulated 12 -- enough to release the
+//          whole hold of a 10.2 USDC fill that had not even happened yet.
+//          A pool that outlives the spend set it was measured against is
+//          not a conservative model; it is an over-commitment with extra
+//          steps.
+//
+//   P1 #2  The retirement, the pool debit and the baseline update were three
+//          separate autocommitted statements on a plain connection. A crash
+//          between them leaves the spend retired and the baseline untouched,
+//          so the next healthy pass sees the same decrease again and
+//          releases a second spend from it.
+//
+//   P2     A history query that failed for one candidate aborted the whole
+//          batch, so a permanently broken first row starved every candidate
+//          behind it forever.
+
+/// Drives `passes` reconciliation passes. One `run_round` is one periodic
+/// gate window (`tick` is 250 ms), so a pass is `run_round` plus enough
+/// wall-clock for the spawned task to land, then a wait for it to clear.
+async fn drive_reconciliation<B, E, F, H, M>(runner: &Runner<B, E, F, H, M>, passes: usize)
+where
+    B: polycopy_engine::venue::intl_clob::StrictAccountBalanceReader + Send + Sync + 'static,
+    E: polycopy_engine::copytrading::reconcile::CopyExecution + Send + Sync + 'static,
+    F: polycopy_engine::copytrading::EnvelopeFactory + Send + Sync + 'static,
+    H: polycopy_engine::venue::intl_clob::StrictTradeHistoryReader + Send + Sync + 'static,
+    M: polycopy_engine::copytrading::SubmitAttemptMarker + Send + Sync + 'static,
+{
+    for _ in 0..passes {
+        runner.run_round().await.expect("round");
+        runner.wait_for_reconciliation().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// Ninth-review P1 #1: a decrease observed while **nothing the venue has
+/// named is outstanding** must not be banked. The eighth round accumulated
+/// every decrease into a running pool, so a balance that fell for reasons
+/// this engine never recorded -- two external transfers of 6 USDC, say --
+/// left 12 USDC of phantom credit that the very next fill could spend.
+///
+/// The pre-fix shape passes the "pool >= remaining" check for that next
+/// fill, because 12 covers 10.2. That check was never the attribution
+/// proof; it only ever proved that enough phantom credit had piled up.
+#[tokio::test]
+async fn ninth_funds_decreases_with_nothing_confirmed_outstanding_must_not_fund_a_later_spend() {
+    use std::str::FromStr as _;
+
+    let pool = common::open_temp_db("funds-unbacked-decrease").await;
+    seed_account_and_schedule(&pool, 1).await;
+
+    let script = VenueScript::new("100");
+    let (venue, _log) = FakeVenue::new(script);
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+
+    // A first fill arms the periodic reconciliation gate (`last_reconcile`
+    // only starts advancing once a pass has been spawned, so an account
+    // that has never filled is never observed at all), the venue names it,
+    // and the venue then absorbs it. After this the account has one spend
+    // that is fully retired and nothing outstanding.
+    let opening = seed_intent(&pool, "950030", Side::Buy, "20", "0.50", "opening-a").await;
+    let now = chrono::Utc::now();
+    venue
+        .script()
+        .trades_by_token
+        .lock()
+        .expect("script lock")
+        .insert(
+            OutcomeTokenId::from_str("950030").expect("synthetic token id"),
+            vec![trade_for("950030", "synthetic-order-950030", "20", now)],
+        );
+    drive_reconciliation(&runner, 6).await;
+    {
+        let mut balance = venue.script().balance.lock().expect("script lock");
+        *balance = dec("89.8");
+    }
+    drive_reconciliation(&runner, 4).await;
+    let opening_retired: String = sqlx::query_scalar(
+        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(opening)
+    .fetch_one(&pool)
+    .await
+    .expect("opening spend row");
+    assert!(
+        dec(&opening_retired) > rust_decimal::Decimal::ZERO,
+        "precondition: the venue-named spend must be fully retired by its own decrease, \
+         leaving nothing outstanding; got retired_usdc={opening_retired}"
+    );
+
+    // The balance now falls by 6 and then another 6 for reasons the engine
+    // never recorded a spend for: an external transfer out, twice. Nothing
+    // is outstanding for either drop to be attributed to.
+    for level in ["83.8", "77.8"] {
+        {
+            let mut balance = venue.script().balance.lock().expect("script lock");
+            *balance = dec(level);
+        }
+        drive_reconciliation(&runner, 3).await;
+    }
+    let banked: String =
+        sqlx::query_scalar("SELECT unattributed_decrease_usdc FROM account_funds_state WHERE account_id = 1")
+            .fetch_one(&pool)
+            .await
+            .expect("funds state");
+
+    // A second fill happens now. The venue's history names it, but the
+    // balance has not moved, because the venue has not absorbed this spend.
+    let intent = seed_intent(&pool, "950031", Side::Buy, "20", "0.50", "unbacked-a").await;
+    let now = chrono::Utc::now();
+    venue
+        .script()
+        .trades_by_token
+        .lock()
+        .expect("script lock")
+        .insert(
+            OutcomeTokenId::from_str("950031").expect("synthetic token id"),
+            vec![trade_for("950031", "synthetic-order-950031", "20", now)],
+        );
+    drive_reconciliation(&runner, 6).await;
+
+    let confirmed: i64 = sqlx::query_scalar(
+        "SELECT trade_confirmed FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(intent)
+    .fetch_one(&pool)
+    .await
+    .expect("spend row");
+    assert_eq!(
+        confirmed, 1,
+        "precondition: the venue named the order, so the spend is trade-confirmed"
+    );
+
+    let retired: String = sqlx::query_scalar(
+        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(intent)
+    .fetch_one(&pool)
+    .await
+    .expect("spend row");
+    assert_eq!(
+        dec(&retired),
+        rust_decimal::Decimal::ZERO,
+        "the 12 USDC the balance fell by while nothing was outstanding must not fund a \
+         spend that had not happened yet; a cumulative pool is not an attribution \
+         proof. got retired_usdc={retired}"
+    );
+
+    assert_eq!(
+        dec(&banked),
+        rust_decimal::Decimal::ZERO,
+        "a decrease observed while no venue-named spend was outstanding cannot be \
+         attributed to anything, so it must not be banked as credit; got {banked}"
+    );
+}
+
+/// Ninth-review P1 #2: retirement, pool debit and baseline update are one
+/// fact. On the pre-fix background path they were three autocommitted
+/// statements on a plain connection, so an injected failure on the third
+/// left the spend retired and the baseline at its old figure. The next
+/// healthy pass then observed the *same* decrease again and used it to
+/// release a second spend -- 10.2 USDC of collateral the venue never took.
+///
+/// The trigger is scoped to the funds-state write so it fails exactly where
+/// a crash would have failed, and only while a venue-named spend is still
+/// waiting to be retired.
+#[tokio::test]
+async fn ninth_funds_retirement_pool_and_baseline_must_commit_atomically() {
+    use std::str::FromStr as _;
+
+    let pool = common::open_temp_db("funds-atomic-retire").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let first = seed_intent(&pool, "950041", Side::Buy, "20", "0.50", "atomic-a").await;
+    let second = seed_intent(&pool, "950042", Side::Buy, "20", "0.50", "atomic-b").await;
+
+    let script = VenueScript::new("100");
+    let now = chrono::Utc::now();
+    for token in ["950041", "950042"] {
+        script.trades_by_token.lock().expect("script lock").insert(
+            OutcomeTokenId::from_str(token).expect("synthetic token id"),
+            vec![trade_for(token, &format!("synthetic-order-{token}"), "20", now)],
+        );
+    }
+    let (venue, _log) = FakeVenue::new(script);
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+
+    // Both fills land and the venue names both orders. No decrease has
+    // been observed yet, so nothing is retired.
+    drive_reconciliation(&runner, 8).await;
+    let confirmed_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM unproven_collateral_spends WHERE trade_confirmed = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("confirmed count");
+    assert_eq!(
+        confirmed_rows, 2,
+        "precondition: both spends must be venue-named before the failure is injected"
+    );
+    let baseline: String =
+        sqlx::query_scalar("SELECT observed_balance FROM account_funds_state WHERE account_id = 1")
+            .fetch_one(&pool)
+            .await
+            .expect("funds state");
+    assert_eq!(dec(&baseline), dec("100"), "precondition: baseline is still 100");
+
+    // The venue absorbs the first spend ... and every funds-state write now
+    // aborts, exactly where a process exit would have interrupted the pass.
+    {
+        let mut balance = venue.script().balance.lock().expect("script lock");
+        *balance = dec("89.8");
+    }
+    sqlx::query(
+        "CREATE TRIGGER ninth_fail_funds_state_write \
+         BEFORE UPDATE OF unattributed_decrease_usdc ON account_funds_state \
+         WHEN CAST(NEW.observed_balance AS REAL) < CAST(OLD.observed_balance AS REAL) \
+           AND EXISTS (SELECT 1 FROM unproven_collateral_spends s \
+                       WHERE s.account_id = OLD.account_id AND s.trade_confirmed = 1 \
+                         AND CAST(s.retired_usdc AS REAL) < CAST(s.amount_usdc AS REAL)) \
+         BEGIN SELECT RAISE(ABORT, 'ninth: injected failure after retirement'); END",
+    )
+    .execute(&pool)
+    .await
+    .expect("install failure trigger");
+    drive_reconciliation(&runner, 4).await;
+
+    let first_after_failure: String = sqlx::query_scalar(
+        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(first)
+    .fetch_one(&pool)
+    .await
+    .expect("first spend row");
+    assert_eq!(
+        dec(&first_after_failure),
+        rust_decimal::Decimal::ZERO,
+        "the retirement was written before the baseline; without one transaction the \
+         spend is released while the baseline still reads 100, and the next healthy \
+         pass spends that same decrease a second time. got retired_usdc={first_after_failure}"
+    );
+    let baseline_after_failure: String =
+        sqlx::query_scalar("SELECT observed_balance FROM account_funds_state WHERE account_id = 1")
+            .fetch_one(&pool)
+            .await
+            .expect("funds state");
+    assert_eq!(
+        dec(&baseline_after_failure),
+        dec("100"),
+        "the failed pass must not have moved the balance baseline either"
+    );
+
+    // The trigger is gone; the pass succeeds on its next attempt.
+    sqlx::query("DROP TRIGGER ninth_fail_funds_state_write")
+        .execute(&pool)
+        .await
+        .expect("remove failure trigger");
+    drive_reconciliation(&runner, 5).await;
+
+    let first_recovered: String = sqlx::query_scalar(
+        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(first)
+    .fetch_one(&pool)
+    .await
+    .expect("first spend row");
+    assert!(
+        dec(&first_recovered) > rust_decimal::Decimal::ZERO,
+        "the recovered pass must retire the spend the observed decrease covers; \
+         got retired_usdc={first_recovered}"
+    );
+    let second_after_recovery: String = sqlx::query_scalar(
+        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(second)
+    .fetch_one(&pool)
+    .await
+    .expect("second spend row");
+    assert_eq!(
+        dec(&second_after_recovery),
+        rust_decimal::Decimal::ZERO,
+        "only one 10.2 decrease was ever observed; the second spend's own money has \
+         not been shown to leave the venue, so replaying the same decrease against it \
+         would release collateral the venue never took"
+    );
+
+    // Replay: further passes must not retire anything a second time.
+    drive_reconciliation(&runner, 4).await;
+    let first_replayed: String = sqlx::query_scalar(
+        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(first)
+    .fetch_one(&pool)
+    .await
+    .expect("first spend row");
+    let second_replayed: String = sqlx::query_scalar(
+        "SELECT retired_usdc FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(second)
+    .fetch_one(&pool)
+    .await
+    .expect("second spend row");
+    assert_eq!(
+        dec(&first_replayed),
+        dec(&first_recovered),
+        "retirement must be idempotent across replays; a replayed pass moved the first \
+         spend from {first_recovered} to {first_replayed}"
+    );
+    assert_eq!(
+        dec(&second_replayed),
+        rust_decimal::Decimal::ZERO,
+        "a later pass must not find fresh decrease to release the second spend; \
+         got retired_usdc={second_replayed}"
+    );
+}
+
+/// Ninth-review P2: one candidate whose history query keeps failing must not
+/// starve the candidates behind it. The pre-fix shape broke out of the loop
+/// on the first query error, so a permanently broken first row ended every
+/// pass at the same place and nothing behind it was ever looked at.
+///
+/// The failure still has to surface: swallowing it would mask a stuck venue
+/// and freeze the hold silently.
+#[tokio::test]
+async fn ninth_lifecycle_a_failing_candidate_must_not_starve_the_candidates_behind_it() {
+    use std::str::FromStr as _;
+
+    let pool = common::open_temp_db("history-candidate-isolation").await;
+    seed_account_and_schedule(&pool, 1).await;
+
+    // The poisoned candidate is created first, so it heads the batch.
+    let poisoned = seed_intent(&pool, "950051", Side::Buy, "20", "0.50", "poison-a").await;
+    let healthy = seed_intent(&pool, "950052", Side::Buy, "20", "0.50", "healthy-b").await;
+
+    let script = VenueScript::new("1000");
+    let now = chrono::Utc::now();
+    script.trades_by_token.lock().expect("script lock").insert(
+        OutcomeTokenId::from_str("950052").expect("synthetic token id"),
+        vec![trade_for("950052", "synthetic-order-950052", "20", now)],
+    );
+    script
+        .trade_query_error_by_token
+        .lock()
+        .expect("script lock")
+        .insert(
+            OutcomeTokenId::from_str("950051").expect("synthetic token id"),
+            "ninth: this token's history is permanently unavailable".to_owned(),
+        );
+
+    let (venue, _log) = FakeVenue::new(script);
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_lane_count(1),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    drive_reconciliation(&runner, 10).await;
+
+    let healthy_confirmed: i64 = sqlx::query_scalar(
+        "SELECT trade_confirmed FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(healthy)
+    .fetch_one(&pool)
+    .await
+    .expect("healthy spend row");
+    assert_eq!(
+        healthy_confirmed,
+        1,
+        "the healthy candidate behind a permanently failing one must still be queried \
+         and confirmed; aborting the batch on the first error strands every later spend"
+    );
+
+    let poisoned_confirmed: i64 = sqlx::query_scalar(
+        "SELECT trade_confirmed FROM unproven_collateral_spends WHERE intent_id = ?",
+    )
+    .bind(poisoned)
+    .fetch_one(&pool)
+    .await
+    .expect("poisoned spend row");
+    assert_eq!(
+        poisoned_confirmed, 0,
+        "the failing candidate has no evidence, so its hold must stay"
+    );
+
+    let queried: Vec<String> = venue
+        .script()
+        .history_call_order
+        .lock()
+        .expect("script lock")
+        .iter()
+        .map(|token| token.to_string())
+        .collect();
+    assert!(
+        queried.iter().any(|token| token == "950052"),
+        "the healthy candidate must actually have been queried; call order: {queried:?}"
+    );
+
+    // The failure is still reported to the operator. Isolating one candidate
+    // must not turn a stuck venue into silence.
+    let busy: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM runner_events_log WHERE account_id = 1 AND event_type = 'Busy'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("busy count");
+    assert!(
+        busy > 0,
+        "a trade-history query that keeps failing must still be recorded as a Busy event \
+         so the operator can see the venue is stuck; call order: {queried:?}"
     );
 }
