@@ -108,7 +108,7 @@ quantity and lots (`execute.rs`), and rolling budgets (`persistent.rs`).
 
 The final decision is written under `BEGIN IMMEDIATE`, and everything another
 lane can change is re-derived inside that same transaction: collateral
-availability, other intents' reservations, unproven spend, the tracked lot
+availability, other intents' reservations, the tracked lot
 behind a SELL, and the confirmed lots behind a balancing BUY. A deferred
 `BEGIN` takes its read snapshot lazily, so a read-modify-write under it can
 read state, lose the race and write on top of the winner.
@@ -122,96 +122,46 @@ fixed-share or balancing order would reintroduce exactly the drift those
 policies exist to prevent, so the intent is rejected and recomputed on a
 later round against fresh state.
 
-### The balance snapshot protocol
+### Venue-authoritative funding (owner accepted 2026-10-16)
 
-Moving reservation arithmetic into a transaction is necessary but not
-sufficient. If intent A fills and releases its reservation while B is still
-reading the balance, B can commit against money already spent.
+The owner accepts the production trust premise: strict venue balance and
+allowance observations plus venue admission checks. The experimental permanent
+shadow-spend/retirement model has been removed from execution.
 
-No local signal can detect that. A quiet local epoch proves nothing changed
-locally; a repeated read of the same number proves nothing about the venue.
-Neither is evidence of absorption, and neither is used.
-
-A decrease is not evidence of absorption either, and this is the part that
-took the longest to get right. The venue exposes **one scalar**. A drop that
-equals a confirmed spend's amount is equally consistent with the venue
-absorbing our fill and with someone transferring the same figure out, and no
-amount of agreement between the two closes that gap. Three schemes were built
-and rejected in review for exactly this reason: charging the drop by amount
-coverage, bounding it by the outstanding spend set, and accumulating it across
-partial reflections. Each bounded *how much* could be released; none ever
-established *whose* money the decrease was.
-
-So a decrease releases nothing. It is recorded in
-`account_funds_state.unattributed_decrease_usdc` for operators -- the most
-recent decrease observed, not the last one applied, because one venue read is
-applied twice and the second pass would otherwise erase it -- and is never
-spent.
-
-Concurrent reads can also arrive out of order, so every read carries a
-monotonic local sequence taken *before* it is issued. A read older than the
-last applied one is refused outright: it neither updates the baseline nor
-touches the diagnostic, and availability falls back to the newest stored
-snapshot.
-
-A completed spend is therefore recorded as an **unproven collateral spend** and
-stays held:
 
 ```text
-available = min(observed balance, observed allowance)
-         - reservations held by other in-flight intents
-         - unproven spends
+available = max(0, min(venue balance, venue allowance)
+                   - other active BUY reservations)
 ```
 
-Every term is either read from the venue or an upper bound on money that may
-already be gone, so `available` can lag reality but never lead it.
+The decision transaction re-reads reservations before writing its own decision.
+Concurrent tasks cannot ignore another intent's still-active reservation.
+Reservations retain the existing receipt lifecycle and query-first recovery;
+confirmed fills update lots and actual principal plus fees update rolling
+budgets atomically. They do not create another permanent collateral deduction.
+A later venue snapshot may therefore fund another BUY without proving a
+per-order relationship to a chain block.
 
-Details that matter:
+Read sequences are still taken before network reads and bootstrapped against
+the persisted watermark. Older local observations cannot overwrite newer ones.
+This orders local requests; it does not certify venue freshness. The latest
+non-zero decrease is diagnostic only and never becomes a credit pool.
 
-* **Nothing releases a hold yet.** `retire_spend_with_evidence` exists and has
-  the right shape -- cap at the recorded amount, monotonic, so replay is
-  idempotent -- but nothing in production calls it, because it validates
-  nothing and is bound to no balance snapshot. Its caller would have to prove
-  that the spend is already reflected in the snapshot being admitted against.
-  That proof is the open design question and is why this branch is not
-  enabled.
-* **A rise is never evidence.** Deposits and other upward moves retire
-  nothing.
-* **Recording is idempotent per order attempt**, so replaying a receipt
-  cannot double-count.
-* **It is written in the same transaction that finalizes the receipt.**
-  Recording it separately opens a window where the reservation is free and
-  the venue money is gone.
-* **It only stands in for a reservation that was actually held.** An intent
-  that held nothing must not gain a hold no future snapshot could retire,
-  which would make the account permanently less spendable while protecting
-  nothing.
-* **Actual size, not planned size.** A real fill larger than planned is
-  booked at its real size and is never refused to protect a plan; the
-  surplus simply stays held. A maker fill with no principal in its receipt is
-  charged at its signed limit price, which over-states rather than
-  under-states.
-* **Restart-safe.** Both tables are durable, so a restart cannot lose the
-  hold.
-* **The cost is not small and is deliberate.** With no release path wired,
-  every fill lowers `available` permanently and rows never leave
-  `unproven_collateral_spends`. An account that keeps trading will consume its
-  available collateral and then be refused. That is the safe direction to fail
-  in -- a number below reality rather than above it -- and it is an explicit
-  owner decision, not a defect awaiting review.
+### Accepted limitation and retained protections
 
-### Known residual risk
+This model cannot prove that the venue has reflected every completed fill or
+external transfer. If the venue reports stale funds after a reservation is
+released, another order can be admitted against that figure. This is the
+explicitly accepted trust premise, not a claim that settlement visibility has
+been proven. The chain-anchored proposal is archived research, not a release
+prerequisite for this funding model.
 
-The retirement rule is absent rather than approximate, so there is no
-external-movement ambiguity to price: no decrease can reach a spend at all.
-The residual risk has moved. It is that the engine holds collateral it could
-recover, and that a live account is therefore liveness-limited by how much it
-has already spent. The open question is what venue fact -- a per-order
-settlement status, a position reconciliation, or something else -- proves a
-spend is *already inside the balance figure being admitted against*. Until
-that exists, any scheme that tries to infer it from a balance decrease will
-reintroduce the over-commitment this branch spent four review rounds
-removing.
+Account/leader rolling budgets, fees, the fuse, token/same-market locks, GTD
+queries and uncertain-attempt recovery remain active. No periodic history or
+balance task is spawned to retire shadow spends. Migrations 0023-0025 are kept
+unchanged for database compatibility; their shadow-spend and runner-event
+tables are legacy data and are not funding inputs. Do not drop them or rewrite
+migration checksums on an existing database.
 
 ## GTD queries
 
@@ -284,13 +234,15 @@ controlled clock latency rather than by hoping a short sleep is long enough.
 
 ### Regression tests for the first review
 
-The first review returned six P1s. Each has a test named for the issue it
-guards, and five of the six were confirmed to **fail with their fix
-reverted**, so they are known to discriminate:
+The first review returned six P1s. The table retains the non-shadow-model
+regressions from that review. Funding now has a replacement test for the
+owner-accepted venue model; its test-only commit fails on the preceding base.
+The original review's rollback evidence is historical, not a claim about the
+replacement funding test.
 
 | Issue | Test |
 |---|---|
-| P1-1 an unattributed balance decrease became spending power | `funds_an_unattributed_balance_drop_never_becomes_spending_power_later` |
+| Funding model superseded by owner decision above | `venue_funding_a_confirmed_buy_is_not_deducted_from_the_next_snapshot_twice` |
 | P1-2 global batch barrier between rounds | `lanes_a_freed_lane_refills_while_another_shard_is_still_in_flight` |
 | P1-3 GTD throttling after dispatch dropped results | `lifecycle_a_lookup_that_ran_always_reaches_the_fuse_when_it_needs_one` |
 | P1-4 admission gate not consulted at the boundary | `lifecycle_a_closed_gate_stops_an_order_that_is_already_past_dispatch` |
@@ -313,7 +265,7 @@ guards the ledger invariant rather than a driver bug.
 * **Production latency.** Nothing here can claim a production P95. The load
   numbers are a deterministic scheduling comparison under a simulated venue,
   and real improvement has to be observed after release.
-* **Multi-actor collateral**, as described under known residual risk.
+* **Venue freshness and multi-actor collateral**, under the accepted limitation above.
 * **Rollback to an older binary.** Migration 0023 adds tables the older
   binary knows nothing about. Rolling back means deploying the previous
   binary *and* deciding what to do with the new tables; symlinking back alone

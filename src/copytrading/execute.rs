@@ -766,7 +766,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
     // Linearization point. Everything this decision depends on that another
-    // lane can change -- reservations, unproven spend, the same confirmed
+    // lane can change -- reservations and the same confirmed
     // lots a balancing decision reads -- is re-derived here, in the same
     // short write transaction that persists the decision.
     if let Some(reason) = reverify_admission(
@@ -1327,9 +1327,9 @@ async fn reverify_admission(
             if required > state.available {
                 eprintln!(
                     "intent {}: admission refused, {} USDC required but {} USDC is available \
-                     (snapshot {}, reserved by others {}, unproven spend {})",
+                     (snapshot {}, reserved by others {})",
                     claimed.intent_id, required, state.available, state.snapshot_min,
-                    state.reserved_by_others, state.unproven_spend,
+                    state.reserved_by_others,
                 );
                 return Ok(Some(
                     "concurrent reservations consumed the available collateral",
@@ -1866,25 +1866,15 @@ pub(crate) async fn finalize_receipt_with_conn(
     receipt: &OrderReceipt,
 ) -> Result<(), ExecuteError> {
 
-    let row: (i64, i64, String, String, String, String) = sqlx::query_as(
-        "SELECT ci.account_id, ci.leader_id, ci.token_id, ci.side, oa.accounted_filled_qty, \
-         ci.reserved_qty FROM copy_intents ci JOIN order_attempts oa ON oa.id = ? WHERE ci.id = ?",
+    let row: (i64, i64, String, String, String) = sqlx::query_as(
+        "SELECT ci.account_id, ci.leader_id, ci.token_id, ci.side, oa.accounted_filled_qty FROM copy_intents ci JOIN order_attempts oa ON oa.id = ? WHERE ci.id = ?",
     )
     .bind(attempt_id)
     .bind(intent_id)
     .fetch_one(&mut *conn)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    let (account_id, leader_id, token_id, side, accounted_so_far, reserved_qty_text) = row;
-    // The unproven-spend record exists to stand in for the reservation this
-    // statement releases. An intent that held no reservation (a fixture that
-    // bypassed admission, or an attempt whose reservation was already
-    // released) must not gain a hold that no future snapshot could ever
-    // retire, which would make the account permanently less spendable
-    // without protecting anything.
-    let held_reservation: Decimal = reserved_qty_text
-        .parse()
-        .map_err(|_| ExecuteError::InvalidDecimal("copy_intents.reserved_qty"))?;
+    let (account_id, leader_id, token_id, side, accounted_so_far) = row;
     let side = Side::from_str(&side).ok_or(ExecuteError::InvalidSide)?;
     let accounted_so_far: Decimal = accounted_so_far
         .parse()
@@ -1949,68 +1939,13 @@ pub(crate) async fn finalize_receipt_with_conn(
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
 
-    // taker fee rate and exponent, envelope order type, envelope price, the
-    // persisted decision price, and the persisted decision budget.
-    type ReceiptFeePolicyRow = (
-        Option<String>,
-        Option<i64>,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    );
+    // Preserve actual principal plus taker fees in the rolling budget.
+    type ReceiptFeePolicyRow = (Option<String>, Option<i64>, String);
     let fee_policy: ReceiptFeePolicyRow = sqlx::query_as(
-        "SELECT i.taker_fee_rate, i.taker_fee_exponent, COALESCE(json_extract(a.envelope_json, '$.order_type'), ''), \
-         json_extract(a.envelope_json, '$.price'), i.planned_price, i.planned_notional_usdc \
+        "SELECT i.taker_fee_rate, i.taker_fee_exponent, COALESCE(json_extract(a.envelope_json, '$.order_type'), '') \
          FROM copy_intents i JOIN order_attempts a ON a.intent_id = i.id WHERE i.id = ? AND a.id = ?"
     ).bind(intent_id).bind(attempt_id).fetch_one(&mut *conn).await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    // The collateral this receipt actually consumed, recorded in the same
-    // transaction that releases the reservation. A spend is a fact about the
-    // account, not a follow-up action: recording it separately would open a
-    // window in which the reservation is free but the venue money is gone.
-    let mut realized_principal = Decimal::ZERO;
-    if side == Side::Buy && delta > Decimal::ZERO && held_reservation > Decimal::ZERO {
-        realized_principal = match receipt.executed_principal() {
-            Some(principal) => principal,
-            // A maker GTD fill has no maker-side principal in its receipt.
-            // Charge it at the signed limit price: that over-states rather
-            // than under-states the spend, and the overstatement is released
-            // as soon as a later venue read is observed to drop by it.
-            // The envelope is the signed truth; the persisted decision is
-            // the fallback. Every route must value the spend, because a spend
-            // that cannot be valued would release its reservation with
-            // nothing held in its place.
-            None => match fee_policy.3.as_deref().or(fee_policy.4.as_deref()) {
-                Some(raw) => {
-                    let price: Decimal = raw.parse().map_err(|_| {
-                        ExecuteError::InvalidDecimal("copy_intents.planned_price")
-                    })?;
-                    delta * price
-                }
-                None => {
-                    // Last resort: this fill's pro-rata share of the planned
-                    // budget, which is what the reservation was sized from.
-                    let notional: Decimal = fee_policy
-                        .5
-                        .as_deref()
-                        .ok_or(ExecuteError::InvalidDecimal(
-                            "copy_intents.planned_notional_usdc",
-                        ))?
-                        .parse()
-                        .map_err(|_| {
-                            ExecuteError::InvalidDecimal("copy_intents.planned_notional_usdc")
-                        })?;
-                    let total_filled = accounted_so_far + delta;
-                    if total_filled <= Decimal::ZERO {
-                        Decimal::ZERO
-                    } else {
-                        notional * (delta / total_filled)
-                    }
-                }
-            },
-        };
-    }
     if let (Some(rate), Some(exponent), "FAK") = (fee_policy.0, fee_policy.1, fee_policy.2.as_str()) {
         let principal = receipt.executed_principal().ok_or(ExecuteError::InvalidDecimal("FAK receipt actual principal unavailable"))?;
         let fees = crate::venue::fees::TakerFees {
@@ -2024,21 +1959,7 @@ pub(crate) async fn finalize_receipt_with_conn(
         sqlx::query("UPDATE persistent_budget_reservations SET amount_usdc = ? WHERE order_attempt_id = ? AND state = 'reserved'")
             .bind((principal + fee).normalize().to_string()).bind(attempt_id).execute(&mut *conn).await
             .map_err(|error| ExecuteError::Database(error.to_string()))?;
-        if side == Side::Buy {
-            realized_principal += fee;
-        }
     }
-    if held_reservation > Decimal::ZERO {
-        super::funds::record_realized_spend(
-            conn,
-            account_id,
-            intent_id,
-            attempt_id,
-            realized_principal.normalize(),
-        )
-        .await?;
-    }
-
     let intent_status = if receipt.remaining_qty() > Decimal::ZERO && delta > Decimal::ZERO {
         "partially_filled"
     } else {

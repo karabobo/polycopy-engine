@@ -77,7 +77,7 @@ struct IntentTiming {
     /// A different wait from every stage below, and the reason a multi-lane
     /// queue can be slower than a single lane even when no order is late.
     queue: Option<Duration>,
-    /// The funds admission transaction: reservations, unproven spend and the
+    /// The funds admission transaction: active reservations and the
     /// collateral snapshot re-derived under the write lock.
     admission: Duration,
     balance: Duration,

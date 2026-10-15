@@ -1,11 +1,13 @@
 # Block-anchored collateral snapshot and spend coverage
 
-**Status: design proposal. Nothing here is implemented, nothing is deployed, and
-this document does not close the open P1.** The engine still never releases a
-hold, `codex/concurrent-execution` is still not merged, and multi-lane execution
-is still not enabled. This is the investigation the tenth review asked for: what
-verifiable fact could stand in for the balance decrease that four review rounds
-removed.
+**Status: archived research, superseded for the concurrent release by the owner
+decision of 2026-10-16.** The owner accepts the production venue balance and
+admission-check trust premise. Execution no longer deducts completed fills as
+permanent shadow spends, and this proposal is not a prerequisite for that
+release. It remains a record of a stronger, unimplemented accounting model.
+The historical gates and proposed obligations below describe that research,
+not current runtime behavior or authorization to deploy. No chain coverage is
+activated, and production/lane settings remain unchanged.
 
 **Four known gaps in this draft, all material, stated up front rather than left
 to the reader:**
