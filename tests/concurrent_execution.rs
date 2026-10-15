@@ -48,6 +48,30 @@ use polycopy_engine::{
 
 // ------------------------------------------------------------------- runner --
 
+/// Venue balances remain authoritative after receipt finalization. Only live
+/// reservations reduce the next BUY's available collateral.
+#[tokio::test]
+async fn venue_funding_a_confirmed_buy_is_not_deducted_from_the_next_snapshot_twice() {
+    let pool = common::open_temp_db("venue-funding-next-buy").await;
+    seed_account_and_schedule(&pool, 1).await;
+    common::set_fixed_share_policy(&pool, "20").await;
+    let first = seed_intent(&pool, "970001", Side::Buy, "20", "0.50", "venue-funding-a").await;
+    let (venue, log) = FakeVenue::new(VenueScript::new("30"));
+    let runner = Runner::new_standard(
+        pool.clone(), settings(), venue.clone(), venue.clone(), venue.clone(), venue.clone(),
+    );
+    runner.run_round().await.expect("first BUY");
+    assert_eq!(common::intent_row(&pool, first).await.status, "completed");
+
+    // 20 shares at 0.50, including the fixture's fee, cost 10.2 USDC.
+    *venue.script().balance.lock().expect("balance") = dec("19.8");
+    let second = seed_intent(&pool, "970002", Side::Buy, "20", "0.50", "venue-funding-b").await;
+    runner.run_round().await.expect("second BUY");
+    assert_eq!(log.submit_count(), 2, "the next venue balance must remain spendable");
+    assert_eq!(common::intent_row(&pool, second).await.status, "completed");
+    assert_eq!(dec(&common::intent_row(&pool, second).await.planned_qty), dec("20"));
+}
+
 /// R01: one lane executes every runnable intent in the same order the old
 /// sequential loop did (persisted order within a token, earliest deadline
 /// between tokens), and produces exactly one submit per intent.
