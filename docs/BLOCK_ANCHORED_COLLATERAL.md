@@ -68,10 +68,11 @@ drafts of this work got wrong:
 1. **The absence of an explicit anchor in the response struct is not proof that
    the server offers no consistency contract.** It may hold a balance
    consistent with some internal ordering that is simply not exposed in the
-   schema. Settling this requires the venue's official documentation or
-   implementation evidence, neither of which has been consulted. Until then the
-   only defensible statement is the narrow one: *the returned structure does not
-   carry an anchor we can rely on.*
+   schema. Official documentation and client source have now been consulted
+   (section 11); they do not establish a snapshot binding or atomic concurrent
+   collateral-reservation contract. That is an unresolved guarantee, not proof
+   that the backend lacks one. The response structure itself still carries no
+   anchor we can rely on.
 2. **`Matched` and `Confirmed` cannot be ordered against a balance update by
    name.** Nothing in the vocabulary states when the venue's collateral figure
    is updated relative to a fill. Their relationship to the balance clock is an
@@ -103,10 +104,14 @@ narrower and sharper:
    is, is `balanceOf(funder)` the account's tradeable collateral? A signature
    address, a funder and a balance-account identity are three things that the
    code keeps distinct and does not assert to be equal.
-2. Does the identity used by the **read** path match the identity used to
-   **submit**? The adapter logs them together on one path, but a balance read
-   that authenticates as the signer while orders are submitted for the funder
-   would make every number in this document describe the wrong account.
+2. The read adapter is constructed from a clone of the authenticated submit
+   client, so its credentials and signature mode match by construction. The
+   getter supplies that signature mode to the server. L2 authentication names
+   the signer; the signed order's maker is the funder when configured. These
+   different roles are expected, not an identity mismatch by themselves.
+   What still needs account-specific verification is the server's effective
+   balance holder and its agreement with the intended maker/funder. Startup
+   already checks the client's signer, funder and mode against the ledger.
 3. Which address does the allowance name? The allowance is granted to a
    *spender*, which is the exchange, not the holder. The two must not be
    conflated when auditing who can move funds (§6.1).
@@ -114,9 +119,12 @@ narrower and sharper:
    exchange, and does either appear in the `EXCHANGES` set used by
    `venue/gtd_chain_evidence.rs`?
 
-Still absent and required: no collateral token contract address appears
-anywhere in `src/`. `AssetType::Collateral` is the CLOB's symbolic asset type,
-not an address. And `Rpc` in `venue/gtd_chain_evidence.rs` supports
+The vendored SDK already supplies the collateral contract through
+`contract_config(chain_id, neg_risk).collateral`; it need not be invented.
+Official V2 deployment and token evidence is recorded in section 11. An address
+shared by two network configurations still denotes different chain-specific
+contract instances. `AssetType::Collateral` is a symbolic request type, not an
+address. `Rpc` in `venue/gtd_chain_evidence.rs` supports
 `eth_blockNumber`, `eth_getLogs` and `first_block_at(timestamp)` but has **no
 `eth_call`**, so no block-pinned ERC-20 read exists yet.
 
@@ -165,9 +173,10 @@ A snapshot is a persisted, versioned record. One per account per advance.
 - `proven` — the sum over **distinct** event identities (transaction hash plus
   log index) of events verified as ancestors of `B`; an amount, not a flag
   (§6.4)
-- `applied_coverage` — the deduplicated figure actually applied against
-  `amount_usdc`, capped and moved forward by `max()`; this is what the existing
-  `retired_usdc` column holds (§6.4)
+- `applied_coverage` — the validated cumulative figure actually applied against
+  `amount_usdc`; this is what the existing `retired_usdc` column would hold
+  under the proposed model. There is no `max()` guard hiding evidence loss
+  (section 6.4).
 
 The venue trade history remains part of coverage — it is what establishes that
 the event belongs to *this* attempt rather than to some other order id — but it
@@ -180,7 +189,9 @@ is no longer sufficient on its own. Coverage of an amount requires all of:
 3. the event's own reported amount, accumulated per attempt, is what raises
    `proven_usdc`.
 
-Failing any one of them leaves the remainder held.
+Failing any one of them leaves the remainder held. Verification of the existing
+V2 topic and layout in section 11 establishes decoder scope, not snapshot-bound
+coverage or the actual holder's identity.
 
 ## 5. Anchoring both to the same block
 
@@ -219,6 +230,10 @@ required, and each is a distinct obligation:
    refused. Practically this means fetching the canonical block for `B` and
    pinning its hash alongside the `eth_call` that reads the balance, so the two
    cannot come from different views.
+   For supporting nodes, EIP-1898 specifies a block parameter object containing
+   `blockHash` and `requireCanonical: true`. Merely fetching a hash before or
+   after an independently height-pinned call does not give the same binding.
+   Provider support must be verified; unsupported calls fail closed.
 2. **Ancestry is verified, not inferred from height.** Each settlement event
    carries its own `blockHash` from `eth_getLogs`. Before that event is allowed
    to release anything, the engine must establish that the event's block is an
@@ -269,6 +284,12 @@ is acceptable is the owner's call (§9).
 constant and query/validation helpers worth reusing. Its maker-fill proof is
 **not** a funds snapshot: it proves a fill occurred for an order hash, which
 establishes identity but says nothing about the balance clock.
+
+The official Polygon finality documentation provides a research lead beyond
+selecting another fixed depth: milestones and the RPC `finalized` block tag
+(section 11.4). Provider support, canonical hash identity and accounting still
+need validation. This proposal does not change the existing depth constant or
+silently substitute a different snapshot algorithm.
 
 ### 5.4 Losing chain membership after a release
 
@@ -489,7 +510,7 @@ substitute for the reconciliation path below.
 | Batch 1 settles | `e₁`, reports 4.00, verified ancestor of `B` | 4.00 | 4.00 | **6.00** |
 | Re-scan finds `e₁` again | `e₁`, duplicate | 4.00 | 4.00 | **6.00** |
 | Batch 2 settles | `e₂`, reports 6.00, verified ancestor of `B` | 10.00 | 10.00 | **0.00** |
-| On-chain deduction exceeds the ledger (a trusted event reporting 20.00 against a 10.00 booking) | `e₃`, verified but over-reported | 20.00 | not auto-applied — reconciliation opened, hold unchanged | **10.00** |
+| Separate discrepancy example: no prior coverage; trusted total deduction 20.00 against booking 10.00 | verified but exceeds booking | 20.00 | not auto-applied; reconciliation opened | **10.00** |
 
 The third row is why **deduplication is by event identity — transaction hash
 plus log index — and not by monotonicity.** "Monotonically non-decreasing, so
@@ -597,7 +618,7 @@ stands; "refused" means admission is impossible, not merely reduced.
 | 4 | Taker fee not present in the on-chain event | The fee portion stays held; it is not assumed deducted | Understating proven coverage by the fee |
 | 5 | Partial fill, remaining order live | Proven coverage covers only the settled batches; the remainder stays held | Retiring the whole `amount_usdc` because one event was found |
 | 5b | The same event is re-observed on a later scan | Deduplicated by transaction hash plus log index; coverage unchanged | Adding it again, which monotonicity alone does not prevent |
-| 5c | Event stream reports more than `amount_usdc` | Applied coverage capped at `amount_usdc` | Releasing collateral the engine never spent |
+| 5c | Trusted evidence exceeds `amount_usdc`, or input is malformed | Trusted discrepancy opens reconciliation without automatic coverage; malformed input never enters the evidence set | Treating a cap as validation or silently accepting bad evidence |
 | 6 | Settlement event reorged out below the confirmation depth | Never covered | Treating an unconfirmed event as final |
 | 7 | Event at height `e ≤ B` but on a different chain | Ancestry unproven → not covered; if already released, §5.4 applies | Accepting the height comparison as ancestry |
 | 8 | Snapshot at `B` arrives with a different hash than stored | Refused as a fork | Dropping it as a stale read |
@@ -621,7 +642,8 @@ Option B cannot be recorded as a satisfied precondition.
 
 ## 10. Open questions requiring owner or venue answers
 
-1. The collateral token contract address (§3).
+1. Validate the source/deployment-map collateral configuration against the live
+   chain and implementation at a recorded block hash (section 11.1).
 2. Whether the configured funder is the actual holder, and whether the read and
    submit paths use the same account identity (§3).
 3. Whether the venue exposes any consistency contract its response schema does
@@ -645,3 +667,140 @@ Option B cannot be recorded as a satisfied precondition.
 Until 1–7 are answered, no number produced by this model may be used to release
 a hold. The engine keeps holding, which is the safe direction and the reason the
 merge remains blocked.
+
+## 11. Primary-source verification, 2026-10-15
+
+This section records three parallel investigations against baseline `62ffacd`.
+Only documentation changes result. No authenticated venue calls, production
+configuration, credentials, account database or order artifacts were accessed.
+No live holder balance, allowance value or proxy implementation was verified.
+Protocol addresses and event-topic values are intentionally referenced through
+source roles rather than copied here. Git revisions in source URLs identify
+source versions, not blockchain transactions.
+
+Local evidence is reproducible from these baseline files:
+
+- [Adapter construction and identity binding](../src/venue/intl_clob_exec.rs), `from_env` and `verify_account_identity`.
+- [Ledger identity comparison](../src/copytrading/account_identity.rs) and [startup call](../src/bin/copy_persistent.rs).
+- [Strict collateral getter and allowance parser](../src/venue/intl_clob.rs).
+- [Vendored contract configuration](../vendor/polymarket_client_sdk_v2_source/src/lib.rs), [getter/refresh methods](../vendor/polymarket_client_sdk_v2_source/src/clob/client.rs), and [maker construction](../vendor/polymarket_client_sdk_v2_source/src/clob/order_builder.rs).
+- [Chain event decoder and principal-only proof](../src/venue/gtd_chain_evidence.rs), [signed reconstruction](../src/venue/signed_order.rs), and [expected-order-ID capability checks](../src/venue/order_hash.rs).
+
+### 11.1 Collateral, deployment roles and event ABI
+
+| Question | Established evidence | Remaining limit |
+|---|---|---|
+| Network | The adapter uses SDK `POLYGON`, chain ID 137 | No fresh RPC network measurement is claimed here; network remains part of contract identity |
+| Collateral | Vendored `src/lib.rs` selects `.collateral` through `contract_config(chain_id, neg_risk)`; pinned official deployment map agrees with the Polygon configuration | Matching source configurations is not live proxy/implementation attestation |
+| Name and precision | Pinned official `CollateralToken` implementation returns Polymarket USD, pUSD, and six decimals | Source-verified metadata; live `symbol()` / `decimals()` at a recorded block were not obtained |
+| Candidate spender roles | Vendored maps name standard V1/V2 exchange, neg-risk V1/V2 exchange, and the neg-risk adapter | Five known candidates, not five current approvals, not an exhaustive spender inventory |
+| Existing chain scanner | `gtd_chain_evidence::EXCHANGES` selects the two mapped V2 exchanges | V1 historical proof needs a separate emitter set and decoder; current scanner is not a universal history reader |
+| Event-topic discrepancy | Computing Keccak-256 from the two official canonical signatures produces different V1/V2 topics; current `TOPIC` equals the V2 result | No topic replacement is justified; deployment identity still matters |
+
+Canonical signatures used for the local Keccak-256 check (not SHA3-256):
+
+```text
+V1: OrderFilled(bytes32,address,address,uint256,uint256,uint256,uint256,uint256)
+V2: OrderFilled(bytes32,address,address,uint8,uint256,uint256,uint256,uint256,bytes32,bytes32)
+```
+
+The official V2 emitter has four topics and seven non-indexed words: side,
+token ID, maker amount filled, taker amount filled, fee, builder and metadata.
+The existing decoder's layout agrees. However, its `FillProof.usdc()` sums
+principal from `usdc_atomic`; it does not add the fee word. Reusing that value
+as proof of principal plus fees would overstate what this helper establishes.
+Fee ownership and actual holder debit must be established before extending it.
+
+Primary sources, with contract source versions fixed:
+
+- [V2 deployment map](https://github.com/Polymarket/ctf-exchange-v2/blob/ccc0596074f4dfd62c944fbca4de252893b82b4b/README.md).
+- [CollateralToken implementation](https://github.com/Polymarket/ctf-exchange-v2/blob/ccc0596074f4dfd62c944fbca4de252893b82b4b/src/collateral/CollateralToken.sol).
+- [V2 Events emitter](https://github.com/Polymarket/ctf-exchange-v2/blob/ccc0596074f4dfd62c944fbca4de252893b82b4b/src/exchange/mixins/Events.sol).
+- [V1 ITrading event declaration](https://github.com/Polymarket/ctf-exchange/blob/ed5c7708b7be3aa98bf5f0c6602b57cc498e2ef4/src/exchange/interfaces/ITrading.sol).
+- [Official V2 migration guide](https://docs.polymarket.com/v2-migration), consulted on the date above: it documents pUSD and the April 2026 production cutover. It does not establish this account's holder or prove complete historical event coverage.
+
+### 11.2 Balance API and submission guarantees
+
+The current engine invokes `balance_allowance` in `src/venue/intl_clob.rs`.
+The vendored SDK getter sends `GET /balance-allowance`, injecting its configured
+signature type when the request omits it. The separate `update_balance_allowance`
+method sends `GET /balance-allowance/update` and returns no balance body.
+Conflating those endpoints was an error in the earlier investigation.
+
+The repository allowance parser combines `response.allowances` with the optional
+singular `response.allowance`, parses every supplied value and takes the minimum.
+It does not categorically reject the singular form. SDK comments describe a
+wallet balance and cached state; neither comments nor a refresh endpoint supply
+a snapshot-to-settlement ordering guarantee.
+
+The official [Order Lifecycle](https://docs.polymarket.com/concepts/order-lifecycle)
+page documents balance/allowance checks and reservations for existing open
+orders. It defines MATCHED as sent for execution, MINED as chain inclusion and
+CONFIRMED as successful finality, with RETRYING and FAILED failure paths. Its
+atomicity statement concerns settlement. These are meaningful contracts, but
+they do not establish linearizable admission across concurrent requests or bind
+a particular balance response to a particular settlement. The matcher may mark
+`trade_confirmed` from MATCHED, but that local fact must not be described as
+final settlement or as funds coverage.
+
+The official [Wallets and Authentication](https://docs.polymarket.com/trading/wallets-auth#sync-clob-allowances)
+page describes cache synchronization after approvals. The official
+[Error Codes](https://docs.polymarket.com/resources/error-codes#order-processing-errors)
+page documents insufficient-funds/allowance refusals. Neither source reviewed
+supplies a freshness SLA, a balance snapshot anchor or the R3 atomic guarantee.
+No such guarantee was found; this does not prove none exists internally.
+
+Third-party ghost-fill counts, timing statistics and claims that lock accounting
+is exclusively client-side are not adopted as evidence. In particular, the
+official open-order reservation rule prevents claiming that the venue has no
+reservation concept. Its treatment of matched, unsettled concurrent trades
+still needs an explicit contract.
+
+### 11.3 Local identity and account-external authorizations
+
+`IntlClobCopyAdapter::from_env` passes funder and mode into the SDK, then creates
+the read adapter from `client.clone()`. Both paths therefore share one
+authenticated client. The SDK's L2 headers identify the signer; its order builder
+chooses `maker = funder.unwrap_or(signer)`. For Poly1271 the payload signer also
+uses the funder. Distinct role names do not imply distinct authenticated accounts.
+
+`verify_account_identity` compares the adapter's actual signer, funder and mode
+with the ledger's three account fields. `copy_persistent` invokes it before
+execution. This proves local configuration binding, not which balance holder
+the server resolves or which assets a proxy actually owns. Also, although SDK
+and configuration enumerate Poly1271, the repository's signed-order
+reconstruction and expected-order-ID helpers reject that mode. No equal recovery
+support across every signature mode is claimed.
+
+Tracked sample configurations use different synthetic modes. Neither establishes
+the deployed account's actual mode, holder or allowance. Those account-specific
+facts remain unverified; no absence is inferred from lack of access. A later
+owner-run check should report non-secret mode, account ID and equality checks
+for signer/funder/ledger/maker/holder; private account identifiers and raw secret
+files do not belong in this document.
+
+There has been no complete audit of external authorizations. Known allowances
+cannot rule out other spenders, previously signed orders, other clients or proxy
+owners/modules. The official [Manage Orders](https://docs.polymarket.com/trading/manage-orders)
+page also describes session-key-scoped order/trade visibility; one authenticated
+listing is not automatically a complete wallet-wide inventory. This is a
+completeness condition, not a claim that this account uses session keys.
+
+### 11.4 Block binding and finality
+
+[EIP-1898](https://eips.ethereum.org/EIPS/eip-1898) specifies hash-pinned state
+queries and `requireCanonical: true`. A usable provider must support the method
+and parameters; fetching a block hash separately is not itself a hash-pinned
+`eth_call`. This task did not repeat live provider capability tests.
+
+Polygon's official [Finality documentation](https://docs.polygon.technology/pos/concepts/finality/finality)
+describes milestone finality and querying `eth_getBlockByNumber` with
+`"finalized"`. Evaluate this first-party mechanism instead of replacing the
+repository's fixed 128-block policy with a second-hand 256-block claim.
+Unsupported/stalled finality reads, inconsistent hashes and ancestry failures
+must still prevent use of a new snapshot. No RPC provider or live account has
+been certified by this documentary investigation.
+
+The historical-snapshot versus current-funding gap in section 6.2 remains open.
+These findings refine the prerequisites; they do not activate any retirement,
+authorize real orders, or remove the merge and multi-lane gates.
