@@ -97,3 +97,29 @@ async fn separate_fills_in_one_transaction_keep_both_source_observations() {
     let n: i64=sqlx::query_scalar("SELECT count(*) FROM leader_event_observations").fetch_one(&pool).await.unwrap();
     assert_eq!(n,4,"each fill needs an observation from each source");
 }
+
+async fn rest_fixture_response(status: u16, body: &str) -> polymarket_client_sdk_v2::data::Client {
+    use std::io::{Read,Write};
+    let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url=format!("http://{}",listener.local_addr().unwrap());
+    let body=body.to_owned();
+    std::thread::spawn(move || {
+        let (mut stream,_)=listener.accept().unwrap();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut request=[0;8192]; stream.read(&mut request).unwrap();
+        write!(stream,"HTTP/1.1 {status} fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+    });
+    polymarket_client_sdk_v2::data::Client::new(&url).unwrap()
+}
+#[tokio::test]
+async fn rest_cursor_advances_only_after_a_complete_successful_poll() {
+    use polycopy_engine::copytrading::ingest::backfill_leader;
+    let (pool,resolver,_)=fixture("rest-cursor").await;
+    let address="0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let bad=rest_fixture_response(500,"{}").await;
+    assert!(backfill_leader(&pool,&resolver,&bad,1,address).await.is_err());
+    let count: i64=sqlx::query_scalar("SELECT count(*) FROM activity_rest_cursors").fetch_one(&pool).await.unwrap();assert_eq!(count,0);
+    let good=rest_fixture_response(200,"[]").await;
+    backfill_leader(&pool,&resolver,&good,1,address).await.unwrap();
+    let count: i64=sqlx::query_scalar("SELECT count(*) FROM activity_rest_cursors WHERE leader_id=1").fetch_one(&pool).await.unwrap();assert_eq!(count,1);
+}

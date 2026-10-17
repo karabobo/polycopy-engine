@@ -23,3 +23,16 @@ async fn event_before_wait_retains_one_wakeup_permit() {
     wait_for_notification(&wakeup, Duration::from_secs(1)).await;
     assert_eq!(start.elapsed(), Duration::ZERO);
 }
+
+#[tokio::test]
+async fn a_stopped_ws_worker_does_not_kill_an_independent_rest_worker() {
+    let realtime = tokio::spawn(async {});
+    while !realtime.is_finished() { tokio::task::yield_now().await; }
+    let supervisor = IngestSupervisor {
+        realtime,
+        audit: tokio::spawn(std::future::pending()),
+        execution_gate: WsExecutionGate::default(),
+        wakeup: Arc::new(tokio::sync::Notify::new()),
+    };
+    assert!(!supervisor.realtime_finished(), "REST must remain usable after WS stops");
+}
