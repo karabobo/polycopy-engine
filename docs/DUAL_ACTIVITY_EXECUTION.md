@@ -25,7 +25,7 @@ replay never needs an in-memory notification to recover the work.
 The queue also covers an old audit event whose ID the planner has passed.
 Migration does not enqueue historical REST audit rows; a new WS/REST observation
 is required. Neither a duplicate nor a late confirmation changes the event's
-first `observed_at`, refreshes the decision deadline, or bypasses signal-age,
+first decision-time `observed_at`, refreshes the decision deadline, or bypasses signal-age,
 activation, leader enablement, price, sizing or budget policy. An old signal is
 rejected or cancelled through the same paths used for WS signals.
 
@@ -42,9 +42,15 @@ added to the signal-to-submit path.
 The existing public `/activity` client is retained. See the official
 [Activity endpoint](https://docs.polymarket.com/api-reference/core/get-user-activity).
 A pass fixes its end time and durably pins its bootstrap before fetching. It
-stages each page's first-response timestamp and source observations before asking
-for the next page. Staged rows remain non-executable until a complete bounded
-window promotes them. Cancellation and retry preserve those original times.
+pins a conservative pass observation bound before its first request, then stages
+source observations before asking for the next page. Both initial and subsequent
+passes persist their boundaries. Staged rows remain non-executable until a
+complete bounded window promotes them. Cancellation, partially staged pages and
+retry retain the bound, including a WS arrival for a previously received page
+tail. The bound may expire a decision earlier than its actual response arrival;
+it can never extend the window. WS trades newer than the fixed REST end are
+unaffected. Per-source observation timestamps retain actual receipt times for
+latency/reconciliation analysis, separate from this conservative decision bound.
 Pages are requested oldest-first, preserving chronology within the REST window. The REST cursor is keyed by leader and normalized alias,
 advances through the completed request end, and overlaps by thirty seconds.
 WS arrivals cannot advance it. An initial cursor bootstraps from the existing

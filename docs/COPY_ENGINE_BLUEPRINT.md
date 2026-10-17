@@ -268,7 +268,7 @@ Implement `copytrading/ingest/{activity_ws,onchain_ws,backfill,normalize}.rs`.
   plus a small overlap. Only a complete successful pass advances it. Canonical
   fill identity absorbs overlap; the current API provides no Activity trade ID.
 - WS observations atomically record provenance and queue an unplanned
-  account/event. REST durably stages first response times before later pages,
+  account/event. REST durably pins a conservative observation bound before requesting pages,
   and promotes a window only after it is complete. Queuing works even when an
   event ID is behind the planner cursor. Original
   observation time and signal age remain binding; confirmation never refreshes

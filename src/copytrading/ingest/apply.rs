@@ -103,6 +103,7 @@ pub async fn apply_trade(
             source_identifier,
             raw_payload,
             observed_at: &observed_at,
+            received_at: &observed_at,
             executable: true,
         },
     )
@@ -117,6 +118,7 @@ pub(super) struct TradeObservation<'a> {
     pub source_identifier: &'a str,
     pub raw_payload: &'a str,
     pub observed_at: &'a str,
+    pub received_at: &'a str,
     pub executable: bool,
 }
 
@@ -154,6 +156,7 @@ async fn apply_trade_once(
         source_identifier,
         raw_payload,
         observed_at,
+        received_at,
         executable,
     } = observation;
     let Some(leader_id) = resolver.resolve(&trade.trader_address) else {
@@ -250,6 +253,25 @@ async fn apply_trade_once(
         Err(error) => return ProcessOutcome::DatabaseError(error.to_string()),
     };
 
+    // A WS arrival during an interrupted REST page must not grant its
+    // unstaged tail a fresh deadline. This conservative bound applies only
+    // inside that alias's fixed REST range; actual source arrival metadata
+    // is recorded separately below.
+    let mut event_observed_at = observed_at.to_owned();
+    if source == "activity_ws" {
+        match active_rest_bound(
+            &mut tx,
+            leader_id,
+            &trade.trader_address,
+            &trade.occurred_at_utc,
+        )
+        .await
+        {
+            Ok(Some(bound)) if bound < event_observed_at => event_observed_at = bound,
+            Ok(_) => {}
+            Err(error) => return ProcessOutcome::DatabaseError(error),
+        }
+    }
     let realtime_observed = source == "activity_ws";
     let insert_event = sqlx::query(
         "INSERT OR IGNORE INTO leader_events \
@@ -267,7 +289,7 @@ async fn apply_trade_once(
     .bind(&trade.price)
     .bind(&trade.transaction_hash)
     .bind(&trade.occurred_at_utc)
-    .bind(observed_at)
+    .bind(&event_observed_at)
     .bind(realtime_observed)
     .execute(&mut *tx)
     .await;
@@ -308,7 +330,7 @@ async fn apply_trade_once(
         source_identifier
     })
     .bind(raw_payload)
-    .bind(observed_at)
+    .bind(received_at)
     .bind(&canonical_event_key)
     .bind(matches!(source, "activity_ws" | "activity_backfill"))
     .bind(source)
@@ -347,6 +369,41 @@ async fn apply_trade_once(
     ProcessOutcome::Ingested {
         leader_id,
         canonical_event_key,
+    }
+}
+
+/// Bound only overlapping event seconds. REST uses whole-second ranges;
+/// a newer WS event beyond the frozen end keeps its ordinary observation.
+async fn active_rest_bound(
+    conn: &mut sqlx::SqliteConnection,
+    leader_id: i64,
+    address: &str,
+    occurred_at: &str,
+) -> Result<Option<String>, String> {
+    let range: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT complete_through,pass_end,pass_observed_at FROM activity_rest_cursors \
+         WHERE leader_id=? AND address=? AND resume_from IS NOT NULL AND pass_end IS NOT NULL",
+    )
+    .bind(leader_id)
+    .bind(address.to_ascii_lowercase())
+    .fetch_optional(conn)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((complete, end, bound)) = range else {
+        return Ok(None);
+    };
+    let parse = |value: &str| {
+        chrono::DateTime::parse_from_rfc3339(value)
+            .map(|time| time.timestamp())
+            .map_err(|e| e.to_string())
+    };
+    let occurred = parse(occurred_at)?;
+    if occurred >= parse(&complete)?.saturating_sub(super::backfill::OVERLAP_SECONDS)
+        && occurred <= parse(&end)?
+    {
+        Ok(Some(bound))
+    } else {
+        Ok(None)
     }
 }
 

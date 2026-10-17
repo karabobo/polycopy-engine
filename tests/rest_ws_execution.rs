@@ -590,6 +590,8 @@ async fn interrupted_distinct_page_tail_keeps_the_conservative_pass_time() {
     observe(&pool,&resolver,&ws_tail,"activity_ws").await;
     let ws_time:String=sqlx::query_scalar("SELECT observed_at FROM leader_events WHERE token_id='980003'").fetch_one(&pool).await.unwrap();
     assert_eq!(ws_time,earlier,"a WS arrival cannot bypass the durable REST pass bound for the received tail");
+    let source_time:String=sqlx::query_scalar("SELECT observed_at FROM leader_event_observations WHERE source='activity_ws'").fetch_one(&pool).await.unwrap();
+    assert!(source_time>earlier,"actual WS receipt metadata must remain distinct from the conservative decision bound");
     let retry = rest_fixture_response(200, &body).await;
     backfill_leader(&pool, &resolver, &retry, 1, address)
         .await

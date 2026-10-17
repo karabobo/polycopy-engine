@@ -16,5 +16,7 @@ CREATE TABLE activity_rest_cursors (
     -- of replaying a dense overlap forever. Boundaries are inclusive.
     resume_from TEXT,
     pass_end TEXT,
+    -- Conservative deadline bound for every row received during this pass.
+    pass_observed_at TEXT,
     PRIMARY KEY (leader_id, address)
 );
