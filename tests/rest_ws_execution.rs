@@ -540,32 +540,67 @@ async fn cancelled_rest_pass_keeps_first_observation_without_executing_a_partial
 #[tokio::test]
 async fn a_subsequent_rest_pass_is_pinned_before_its_first_request() {
     use polycopy_engine::copytrading::ingest::backfill_leader;
-    let (pool,resolver,_)=fixture("rest-next-pass-pinned").await;
-    let address="0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let good=rest_fixture_response(200,"[]").await;
-    backfill_leader(&pool,&resolver,&good,1,address).await.unwrap();
-    let bad=rest_fixture_response(500,"{}").await;
-    assert!(backfill_leader(&pool,&resolver,&bad,1,address).await.is_err());
-    let state:(Option<String>,Option<String>)=sqlx::query_as("SELECT resume_from,pass_end FROM activity_rest_cursors").fetch_one(&pool).await.unwrap();
-    assert!(state.0.is_some() && state.1.is_some(),"existing idle cursor must pin the new pass before fetching");
+    let (pool, resolver, _) = fixture("rest-next-pass-pinned").await;
+    let address = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let good = rest_fixture_response(200, "[]").await;
+    backfill_leader(&pool, &resolver, &good, 1, address)
+        .await
+        .unwrap();
+    let bad = rest_fixture_response(500, "{}").await;
+    assert!(backfill_leader(&pool, &resolver, &bad, 1, address)
+        .await
+        .is_err());
+    let state: (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT resume_from,pass_end FROM activity_rest_cursors")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        state.0.is_some() && state.1.is_some(),
+        "existing idle cursor must pin the new pass before fetching"
+    );
 }
 #[tokio::test]
 async fn interrupted_distinct_page_tail_keeps_the_conservative_pass_time() {
     use polycopy_engine::copytrading::ingest::backfill_leader;
-    let (pool,resolver,_)=fixture("rest-distinct-tail").await;
-    let address="0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    resolver.reload([(address.to_owned(),1)]);
-    let first=activity_json(chrono::Utc::now().timestamp());
-    let mut second=first.clone(); second["asset"]=serde_json::json!("980003");
-    let body=serde_json::to_string(&vec![first,second]).unwrap();
+    let (pool, resolver, mut ws_tail) = fixture("rest-distinct-tail").await;
+    let address = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    resolver.reload([(address.to_owned(), 1)]);
+    let first = activity_json(chrono::Utc::now().timestamp());
+    let mut second = first.clone();
+    second["asset"] = serde_json::json!("980003");
+    let body = serde_json::to_string(&vec![first, second]).unwrap();
     sqlx::query("CREATE TRIGGER fail_page_tail BEFORE INSERT ON leader_events WHEN NEW.token_id='980003' BEGIN SELECT RAISE(ABORT,'injected distinct tail failure'); END").execute(&pool).await.unwrap();
-    let interrupted=rest_fixture_response(200,&body).await;
-    assert!(backfill_leader(&pool,&resolver,&interrupted,1,address).await.is_err());
-    let earlier:String=sqlx::query_scalar("SELECT observed_at FROM leader_events WHERE token_id='980002'").fetch_one(&pool).await.unwrap();
-    sqlx::query("DROP TRIGGER fail_page_tail").execute(&pool).await.unwrap();
+    let interrupted = rest_fixture_response(200, &body).await;
+    assert!(backfill_leader(&pool, &resolver, &interrupted, 1, address)
+        .await
+        .is_err());
+    let earlier: String =
+        sqlx::query_scalar("SELECT observed_at FROM leader_events WHERE token_id='980002'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query("DROP TRIGGER fail_page_tail")
+        .execute(&pool)
+        .await
+        .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    let retry=rest_fixture_response(200,&body).await;
-    backfill_leader(&pool,&resolver,&retry,1,address).await.unwrap();
-    let tail:String=sqlx::query_scalar("SELECT observed_at FROM leader_events WHERE token_id='980003'").fetch_one(&pool).await.unwrap();
-    assert_eq!(tail,earlier,"a received but unstaged tail cannot receive a fresh decision window on retry");
+    ws_tail.trader_address=address.to_owned(); ws_tail.token_id="980003".into();
+    ws_tail.condition_id=format!("0x{}","11".repeat(32)); ws_tail.transaction_hash=format!("0x{}","22".repeat(32)); ws_tail.size="5".into();
+    observe(&pool,&resolver,&ws_tail,"activity_ws").await;
+    let ws_time:String=sqlx::query_scalar("SELECT observed_at FROM leader_events WHERE token_id='980003'").fetch_one(&pool).await.unwrap();
+    assert_eq!(ws_time,earlier,"a WS arrival cannot bypass the durable REST pass bound for the received tail");
+    let retry = rest_fixture_response(200, &body).await;
+    backfill_leader(&pool, &resolver, &retry, 1, address)
+        .await
+        .unwrap();
+    let tail: String =
+        sqlx::query_scalar("SELECT observed_at FROM leader_events WHERE token_id='980003'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        tail, earlier,
+        "a received but unstaged tail cannot receive a fresh decision window on retry"
+    );
 }
