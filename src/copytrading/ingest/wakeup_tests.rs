@@ -157,7 +157,7 @@ async fn slow_rest_leader_does_not_delay_another_leaders_poll() {
         .await
         .expect("second leader completes before first is released");
     assert!(health.available(Duration::from_secs(9)));
-    let leaders: Vec<i64> = sqlx::query_scalar("SELECT leader_id FROM activity_rest_cursors")
+    let leaders: Vec<i64> = sqlx::query_scalar("SELECT leader_id FROM activity_rest_cursors WHERE resume_from IS NULL")
         .fetch_all(&pool)
         .await
         .unwrap();

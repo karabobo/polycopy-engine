@@ -215,6 +215,8 @@ async fn rest_cursor_advances_only_after_a_complete_successful_poll() {
     use polycopy_engine::copytrading::ingest::backfill_leader;
     let (pool, resolver, _) = fixture("rest-cursor").await;
     let address = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    sqlx::query("INSERT INTO activity_rest_cursors(leader_id,address,complete_through) VALUES (1,?,'2020-01-01T00:00:00.000Z')")
+        .bind(address).execute(&pool).await.unwrap();
     let bad = rest_fixture_response(500, "{}").await;
     assert!(backfill_leader(&pool, &resolver, &bad, 1, address)
         .await
@@ -223,7 +225,15 @@ async fn rest_cursor_advances_only_after_a_complete_successful_poll() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(count, 0);
+    assert_eq!(count, 1);
+    let complete: String = sqlx::query_scalar("SELECT complete_through FROM activity_rest_cursors")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        complete, "2020-01-01T00:00:00.000Z",
+        "failure cannot advance completion"
+    );
     let good = rest_fixture_response(200, "[]").await;
     backfill_leader(&pool, &resolver, &good, 1, address)
         .await
@@ -283,77 +293,246 @@ async fn planner_failure_keeps_the_queue_for_restart_replay() {
 
 #[tokio::test]
 async fn upgrade_replay_keeps_one_observation_for_the_same_source_and_fill() {
-    let (pool,resolver,trade)=fixture("rest-legacy-source-key").await;
-    observe(&pool,&resolver,&trade,"activity_ws").await;
-    sqlx::query("UPDATE leader_event_observations SET source_identifier=?").bind(&trade.transaction_hash).execute(&pool).await.unwrap();
-    observe(&pool,&resolver,&trade,"activity_ws").await;
-    let n: i64=sqlx::query_scalar("SELECT count(*) FROM leader_event_observations").fetch_one(&pool).await.unwrap(); assert_eq!(n,1);
+    let (pool, resolver, trade) = fixture("rest-legacy-source-key").await;
+    observe(&pool, &resolver, &trade, "activity_ws").await;
+    sqlx::query("UPDATE leader_event_observations SET source_identifier=?")
+        .bind(&trade.transaction_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+    observe(&pool, &resolver, &trade, "activity_ws").await;
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM leader_event_observations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
 }
 
 fn activity_json(timestamp: i64) -> serde_json::Value {
     serde_json::json!({"proxyWallet":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","timestamp":timestamp,"conditionId":format!("0x{}","11".repeat(32)),"type":"TRADE","size":5,"usdcSize":2.5,"transactionHash":format!("0x{}","22".repeat(32)),"price":0.5,"asset":"980002","side":"BUY","outcomeIndex":0})
 }
-async fn paged_rest_fixture(delay: std::time::Duration) -> (polymarket_client_sdk_v2::data::Client, tokio::sync::oneshot::Receiver<chrono::DateTime<chrono::Utc>>) {
-    use tokio::io::{AsyncReadExt,AsyncWriteExt};
-    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client=polymarket_client_sdk_v2::data::Client::new(&format!("http://{}",listener.local_addr().unwrap())).unwrap();
-    let (sent,received)=tokio::sync::oneshot::channel();
+async fn paged_rest_fixture(
+    delay: std::time::Duration,
+) -> (
+    polymarket_client_sdk_v2::data::Client,
+    tokio::sync::oneshot::Receiver<chrono::DateTime<chrono::Utc>>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = polymarket_client_sdk_v2::data::Client::new(&format!(
+        "http://{}",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let (sent, received) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let mut sent=Some(sent);
-        let now=chrono::Utc::now().timestamp();
-        for (index,count) in [(0,500),(1,0)] {
-            let (mut socket,_)=listener.accept().await.unwrap();
-            let mut request=[0;8192]; let _len=socket.read(&mut request).await.unwrap();
-            if index==1 {tokio::time::sleep(delay).await;}
-            let body=serde_json::to_string(&vec![activity_json(now);count]).unwrap();
+        let mut sent = Some(sent);
+        let now = chrono::Utc::now().timestamp();
+        for (index, count) in [(0, 500), (1, 0)] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 8192];
+            let _len = socket.read(&mut request).await.unwrap();
+            if index == 1 {
+                tokio::time::sleep(delay).await;
+            }
+            let body = serde_json::to_string(&vec![activity_json(now); count]).unwrap();
             let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
-            let _=socket.write_all(response.as_bytes()).await;
-            if index==0 { let _=sent.take().unwrap().send(chrono::Utc::now()); }
+            let _ = socket.write_all(response.as_bytes()).await;
+            if index == 0 {
+                let _ = sent.take().unwrap().send(chrono::Utc::now());
+            }
         }
     });
-    (client,received)
+    (client, received)
 }
 #[tokio::test]
 async fn later_pages_do_not_refresh_the_first_rest_response_deadline() {
     use polycopy_engine::copytrading::ingest::backfill_leader;
-    let (pool,resolver,_)=fixture("rest-page-time").await;
-    resolver.reload([("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),1)]);
-    sqlx::query("UPDATE leader_policy SET decision_window_seconds=1").execute(&pool).await.unwrap();
-    let (client,first)=paged_rest_fixture(std::time::Duration::from_millis(1200)).await;
-    backfill_leader(&pool,&resolver,&client,1,"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").await.unwrap();
-    let first=first.await.unwrap();
-    let observed: String=sqlx::query_scalar("SELECT observed_at FROM leader_events WHERE token_id='980002'").fetch_one(&pool).await.unwrap();
-    let observed=chrono::DateTime::parse_from_rfc3339(&observed).unwrap();
-    assert!((observed.with_timezone(&chrono::Utc)-first).num_milliseconds()<500,"first response must precede later-page wait");
-    assert_eq!(submit_once(&pool).await,0,"the original one-second decision window has expired");
+    let (pool, resolver, _) = fixture("rest-page-time").await;
+    resolver.reload([("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(), 1)]);
+    sqlx::query("UPDATE leader_policy SET decision_window_seconds=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE leader_config SET activation_at=?")
+        .bind((chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (client, first) = paged_rest_fixture(std::time::Duration::from_millis(1200)).await;
+    backfill_leader(
+        &pool,
+        &resolver,
+        &client,
+        1,
+        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    )
+    .await
+    .unwrap();
+    let first = first.await.unwrap();
+    let observed: String =
+        sqlx::query_scalar("SELECT observed_at FROM leader_events WHERE token_id='980002'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let observed = chrono::DateTime::parse_from_rfc3339(&observed).unwrap();
+    assert!(
+        (observed.with_timezone(&chrono::Utc) - first).num_milliseconds() < 500,
+        "first response must precede later-page wait"
+    );
+    assert_eq!(
+        submit_once(&pool).await,
+        0,
+        "the original one-second decision window has expired"
+    );
 }
 
 #[tokio::test]
 async fn saturated_rest_ranges_split_and_checkpoint_instead_of_stalling_forever() {
     use polycopy_engine::copytrading::ingest::backfill_leader;
-    use tokio::io::{AsyncReadExt,AsyncWriteExt};
-    let (pool,resolver,_)=fixture("rest-overflow").await;
-    resolver.reload([("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),1)]);
-    let activation=(chrono::Utc::now()-chrono::Duration::seconds(90)).to_rfc3339();
-    sqlx::query("UPDATE leader_config SET activation_at=?").bind(&activation).execute(&pool).await.unwrap();
-    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client=polymarket_client_sdk_v2::data::Client::new(&format!("http://{}",listener.local_addr().unwrap())).unwrap();
-    let server=tokio::spawn(async move {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (pool, resolver, _) = fixture("rest-overflow").await;
+    resolver.reload([("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(), 1)]);
+    let activation = (chrono::Utc::now() - chrono::Duration::seconds(90)).to_rfc3339();
+    sqlx::query("UPDATE leader_config SET activation_at=?")
+        .bind(&activation)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = polymarket_client_sdk_v2::data::Client::new(&format!(
+        "http://{}",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = tokio::spawn(async move {
         loop {
-            let (mut socket,_)=listener.accept().await.unwrap(); let mut request=[0;8192];
-            let n=socket.read(&mut request).await.unwrap(); let request=String::from_utf8_lossy(&request[..n]);
-            let target=request.split_whitespace().nth(1).unwrap();
-            let params: std::collections::HashMap<_,_>=target.split('?').nth(1).unwrap().split('&').filter_map(|p|p.split_once('=')).collect();
-            let start=params["start"].parse::<i64>().unwrap(); let end=params["end"].parse::<i64>().unwrap();
-            let count=if end-start>2 {500} else {1};
-            let body=serde_json::to_string(&vec![activity_json(end);count]).unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 8192];
+            let n = socket.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..n]);
+            let target = request.split_whitespace().nth(1).unwrap();
+            let params: std::collections::HashMap<_, _> = target
+                .split('?')
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .filter_map(|p| p.split_once('='))
+                .collect();
+            let start = params["start"].parse::<i64>().unwrap();
+            let end = params["end"].parse::<i64>().unwrap();
+            let count = if end - start > 2 { 500 } else { 1 };
+            let body = serde_json::to_string(&vec![activity_json(end); count]).unwrap();
             let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
-            let _=socket.write_all(response.as_bytes()).await;
+            let _ = socket.write_all(response.as_bytes()).await;
         }
     });
-    let result=tokio::time::timeout(std::time::Duration::from_secs(15),backfill_leader(&pool,&resolver,&client,1,"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")).await.unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        backfill_leader(
+            &pool,
+            &resolver,
+            &client,
+            1,
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        result.is_ok(),
+        "a saturated broad range must be split into a bounded successful subwindow: {result:?}"
+    );
+    let resumed: Option<String> =
+        sqlx::query_scalar("SELECT resume_from FROM activity_rest_cursors WHERE leader_id=1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        resumed.is_some(),
+        "checkpoint the unfinished pass rather than resetting the overlap"
+    );
+    let prior = resumed.unwrap();
+    backfill_leader(
+        &pool,
+        &resolver,
+        &client,
+        1,
+        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    )
+    .await
+    .unwrap();
+    let after: Option<String> =
+        sqlx::query_scalar("SELECT resume_from FROM activity_rest_cursors WHERE leader_id=1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        after.as_ref().is_some_and(|after| after > &prior),
+        "a second poll must advance beyond its checkpoint"
+    );
     server.abort();
-    assert!(result.is_ok(),"a saturated broad range must be split into a bounded successful subwindow: {result:?}");
-    let resumed: Option<String>=sqlx::query_scalar("SELECT resume_from FROM activity_rest_cursors WHERE leader_id=1").fetch_one(&pool).await.unwrap();
-    assert!(resumed.is_some(),"checkpoint the unfinished pass rather than resetting the overlap");
+}
+
+#[tokio::test]
+async fn cancelled_rest_pass_keeps_first_observation_without_executing_a_partial_page() {
+    use polycopy_engine::copytrading::ingest::backfill_leader;
+    let (pool, resolver, _) = fixture("rest-page-cancel").await;
+    let resolver = std::sync::Arc::new(resolver);
+    resolver.reload([("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(), 1)]);
+    let (client, first) = paged_rest_fixture(std::time::Duration::from_secs(2)).await;
+    let (task_pool, task_resolver) = (pool.clone(), resolver.clone());
+    let task = tokio::spawn(async move {
+        backfill_leader(
+            &task_pool,
+            &task_resolver,
+            &client,
+            1,
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .await
+    });
+    first.await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM leader_events")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            if n > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    let _ = task.await;
+    let before: String = sqlx::query_scalar("SELECT observed_at FROM leader_events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM leader_event_execution_queue")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(queued, 0, "an incomplete REST window must remain staged");
+    let body = serde_json::to_string(&vec![activity_json(chrono::Utc::now().timestamp())]).unwrap();
+    let retry = rest_fixture_response(200, &body).await;
+    backfill_leader(
+        &pool,
+        &resolver,
+        &retry,
+        1,
+        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    )
+    .await
+    .unwrap();
+    let after: String = sqlx::query_scalar("SELECT observed_at FROM leader_events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(before, after, "retry cannot grant a new observation window");
+    assert_eq!(submit_once(&pool).await, 1);
 }

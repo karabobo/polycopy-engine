@@ -30,12 +30,15 @@ use sqlx::SqlitePool;
 
 use super::{
     address_resolver::AddressResolver,
-    apply::{apply_trade, ProcessOutcome},
+    apply::{apply_observed_trade, ProcessOutcome, TradeObservation},
     normalize::{NormalizedTrade, TradeSide},
 };
 
 const PAGE_LIMIT: i32 = 500;
 const MAX_PAGE_OFFSET: i32 = 5_000;
+// Split broad/dense windows early, before the venue's hard offset ceiling.
+const SOFT_WINDOW_PAGES: i32 = 2;
+const MAX_WINDOW_SECONDS: u64 = 60;
 /// A small overlap before the high-water mark, so a trade landing right at
 /// the boundary of the previous run is never missed by an exclusive cursor.
 const OVERLAP_SECONDS: i64 = 30;
@@ -47,14 +50,15 @@ pub struct BackfillSummary {
     pub skipped_not_watched: usize,
     pub skipped_before_activation: usize,
     pub rejected: usize,
+    pub has_more: bool,
 }
 
 /// Fetches and applies every trade `leader_address` (the leader identified
 /// by `leader_id`) since activation or its high-water mark, minus a small
-/// overlap. The first page is deliberately newest-first: a high-frequency
-/// leader must not be starved behind historical rows. All pages are fetched
-/// before any row is applied, so an API pagination ceiling cannot silently
-/// advance the durable high-water mark past missing activity.
+/// overlap. Dense ranges are split into complete time windows with durable
+/// continuation. First observations are staged before fetching another page;
+/// only a complete window makes its rows executable. This preserves deadlines
+/// and prevents pagination overflow from skipping a range or stalling forever.
 pub async fn backfill_leader(
     pool: &SqlitePool,
     resolver: &AddressResolver,
@@ -62,7 +66,16 @@ pub async fn backfill_leader(
     leader_id: i64,
     leader_address: &str,
 ) -> Result<BackfillSummary, BackfillError> {
-    backfill_leader_with_hints(pool, resolver, client, leader_id, leader_address, None, None).await
+    backfill_leader_with_hints(
+        pool,
+        resolver,
+        client,
+        leader_id,
+        leader_address,
+        None,
+        None,
+    )
+    .await
 }
 
 pub(super) async fn backfill_leader_with_hints(
@@ -81,30 +94,143 @@ pub(super) async fn backfill_leader_with_hints(
             .await
             .map_err(|error| BackfillError::Database(error.to_string()))?
             .flatten();
-    let activation_at = activation_at.ok_or(BackfillError::LeaderNotActivated(leader_id))?;
-    let activation_at = parse_cursor(&activation_at, BackfillError::InvalidActivationTimestamp)?;
-    let high_water_mark: Option<String> =
-        sqlx::query_scalar("SELECT complete_through FROM activity_rest_cursors WHERE leader_id = ? AND address = ?")
-            .bind(leader_id)
-            .bind(leader_address.to_ascii_lowercase())
-            .fetch_optional(pool)
-            .await
-            .map_err(|error| BackfillError::Database(error.to_string()))?;
-
-    let high_water_mark = match high_water_mark {
-        Some(cursor) => Some(cursor),
-        None => sqlx::query_scalar("SELECT MAX(occurred_at) FROM leader_events WHERE leader_id = ?")
-            .bind(leader_id).fetch_one(pool).await
-            .map_err(|error| BackfillError::Database(error.to_string()))?,
+    let activation_at = parse_cursor(
+        &activation_at.ok_or(BackfillError::LeaderNotActivated(leader_id))?,
+        BackfillError::InvalidActivationTimestamp,
+    )?;
+    let cursor: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT complete_through, resume_from, pass_end FROM activity_rest_cursors WHERE leader_id=? AND address=?")
+        .bind(leader_id).bind(leader_address.to_ascii_lowercase()).fetch_optional(pool).await
+        .map_err(|error| BackfillError::Database(error.to_string()))?;
+    let completed = match &cursor {
+        Some((complete, _, _)) => complete.clone(),
+        None => sqlx::query_scalar::<_, Option<String>>(
+            "SELECT MAX(occurred_at) FROM leader_events WHERE leader_id=?",
+        )
+        .bind(leader_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|error| BackfillError::Database(error.to_string()))?
+        .unwrap_or_else(|| activation_at.to_rfc3339_opts(SecondsFormat::Millis, true)),
     };
-    let start_unix = backfill_start_unix(activation_at, high_water_mark.as_deref())?;
-    // Freeze the request range. Without a fixed end, offset pagination can
-    // shift underneath a high-frequency account and skip a row.
-    let end_unix = Utc::now().timestamp().max(0) as u64;
-
+    let (start_unix, pass_end) = match &cursor {
+        Some((_, Some(resume), Some(end))) => (
+            parse_cursor(resume, BackfillError::InvalidWatermark)?
+                .timestamp()
+                .max(0) as u64,
+            parse_cursor(end, BackfillError::InvalidWatermark)?
+                .timestamp()
+                .max(0) as u64,
+        ),
+        Some((_, None, Some(_))) | Some((_, Some(_), None)) => {
+            return Err(BackfillError::InvalidWatermark(
+                "incomplete REST pass state".into(),
+            ))
+        }
+        _ => (
+            backfill_start_unix(activation_at, Some(&completed))?,
+            Utc::now().timestamp().max(0) as u64,
+        ),
+    };
+    if start_unix > pass_end {
+        return Err(BackfillError::InvalidWatermark(
+            "REST cursor is in the future".into(),
+        ));
+    }
     let user = Address::from_str(leader_address)
         .map_err(|_| BackfillError::InvalidAddress(leader_address.to_owned()))?;
+    // Pin the bootstrap and fixed pass before any page can stage new events.
+    // Otherwise a cancelled first pass could bootstrap again from its own
+    // staged rows (or later WS rows) and skip the uncompleted range.
+    sqlx::query("INSERT OR IGNORE INTO activity_rest_cursors (leader_id,address,complete_through,resume_from,pass_end) VALUES (?,?,?,?,?)")
+        .bind(leader_id).bind(leader_address.to_ascii_lowercase()).bind(&completed)
+        .bind(cursor_time(start_unix)?).bind(cursor_time(pass_end)?)
+        .execute(pool).await.map_err(|error| BackfillError::Database(error.to_string()))?;
+    let mut end_unix = pass_end;
+    let mut activities = loop {
+        match fetch_window(
+            pool,
+            resolver,
+            client,
+            user,
+            leader_address,
+            start_unix,
+            end_unix,
+        )
+        .await
+        {
+            Ok(rows) => break rows,
+            Err(BackfillError::PaginationLimit { .. }) if end_unix > start_unix => {
+                end_unix = start_unix + ((end_unix - start_unix) / 2).min(MAX_WINDOW_SECONDS);
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    activities.sort_by_key(|(activity, _)| activity.timestamp);
+    let mut summary = BackfillSummary {
+        fetched: activities.len(),
+        has_more: end_unix < pass_end,
+        ..BackfillSummary::default()
+    };
+    for (activity, observed_at) in &activities {
+        let outcome =
+            apply_rest_activity(pool, resolver, activity, leader_address, observed_at, true).await;
+        match outcome {
+            ProcessOutcome::Ingested { .. } => {
+                summary.ingested += 1;
+                if let Some(wakeup) = wakeup {
+                    wakeup.notify_one();
+                }
+                if let (Some(prefetch), Some(asset)) = (prefetch, activity.asset) {
+                    let _ = prefetch.try_send(asset.to_string());
+                }
+            }
+            ProcessOutcome::NotWatched => summary.skipped_not_watched += 1,
+            ProcessOutcome::LeaderNotActivated | ProcessOutcome::BeforeActivation => {
+                summary.skipped_before_activation += 1
+            }
+            ProcessOutcome::Rejected(_) | ProcessOutcome::Skip => summary.rejected += 1,
+            ProcessOutcome::DatabaseError(error) => return Err(BackfillError::Database(error)),
+        }
+    }
+    // A complete inclusive whole-second window owns every row at its end.
+    // Resume at the next second within this fixed pass. Only a new pass adds
+    // the overlap; interruption cannot keep resetting a dense overlap forever.
+    let (complete, resume, end) = if summary.has_more {
+        (
+            completed,
+            Some(cursor_time(end_unix + 1)?),
+            Some(cursor_time(pass_end)?),
+        )
+    } else {
+        (cursor_time(pass_end)?, None, None)
+    };
+    sqlx::query("INSERT INTO activity_rest_cursors (leader_id,address,complete_through,resume_from,pass_end) VALUES (?,?,?,?,?) \
+        ON CONFLICT(leader_id,address) DO UPDATE SET complete_through=excluded.complete_through,resume_from=excluded.resume_from,pass_end=excluded.pass_end")
+        .bind(leader_id).bind(leader_address.to_ascii_lowercase()).bind(complete).bind(resume).bind(end)
+        .execute(pool).await.map_err(|error| BackfillError::Database(error.to_string()))?;
+    Ok(summary)
+}
 
+fn cursor_time(unix: u64) -> Result<String, BackfillError> {
+    DateTime::from_timestamp(unix as i64, 0)
+        .map(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true))
+        .ok_or(BackfillError::InvalidWatermark(
+            "REST timestamp outside range".into(),
+        ))
+}
+
+/// Persist first observations before asking for another page. Staged rows do
+/// not enter execution until their entire bounded window has been fetched.
+async fn fetch_window(
+    pool: &SqlitePool,
+    resolver: &AddressResolver,
+    client: &Client,
+    user: Address,
+    address: &str,
+    start_unix: u64,
+    end_unix: u64,
+) -> Result<Vec<(Activity, String)>, BackfillError> {
     let mut activities = Vec::new();
     let mut offset = 0;
     loop {
@@ -114,7 +240,7 @@ pub(super) async fn backfill_leader_with_hints(
             .start(start_unix)
             .end(end_unix)
             .sort_by(ActivitySortBy::Timestamp)
-            .sort_direction(SortDirection::Desc)
+            .sort_direction(SortDirection::Asc)
             .limit(PAGE_LIMIT)
             .map_err(|_| BackfillError::InvalidLimit)?
             .offset(offset)
@@ -123,13 +249,26 @@ pub(super) async fn backfill_leader_with_hints(
         let page = client
             .activity(&request)
             .await
-            .map_err(|error| BackfillError::Fetch(error.to_string()))?;
-        let page_len = page.len();
-        activities.extend(page);
-        if page_len < PAGE_LIMIT as usize {
+            .map_err(|e| BackfillError::Fetch(e.to_string()))?;
+        let observed_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        for activity in &page {
+            if let ProcessOutcome::DatabaseError(error) =
+                apply_rest_activity(pool, resolver, activity, address, &observed_at, false).await
+            {
+                return Err(BackfillError::Database(error));
+            }
+        }
+        let count = page.len();
+        activities.extend(
+            page.into_iter()
+                .map(|activity| (activity, observed_at.clone())),
+        );
+        if count < PAGE_LIMIT as usize {
             break;
         }
-        if offset >= MAX_PAGE_OFFSET {
+        if offset >= MAX_PAGE_OFFSET
+            || (start_unix < end_unix && offset + PAGE_LIMIT >= SOFT_WINDOW_PAGES * PAGE_LIMIT)
+        {
             return Err(BackfillError::PaginationLimit {
                 start_unix,
                 end_unix,
@@ -137,61 +276,36 @@ pub(super) async fn backfill_leader_with_hints(
         }
         offset += PAGE_LIMIT;
     }
-
-    let mut summary = BackfillSummary {
-        fetched: activities.len(),
-        ..BackfillSummary::default()
+    Ok(activities)
+}
+async fn apply_rest_activity(
+    pool: &SqlitePool,
+    resolver: &AddressResolver,
+    activity: &Activity,
+    address: &str,
+    observed_at: &str,
+    executable: bool,
+) -> ProcessOutcome {
+    let Some(trade) = normalize_rest_activity(activity) else {
+        return ProcessOutcome::Rejected("invalid REST trade");
     };
-
-    activities.sort_by_key(|activity| activity.timestamp);
-    for activity in &activities {
-        let Some(trade) = normalize_rest_activity(activity) else {
-            summary.rejected += 1;
-            continue;
-        };
-        if !trade.trader_address.eq_ignore_ascii_case(leader_address) {
-            summary.rejected += 1;
-            continue;
-        }
-        // Activity only implements Deserialize (it's a response type), not
-        // Serialize, so this is a debug dump, not verbatim JSON like the WS
-        // path's observations. Still a faithful record for audit purposes.
-        let raw_payload = format!("{activity:?}");
-        let transaction_hash = trade.transaction_hash.clone();
-        let outcome = apply_trade(
-            pool,
-            resolver,
-            &trade,
-            "activity_backfill",
-            &transaction_hash,
-            &raw_payload,
-        )
-        .await;
-        match outcome {
-            ProcessOutcome::Ingested { .. } => {
-                summary.ingested += 1;
-                if let Some(wakeup) = wakeup { wakeup.notify_one(); }
-                if let Some(prefetch) = prefetch { let _ = prefetch.try_send(trade.token_id.clone()); }
-            },
-            ProcessOutcome::NotWatched => summary.skipped_not_watched += 1,
-            ProcessOutcome::LeaderNotActivated | ProcessOutcome::BeforeActivation => {
-                summary.skipped_before_activation += 1;
-            }
-            ProcessOutcome::Rejected(_) | ProcessOutcome::Skip => summary.rejected += 1,
-            ProcessOutcome::DatabaseError(error) => return Err(BackfillError::Database(error)),
-        }
+    if !trade.trader_address.eq_ignore_ascii_case(address) {
+        return ProcessOutcome::Rejected("REST response belongs to another alias");
     }
-
-    // Advance only after every page and every durable apply succeeded. WS
-    // arrivals, other aliases, errors and partial pages cannot move this cursor.
-    let complete = DateTime::from_timestamp(end_unix as i64, 0)
-        .ok_or(BackfillError::InvalidLimit)?
-        .to_rfc3339_opts(SecondsFormat::Millis, true);
-    sqlx::query("INSERT INTO activity_rest_cursors (leader_id, address, complete_through) VALUES (?, ?, ?) \
-        ON CONFLICT(leader_id, address) DO UPDATE SET complete_through = MAX(activity_rest_cursors.complete_through, excluded.complete_through)")
-        .bind(leader_id).bind(leader_address.to_ascii_lowercase()).bind(complete)
-        .execute(pool).await.map_err(|error| BackfillError::Database(error.to_string()))?;
-    Ok(summary)
+    let payload = format!("{activity:?}");
+    apply_observed_trade(
+        pool,
+        resolver,
+        &trade,
+        TradeObservation {
+            source: "activity_backfill",
+            source_identifier: &trade.transaction_hash,
+            raw_payload: &payload,
+            observed_at,
+            executable,
+        },
+    )
+    .await
 }
 
 fn parse_cursor(
@@ -225,7 +339,9 @@ fn backfill_start_unix(
 /// (redemptions, conversions, and similar row shapes seen live on the WS
 /// firehose omit it).
 fn normalize_rest_activity(activity: &Activity) -> Option<NormalizedTrade> {
-    if activity.activity_type != ActivityType::Trade { return None; }
+    if activity.activity_type != ActivityType::Trade {
+        return None;
+    }
     let condition_id = activity.condition_id?;
     let asset = activity.asset?;
     let side = match activity.side.clone()? {

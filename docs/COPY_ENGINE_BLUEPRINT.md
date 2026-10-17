@@ -267,8 +267,10 @@ Implement `copytrading/ingest/{activity_ws,onchain_ws,backfill,normalize}.rs`.
 - REST uses a durable completion cursor per leader alias, independent of WS,
   plus a small overlap. Only a complete successful pass advances it. Canonical
   fill identity absorbs overlap; the current API provides no Activity trade ID.
-- Each live observation atomically records provenance and queues an unplanned
-  account/event, even when its event ID is behind the planner cursor. Original
+- WS observations atomically record provenance and queue an unplanned
+  account/event. REST durably stages first response times before later pages,
+  and promotes a window only after it is complete. Queuing works even when an
+  event ID is behind the planner cursor. Original
   observation time and signal age remain binding; confirmation never refreshes
   a deadline. Historical REST audit rows are not promoted by migration.
 - Each alias polls independently, every two seconds by default. REST failures

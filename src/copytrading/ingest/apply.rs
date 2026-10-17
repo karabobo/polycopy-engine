@@ -93,19 +93,45 @@ pub async fn apply_trade(
     source_identifier: &str,
     raw_payload: &str,
 ) -> ProcessOutcome {
-    for (attempt, delay) in BUSY_RETRY_DELAYS.iter().enumerate() {
-        let outcome = apply_trade_once(
-            pool,
-            resolver,
-            trade,
+    let observed_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    apply_observed_trade(
+        pool,
+        resolver,
+        trade,
+        TradeObservation {
             source,
             source_identifier,
             raw_payload,
-        )
-        .await;
+            observed_at: &observed_at,
+            executable: true,
+        },
+    )
+    .await
+}
+
+/// REST can durably stage first observations before later pages complete.
+/// Only a complete window promotes those observations into planning work.
+#[derive(Clone, Copy)]
+pub(super) struct TradeObservation<'a> {
+    pub source: &'a str,
+    pub source_identifier: &'a str,
+    pub raw_payload: &'a str,
+    pub observed_at: &'a str,
+    pub executable: bool,
+}
+
+pub(super) async fn apply_observed_trade(
+    pool: &SqlitePool,
+    resolver: &AddressResolver,
+    trade: &NormalizedTrade,
+    observation: TradeObservation<'_>,
+) -> ProcessOutcome {
+    for (attempt, delay) in BUSY_RETRY_DELAYS.iter().enumerate() {
+        let outcome = apply_trade_once(pool, resolver, trade, observation).await;
         if matches!(&outcome, ProcessOutcome::DatabaseError(error) if is_sqlite_busy(error)) {
             eprintln!(
-                "DB_BUSY: component=ingest source={source} retry={} delay_ms={}",
+                "DB_BUSY: component=ingest source={} retry={} delay_ms={}",
+                observation.source,
                 attempt + 1,
                 delay.as_millis()
             );
@@ -114,25 +140,22 @@ pub async fn apply_trade(
         }
         return outcome;
     }
-    apply_trade_once(
-        pool,
-        resolver,
-        trade,
-        source,
-        source_identifier,
-        raw_payload,
-    )
-    .await
+    apply_trade_once(pool, resolver, trade, observation).await
 }
 
 async fn apply_trade_once(
     pool: &SqlitePool,
     resolver: &AddressResolver,
     trade: &NormalizedTrade,
-    source: &str,
-    source_identifier: &str,
-    raw_payload: &str,
+    observation: TradeObservation<'_>,
 ) -> ProcessOutcome {
+    let TradeObservation {
+        source,
+        source_identifier,
+        raw_payload,
+        observed_at,
+        executable,
+    } = observation;
     let Some(leader_id) = resolver.resolve(&trade.trader_address) else {
         return ProcessOutcome::NotWatched;
     };
@@ -232,7 +255,7 @@ async fn apply_trade_once(
         "INSERT OR IGNORE INTO leader_events \
          (canonical_event_key, leader_id, condition_id, token_id, outcome_index, side, size, \
           price, tx_hash, occurred_at, observed_at, realtime_observed) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&canonical_event_key)
     .bind(leader_id)
@@ -244,6 +267,7 @@ async fn apply_trade_once(
     .bind(&trade.price)
     .bind(&trade.transaction_hash)
     .bind(&trade.occurred_at_utc)
+    .bind(observed_at)
     .bind(realtime_observed)
     .execute(&mut *tx)
     .await;
@@ -272,8 +296,10 @@ async fn apply_trade_once(
     // observation must attach to that existing row either way.
     let insert_observation = sqlx::query(
         "INSERT OR IGNORE INTO leader_event_observations \
-         (leader_event_id, source, source_identifier, payload) \
-         SELECT id, ?, ?, ? FROM leader_events WHERE canonical_event_key = ?",
+         (leader_event_id, source, source_identifier, payload, observed_at) \
+         SELECT id, ?, ?, ?, ? FROM leader_events WHERE canonical_event_key = ? \
+           AND (? = 0 OR NOT EXISTS (SELECT 1 FROM leader_event_observations prior \
+               WHERE prior.leader_event_id = leader_events.id AND prior.source = ?))",
     )
     .bind(source)
     .bind(if matches!(source, "activity_ws" | "activity_backfill") {
@@ -282,7 +308,10 @@ async fn apply_trade_once(
         source_identifier
     })
     .bind(raw_payload)
+    .bind(observed_at)
     .bind(&canonical_event_key)
+    .bind(matches!(source, "activity_ws" | "activity_backfill"))
+    .bind(source)
     .execute(&mut *tx)
     .await;
     if let Err(error) = insert_observation {
@@ -291,7 +320,7 @@ async fn apply_trade_once(
 
     // Enqueue even if the canonical event predates the planner cursor. A
     // duplicate may add provenance, but cannot requeue any terminal intent.
-    if matches!(source, "activity_ws" | "activity_backfill") {
+    if executable && matches!(source, "activity_ws" | "activity_backfill") {
         if let Err(error) = sqlx::query(
             "INSERT OR IGNORE INTO leader_event_execution_queue (account_id, event_id) \
              SELECT a.id, e.id FROM accounts a CROSS JOIN leader_events e \
@@ -674,7 +703,10 @@ mod tests {
                 .fetch_one(&*db)
                 .await
                 .unwrap();
-        assert_eq!(events, 1, "one execution must not become two orderable events");
+        assert_eq!(
+            events, 1,
+            "one execution must not become two orderable events"
+        );
     }
 
     #[tokio::test]

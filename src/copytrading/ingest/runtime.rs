@@ -151,7 +151,9 @@ pub fn spawn_supervised_ingest_with_prefetch(
         rest,
         execution_gate,
         rest_health,
-        rest_max_age: backfill_every.saturating_mul(2) + REST_REQUEST_TIMEOUT,
+        rest_max_age: backfill_every
+            .saturating_mul(2)
+            .saturating_add(REST_REQUEST_TIMEOUT),
         wakeup,
     })
 }
@@ -252,6 +254,9 @@ async fn run_rest_alias(
                 health.success(&alias);
                 wakeup.notify_one();
                 retry = interval.min(MAX_REST_RETRY_DELAY);
+                if summary.has_more {
+                    ticks.reset_immediately();
+                }
                 if summary.ingested > 0 {
                     log_rest_event(
                         "poll_success",

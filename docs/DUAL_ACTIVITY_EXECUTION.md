@@ -41,16 +41,25 @@ added to the signal-to-submit path.
 
 The existing public `/activity` client is retained. See the official
 [Activity endpoint](https://docs.polymarket.com/api-reference/core/get-user-activity).
-A pass fixes its end time, fetches every page before applying rows, then applies
-rows chronologically. The REST cursor is keyed by leader and normalized alias,
+A pass fixes its end time and durably pins its bootstrap before fetching. It
+stages each page's first-response timestamp and source observations before asking
+for the next page. Staged rows remain non-executable until a complete bounded
+window promotes them. Cancellation and retry preserve those original times.
+Pages are requested oldest-first, preserving chronology within the REST window. The REST cursor is keyed by leader and normalized alias,
 advances through the completed request end, and overlaps by thirty seconds.
 WS arrivals cannot advance it. An initial cursor bootstraps from the existing
 canonical high-water mark, or activation when no history exists. This bootstrap
 is not a claim to reconstruct all pre-rollout history.
 
-Pagination is capped at the documented offset ceiling. A partial/failed pass,
-pagination overflow or timeout leaves the cursor unchanged; committed events can
-be observed again and deduplicated on retry. API indexing lag, same-second order
+Dense ranges are split before reaching the documented offset ceiling. Complete
+subwindows checkpoint an inclusive whole-second boundary; continuation starts at
+the next second of the same fixed pass, and only a new pass reapplies overlap.
+Incomplete catch-up drains immediately instead of waiting for the normal poll.
+A failed/partial window leaves its completion unchanged; staged observations and
+the fixed pass survive retry. This avoids restarting a dense overlap forever.
+A single second exceeding the endpoint's hard pagination ceiling is refused
+rather than guessed. During large catch-up, fresh signals may still age out;
+this is safe rejection, not a guarantee of uninterrupted copying. API indexing lag, same-second order
 ambiguity and the thirty-second overlap remain limits of this Activity source;
 the implementation does not claim exhaustive chain reconciliation or guaranteed
 execution within a two-second window. API lag may still cause policy-age rejects.
