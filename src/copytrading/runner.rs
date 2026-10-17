@@ -72,16 +72,15 @@ use super::{
     reconcile::CopyExecution,
 };
 
-/// The wakeup and realtime-health source the runner blocks on when it has no
+/// The wakeup and execution-feed health source the runner blocks on when it has no
 /// work. Object safe so the real ingest guard and a test double are
 /// interchangeable.
 pub trait RunnerWakeup: Send + Sync {
-    /// False during a WebSocket reconnect gap. The runner plans and submits
-    /// nothing while this is false, but a REST backfill row still cannot
-    /// create executable work, so nothing is lost by pausing.
-    fn realtime_connected(&self) -> bool;
-    /// True once the realtime supervisor has stopped for good.
-    fn realtime_finished(&self) -> bool;
+    /// True when either execution feed is healthy. All-source loss pauses
+    /// planning and submission without discarding durable work.
+    fn execution_available(&self) -> bool;
+    /// True once both independent ingestion supervisors have stopped.
+    fn ingestion_finished(&self) -> bool;
     fn wait_for_work(
         &self,
         tick: Duration,
@@ -583,26 +582,26 @@ where
     /// stops an operation that is already waiting on a lock or on a balance
     /// read -- not merely the next dispatch.
     async fn supervise(&self, state: &mut Scheduler) -> Result<Option<StopReason>, RunnerError> {
-        if self.wakeup.realtime_finished() {
+        if self.wakeup.ingestion_finished() {
             // A supervisor that has stopped for good is not a reconnect gap:
             // nothing will ever reopen the link, so this latches.
             self.deps.gate.latch_breaker();
             pause_fuse(
                 &self.deps.pool,
                 self.deps.settings.account_id,
-                "activity websocket supervisor stopped",
+                "all activity ingestion supervisors stopped",
                 "copy_persistent",
             )
             .await
             .map_err(RunnerError::Persistent)?;
             return Ok(Some(StopReason::RealtimeStopped));
         }
-        if self.wakeup.realtime_connected() {
+        if self.wakeup.execution_available() {
             self.deps.gate.open_admission();
         } else {
-            // Do not plan or submit during a WS reconnect gap. REST audit
-            // health is intentionally not an execution gate: backfill events
-            // are ledger-only and cannot create executable work.
+            // Neither feed currently has observed health. This is a pause,
+            // not a breaker: either source can restore admission, but cannot
+            // clear an account fuse or an already latched breaker.
             self.deps.gate.close_admission();
         }
         if self.deps.gate.stop_is_requested() {
@@ -656,7 +655,7 @@ where
     /// every lane busy this is a no-op, so a drain costs one select per free
     /// lane rather than one select per completed intent.
     async fn dispatch(&self, state: &mut Scheduler) -> Result<bool, RunnerError> {
-        if !self.wakeup.realtime_connected() || !self.deps.gate.admission_is_open() {
+        if !self.wakeup.execution_available() || !self.deps.gate.admission_is_open() {
             return Ok(false);
         }
 
@@ -1469,11 +1468,11 @@ where
 struct ImmediateWakeup;
 
 impl RunnerWakeup for ImmediateWakeup {
-    fn realtime_connected(&self) -> bool {
+    fn execution_available(&self) -> bool {
         true
     }
 
-    fn realtime_finished(&self) -> bool {
+    fn ingestion_finished(&self) -> bool {
         false
     }
 

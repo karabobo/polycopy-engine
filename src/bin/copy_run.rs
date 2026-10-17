@@ -61,7 +61,7 @@ mod live {
                     .ok()
                     .and_then(|raw| raw.parse::<u64>().ok())
                     .filter(|value| *value > 0)
-                    .unwrap_or(60),
+                    .unwrap_or(2),
             );
 
             Ok(Self {
@@ -129,11 +129,11 @@ mod live {
                 return Ok(());
             }
             if let Some(handle) = &ingest_guard {
-                if handle.realtime_finished() {
-                    return Err("activity websocket supervisor stopped".into());
+                if handle.ingestion_finished() {
+                    return Err("all activity ingestion supervisors stopped".into());
                 }
-                if !handle.realtime_connected() {
-                    eprintln!("activity websocket unavailable; execution paused until reconnect");
+                if !handle.execution_available() {
+                    eprintln!("activity feeds unavailable; execution paused until a source recovers");
                     tokio::time::sleep(Duration::from_secs(tick)).await;
                     continue;
                 }

@@ -1,67 +1,101 @@
-//! Live Activity WS supervisor plus independent REST audit backfill.
-//!
-//! The Activity WS is the only realtime execution trigger. REST preserves a
-//! durable, high-water-marked audit trail but is deliberately not allowed to
-//! stop a healthy WS execution loop when the public Data API rate-limits it.
-
-use std::{error::Error, sync::Arc, time::Duration};
-
+//! Independent Activity WS and per-alias REST execution feeds.
+use super::{activity_ws, backfill::backfill_leader_with_hints, AddressResolver, WsExecutionGate};
 use sqlx::SqlitePool;
-
-use super::{activity_ws, backfill_leader, AddressResolver, WsExecutionGate};
+use std::{
+    collections::HashMap,
+    error::Error,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 const DATA_API_HOST: &str = "https://data-api.polymarket.com";
-const INITIAL_AUDIT_RETRY_DELAY: Duration = Duration::from_secs(60);
-const MAX_AUDIT_RETRY_DELAY: Duration = Duration::from_secs(15 * 60);
-const AUDIT_INTER_LEADER_DELAY: Duration = Duration::from_secs(1);
+const REST_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_REST_RETRY_DELAY: Duration = Duration::from_secs(60);
+const CONFIG_REFRESH: Duration = Duration::from_secs(1);
+type Alias = (i64, String);
 
-/// Handles for the independent realtime and audit tasks. Dropping this value
-/// aborts both tasks; only `realtime_connected` is an execution gate.
-pub struct IngestSupervisor {
-    realtime: tokio::task::JoinHandle<()>,
-    audit: tokio::task::JoinHandle<()>,
-    execution_gate: WsExecutionGate,
-    wakeup: Arc<tokio::sync::Notify>,
+#[derive(Clone, Default)]
+struct RestHealth(Arc<Mutex<HashMap<Alias, Option<tokio::time::Instant>>>>);
+impl RestHealth {
+    fn register(&self, alias: &Alias) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(alias.clone(), None);
+    }
+    fn success(&self, alias: &Alias) {
+        if let Some(last) = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(alias)
+        {
+            *last = Some(tokio::time::Instant::now());
+        }
+    }
+    fn unavailable(&self, alias: &Alias) {
+        if let Some(last) = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(alias)
+        {
+            *last = None;
+        }
+    }
+    fn unregister(&self, alias: &Alias) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(alias);
+    }
+    fn available(&self, max_age: Duration) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .flatten()
+            .any(|at| at.elapsed() < max_age)
+    }
 }
 
+/// Dropping the guard aborts both supervisors and all child REST workers.
+pub struct IngestSupervisor {
+    realtime: tokio::task::JoinHandle<()>,
+    rest: tokio::task::JoinHandle<()>,
+    execution_gate: WsExecutionGate,
+    rest_health: RestHealth,
+    rest_max_age: Duration,
+    wakeup: Arc<tokio::sync::Notify>,
+}
 impl IngestSupervisor {
-    /// Notifications are coalesced hints; callers must reread the ledger.
     pub async fn wait_for_work(&self, tick: Duration) {
         wait_for_notification(&self.wakeup, tick).await;
     }
-
-    pub fn realtime_connected(&self) -> bool {
-        !self.realtime.is_finished() && self.execution_gate.is_connected()
+    /// Either a live WS link or a recently successful REST poll can admit
+    /// ledger work. A stopped/expired source cannot claim health forever.
+    pub fn execution_available(&self) -> bool {
+        (!self.realtime.is_finished() && self.execution_gate.is_connected())
+            || (!self.rest.is_finished() && self.rest_health.available(self.rest_max_age))
     }
-
-    pub fn realtime_finished(&self) -> bool {
-        self.realtime.is_finished()
+    /// A single failed source must not terminate its independent sibling.
+    pub fn ingestion_finished(&self) -> bool {
+        self.realtime.is_finished() && self.rest.is_finished()
     }
 }
-
 async fn wait_for_notification(wakeup: &tokio::sync::Notify, tick: Duration) {
-    tokio::select! {
-        _ = wakeup.notified() => {},
-        _ = tokio::time::sleep(tick) => {},
-    }
+    tokio::select! { _ = wakeup.notified() => {}, _ = tokio::time::sleep(tick) => {} }
 }
-
 #[cfg(test)]
 #[path = "wakeup_tests.rs"]
 mod wakeup_tests;
-
 impl Drop for IngestSupervisor {
     fn drop(&mut self) {
         self.realtime.abort();
-        self.audit.abort();
+        self.rest.abort();
     }
 }
 
-/// Starts the realtime WS and its independent REST audit worker.
-///
-/// Only a disconnected/finished WS pauses execution. REST errors are logged
-/// and retried with bounded exponential backoff; they never make a healthy WS
-/// unavailable. The resolver is refreshed before each audit pass.
 pub fn spawn_supervised_ingest(
     pool: SqlitePool,
     resolver: Arc<AddressResolver>,
@@ -69,123 +103,183 @@ pub fn spawn_supervised_ingest(
 ) -> Result<IngestSupervisor, Box<dyn Error>> {
     spawn_supervised_ingest_with_prefetch(pool, resolver, backfill_every, None)
 }
-
 pub fn spawn_supervised_ingest_with_prefetch(
     pool: SqlitePool,
     resolver: Arc<AddressResolver>,
     backfill_every: Duration,
     prefetch: Option<tokio::sync::mpsc::Sender<String>>,
 ) -> Result<IngestSupervisor, Box<dyn Error>> {
-    let backfill_client = polymarket_client_sdk_v2::data::Client::new(DATA_API_HOST)?;
+    if backfill_every.is_zero() {
+        return Err("REST polling interval must be positive".into());
+    }
+    let client = polymarket_client_sdk_v2::data::Client::new(DATA_API_HOST)?;
     let execution_gate = WsExecutionGate::default();
-    let ws_pool = pool.clone();
-    let ws_resolver = resolver.clone();
-    let ws_gate = execution_gate.clone();
+    let rest_health = RestHealth::default();
     let wakeup = Arc::new(tokio::sync::Notify::new());
-    let ws_wakeup = wakeup.clone();
+    let (ws_pool, ws_resolver, ws_gate, ws_wakeup, ws_prefetch) = (
+        pool.clone(),
+        resolver.clone(),
+        execution_gate.clone(),
+        wakeup.clone(),
+        prefetch.clone(),
+    );
     let realtime = tokio::spawn(async move {
-        activity_ws::run_with_wakeup(ws_pool, ws_resolver.as_ref(), ws_gate, Some(ws_wakeup), prefetch).await;
+        activity_ws::run_with_wakeup(
+            ws_pool,
+            ws_resolver.as_ref(),
+            ws_gate,
+            Some(ws_wakeup),
+            ws_prefetch,
+        )
+        .await;
     });
-    let audit = tokio::spawn(async move {
-        run_audit_backfill(pool, resolver, backfill_client, backfill_every).await;
+    let (health, rest_wakeup) = (rest_health.clone(), wakeup.clone());
+    let rest = tokio::spawn(async move {
+        run_rest_feeds(
+            pool,
+            resolver,
+            client,
+            backfill_every,
+            health,
+            rest_wakeup,
+            prefetch,
+        )
+        .await;
     });
     Ok(IngestSupervisor {
         realtime,
-        audit,
+        rest,
         execution_gate,
+        rest_health,
+        rest_max_age: backfill_every.saturating_mul(2) + REST_REQUEST_TIMEOUT,
         wakeup,
     })
 }
 
-async fn run_audit_backfill(
+/// Each alias has its own timer, timeout and retry state. A slow or failing
+/// leader does not extend another leader's configured polling interval.
+async fn run_rest_feeds(
     pool: SqlitePool,
     resolver: Arc<AddressResolver>,
     client: polymarket_client_sdk_v2::data::Client,
-    backfill_every: Duration,
-) -> ! {
-    let mut retry_delay = INITIAL_AUDIT_RETRY_DELAY;
+    interval: Duration,
+    health: RestHealth,
+    wakeup: Arc<tokio::sync::Notify>,
+    prefetch: Option<tokio::sync::mpsc::Sender<String>>,
+) {
+    // JoinSet aborts every child when this supervisor is aborted or dropped.
+    let mut workers = tokio::task::JoinSet::new();
+    let mut active: HashMap<Alias, tokio::task::AbortHandle> = HashMap::new();
+    let mut refresh = tokio::time::interval(CONFIG_REFRESH);
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let result = match resolver.reload_from_db(&pool).await {
-            Ok(()) => backfill_enabled_leaders(&pool, resolver.as_ref(), &client)
-                .await
-                .map_err(|error| error.to_string()),
-            Err(error) => Err(error.to_string()),
-        };
-
-        match result {
-            Ok(0) => {
-                retry_delay = INITIAL_AUDIT_RETRY_DELAY;
-                tokio::time::sleep(backfill_every).await;
+        tokio::select! {
+            _ = refresh.tick() => {
+                let aliases = match enabled_aliases(&pool, &resolver).await {
+                    Ok(aliases) => aliases,
+                    Err(error) => { log_rest_event("configuration_failure", None, &error); continue; }
+                };
+                active.retain(|alias, handle| {
+                    if !aliases.contains(alias) || handle.is_finished() {
+                        handle.abort(); health.unregister(alias); false
+                    } else { true }
+                });
+                for alias in aliases {
+                    if active.contains_key(&alias) { continue; }
+                    health.register(&alias);
+                    let args = (pool.clone(), resolver.clone(), client.clone(), alias.clone(), health.clone(), wakeup.clone(), prefetch.clone());
+                    let handle = workers.spawn(async move {
+                        run_rest_alias(args.0, args.1, args.2, args.3, interval, args.4, args.5, args.6).await;
+                    });
+                    active.insert(alias, handle);
+                }
             }
-            Ok(failures) => {
-                log_rest_audit_event(
-                    "pass_degraded",
-                    None,
-                    &format!("{failures} leader backfill failure(s)"),
-                    Some(retry_delay),
-                );
-                tokio::time::sleep(retry_delay).await;
-                retry_delay = (retry_delay * 2).min(MAX_AUDIT_RETRY_DELAY);
-            }
-            Err(detail) => {
-                log_rest_audit_event("worker_failure", None, &detail, Some(retry_delay));
-                tokio::time::sleep(retry_delay).await;
-                retry_delay = (retry_delay * 2).min(MAX_AUDIT_RETRY_DELAY);
+            result = workers.join_next(), if !workers.is_empty() => {
+                if let Some(Err(error)) = result {
+                    if !error.is_cancelled() { log_rest_event("worker_failure", None, &error.to_string()); }
+                }
             }
         }
     }
 }
-
-const REST_AUDIT_EVENT_PREFIX: &str = "REST_AUDIT_EVENT: ";
-
-fn log_rest_audit_event(
-    kind: &str,
-    leader_id: Option<i64>,
-    detail: &str,
-    next_retry: Option<Duration>,
-) {
-    eprintln!(
-        "{REST_AUDIT_EVENT_PREFIX}{}",
-        serde_json::json!({
-            "kind": kind,
-            "leader_id": leader_id,
-            "detail": detail,
-            "next_retry_ms": next_retry.map(|value| value.as_millis() as u64),
-        })
-    );
-}
-
-async fn backfill_enabled_leaders(
+async fn enabled_aliases(
     pool: &SqlitePool,
     resolver: &AddressResolver,
-    client: &polymarket_client_sdk_v2::data::Client,
-) -> Result<usize, Box<dyn Error>> {
-    let aliases: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT lwa.leader_id, lwa.address FROM leader_wallet_aliases lwa \
-         JOIN leader_config lc ON lc.id = lwa.leader_id \
-         WHERE lwa.enabled = 1 AND lc.enabled = 1",
+) -> Result<Vec<Alias>, String> {
+    resolver
+        .reload_from_db(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query_as(
+        "SELECT lwa.leader_id, lower(lwa.address) FROM leader_wallet_aliases lwa \
+        JOIN leader_config lc ON lc.id = lwa.leader_id WHERE lwa.enabled=1 AND lc.enabled=1",
     )
     .fetch_all(pool)
-    .await?;
-    let mut failures = 0;
-    let alias_count = aliases.len();
-    for (index, (leader_id, address)) in aliases.into_iter().enumerate() {
-        match backfill_leader(pool, resolver, client, leader_id, &address).await {
-            Ok(summary) => eprintln!(
-                "backfill leader {leader_id}: fetched={} ingested={} rejected={}",
-                summary.fetched, summary.ingested, summary.rejected
+    .await
+    .map_err(|e| e.to_string())
+}
+#[allow(clippy::too_many_arguments)]
+async fn run_rest_alias(
+    pool: SqlitePool,
+    resolver: Arc<AddressResolver>,
+    client: polymarket_client_sdk_v2::data::Client,
+    alias: Alias,
+    interval: Duration,
+    health: RestHealth,
+    wakeup: Arc<tokio::sync::Notify>,
+    prefetch: Option<tokio::sync::mpsc::Sender<String>>,
+) {
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut retry = interval.min(MAX_REST_RETRY_DELAY);
+    loop {
+        ticks.tick().await;
+        let result = tokio::time::timeout(
+            REST_REQUEST_TIMEOUT,
+            backfill_leader_with_hints(
+                &pool,
+                &resolver,
+                &client,
+                alias.0,
+                &alias.1,
+                Some(&wakeup),
+                prefetch.as_ref(),
             ),
-            Err(error) => {
-                failures += 1;
-                log_rest_audit_event("leader_failure", Some(leader_id), &error.to_string(), None);
+        )
+        .await;
+        match result {
+            Ok(Ok(summary)) => {
+                health.success(&alias);
+                wakeup.notify_one();
+                retry = interval.min(MAX_REST_RETRY_DELAY);
+                if summary.ingested > 0 {
+                    log_rest_event(
+                        "poll_success",
+                        Some(alias.0),
+                        &format!(
+                            "fetched={} ingested={} rejected={}",
+                            summary.fetched, summary.ingested, summary.rejected
+                        ),
+                    );
+                }
+            }
+            error => {
+                health.unavailable(&alias);
+                let detail = match error {
+                    Ok(Err(e)) => e.to_string(),
+                    Err(_) => "REST poll deadline exceeded".into(),
+                    _ => unreachable!(),
+                };
+                log_rest_event("leader_failure", Some(alias.0), &detail);
+                tokio::time::sleep(retry).await;
+                retry = (retry * 2).min(MAX_REST_RETRY_DELAY);
             }
         }
-        // Audit has no realtime deadline. Deliberately space public Data API
-        // requests so a large watched set does not turn one audit round into
-        // a burst that starves its own next rounds via 429 responses.
-        if index + 1 < alias_count {
-            tokio::time::sleep(AUDIT_INTER_LEADER_DELAY).await;
-        }
     }
-    Ok(failures)
+}
+fn log_rest_event(kind: &str, leader_id: Option<i64>, detail: &str) {
+    eprintln!(
+        "REST_FEED_EVENT: {}",
+        serde_json::json!({"kind":kind,"leader_id":leader_id,"detail":detail})
+    );
 }

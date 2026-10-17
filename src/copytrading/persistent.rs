@@ -36,6 +36,7 @@ pub const MAX_ORDER_NOTIONAL_ENV: &str = "POLYCOPY_PERSISTENT_MAX_ORDER_NOTIONAL
 pub const ROLLING_BUDGET_ENV: &str = "POLYCOPY_PERSISTENT_ROLLING_BUDGET_USDC";
 pub const BUDGET_WINDOW_ENV: &str = "POLYCOPY_PERSISTENT_BUDGET_WINDOW_SECONDS";
 pub const TICK_SECONDS_ENV: &str = "POLYCOPY_PERSISTENT_TICK_SECONDS";
+pub const DEFAULT_BACKFILL_SECONDS: u64 = 2;
 pub const BACKFILL_SECONDS_ENV: &str = "POLYCOPY_PERSISTENT_BACKFILL_EVERY_SECONDS";
 
 /// Shortest budget window an operator may set. Below a minute the window
@@ -79,7 +80,11 @@ impl PersistentRuntimeConfig {
             &required_env(ROLLING_BUDGET_ENV)?,
             parse_u64_env(BUDGET_WINDOW_ENV)?,
             parse_u64_env(TICK_SECONDS_ENV)?,
-            parse_u64_env(BACKFILL_SECONDS_ENV)?,
+            if env::var_os(BACKFILL_SECONDS_ENV).is_none() {
+                DEFAULT_BACKFILL_SECONDS
+            } else {
+                parse_u64_env(BACKFILL_SECONDS_ENV)?
+            },
         )
     }
 

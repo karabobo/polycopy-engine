@@ -245,11 +245,11 @@ struct CountingWakeup {
 
 #[async_trait::async_trait]
 impl RunnerWakeup for CountingWakeup {
-    fn realtime_connected(&self) -> bool {
+    fn execution_available(&self) -> bool {
         true
     }
 
-    fn realtime_finished(&self) -> bool {
+    fn ingestion_finished(&self) -> bool {
         false
     }
 
@@ -2010,7 +2010,7 @@ async fn orchestrate_a_cooldown_gtd_intent_is_never_returned_in_the_hot_queue() 
 ///
 /// The supervision timer must be a permanent arm of the scheduler's select,
 /// independent of whether a lane is free. A disconnect flips the wakeup's
-/// `realtime_connected` to false; the test asserts the gate closes within a
+/// `execution_available` to false; the test asserts the gate closes within a
 /// few ticks, even though no lane has freed.
 #[tokio::test]
 async fn runner_ws_disconnect_closes_the_gate_while_every_lane_is_busy() {
@@ -2032,10 +2032,10 @@ async fn runner_ws_disconnect_closes_the_gate_while_every_lane_is_busy() {
     }
     #[async_trait::async_trait]
     impl polycopy_engine::copytrading::runner::RunnerWakeup for TogglingWakeup {
-        fn realtime_connected(&self) -> bool {
+        fn execution_available(&self) -> bool {
             self.connected.load(AtomicOrdering::SeqCst)
         }
-        fn realtime_finished(&self) -> bool {
+        fn ingestion_finished(&self) -> bool {
             false
         }
         fn wait_for_work(

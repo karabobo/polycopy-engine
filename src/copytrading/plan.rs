@@ -49,8 +49,9 @@ pub async fn plan_next_batch_with_limit(
 
     let events: Vec<LeaderEventRow> = sqlx::query_as(
         "WITH candidates AS (\
-           SELECT id FROM leader_events WHERE id > ? \
-           UNION SELECT event_id FROM leader_event_execution_queue WHERE account_id = ?\
+           SELECT id FROM (SELECT id FROM leader_events WHERE id > ? ORDER BY id LIMIT ?) \
+           UNION SELECT event_id FROM (SELECT event_id FROM leader_event_execution_queue \
+               WHERE account_id = ? ORDER BY event_id LIMIT ?)\
          ) SELECT e.id, e.leader_id, e.condition_id, e.token_id, e.side, e.size, \
            e.occurred_at, e.observed_at, e.realtime_observed, \
            EXISTS(SELECT 1 FROM leader_event_execution_queue q \
@@ -58,7 +59,9 @@ pub async fn plan_next_batch_with_limit(
          FROM leader_events e JOIN candidates c ON c.id = e.id ORDER BY e.id LIMIT ?",
     )
     .bind(cursor)
+    .bind(batch_size)
     .bind(account_id)
+    .bind(batch_size)
     .bind(account_id)
     .bind(batch_size)
     .fetch_all(pool)

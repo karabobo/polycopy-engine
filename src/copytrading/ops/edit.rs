@@ -71,12 +71,17 @@ const POLICY_KEYS: [&str; 18] = [
     "maker_floor_mode",
 ];
 
+fn default_rest_poll_seconds() -> u64 {
+    crate::copytrading::persistent::DEFAULT_BACKFILL_SECONDS
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct RuntimeInput {
     pub max_order_notional_usdc: String,
     pub rolling_budget_usdc: String,
     pub budget_window_seconds: u64,
     pub tick_seconds: u64,
+    #[serde(default = "default_rest_poll_seconds")]
     pub backfill_every_seconds: u64,
 }
 
@@ -1056,5 +1061,18 @@ mod tests {
         assert!(dest.exists());
         assert!(snapshot_database(&read_only, &dest).await.unwrap_err().contains("不覆盖"));
         remove_database_files(&dest);
+    }
+}
+
+#[cfg(test)]
+mod rest_poll_defaults {
+    #[test]
+    fn omitted_poll_interval_defaults_to_two_seconds_and_explicit_values_survive() {
+        let mut value=serde_json::json!({"max_order_notional_usdc":"5","rolling_budget_usdc":"50","budget_window_seconds":86400,"tick_seconds":1});
+        let default: super::RuntimeInput=serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(default.backfill_every_seconds,2);
+        value["backfill_every_seconds"]=serde_json::json!(600);
+        let explicit: super::RuntimeInput=serde_json::from_value(value).unwrap();
+        assert_eq!(explicit.backfill_every_seconds,600);
     }
 }
