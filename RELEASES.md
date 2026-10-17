@@ -11,6 +11,18 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 3401090 — 2026-10-18 05:33 (`main`, PR #1)
+
+- **Owner-authorized deployment:** deployed merged commit `340109077a6620a9263c80b346f53241af3adf24` after its complete CI gate passed. The local locked all-features test suite passed 646 tests; all-target Clippy with warnings denied passed.
+- **Execution:** deploys the extracted lane dispatcher, token/market serialization, transactional funding admission and GTD polling changes. The persisted shard algorithm/version and `lane_count = 1` are unchanged; this deployment does not enable multiple lanes.
+- **Funding:** uses venue balance/allowance minus other active BUY reservations. Permanent shadow-spend deductions and the retirement worker are removed; venue settlement visibility remains a documented limitation.
+- **Migration:** **0023–0025**, applied successfully at startup. Existing migrations 0001–0022 matched their recorded checksums before deployment.
+- **Backup:** engine stopped before `pre-0023-0025-3401090`; integrity-checked schema-22 backup: `/var/lib/polycopy-engine/backups/polycopy-20261017T213342Z-pre-0023-0025-3401090.sqlite`.
+- **Cutover:** paused new submissions with the old control binary, verified no uncertain/submitting attempts, stopped the engine, backed up, cleared the deployment pause and started the new binary at 05:33:55 CST. Remote release build took 9 min 26 s; all required binaries and the embedded commit were verified.
+- **Verification:** running executable matches the deployed release; service active/running with no automatic restarts; WS connected; no open reconciliation cases, uncertain submissions or fuse rows; database integrity OK. Trading config and public environment file hashes are unchanged. Startup health does not establish a new live fill or production latency improvement.
+- **Sidecars:** notifier and book sampler unchanged; neither required reinstallation or restart.
+- **Rollback:** this release adds migrations; switching the symlink alone is not a rollback. Preserve the schema-22 backup and previous release, and reconcile any post-deploy activity before restoring older state.
+
 ## 854e5f0 — 2026-10-10 23:36 (`release/runner-drain`)
 
 - **Runner drains queued hot work:** after a round that executed a hot intent, the runner starts the next round at once if other work is queued and the executed intent has left the queue.
