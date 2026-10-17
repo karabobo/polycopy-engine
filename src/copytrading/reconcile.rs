@@ -44,7 +44,7 @@ use std::str::FromStr as _;
 /// before retries are exhausted and a reconciliation case opens.
 pub const MAX_ATTEMPTS_PER_WINDOW: i64 = 5;
 pub const RETRY_WINDOW_SECONDS: i64 = 600;
-const TRADE_HISTORY_TIMESTAMP_SKEW_SECONDS: i64 = 1;
+pub const TRADE_HISTORY_TIMESTAMP_SKEW_SECONDS: i64 = 1;
 
 // P0-1 architecture inversion: the venue-side execution contract now has
 // its canonical home in `venue::execution_contract` so

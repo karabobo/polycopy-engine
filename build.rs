@@ -24,6 +24,13 @@ fn main() {
     }
     println!("cargo:rustc-env=POLYCOPY_CONSTRUCTION_FINGERPRINT=fnv1a64-v1-{fingerprint:016x}");
 
+    // `sqlx::migrate!` embeds ./migrations at compile time, but the macro's
+    // own dependency tracking does not notice an edited migration file. Without
+    // this, a schema change can be committed and the next build silently keeps
+    // the previous schema -- which is how a test ends up asserting against a
+    // column that does not exist.
+    println!("cargo:rerun-if-changed=migrations");
+
     println!("cargo:rerun-if-env-changed=POLYCOPY_RELEASE_COMMIT");
     let git_commit = env::var("POLYCOPY_RELEASE_COMMIT")
         .ok()

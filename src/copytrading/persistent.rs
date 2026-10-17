@@ -5,17 +5,16 @@
 //! reservation that must be written in the same transaction that moves an
 //! attempt to `submitting`.
 
-use std::{collections::BTreeSet, env, fmt, time::Duration};
+use std::{collections::BTreeSet, env, fmt, sync::Arc, time::Duration};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use rust_decimal::Decimal;
 use sqlx::SqlitePool;
 
-use crate::{
-    copytrading::{
-        execute::finalize_receipt_with_conn,
-        orchestrate::{OrchestrateError, SubmitAttemptMarker},
-    },
+use crate::copytrading::{
+    execute::finalize_receipt_with_conn,
+    gate::SupervisorGate,
+    orchestrate::{OrchestrateError, SubmitAttemptMarker},
 };
 
 pub const EXIT_LOCK_COLLISION: i32 = 20;
@@ -165,8 +164,69 @@ impl PersistentRuntimeConfig {
     }
 }
 
+/// A submit marker that also honours the shared admission gate.
+///
+/// The gate is checked here, at the last step before the venue boundary, and
+/// not only where the runner decided to dispatch. An order that has been
+/// waiting on a token lock, a same-market lock or a collateral read has been
+/// past the runner's decision point for an unbounded time; the only place that
+/// still knows whether it may cross the boundary is here.
 pub struct PersistentSubmitMarker<'a> {
     pub config: &'a PersistentRuntimeConfig,
+    /// `None` only where there is no supervisor to report to (unit tests and
+    /// operator tools that drive one deterministic submission).
+    pub gate: Option<Arc<SupervisorGate>>,
+}
+
+/// Owned form of [`PersistentSubmitMarker`].
+///
+/// A lane task outlives the stack frame that started it, so the production
+/// runner cannot borrow the runtime config out of `main`. Holding the same
+/// validated values keeps the submit gate identical -- this is a lifetime
+/// change only, never a second configuration source.
+pub struct OwnedPersistentSubmitMarker {
+    pub config: PersistentRuntimeConfig,
+    pub gate: Option<Arc<SupervisorGate>>,
+}
+
+/// Refuses a submission whose supervisor has closed admission.
+///
+/// This is deliberately not an error the runner treats as a fault: nothing
+/// crossed the network boundary and no budget reservation was taken, so the
+/// attempt closes out and the intent stays runnable for the next cycle.
+fn admission_is_closed(gate: Option<&Arc<SupervisorGate>>) -> bool {
+    gate.is_some_and(|gate| !gate.admission_is_open())
+}
+
+impl SubmitAttemptMarker for OwnedPersistentSubmitMarker {
+    fn mark_submitting<'a>(
+        &'a self,
+        pool: &'a SqlitePool,
+        intent_id: i64,
+        attempt_id: i64,
+        now: DateTime<Utc>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), OrchestrateError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            if admission_is_closed(self.gate.as_ref()) {
+                return Err(OrchestrateError::Persistent(PersistentError::AdmissionClosed));
+            }
+            reserve_budget_and_mark_submitting(pool, &self.config, intent_id, attempt_id, now)
+                .await
+                .map_err(|error| match error {
+                    PersistentError::BudgetExceeded { requested, .. }
+                        if requested > self.config.max_order_notional =>
+                    {
+                        OrchestrateError::Persistent(PersistentError::OrderNotionalExceeded {
+                            requested,
+                            cap: self.config.max_order_notional,
+                        })
+                    }
+                    error => OrchestrateError::Persistent(error),
+                })
+        })
+    }
 }
 
 impl SubmitAttemptMarker for PersistentSubmitMarker<'_> {
@@ -180,6 +240,9 @@ impl SubmitAttemptMarker for PersistentSubmitMarker<'_> {
         Box<dyn std::future::Future<Output = Result<(), OrchestrateError>> + Send + 'a>,
     > {
         Box::pin(async move {
+            if admission_is_closed(self.gate.as_ref()) {
+                return Err(OrchestrateError::Persistent(PersistentError::AdmissionClosed));
+            }
             reserve_budget_and_mark_submitting(pool, self.config, intent_id, attempt_id, now)
                 .await
                 .map_err(|error| match error {
@@ -1934,6 +1997,12 @@ pub enum PersistentError {
         requested: Decimal,
         cap: Decimal,
     },
+    /// The shared admission gate is closed: a realtime reconnect gap, a
+    /// latched circuit breaker, or a stop request. Nothing crossed the venue
+    /// boundary and no reservation was taken, so the orchestrator closes the
+    /// attempt out and leaves the intent runnable. It is a refusal to act
+    /// now, never a failure of the order.
+    AdmissionClosed,
 }
 
 impl PersistentError {
@@ -1958,10 +2027,14 @@ impl PersistentError {
             | Self::OrderNotionalExceeded { .. }
             | Self::LeaderBudgetExhausted { .. }
             | Self::AccountBudgetExhausted { .. } => EXIT_BUDGET_STATE,
+            // A closed admission gate is never expected to reach an exit: the
+            // orchestrator turns it into a pre-boundary refusal. It shares the
+            // fuse exit only as a fail-closed backstop.
             Self::Database(_)
             | Self::FuseNotOpen
             | Self::InvalidAttemptTransition
-            | Self::DecisionExpired => EXIT_FUSE_OPEN,
+            | Self::DecisionExpired
+            | Self::AdmissionClosed => EXIT_FUSE_OPEN,
         }
     }
 }
@@ -2023,6 +2096,9 @@ impl fmt::Display for PersistentError {
                 formatter,
                 "account rolling budget exhausted: used={used} requested={requested} cap={cap}"
             ),
+            Self::AdmissionClosed => {
+                write!(formatter, "submission admission is closed")
+            }
         }
     }
 }

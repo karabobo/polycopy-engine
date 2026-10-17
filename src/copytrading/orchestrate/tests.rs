@@ -108,7 +108,10 @@ async fn deadline_expired_during_preparation_never_crosses_either_submit_marker(
         let now = Utc::now();
         let result = if persistent {
             execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &factory,
-                &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, now).await.unwrap()
+                &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, now).await.unwrap()
         } else {
             execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &factory,
                 &EmptyHistory, id, now).await.unwrap()
@@ -1169,7 +1172,7 @@ impl SubmitAttemptMarker for AssertGtdIdBeforeSubmitting<'_> {
             if self.fail_before_mark {
                 return Err(OrchestrateError::Prepare("injected crash before submit marker".to_owned()));
             }
-            StandardSubmitAttemptMarker.mark_submitting(pool, intent_id, attempt_id, now).await
+            StandardSubmitAttemptMarker::default().mark_submitting(pool, intent_id, attempt_id, now).await
         })
     }
 }
@@ -1546,7 +1549,10 @@ async fn expired_zero_fill_gtd_releases_budget_for_next_signal() {
         let cfg = PersistentRuntimeConfig::from_values(1, true, "1", "5", "5", 86400, 1, 60).unwrap();
         init_config(&db, &cfg).await.unwrap();
         let first = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+            &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now()).await.unwrap();
         assert_eq!(first, OrchestrateOutcome::Resting);
         venue.set_order_status("EXPIRED");
         *venue.size_matched_override.lock().unwrap() = Some(matched);
@@ -1560,7 +1566,10 @@ async fn expired_zero_fill_gtd_releases_budget_for_next_signal() {
             set_maker_only_policy(&db, next).await;
             venue.set_order_status("LIVE");
             assert_eq!(execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-                &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, next, Utc::now()).await.unwrap(), OrchestrateOutcome::Resting);
+                &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, next, Utc::now()).await.unwrap(), OrchestrateOutcome::Resting);
         } else {
             assert_eq!(result, OrchestrateOutcome::Filled { filled_qty: matched });
             assert_eq!(state, "reserved");
@@ -1580,7 +1589,10 @@ async fn filled_class_gtd_zero_match_is_uncertain_not_expired() {
         let cfg = PersistentRuntimeConfig::from_values(1, true, "1", "10", "100", 86400, 1, 60).unwrap();
         init_config(&db, &cfg).await.unwrap();
         let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+            &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now()).await.unwrap();
         assert_eq!(result, OrchestrateOutcome::Resting);
         venue.set_order_status(status);
         *venue.size_matched_override.lock().unwrap() = Some(Decimal::ZERO);
@@ -2089,7 +2101,10 @@ async fn maker_floor_enforce_rejects_before_signing() {
     let venue = FakeVenue::succeeding(Decimal::new(5, 0));
     let outcome = execute_one_intent_with_marker(
         &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now(),
+        &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now(),
     ).await.unwrap();
     assert_eq!(outcome, OrchestrateOutcome::Rejected);
     assert_eq!(venue.prepare_count.load(Ordering::SeqCst), 0);
@@ -2126,7 +2141,10 @@ async fn maker_floor_exact_boundaries_and_shadow_preserve_envelope() {
         *venue.best_ask_override.lock().unwrap() = Some(Ok(ask.parse().unwrap()));
         let outcome = execute_one_intent_with_marker(
             &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now(),
+            &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now(),
         ).await.unwrap();
         let skipped = verdict == Some("skipped");
         assert_eq!(outcome, if skipped { OrchestrateOutcome::Rejected } else { OrchestrateOutcome::Resting });
@@ -2171,7 +2189,10 @@ async fn maker_floor_diagnostic_failure_cannot_change_rejection() {
     let venue = FakeVenue::succeeding(Decimal::new(5, 0));
     let result = execute_one_intent_with_marker(
         &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now(),
+        &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now(),
     ).await.unwrap();
     assert_eq!(result, OrchestrateOutcome::Rejected);
     assert_eq!(venue.prepare_count.load(Ordering::SeqCst), 0);
@@ -2189,7 +2210,10 @@ async fn maker_floor_crossing_retry_rereads_book_and_terminates_if_fallen() {
         *venue.submit_result.lock().unwrap() = Err(SubmitError::Rejected("invalid post-only order: order crosses book".to_owned()));
         let first = execute_one_intent_with_marker(
             &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now(),
+            &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now(),
         ).await.unwrap();
         assert_eq!(first, OrchestrateOutcome::Rejected);
         assert!(immediate_crossing_retry(&db, id).await.unwrap());
@@ -2198,7 +2222,10 @@ async fn maker_floor_crossing_retry_rereads_book_and_terminates_if_fallen() {
         *venue.submit_result.lock().unwrap() = Ok(OrderReceipt::from_fak_buy_shares(Decimal::new(5, 0), Decimal::new(5, 0), Decimal::new(5, 0)).unwrap());
         let result = execute_one_intent_with_marker(
             &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now(),
+            &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now(),
         ).await.unwrap();
         let skipped = retry_ask == "0.54";
         assert_eq!(result, if skipped { OrchestrateOutcome::Rejected } else { OrchestrateOutcome::Resting });
@@ -2215,7 +2242,10 @@ async fn maker_floor_crossing_retry_rereads_book_and_terminates_if_fallen() {
             assert!(!immediate_crossing_retry(&db, id).await.unwrap());
             let next = execute_one_intent_with_marker(
                 &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-                &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now(),
+                &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now(),
             ).await.unwrap();
             assert_eq!(next, OrchestrateOutcome::NotClaimed);
             assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
@@ -2240,7 +2270,10 @@ async fn successful_maker_submit_survives_diagnostic_write_failure() {
     let venue = FakeVenue::succeeding(Decimal::new(5, 0));
     let outcome = execute_one_intent_with_marker(
         &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now(),
+        &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now(),
     ).await.unwrap();
     assert_eq!(outcome, OrchestrateOutcome::Resting);
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
@@ -3305,7 +3338,10 @@ async fn a_local_submission_failure_releases_the_persistent_budget_reservation()
         &venue,
         &venue,
         &EmptyHistory,
-        &PersistentSubmitMarker { config: &cfg },
+        &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            },
         intent_id,
         Utc::now(),
     )
@@ -4782,7 +4818,10 @@ async fn fak_fallback_live_book_regression_1283() {
     *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(52, 2)));
     let outcome = execute_one_intent_with_marker(
         &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now(),
+        &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now(),
     ).await.unwrap();
     assert_eq!(outcome, OrchestrateOutcome::Resting);
     let attempts: Vec<(String, String)> = sqlx::query_as(
@@ -4802,12 +4841,18 @@ async fn fak_fallback_crossing_retry_never_prepares_second_fak() {
         *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(52, 2)));
         venue.submit_results.lock().unwrap()[1] = Err(SubmitError::Rejected("invalid post-only order: order crosses book".into()));
         let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+            &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now()).await.unwrap();
         assert_eq!(result, OrchestrateOutcome::Rejected);
         if immediate { assert!(immediate_crossing_retry(&db, id).await.unwrap()); }
         *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(50, 2)));
         let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+            &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now()).await.unwrap();
         assert_eq!(result, OrchestrateOutcome::Resting);
         let rows: Vec<String> = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ? ORDER BY attempt_number")
             .bind(id).fetch_all(&db.pool).await.unwrap();
@@ -4833,7 +4878,10 @@ async fn fak_fallback_book_error_uses_leader_cap_and_zero_price_rejects() {
         let zero = ask.is_ok();
         *venue.best_ask_override.lock().unwrap() = Some(ask);
         let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+            &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now()).await.unwrap();
         assert_eq!(result, if zero { OrchestrateOutcome::Rejected } else { OrchestrateOutcome::Resting });
         assert_eq!(venue.submit_count.load(Ordering::SeqCst), if zero { 1 } else { 2 });
         if !zero {
@@ -4853,13 +4901,19 @@ async fn fak_fallback_crossings_respect_attempt_and_deadline_bounds() {
         venue.submit_results.lock().unwrap()[1] = crossing.clone();
         *venue.submit_result.lock().unwrap() = crossing;
         execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+            &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now()).await.unwrap();
         if expired {
             sqlx::query("UPDATE copy_intents SET decision_deadline_at = '2000-01-01T00:00:00Z' WHERE id = ?").bind(id).execute(&db.pool).await.unwrap();
         }
         for _ in 0..8 {
             execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-                &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+                &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now()).await.unwrap();
         }
         assert_eq!(venue.submit_count.load(Ordering::SeqCst), if expired { 2 } else { 5 });
         assert_eq!(venue.fak_prepare_count.load(Ordering::SeqCst), 1);
@@ -4964,7 +5018,10 @@ async fn ratio_fak_too_small_rejects_with_detail_before_any_attempt() {
         let (db, id, cfg) = ratio_fak_fixture(size).await;
         let venue = FakeVenue::succeeding(Decimal::ZERO);
         let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)),
-            &venue, &venue, &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+            &venue, &venue, &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now()).await.unwrap();
         assert_eq!(result, OrchestrateOutcome::Rejected);
         let (status, reason): (String, String) = sqlx::query_as("SELECT status, rejection_reason FROM copy_intents WHERE id = ?")
             .bind(id).fetch_one(&db.pool).await.unwrap();
@@ -4988,7 +5045,10 @@ async fn ratio_fak_market_minimum_only_gates_maker_fallback() {
         let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
         venue.with_minimum_order_size(Decimal::new(5, 0));
         let outcome = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)),
-            &venue, &venue, &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+            &venue, &venue, &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now()).await.unwrap();
         let envelopes: Vec<String> = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ? ORDER BY attempt_number")
             .bind(id).fetch_all(&db.pool).await.unwrap();
         assert_eq!(envelopes.len(), expected_attempts);
@@ -5041,7 +5101,10 @@ async fn ratio_fak_even_cent_price_fallback_keeps_tick_aligned_price() {
         venue.with_minimum_order_size(Decimal::new(5, 0));
         venue.with_minimum_tick_size(tick);
         let outcome = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)),
-            &venue, &venue, &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+            &venue, &venue, &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now()).await.unwrap();
         assert_eq!(outcome, OrchestrateOutcome::Resting);
         let envelopes: Vec<(String, String)> = sqlx::query_as("SELECT status, envelope_json FROM order_attempts WHERE intent_id = ? ORDER BY attempt_number")
             .bind(id).fetch_all(&db.pool).await.unwrap();
@@ -5078,7 +5141,10 @@ async fn ratio_fak_tolerance_fallback_preserves_exact_gtd_cost() {
             *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(60, 2)));
             venue.with_minimum_tick_size(tick.parse().unwrap());
             let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)),
-                &venue, &venue, &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+                &venue, &venue, &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now()).await.unwrap();
             assert_eq!(result, OrchestrateOutcome::Resting, "leader={leader} tick={tick}");
             let rows: Vec<String> = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ? ORDER BY attempt_number")
                 .bind(id).fetch_all(&db.pool).await.unwrap();
@@ -5112,10 +5178,16 @@ async fn ratio_fak_capped_fallback_and_crossing_retry_shrink_within_original_bud
     *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(70, 2)));
     venue.submit_results.lock().unwrap()[1] = Err(SubmitError::Rejected("invalid post-only order: order crosses book".into()));
     let first = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now()).await.unwrap();
     assert_eq!(first, OrchestrateOutcome::Rejected);
     let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now()).await.unwrap();
     assert_eq!(result, OrchestrateOutcome::Resting);
     let rows: Vec<String> = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ? ORDER BY attempt_number")
         .bind(id).fetch_all(&db.pool).await.unwrap();
@@ -5141,10 +5213,16 @@ async fn ratio_gtd_crossing_retry_uses_original_fak_ceiling_not_previous_gtd_cos
     *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(63, 2)));
     venue.submit_results.lock().unwrap()[1] = Err(SubmitError::Rejected("invalid post-only order: order crosses book".into()));
     execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now()).await.unwrap();
     *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(70, 2)));
     let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now()).await.unwrap();
     assert_eq!(result, OrchestrateOutcome::Resting);
     let rows: Vec<String> = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ? ORDER BY attempt_number")
         .bind(id).fetch_all(&db.pool).await.unwrap();
@@ -5259,7 +5337,10 @@ async fn ratio_fak_with_seven_percent_fee_rejects_leader_budget_short_of_fee_max
     init_config(&db, &cfg).await.unwrap();
     let venue = FakeVenue::succeeding(Decimal::ZERO);
     let outcome = execute_one_intent_with_marker(&db, &FeeBalance, &venue, &venue,
-        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, intent, Utc::now()).await.unwrap();
+        &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, intent, Utc::now()).await.unwrap();
     assert_eq!(outcome, OrchestrateOutcome::Rejected);
     let reason: String = sqlx::query_scalar("SELECT rejection_reason FROM copy_intents WHERE id = ?").bind(intent).fetch_one(&db.pool).await.unwrap();
     assert!(reason.contains("leader 1 rolling budget exhausted"), "reason={reason}");
@@ -5301,7 +5382,10 @@ async fn ratio_fak_with_seven_percent_fee_fills_at_cap_finalises_principal_plus_
         Decimal::new(3, 0), Decimal::new(3, 0), Decimal::new(300, 0)).unwrap()
         .with_executed_principal(Decimal::new(3, 0)).unwrap());
     let result = execute_one_intent_with_marker(&db, &FeeBalance, &venue, &venue,
-        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now()).await.unwrap();
     assert_eq!(result, OrchestrateOutcome::Filled { filled_qty: Decimal::new(300, 0) });
     let amount: String = sqlx::query_scalar("SELECT amount_usdc FROM persistent_budget_reservations")
         .fetch_one(&db.pool).await.unwrap();
@@ -5318,7 +5402,10 @@ async fn fee_metadata_failure_rejects_before_signing_but_fee_free_market_proceed
             Decimal::new(3, 0), Decimal::new(3, 0), Decimal::new(300, 0)).unwrap()
             .with_executed_principal(Decimal::new(3, 0)).unwrap());
         let outcome = execute_one_intent_with_marker(&db, &MetadataFeeBalance(failed), &venue, &venue,
-            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+            &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now()).await.unwrap();
         if failed {
             assert_eq!(outcome, OrchestrateOutcome::Rejected);
             assert_eq!(venue.prepare_count.load(Ordering::SeqCst), 0);
@@ -5356,7 +5443,10 @@ async fn ratio_fak_with_seven_percent_fee_submits_at_account_cap_with_fee_on_top
         Decimal::new(945, 2), Decimal::new(945, 2), Decimal::new(1586, 2)).unwrap()
         .with_executed_principal(Decimal::new(945, 2)).unwrap());
     let outcome = execute_one_intent_with_marker(&db, &FeeBalance, &venue, &venue,
-        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, intent, Utc::now()).await.unwrap();
+        &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, intent, Utc::now()).await.unwrap();
     assert_eq!(outcome, OrchestrateOutcome::Filled { filled_qty: Decimal::new(1586, 2) });
     // After fill, reservation finalises to actual principal + actual fee
     // Principal 9.45 (15 sh * 0.63), fee at effective fill price ~0.267
@@ -5388,7 +5478,10 @@ async fn ratio_fak_with_seven_percent_fee_at_exact_principal_cap_with_fee() {
         Decimal::new(10, 0), Decimal::new(10, 0), Decimal::new(20, 0)).unwrap()
         .with_executed_principal(Decimal::new(10, 0)).unwrap());
     let outcome = execute_one_intent_with_marker(&db, &FeeBalance, &venue, &venue,
-        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, intent, Utc::now()).await.unwrap();
+        &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, intent, Utc::now()).await.unwrap();
     assert_eq!(outcome, OrchestrateOutcome::Filled { filled_qty: Decimal::new(20, 0) });
     // Principal 10.00 passes per-order cap; reservation includes fee
     let amount: String = sqlx::query_scalar("SELECT amount_usdc FROM persistent_budget_reservations").fetch_one(&db.pool).await.unwrap();
@@ -5418,7 +5511,10 @@ async fn ratio_fak_at_caps_of_one_hundred_submits_sixty_usdc_principal_plus_fee_
         Decimal::new(60, 0), Decimal::new(60, 0), Decimal::new(6000, 0)).unwrap()
         .with_executed_principal(Decimal::new(60, 0)).unwrap());
     let outcome = execute_one_intent_with_marker(&db, &FeeBalance, &venue, &venue,
-        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, intent, Utc::now()).await.unwrap();
+        &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, intent, Utc::now()).await.unwrap();
     assert_eq!(outcome, OrchestrateOutcome::Filled { filled_qty: Decimal::new(6000, 0) });
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
     let (planned_notional, planned_fee): (String, String) = sqlx::query_as(
@@ -5462,7 +5558,10 @@ async fn ratio_fak_usdc_receipt_credits_venue_shares_and_retains_actual_fee() {
             Decimal::new(3, 0), Decimal::new(3, 0), Decimal::from(shares)).unwrap()
             .with_executed_principal(Decimal::new(3, 0)).unwrap());
         let result = execute_one_intent_with_marker(&db, &FeeBalance, &venue, &venue,
-            &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+            &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now()).await.unwrap();
         assert_eq!(result, OrchestrateOutcome::Filled { filled_qty: Decimal::from(shares) });
         let lot: String = sqlx::query_scalar("SELECT qty FROM position_lots WHERE account_id = 1 AND leader_id = 1 AND token_id = '123456'")
             .fetch_one(&db.pool).await.unwrap();
@@ -5485,7 +5584,10 @@ async fn ratio_fak_fallback_gtd_can_cost_less_than_one_usdc() {
     let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
     *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(5, 2)));
     let outcome = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-        &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now()).await.unwrap();
     assert_eq!(outcome, OrchestrateOutcome::Resting);
     let rows: Vec<String> = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ? ORDER BY attempt_number")
         .bind(id).fetch_all(&db.pool).await.unwrap();
@@ -5522,7 +5624,10 @@ async fn ratio_fak_partial_fill_finalizes_only_filled_shares_without_gtd() {
     *venue.submit_result.lock().unwrap() = Ok(OrderReceipt::from_fak_buy_shares(
         Decimal::new(7, 0), Decimal::new(7, 0), Decimal::new(3, 0)).unwrap());
     let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)),
-        &venue, &venue, &EmptyHistory, &PersistentSubmitMarker { config: &cfg }, id, Utc::now()).await.unwrap();
+        &venue, &venue, &EmptyHistory, &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, id, Utc::now()).await.unwrap();
     assert_eq!(result, OrchestrateOutcome::Filled { filled_qty: Decimal::new(3, 0) });
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
     let rows: Vec<(String, String)> = sqlx::query_as("SELECT status, accounted_filled_qty FROM order_attempts WHERE intent_id = ?")
@@ -5668,7 +5773,10 @@ async fn a_leader_out_of_budget_is_a_skipped_signal_not_a_halt() {
         &venue,
         &venue,
         &EmptyHistory,
-        &PersistentSubmitMarker { config: &cfg },
+        &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            },
         intent_id,
         Utc::now(),
     )
@@ -5782,7 +5890,10 @@ async fn an_account_out_of_budget_is_a_skipped_signal_not_a_halt() {
         &venue,
         &venue,
         &EmptyHistory,
-        &PersistentSubmitMarker { config: &cfg },
+        &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            },
         intent_id,
         Utc::now(),
     )
@@ -5854,7 +5965,10 @@ async fn an_account_per_order_overage_rejects_only_the_intent_without_opening_th
     let venue = FakeVenue::succeeding(Decimal::new(5, 0));
     let outcome = execute_one_intent_with_marker(
         &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue, &EmptyHistory,
-        &PersistentSubmitMarker { config: &cfg }, intent_id, Utc::now(),
+        &PersistentSubmitMarker {
+                config: &cfg,
+                gate: None,
+            }, intent_id, Utc::now(),
     )
     .await
     .expect("one over-cap intent must not propagate as a runner error");

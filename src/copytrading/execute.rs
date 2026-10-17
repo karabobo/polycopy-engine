@@ -337,6 +337,18 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         .map_err(|_| ExecuteError::InvalidDecimal("leader_policy.max_price"))?;
 
     let mut available_for_fees = Decimal::ZERO;
+    // The fresh venue figures this sizing was built from, re-applied at the
+    // admission transaction so the decision is written against the same
+    // observation that justified it rather than a re-read that happened later.
+    let mut collateral_read: Option<(Decimal, Decimal, i64)> = None;
+    // Taken before the venue read is issued, not after it returns, so the
+    // order of observations is the order they were taken.
+    let collateral_read_sequence = super::funds::next_read_sequence(pool).await;
+    // Which sizing branch produced this decision, and the strict sellable
+    // read it used. Both are re-checked at admission against the state a
+    // concurrent lane could have changed.
+    let mut balancing_applied = false;
+    let mut sellable_basis: Option<Decimal> = None;
     let (qty, limit_price, buy_budget) = match claimed.side {
         Side::Sell => {
             let lot = load_position_lot(
@@ -374,6 +386,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             )
             .await?;
             let account_sellable = (strict_available - other_reservations).max(Decimal::ZERO);
+            sellable_basis = Some(strict_available);
             // Apply the same persisted copy ratio to each BUY and SELL event.
             // Legacy fixed-share/notional policies retain full-lot exits.
             let target_sell = match policy.size_ratio.as_deref() {
@@ -530,14 +543,24 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                 }
             };
             drop(balance_span);
-            let other_buy_notional = sum_other_active_buy_reservation_notional(
+            // Availability is derived inside a write transaction, not from a
+            // read taken outside one. Reading the balance and every other
+            // intent's reservation outside the transaction that writes this
+            // intent's decision is what let two concurrent lanes admit
+            // against the same money. The value here is still only a
+            // *candidate*: `reverify_admission` re-derives it in the very
+            // transaction that persists the decision, which is the only place
+            // it can be trusted.
+            collateral_read = Some((strict_collateral, strict_allowance, collateral_read_sequence));
+            let candidate_collateral = read_collateral_atomically(
                 pool,
                 claimed.account_id,
-                claimed.intent_id,
+                strict_collateral,
+                strict_allowance,
+                collateral_read_sequence,
             )
             .await?;
-            let available_collateral =
-                (strict_collateral.min(strict_allowance) - other_buy_notional).max(Decimal::ZERO);
+            let available_collateral = candidate_collateral.available;
             available_for_fees = available_collateral;
             // A marketable BUY is denominated by the CLOB maker-side USDC
             // amount. Round that budget down to cents *before* signing;
@@ -558,6 +581,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                 None
             };
             let mut pinned_shares = None;
+            balancing_applied = matches!(balancing_target, Some(target) if target > Decimal::ZERO);
             let buy_budget = match balancing_target {
                 Some(target_qty) if target_qty > Decimal::ZERO => {
                     let budget = round_usdc_down(target_qty * limit_price);
@@ -726,10 +750,45 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         ));
     }
 
+    // `pool.begin()` issues a deferred `BEGIN`, whose read snapshot is taken
+    // lazily; a read-modify-write under it could read state, lose the race,
+    // and write on top of the winner. `BEGIN IMMEDIATE` takes the write lock
+    // up front, matching the submit gate in `persistent.rs`.
+    let admission_span = super::timing::span(super::timing::Stage::Admission);
+    // `begin_with` gives a real SQLx transaction, so every early return and
+    // every cancellation after this line rolls back and returns the connection
+    // clean. Hand-rolled `BEGIN IMMEDIATE` + `?` did not: an error between the
+    // begin and the commit would hand the pool a connection with an open
+    // write transaction, which then poisons every later reservation and
+    // fuse write on that database.
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    // Linearization point. Everything this decision depends on that another
+    // lane can change -- reservations and the same confirmed
+    // lots a balancing decision reads -- is re-derived here, in the same
+    // short write transaction that persists the decision.
+    if let Some(reason) = reverify_admission(
+        &mut tx,
+        claimed,
+        &policy,
+        collateral_read,
+        qty,
+        limit_price,
+        planned_notional,
+        planned_fee,
+        balancing_applied,
+        sellable_basis,
+    )
+    .await?
+    {
+        tx.rollback()
+            .await
+            .map_err(|error| ExecuteError::Database(error.to_string()))?;
+        drop(admission_span);
+        return Ok(SizingOutcome::Rejected(reason));
+    }
     let updated = sqlx::query(
         "UPDATE copy_intents SET planned_qty = ?, planned_price = ?, tick_size = ?, \
          time_in_force = 'FAK', reserved_qty = ?, planned_notional_usdc = ?, \
@@ -752,6 +811,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     tx.commit()
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    drop(admission_span);
 
     if updated.rows_affected() == 0 {
         // Revalidation failed: the intent moved out of in_progress under us
@@ -1196,6 +1256,252 @@ async fn load_same_market_lot_quantities(
     Ok((sibling_qty, this_qty))
 }
 
+/// Records the venue read and returns what may be committed against it, in
+/// one short write transaction. The live pool has a single connection, so
+/// this holds the write lock only for its own duration and never across a
+/// network call.
+async fn read_collateral_atomically(
+    pool: &SqlitePool,
+    account_id: i64,
+    balance: Decimal,
+    allowance: Decimal,
+    read_sequence: i64,
+) -> Result<super::funds::CollateralState, ExecuteError> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    let state = super::funds::record_snapshot_and_read_collateral(
+        &mut tx,
+        account_id,
+        balance,
+        allowance,
+        None,
+        read_sequence,
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    Ok(state)
+}
+
+/// Re-derives every quantity another lane could have changed, inside the
+/// transaction that is about to persist this decision.
+///
+/// Returns a refusal reason, or `None` when the decision may be written. The
+/// rules are deliberately refusals rather than resizes: silently shrinking a
+/// fixed-share or balancing order would reintroduce exactly the drift those
+/// policies exist to prevent, so the intent is rejected and recomputed on a
+/// later round against fresh state.
+#[allow(clippy::too_many_arguments)]
+async fn reverify_admission(
+    conn: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    claimed: &ClaimedIntent,
+    policy: &super::plan::PolicySnapshot,
+    collateral_read: Option<(Decimal, Decimal, i64)>,
+    planned_qty: Decimal,
+    limit_price: Decimal,
+    planned_principal: Decimal,
+    planned_fee: Decimal,
+    balancing_applied: bool,
+    sellable_basis: Option<Decimal>,
+) -> Result<Option<&'static str>, ExecuteError> {
+    match claimed.side {
+        Side::Buy => {
+            let Some((balance, allowance, read_sequence)) = collateral_read else {
+                return Err(ExecuteError::Database(
+                    "a BUY admission must carry its venue collateral read".to_owned(),
+                ));
+            };
+            let state = super::funds::record_snapshot_and_read_collateral(
+                conn,
+                claimed.account_id,
+                balance,
+                allowance,
+                Some(claimed.intent_id),
+                read_sequence,
+            )
+            .await?;
+            let required = planned_principal + planned_fee;
+            if required > state.available {
+                eprintln!(
+                    "intent {}: admission refused, {} USDC required but {} USDC is available \
+                     (snapshot {}, reserved by others {})",
+                    claimed.intent_id, required, state.available, state.snapshot_min,
+                    state.reserved_by_others,
+                );
+                return Ok(Some(
+                    "concurrent reservations consumed the available collateral",
+                ));
+            }
+            if policy.balance_within_market {
+                // A balancing BUY is sized from this leader's confirmed lots
+                // in both tokens of the condition. Another lane's fill on the
+                // sibling token changes the target, so a decision written
+                // against the older lots would over-hedge. Both the branch and
+                // the amount are re-derived: a leg that has become balanced
+                // must fall back to its normal policy, not keep the hedge
+                // budget it was originally given.
+                let (sibling_qty, this_qty) = same_market_lot_quantities_with_conn(
+                    conn,
+                    claimed.account_id,
+                    claimed.leader_id,
+                    &claimed.token_id,
+                    claimed.intent_id,
+                )
+                .await?;
+                let target_qty = if sibling_qty > Decimal::ZERO {
+                    (sibling_qty - this_qty).max(Decimal::ZERO)
+                } else {
+                    Decimal::ZERO
+                };
+                let applies_now = target_qty > Decimal::ZERO;
+                let target_usdc = round_usdc_down(target_qty * limit_price);
+                if applies_now != balancing_applied || (applies_now && target_usdc != planned_principal)
+                {
+                    eprintln!(
+                        "intent {}: same-market confirmed lots moved while this intent waited \
+                         (balancing {}, {} USDC planned, now {}, {} USDC)",
+                        claimed.intent_id, balancing_applied, planned_principal, applies_now, target_usdc,
+                    );
+                    return Ok(Some(
+                        "same-market confirmed lots changed before admission",
+                    ));
+                }
+            }
+            Ok(None)
+        }
+        Side::Sell => {
+            // Sizing bounded this order by min(lot, strict_available -
+            // other reservations). Both terms can move under concurrency --
+            // the lot by another lane's fill on this token, the reservations
+            // by another lane's admitted SELL -- so both are re-derived here.
+            // The strict venue read itself stays as sizing took it: a network
+            // call has no place inside a write transaction.
+            let strict_available = sellable_basis.ok_or(ExecuteError::Database(
+                "a SELL admission must carry its strict position read".to_owned(),
+            ))?;
+            let lot = position_lot_quantity(
+                conn,
+                claimed.account_id,
+                claimed.leader_id,
+                &claimed.token_id,
+            )
+            .await?;
+            let reserved = active_token_reservation(
+                conn,
+                claimed.account_id,
+                &claimed.token_id,
+                claimed.intent_id,
+            )
+            .await?;
+            let lot_headroom = lot.min((strict_available - reserved).max(Decimal::ZERO));
+            if planned_qty > lot_headroom {
+                eprintln!(
+                    "intent {}: sell admission refused, {} shares planned against lot {} and \
+                     strict {} less {} reserved by other in-flight intents",
+                    claimed.intent_id, planned_qty, lot, strict_available, reserved,
+                );
+                return Ok(Some("concurrent work consumed the sellable quantity"));
+            }
+            Ok(None)
+        }
+    }
+}
+
+async fn position_lot_quantity(
+    conn: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    account_id: i64,
+    leader_id: i64,
+    token_id: &str,
+) -> Result<Decimal, ExecuteError> {
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT qty FROM position_lots WHERE account_id = ? AND leader_id = ? AND token_id = ?",
+    )
+    .bind(account_id)
+    .bind(leader_id)
+    .bind(token_id)
+    .fetch_optional(&mut **conn)
+    .await
+    .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    match row {
+        Some(qty) => qty
+            .parse()
+            .map_err(|_| ExecuteError::InvalidDecimal("position_lots.qty")),
+        None => Ok(Decimal::ZERO),
+    }
+}
+
+async fn active_token_reservation(
+    conn: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    account_id: i64,
+    token_id: &str,
+    exclude_intent_id: i64,
+) -> Result<Decimal, ExecuteError> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT reserved_qty FROM copy_intents WHERE account_id = ? AND token_id = ? AND id != ? \
+         AND side = 'SELL' AND status = 'in_progress'",
+    )
+    .bind(account_id)
+    .bind(token_id)
+    .bind(exclude_intent_id)
+    .fetch_all(&mut **conn)
+    .await
+    .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    let mut total = Decimal::ZERO;
+    for row in rows {
+        total += row
+            .parse::<Decimal>()
+            .map_err(|_| ExecuteError::InvalidDecimal("copy_intents.reserved_qty"))?;
+    }
+    Ok(total)
+}
+
+/// Connection-scoped form of [`load_same_market_lot_quantities`], used at the
+/// admission point where the read must see the same snapshot the decision is
+/// written against.
+async fn same_market_lot_quantities_with_conn(
+    conn: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    account_id: i64,
+    leader_id: i64,
+    token_id: &str,
+    intent_id: i64,
+) -> Result<(Decimal, Decimal), ExecuteError> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT pl.token_id, pl.qty \
+         FROM position_lots pl \
+         WHERE pl.account_id = ? AND pl.leader_id = ? \
+           AND pl.token_id IN ( \
+             SELECT DISTINCT sibling.token_id FROM leader_events sibling \
+             JOIN copy_intents current_intent ON current_intent.event_id = ? \
+             JOIN leader_events current_event ON current_event.id = current_intent.event_id \
+             WHERE sibling.leader_id = ? AND sibling.condition_id = current_event.condition_id \
+           )",
+    )
+    .bind(account_id)
+    .bind(leader_id)
+    .bind(intent_id)
+    .bind(leader_id)
+    .fetch_all(&mut **conn)
+    .await
+    .map_err(|error| ExecuteError::Database(error.to_string()))?;
+
+    let mut sibling_qty = Decimal::ZERO;
+    let mut this_qty = Decimal::ZERO;
+    for (row_token, raw_qty) in rows {
+        let qty: Decimal = raw_qty
+            .parse()
+            .map_err(|_| ExecuteError::InvalidDecimal("position_lots.qty"))?;
+        if row_token == token_id {
+            this_qty += qty;
+        } else {
+            sibling_qty += qty;
+        }
+    }
+    Ok((sibling_qty, this_qty))
+}
+
 /// Sums other active BUY reservations as account-level collateral notional,
 /// excluding the current intent so crash recovery does not shrink an already
 /// persisted decision. `reserved_qty` remains the order size; BUY collateral
@@ -1541,6 +1847,18 @@ async fn finalize_receipt_transaction(
 /// Transaction-aware variant used by operator recovery so restoring a budget
 /// reservation, applying the confirmed lot delta, finalizing the attempt, and
 /// closing its case can commit together.
+/// Pool-scoped finalization used by operator recovery and by the idempotent
+/// replay path: one receipt may be applied any number of times, and only the
+/// first application has an effect.
+pub async fn finalize_receipt_replay(
+    pool: &SqlitePool,
+    intent_id: i64,
+    attempt_id: i64,
+    receipt: &OrderReceipt,
+) -> Result<(), ExecuteError> {
+    finalize_receipt_transaction(pool, intent_id, attempt_id, receipt, false).await
+}
+
 pub(crate) async fn finalize_receipt_with_conn(
     conn: &mut sqlx::SqliteConnection,
     intent_id: i64,
@@ -1549,8 +1867,7 @@ pub(crate) async fn finalize_receipt_with_conn(
 ) -> Result<(), ExecuteError> {
 
     let row: (i64, i64, String, String, String) = sqlx::query_as(
-        "SELECT ci.account_id, ci.leader_id, ci.token_id, ci.side, oa.accounted_filled_qty \
-         FROM copy_intents ci JOIN order_attempts oa ON oa.id = ? WHERE ci.id = ?",
+        "SELECT ci.account_id, ci.leader_id, ci.token_id, ci.side, oa.accounted_filled_qty FROM copy_intents ci JOIN order_attempts oa ON oa.id = ? WHERE ci.id = ?",
     )
     .bind(attempt_id)
     .bind(intent_id)
@@ -1622,8 +1939,11 @@ pub(crate) async fn finalize_receipt_with_conn(
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
 
-    let fee_policy: (Option<String>, Option<i64>, String) = sqlx::query_as(
-        "SELECT i.taker_fee_rate, i.taker_fee_exponent, COALESCE(json_extract(a.envelope_json, '$.order_type'), '') FROM copy_intents i JOIN order_attempts a ON a.intent_id = i.id WHERE i.id = ? AND a.id = ?"
+    // Preserve actual principal plus taker fees in the rolling budget.
+    type ReceiptFeePolicyRow = (Option<String>, Option<i64>, String);
+    let fee_policy: ReceiptFeePolicyRow = sqlx::query_as(
+        "SELECT i.taker_fee_rate, i.taker_fee_exponent, COALESCE(json_extract(a.envelope_json, '$.order_type'), '') \
+         FROM copy_intents i JOIN order_attempts a ON a.intent_id = i.id WHERE i.id = ? AND a.id = ?"
     ).bind(intent_id).bind(attempt_id).fetch_one(&mut *conn).await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
     if let (Some(rate), Some(exponent), "FAK") = (fee_policy.0, fee_policy.1, fee_policy.2.as_str()) {
@@ -1640,7 +1960,6 @@ pub(crate) async fn finalize_receipt_with_conn(
             .bind((principal + fee).normalize().to_string()).bind(attempt_id).execute(&mut *conn).await
             .map_err(|error| ExecuteError::Database(error.to_string()))?;
     }
-
     let intent_status = if receipt.remaining_qty() > Decimal::ZERO && delta > Decimal::ZERO {
         "partially_filled"
     } else {

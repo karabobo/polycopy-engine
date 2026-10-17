@@ -22,7 +22,7 @@ pub mod setup;
 pub mod execute;
 
 #[cfg(feature = "execute")]
-pub(crate) mod timing;
+pub mod timing;
 
 #[cfg(feature = "copy_run")]
 pub mod metadata_warmer;
@@ -41,6 +41,18 @@ pub mod persistent;
 
 #[cfg(feature = "execute")]
 pub mod reconcile;
+
+#[cfg(all(feature = "execute", feature = "intl_clob"))]
+pub mod registry;
+
+#[cfg(all(feature = "execute", feature = "intl_clob"))]
+pub mod gate;
+
+#[cfg(all(feature = "execute", feature = "intl_clob"))]
+pub mod runner;
+
+#[cfg(all(feature = "execute", feature = "intl_clob"))]
+pub mod funds;
 
 #[cfg(feature = "ingest")]
 pub mod ingest;
@@ -75,7 +87,8 @@ pub use dashboard::{
 
 #[cfg(feature = "execute")]
 pub use execute::{
-    cancel_overdue_pre_submit_intent, execute_intent, finalize_receipt, ExecuteError,
+    cancel_overdue_pre_submit_intent, execute_intent, finalize_receipt,
+    finalize_receipt_replay, ExecuteError,
     ExecutionOutcome, OrderSubmitter, Side, SizedDecision,
 };
 
@@ -93,7 +106,8 @@ pub use reconcile::{
 
 #[cfg(feature = "execute")]
 pub use orchestrate::{
-    execute_one_intent, execute_one_intent_with_marker, gtd_poll_requires_fuse,
+    apply_gtd_status, execute_one_intent, execute_one_intent_with_marker,
+    fetch_accepted_gtd_status, gtd_poll_requires_fuse, GtdStatusFetch,
     list_runnable_intents, list_runnable_intents_by_phase, live_execute_enabled,
     poll_accepted_gtd_intent, EnvelopeFactory, OrchestrateError, OrchestrateOutcome,
     StandardSubmitAttemptMarker, SubmitAttemptMarker,
@@ -115,6 +129,7 @@ pub use persistent::{
     resolve_exhausted_maker_only_crossing,
     restore_reservation_and_finalize_recovered_fill,
     resume_fuse as resume_persistent_fuse, rolling_reserved_total,
-    PersistentError, PersistentRuntimeConfig, PersistentSubmitMarker, EXIT_BUDGET_STATE,
+    OwnedPersistentSubmitMarker, PersistentError, PersistentRuntimeConfig,
+    PersistentSubmitMarker, EXIT_BUDGET_STATE,
     EXIT_CONFIG, EXIT_FUSE_OPEN, EXIT_LOCK_COLLISION, EXIT_UNRESOLVED_RECOVERY,
 };
