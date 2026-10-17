@@ -43,6 +43,9 @@ jobs:
   security_and_unit_policy:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       # Full history is deliberate: a shallow checkout only scans the current
       # diff and can miss a secret that was already merged.
@@ -52,6 +55,9 @@ jobs:
 
       - name: Scan tracked content for credentials
         uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
 
       - name: Verify systemd unit syntax in an isolated root
         run: |

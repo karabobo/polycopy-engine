@@ -21,6 +21,12 @@ tests), and all-target Clippy with warnings denied passes. The count is lower
 because obsolete shadow-retirement tests were removed, not skipped. No new
 migration, vendor change, network call on the hot path or production change.
 
+PR CI follow-up (2026-10-17): the credential scan failed before scanning because
+the pinned Gitleaks action requires `GITHUB_TOKEN` for pull requests. Pass the
+automatic job token, grant this job only contents/PR read access, and disable
+PR comments. The failed CI run is the reproduction; merge remains conditional
+on the replacement run passing all jobs.
+
 ## In progress
 
 | Item | Owner | Branch | Notes |
