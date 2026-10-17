@@ -251,9 +251,8 @@ async fn apply_trade_once(
         return ProcessOutcome::DatabaseError(error.to_string());
     }
 
-    // The canonical event may first arrive via the audit path, then be seen
-    // live by WS during its overlap. Promote only in that direction: a REST
-    // observation must never make an event executable.
+    // Keep WS provenance separate from execution eligibility. Both live
+    // sources enqueue the same canonical event below.
     if realtime_observed {
         if let Err(error) = sqlx::query(
             "UPDATE leader_events SET realtime_observed = 1 \
@@ -277,7 +276,11 @@ async fn apply_trade_once(
          SELECT id, ?, ?, ? FROM leader_events WHERE canonical_event_key = ?",
     )
     .bind(source)
-    .bind(source_identifier)
+    .bind(if matches!(source, "activity_ws" | "activity_backfill") {
+        canonical_event_key.as_str()
+    } else {
+        source_identifier
+    })
     .bind(raw_payload)
     .bind(&canonical_event_key)
     .execute(&mut *tx)
@@ -286,12 +289,29 @@ async fn apply_trade_once(
         return ProcessOutcome::DatabaseError(error.to_string());
     }
 
+    // Enqueue even if the canonical event predates the planner cursor. A
+    // duplicate may add provenance, but cannot requeue any terminal intent.
+    if matches!(source, "activity_ws" | "activity_backfill") {
+        if let Err(error) = sqlx::query(
+            "INSERT OR IGNORE INTO leader_event_execution_queue (account_id, event_id) \
+             SELECT a.id, e.id FROM accounts a CROSS JOIN leader_events e \
+             WHERE e.canonical_event_key = ? AND NOT EXISTS (\
+               SELECT 1 FROM copy_intents ci WHERE ci.account_id = a.id AND ci.event_id = e.id)",
+        )
+        .bind(&canonical_event_key)
+        .execute(&mut *tx)
+        .await
+        {
+            return ProcessOutcome::DatabaseError(error.to_string());
+        }
+    }
+
     if let Err(error) = tx.commit().await {
         return ProcessOutcome::DatabaseError(error.to_string());
     }
 
     #[cfg(feature = "execute")]
-    if realtime_observed {
+    if matches!(source, "activity_ws" | "activity_backfill") {
         crate::copytrading::timing::observe(&canonical_event_key);
     }
 
@@ -736,7 +756,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rest_observation_is_audit_only_until_the_same_event_arrives_on_ws() {
+    async fn rest_execution_preserves_ws_provenance_until_ws_observes_the_event() {
         let db = TestDb::new().await;
         sqlx::query("INSERT INTO leader_config (id, label, activation_at) VALUES (1, 'leader-one', '2020-01-01T00:00:00.000Z')")
             .execute(&*db)
@@ -761,7 +781,7 @@ mod tests {
         .fetch_one(&*db)
         .await
         .unwrap();
-        assert!(!first, "REST must not create an executable event");
+        assert!(!first, "REST must not claim WS provenance");
 
         apply_trade(&db, &resolver, &value, "activity_ws", "0xaudit-first", "ws").await;
         let promoted: bool = sqlx::query_scalar(
