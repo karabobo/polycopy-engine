@@ -106,6 +106,36 @@ class ExecutionSources(unittest.TestCase):
         self.assertIn("参与跟单", text)
         self.assertNotIn("不会跟单", text)
 
+    def test_rest_with_an_intent_stays_participating_after_queue_consumption(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        notice_event(db, 1, status="pending")
+        card = notify.leader_card(notify.new_leader_events(db, 0)[0], "test", "")
+        self.assertIn("参与跟单", card["header"]["title"]["content"])
+
+    def test_only_record_only_rest_events_are_summarized(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        for event_id in range(1, 6):
+            notice_event(db, event_id, queued=True)
+        for event_id in range(6, 11):
+            notice_event(db, event_id)
+        sender, state = FakeSender(), {"event_cursor": 0}
+        notify.process_events(db, state, sender, {})
+        self.assertEqual(len(sender.sent), 6)
+        self.assertEqual(sum("参与跟单" in title for title in sender.titles()), 5)
+        self.assertEqual(sum("仅记录" in title for title in sender.titles()), 1)
+        self.assertEqual(state["event_cursor"], 10)
+
+    def test_unqueued_rest_does_not_invent_an_expiry_or_a_permanent_skip(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        notice_event(db, 1)
+        text = json.dumps(notify.leader_card(notify.new_leader_events(db, 0)[0], "test", ""), ensure_ascii=False)
+        self.assertIn("尚未进入跟单流程", text)
+        self.assertNotIn("已过时效", text)
+        self.assertNotIn("不会跟单", text)
+
 
 class ReasonText(unittest.TestCase):
     def test_engine_budget_wording_is_translated(self):
