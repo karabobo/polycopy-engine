@@ -11,6 +11,14 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 10fc66e — 2026-10-18 23:42 (`codex/gtd-pool-progress`)
+
+- **GTD database progress:** bounded poll workers run independently of scheduler database waits. An abort-on-drop guard cancels pending poll workers when the scheduler exits. Replaces deployed `0ecd736`; the source tree matches merge `acf6edb` (PR #4).
+- **Verification:** 668 locked all-features tests, all-target Clippy with warnings denied, independent dual review and PR CI passed. Native Linux release build completed in 9m 38s; the running executable resolves to this release.
+- **Recovery before resuming:** the initial restart encountered an expired GTD whose live order endpoint returned 404. Complete unfiltered authenticated history identified confirmed maker fills for all four crash-left GTDs. Existing operator commands accounted each exact order, finalized its attempt and closed its case; no order was resubmitted. All four intents are completed, with no open cases or uncertain submissions before the fuse was resumed and the engine restarted at 23:42.
+- **Backup:** consistent, integrity-checked `pre-gtd-pool-fix` backup before deployment and recovery.
+- **Migration:** none; existing schema version 26 retained. Trading configuration checksum and lane count (1) unchanged. Notifier and book sampler were not restarted.
+
 ## 854e5f0 — 2026-10-10 23:36 (`release/runner-drain`)
 
 - **Runner drains queued hot work:** after a round that executed a hot intent, the runner starts the next round at once if other work is queued and the executed intent has left the queue.
