@@ -138,6 +138,27 @@ class ExecutionSources(unittest.TestCase):
 
 
 class ReasonText(unittest.TestCase):
+    def test_leader_limit_card_explains_required_remaining_and_shortfall(self):
+        card = notify.not_copied_card(intent(
+            status="rejected", reason="leader 2 rolling budget exhausted: used=9.36 requested=9.3590 cap=10"
+        ), "test", "")
+        self.assertEqual(card["header"]["title"]["content"], "未跟上 · Leader 额度不足")
+        text = json.dumps(card, ensure_ascii=False)
+        for amount in ("本次需要：9.359 USDC", "剩余额度：0.64 USDC", "缺口：8.719 USDC", "已占用：9.36 / 10 USDC"):
+            self.assertIn(amount, text)
+
+    def test_single_order_limit_is_distinct_from_collateral_and_market_limits(self):
+        cases = [
+            ("account per-order notional exceeded: requested=12 cap=10", "未跟上 · 单笔本金超限"),
+            ("fixed-share buy budget exceeds available collateral", "未跟上 · 可用资金不足"),
+            ("market direction already has a copy order for this account", "未跟上 · 同方向已有跟单"),
+            ("signal age exceeds policy", "未跟上 · 信号过期"),
+        ]
+        for raw, title in cases:
+            with self.subTest(raw=raw):
+                card = notify.not_copied_card(intent(status="rejected", reason=raw), "test", "")
+                self.assertEqual(card["header"]["title"]["content"], title)
+
     def test_engine_budget_wording_is_translated(self):
         self.assertTrue(
             notify._reason("leader 2 rolling budget exhausted: used=9.36 requested=9.3590 cap=10")
@@ -257,6 +278,19 @@ class Flow(unittest.TestCase):
         self.assertEqual(sender.titles()[-1], "挂单成交")
         self.assertEqual(state["watching"], [])
         self.assertEqual(state["rested"], [])
+
+    def test_account_refusal_is_visible_even_below_the_nearly_full_warning_mark(self):
+        db = budget_db(cap="100")
+        self.addCleanup(db.close)
+        reserve(db, 80, time.time() - 60)
+        sender, state = FakeSender(), {"intent_cursor": 0, "watching": []}
+        self.rows = [intent(status="rejected", reason="account rolling budget exhausted: used=80 requested=25 cap=100")]
+        notify.process_intents(db, state, sender, {})
+        self.assertEqual(sender.titles(), ["未跟上 · 账户额度不足"])
+        text = json.dumps(sender.sent[0][2], ensure_ascii=False)
+        self.assertIn("剩余额度：20 USDC", text)
+        self.assertIn("缺口：5 USDC", text)
+        self.assertEqual(state["budget_skipped"], 1)
 
     def test_account_budget_refusals_become_one_warning_and_a_count(self):
         db = budget_db(cap="100")
