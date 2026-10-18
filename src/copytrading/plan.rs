@@ -4,8 +4,8 @@
 //! `plan_next_batch` reads the event ledger by cursor. It never mutates
 //! `position_lots` or sends orders (Phase 4/5). For each event past the
 //! cursor it durably records an explainable rejection or pending intent for
-//! a realtime event, while REST-only audit events advance the cursor without
-//! creating an intent. It does **not** compute
+//! a live WS or REST event. Historical audit rows stay non-executable until
+//! a new live observation enqueues them. It does **not** compute
 //! `planned_qty`/`planned_price`/tick-rounded limit price/TIF: the
 //! blueprint assigns that to the lane (Phase 4), because those depend on
 //! live account state and market data, not on the event alone.
@@ -48,10 +48,21 @@ pub async fn plan_next_batch_with_limit(
             .unwrap_or(0);
 
     let events: Vec<LeaderEventRow> = sqlx::query_as(
-        "SELECT id, leader_id, condition_id, token_id, side, size, occurred_at, observed_at, realtime_observed \
-         FROM leader_events WHERE id > ? ORDER BY id LIMIT ?",
+        "WITH candidates AS (\
+           SELECT id FROM (SELECT id FROM leader_events WHERE id > ? ORDER BY id LIMIT ?) \
+           UNION SELECT event_id FROM (SELECT event_id FROM leader_event_execution_queue \
+               WHERE account_id = ? ORDER BY event_id LIMIT ?)\
+         ) SELECT e.id, e.leader_id, e.condition_id, e.token_id, e.side, e.size, \
+           e.occurred_at, e.observed_at, e.realtime_observed, \
+           EXISTS(SELECT 1 FROM leader_event_execution_queue q \
+                  WHERE q.account_id = ? AND q.event_id = e.id) AS execution_queued \
+         FROM leader_events e JOIN candidates c ON c.id = e.id ORDER BY e.id LIMIT ?",
     )
     .bind(cursor)
+    .bind(batch_size)
+    .bind(account_id)
+    .bind(batch_size)
+    .bind(account_id)
     .bind(batch_size)
     .fetch_all(pool)
     .await
@@ -60,10 +71,10 @@ pub async fn plan_next_batch_with_limit(
     let mut summary = PlanSummary::default();
 
     for event in &events {
-        // Activity REST backfill is audit/recovery input only.  It must be
-        // consumed by the planner cursor so it cannot block later WS events,
-        // but it must never become a copy intent or a synthetic rejection.
-        if !event.realtime_observed {
+        // Legacy audit-only rows do not become executable on migration.
+        // New live REST/WS observations use the durable queue, including
+        // observations of canonical rows already behind this cursor.
+        if !event.realtime_observed && !event.execution_queued {
             advance_cursor(pool, account_id, event.id).await?;
             summary.processed += 1;
             continue;
@@ -163,7 +174,7 @@ pub async fn plan_next_batch_with_limit(
         sqlx::query(
             "INSERT INTO planner_cursor (account_id, last_event_id) VALUES (?, ?) \
              ON CONFLICT(account_id) DO UPDATE SET \
-             last_event_id = excluded.last_event_id, \
+             last_event_id = MAX(planner_cursor.last_event_id, excluded.last_event_id), \
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
         )
         .bind(account_id)
@@ -171,6 +182,13 @@ pub async fn plan_next_batch_with_limit(
         .execute(&mut *tx)
         .await
         .map_err(|error| PlanError::Database(error.to_string()))?;
+
+        sqlx::query("DELETE FROM leader_event_execution_queue WHERE account_id = ? AND event_id = ?")
+            .bind(account_id)
+            .bind(event.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| PlanError::Database(error.to_string()))?;
 
         tx.commit()
             .await
@@ -195,7 +213,7 @@ async fn advance_cursor(
     sqlx::query(
         "INSERT INTO planner_cursor (account_id, last_event_id) VALUES (?, ?) \
          ON CONFLICT(account_id) DO UPDATE SET \
-         last_event_id = excluded.last_event_id, \
+         last_event_id = MAX(planner_cursor.last_event_id, excluded.last_event_id), \
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
     )
     .bind(account_id)
@@ -217,6 +235,7 @@ struct LeaderEventRow {
     occurred_at: String,
     observed_at: String,
     realtime_observed: bool,
+    execution_queued: bool,
 }
 
 struct ExecutionSchedule {

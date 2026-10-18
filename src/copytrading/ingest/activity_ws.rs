@@ -43,9 +43,9 @@ const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(3);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
 
 /// Shared execution gate for the live Activity WS. It is deliberately
-/// transport-only: a disconnected feed must suspend planning/submission, but
-/// it must not turn a temporary reconnect into an account-wide fuse. REST
-/// backfill has its own audit health and never controls this gate.
+/// transport-only: a disconnected feed withdraws WS availability, without
+/// opening an account fuse. The ingest supervisor combines this with the
+/// independent REST feed health before admitting execution.
 #[derive(Clone, Debug, Default)]
 pub struct WsExecutionGate {
     connected: Arc<AtomicBool>,
@@ -56,7 +56,7 @@ impl WsExecutionGate {
         self.connected.load(Ordering::Acquire)
     }
 
-    fn mark_connected(&self) {
+    pub(super) fn mark_connected(&self) {
         self.connected.store(true, Ordering::Release);
     }
 
@@ -753,7 +753,7 @@ mod tests {
         assert_eq!(event_count, 1);
 
         let observation_count: i64 = sqlx::query(
-            "SELECT COUNT(*) FROM leader_event_observations WHERE source = 'activity_ws' AND source_identifier = '0xh1'",
+            "SELECT COUNT(*) FROM leader_event_observations WHERE source = 'activity_ws' AND source_identifier = 'activity:0xh1:0xleader:0xcond:123:0:BUY:0.5:5'",
         )
         .fetch_one(&*db)
         .await

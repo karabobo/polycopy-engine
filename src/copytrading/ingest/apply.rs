@@ -93,19 +93,47 @@ pub async fn apply_trade(
     source_identifier: &str,
     raw_payload: &str,
 ) -> ProcessOutcome {
-    for (attempt, delay) in BUSY_RETRY_DELAYS.iter().enumerate() {
-        let outcome = apply_trade_once(
-            pool,
-            resolver,
-            trade,
+    let observed_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    apply_observed_trade(
+        pool,
+        resolver,
+        trade,
+        TradeObservation {
             source,
             source_identifier,
             raw_payload,
-        )
-        .await;
+            observed_at: &observed_at,
+            received_at: &observed_at,
+            executable: true,
+        },
+    )
+    .await
+}
+
+/// REST can durably stage first observations before later pages complete.
+/// Only a complete window promotes those observations into planning work.
+#[derive(Clone, Copy)]
+pub(super) struct TradeObservation<'a> {
+    pub source: &'a str,
+    pub source_identifier: &'a str,
+    pub raw_payload: &'a str,
+    pub observed_at: &'a str,
+    pub received_at: &'a str,
+    pub executable: bool,
+}
+
+pub(super) async fn apply_observed_trade(
+    pool: &SqlitePool,
+    resolver: &AddressResolver,
+    trade: &NormalizedTrade,
+    observation: TradeObservation<'_>,
+) -> ProcessOutcome {
+    for (attempt, delay) in BUSY_RETRY_DELAYS.iter().enumerate() {
+        let outcome = apply_trade_once(pool, resolver, trade, observation).await;
         if matches!(&outcome, ProcessOutcome::DatabaseError(error) if is_sqlite_busy(error)) {
             eprintln!(
-                "DB_BUSY: component=ingest source={source} retry={} delay_ms={}",
+                "DB_BUSY: component=ingest source={} retry={} delay_ms={}",
+                observation.source,
                 attempt + 1,
                 delay.as_millis()
             );
@@ -114,25 +142,23 @@ pub async fn apply_trade(
         }
         return outcome;
     }
-    apply_trade_once(
-        pool,
-        resolver,
-        trade,
-        source,
-        source_identifier,
-        raw_payload,
-    )
-    .await
+    apply_trade_once(pool, resolver, trade, observation).await
 }
 
 async fn apply_trade_once(
     pool: &SqlitePool,
     resolver: &AddressResolver,
     trade: &NormalizedTrade,
-    source: &str,
-    source_identifier: &str,
-    raw_payload: &str,
+    observation: TradeObservation<'_>,
 ) -> ProcessOutcome {
+    let TradeObservation {
+        source,
+        source_identifier,
+        raw_payload,
+        observed_at,
+        received_at,
+        executable,
+    } = observation;
     let Some(leader_id) = resolver.resolve(&trade.trader_address) else {
         return ProcessOutcome::NotWatched;
     };
@@ -227,12 +253,31 @@ async fn apply_trade_once(
         Err(error) => return ProcessOutcome::DatabaseError(error.to_string()),
     };
 
+    // A WS arrival during an interrupted REST page must not grant its
+    // unstaged tail a fresh deadline. This conservative bound applies only
+    // inside that alias's fixed REST range; actual source arrival metadata
+    // is recorded separately below.
+    let mut event_observed_at = observed_at.to_owned();
+    if source == "activity_ws" {
+        match active_rest_bound(
+            &mut tx,
+            leader_id,
+            &trade.trader_address,
+            &trade.occurred_at_utc,
+        )
+        .await
+        {
+            Ok(Some(bound)) if bound < event_observed_at => event_observed_at = bound,
+            Ok(_) => {}
+            Err(error) => return ProcessOutcome::DatabaseError(error),
+        }
+    }
     let realtime_observed = source == "activity_ws";
     let insert_event = sqlx::query(
         "INSERT OR IGNORE INTO leader_events \
          (canonical_event_key, leader_id, condition_id, token_id, outcome_index, side, size, \
           price, tx_hash, occurred_at, observed_at, realtime_observed) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&canonical_event_key)
     .bind(leader_id)
@@ -244,6 +289,7 @@ async fn apply_trade_once(
     .bind(&trade.price)
     .bind(&trade.transaction_hash)
     .bind(&trade.occurred_at_utc)
+    .bind(&event_observed_at)
     .bind(realtime_observed)
     .execute(&mut *tx)
     .await;
@@ -251,9 +297,8 @@ async fn apply_trade_once(
         return ProcessOutcome::DatabaseError(error.to_string());
     }
 
-    // The canonical event may first arrive via the audit path, then be seen
-    // live by WS during its overlap. Promote only in that direction: a REST
-    // observation must never make an event executable.
+    // Keep WS provenance separate from execution eligibility. Both live
+    // sources enqueue the same canonical event below.
     if realtime_observed {
         if let Err(error) = sqlx::query(
             "UPDATE leader_events SET realtime_observed = 1 \
@@ -273,17 +318,43 @@ async fn apply_trade_once(
     // observation must attach to that existing row either way.
     let insert_observation = sqlx::query(
         "INSERT OR IGNORE INTO leader_event_observations \
-         (leader_event_id, source, source_identifier, payload) \
-         SELECT id, ?, ?, ? FROM leader_events WHERE canonical_event_key = ?",
+         (leader_event_id, source, source_identifier, payload, observed_at) \
+         SELECT id, ?, ?, ?, ? FROM leader_events WHERE canonical_event_key = ? \
+           AND (? = 0 OR NOT EXISTS (SELECT 1 FROM leader_event_observations prior \
+               WHERE prior.leader_event_id = leader_events.id AND prior.source = ?))",
     )
     .bind(source)
-    .bind(source_identifier)
+    .bind(if matches!(source, "activity_ws" | "activity_backfill") {
+        canonical_event_key.as_str()
+    } else {
+        source_identifier
+    })
     .bind(raw_payload)
+    .bind(received_at)
     .bind(&canonical_event_key)
+    .bind(matches!(source, "activity_ws" | "activity_backfill"))
+    .bind(source)
     .execute(&mut *tx)
     .await;
     if let Err(error) = insert_observation {
         return ProcessOutcome::DatabaseError(error.to_string());
+    }
+
+    // Enqueue even if the canonical event predates the planner cursor. A
+    // duplicate may add provenance, but cannot requeue any terminal intent.
+    if executable && matches!(source, "activity_ws" | "activity_backfill") {
+        if let Err(error) = sqlx::query(
+            "INSERT OR IGNORE INTO leader_event_execution_queue (account_id, event_id) \
+             SELECT a.id, e.id FROM accounts a CROSS JOIN leader_events e \
+             WHERE e.canonical_event_key = ? AND NOT EXISTS (\
+               SELECT 1 FROM copy_intents ci WHERE ci.account_id = a.id AND ci.event_id = e.id)",
+        )
+        .bind(&canonical_event_key)
+        .execute(&mut *tx)
+        .await
+        {
+            return ProcessOutcome::DatabaseError(error.to_string());
+        }
     }
 
     if let Err(error) = tx.commit().await {
@@ -291,13 +362,48 @@ async fn apply_trade_once(
     }
 
     #[cfg(feature = "execute")]
-    if realtime_observed {
+    if matches!(source, "activity_ws" | "activity_backfill") {
         crate::copytrading::timing::observe(&canonical_event_key);
     }
 
     ProcessOutcome::Ingested {
         leader_id,
         canonical_event_key,
+    }
+}
+
+/// Bound only overlapping event seconds. REST uses whole-second ranges;
+/// a newer WS event beyond the frozen end keeps its ordinary observation.
+async fn active_rest_bound(
+    conn: &mut sqlx::SqliteConnection,
+    leader_id: i64,
+    address: &str,
+    occurred_at: &str,
+) -> Result<Option<String>, String> {
+    let range: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT complete_through,pass_end,pass_observed_at FROM activity_rest_cursors \
+         WHERE leader_id=? AND address=? AND resume_from IS NOT NULL AND pass_end IS NOT NULL",
+    )
+    .bind(leader_id)
+    .bind(address.to_ascii_lowercase())
+    .fetch_optional(conn)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((complete, end, bound)) = range else {
+        return Ok(None);
+    };
+    let parse = |value: &str| {
+        chrono::DateTime::parse_from_rfc3339(value)
+            .map(|time| time.timestamp())
+            .map_err(|e| e.to_string())
+    };
+    let occurred = parse(occurred_at)?;
+    if occurred >= parse(&complete)?.saturating_sub(super::backfill::OVERLAP_SECONDS)
+        && occurred <= parse(&end)?
+    {
+        Ok(Some(bound))
+    } else {
+        Ok(None)
     }
 }
 
@@ -654,7 +760,10 @@ mod tests {
                 .fetch_one(&*db)
                 .await
                 .unwrap();
-        assert_eq!(events, 1, "one execution must not become two orderable events");
+        assert_eq!(
+            events, 1,
+            "one execution must not become two orderable events"
+        );
     }
 
     #[tokio::test]
@@ -736,7 +845,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rest_observation_is_audit_only_until_the_same_event_arrives_on_ws() {
+    async fn rest_execution_preserves_ws_provenance_until_ws_observes_the_event() {
         let db = TestDb::new().await;
         sqlx::query("INSERT INTO leader_config (id, label, activation_at) VALUES (1, 'leader-one', '2020-01-01T00:00:00.000Z')")
             .execute(&*db)
@@ -761,7 +870,7 @@ mod tests {
         .fetch_one(&*db)
         .await
         .unwrap();
-        assert!(!first, "REST must not create an executable event");
+        assert!(!first, "REST must not claim WS provenance");
 
         apply_trade(&db, &resolver, &value, "activity_ws", "0xaudit-first", "ws").await;
         let promoted: bool = sqlx::query_scalar(

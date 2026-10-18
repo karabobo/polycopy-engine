@@ -14,7 +14,7 @@
 //! submissions, but only one of them may clear itself:
 //!
 //! * [`SupervisorGate::close_admission`] / [`SupervisorGate::open_admission`]
-//!   track the *realtime link*. The supervisor reopens them only after it has
+//!   track *execution feed availability*. The supervisor reopens them only after it has
 //!   observed a healthy link, never on a timer.
 //! * [`SupervisorGate::latch_breaker`] records a condition that needs an
 //!   operator or a reconciliation decision. A healthy link does not clear it,
@@ -30,8 +30,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug)]
 pub struct SupervisorGate {
-    /// False during a realtime reconnect gap.
-    ws_admission_open: AtomicBool,
+    /// False when neither execution feed has observed health.
+    feed_admission_open: AtomicBool,
     /// Latched by the circuit breaker; only cleared by an explicit decision.
     breaker: AtomicBool,
     stop_requested: AtomicBool,
@@ -46,7 +46,7 @@ impl Default for SupervisorGate {
 impl SupervisorGate {
     pub fn new() -> Self {
         Self {
-            ws_admission_open: AtomicBool::new(true),
+            feed_admission_open: AtomicBool::new(true),
             breaker: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
         }
@@ -57,28 +57,28 @@ impl SupervisorGate {
     pub fn admission_is_open(&self) -> bool {
         !self.breaker.load(Ordering::SeqCst)
             && !self.stop_requested.load(Ordering::SeqCst)
-            && self.ws_admission_open.load(Ordering::SeqCst)
+            && self.feed_admission_open.load(Ordering::SeqCst)
     }
 
-    /// Realtime reconnect gap: no new submission until the link is healthy.
+    /// All-feed outage: no new submission until a source is healthy.
     pub fn close_admission(&self) {
-        self.ws_admission_open.store(false, Ordering::SeqCst);
+        self.feed_admission_open.store(false, Ordering::SeqCst);
     }
 
-    /// The realtime supervisor has *observed* a healthy link. This never
+    /// The ingest supervisor has *observed* a healthy source. This never
     /// clears a latched breaker or a stop request.
     pub fn open_admission(&self) {
         if self.stop_is_requested() {
             return;
         }
-        self.ws_admission_open.store(true, Ordering::SeqCst);
+        self.feed_admission_open.store(true, Ordering::SeqCst);
     }
 
     /// The circuit breaker closed. No new submission is admitted, and a later
     /// healthy realtime link will not reopen it.
     pub fn latch_breaker(&self) {
         self.breaker.store(true, Ordering::SeqCst);
-        self.ws_admission_open.store(false, Ordering::SeqCst);
+        self.feed_admission_open.store(false, Ordering::SeqCst);
     }
 
     pub fn breaker_is_latched(&self) -> bool {

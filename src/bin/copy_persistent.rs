@@ -44,12 +44,12 @@ mod live {
     struct IngestWakeup(Arc<IngestSupervisor>);
 
     impl RunnerWakeup for IngestWakeup {
-        fn realtime_connected(&self) -> bool {
-            self.0.realtime_connected()
+        fn execution_available(&self) -> bool {
+            self.0.execution_available()
         }
 
-        fn realtime_finished(&self) -> bool {
-            self.0.realtime_finished()
+        fn ingestion_finished(&self) -> bool {
+            self.0.ingestion_finished()
         }
 
         fn wait_for_work(

@@ -254,16 +254,28 @@ Implement `copytrading/ingest/{activity_ws,onchain_ws,backfill,normalize}.rs`.
 
 ### Rules
 
-- Activity WS is the only realtime event trigger. Activity REST backfill uses the
-  same Activity trade ID and is equivalent to WS for canonical event creation.
+- Activity WS and Activity REST can both trigger execution through one canonical
+  event and one intent per account/event. A matching observation from the other
+  source confirms the existing event; it never submits a second order. On-chain
+  data remains confirmation-only. See `docs/DUAL_ACTIVITY_EXECUTION.md`.
 - On-chain WS writes audit observations and confirms existing events only. It
   never creates an additional `leader_event`.
 - Address resolution uses an `ArcSwap<HashMap<normalized_address, leader_id>>`.
   Build and validate the replacement map fully, then atomically publish it.
 - All paths reject `occurred_at < activation_at`. This is distinct from rejecting
   stale signals at execution time.
-- Backfill uses a high-water mark `(occurred_at, activity_trade_id)` plus a small
-  overlap. Canonical event uniqueness absorbs overlap.
+- REST uses a durable completion cursor per leader alias, independent of WS,
+  plus a small overlap. Only a complete successful pass advances it. Canonical
+  fill identity absorbs overlap; the current API provides no Activity trade ID.
+- WS observations atomically record provenance and queue an unplanned
+  account/event. REST durably pins a conservative observation bound before requesting pages,
+  and promotes a window only after it is complete. Queuing works even when an
+  event ID is behind the planner cursor. Original
+  observation time and signal age remain binding; confirmation never refreshes
+  a deadline. Historical REST audit rows are not promoted by migration.
+- Each alias polls independently, every two seconds by default. REST failures
+  back off independently; either healthy feed permits execution. All-feed
+  unavailability pauses admission and never clears a financial fuse.
 
 ### Acceptance
 
@@ -287,7 +299,8 @@ For a forwarded event, one transaction must:
 
 1. insert-or-ignore `copy_intents(event_id, account_id)` with the full policy
    snapshot, scheduler identity, and decision deadline;
-2. update the planner cursor; and
+2. monotonically advance the planner cursor and consume that account/event's
+   durable execution-queue entry; and
 3. commit before signaling the target lane.
 
 The lane computes live sizing and the executable limit price, because those depend
