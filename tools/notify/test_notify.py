@@ -149,6 +149,23 @@ class ExecutionSources(unittest.TestCase):
 
 
 class ReasonText(unittest.TestCase):
+    def test_market_share_minimum_and_usdc_minimum_have_distinct_causes(self):
+        cases = [
+            ("maker-only envelope preparation failed: maker-only GTD size 2.0 is below market minimum 5 shares",
+             "未跟上 · 低于市场最小股数", "本单股数：2.0 shares", "市场最低：5 shares"),
+            ("post-only GTD size 3.6 is below market minimum 5 shares",
+             "未跟上 · 低于市场最小股数", "本单股数：3.6 shares", "市场最低：5 shares"),
+            ("size_ratio target 3.6 sh rounds to 3.6 sh at price 0.15: 0.5 USDC; requires positive shares and at least 1 USDC",
+             "未跟上 · 低于最小下单金额", "本单金额：0.5 USDC", "交易所最低：1 USDC"),
+        ]
+        for raw, title, amount, minimum in cases:
+            with self.subTest(raw=raw):
+                card = notify.not_copied_card(intent(status="rejected", reason=raw), "test", "")
+                self.assertEqual(card["header"]["title"]["content"], title)
+                text = json.dumps(card, ensure_ascii=False)
+                self.assertIn(amount, text)
+                self.assertIn(minimum, text)
+
     def test_leader_limit_card_explains_required_remaining_and_shortfall(self):
         card = notify.not_copied_card(intent(
             status="rejected", reason="leader 2 rolling budget exhausted: used=9.36 requested=9.3590 cap=10"
