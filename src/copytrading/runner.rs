@@ -742,9 +742,16 @@ where
                 state.last_polls = Some(now);
                 for intent_id in selection.polls.iter().copied().take(budget) {
                     let deps = Arc::clone(&self.deps);
+                    // A poll can own the sole SQLite connection while an
+                    // async query is pending. It must keep running when the
+                    // scheduler awaits its own DB work (supervision, dispatch
+                    // or another completion), or neither side can progress.
+                    let task = tokio::spawn(async move { poll_owned(deps, intent_id).await });
                     state
                         .polls
-                        .push(Box::pin(async move { (intent_id, poll_owned(deps, intent_id).await) }));
+                        .push(Box::pin(async move {
+                            (intent_id, unwrap_join(task.await, "GTD poll task"))
+                        }));
                 }
                 dispatched = true;
             }
