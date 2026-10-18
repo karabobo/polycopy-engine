@@ -509,6 +509,7 @@ REASON_TEXT = {
     "persistent decision deadline expired before submit": "提交前下单期限已过，本单未提交",
     "leader is disabled": "该 leader 当前未启用跟单",
     "no tracked virtual lot for leader sell": "该 leader 没有可归属的已入账仓位，未跟随卖出",
+    "no-FAK best-ask retry is BUY-only": "这条补单路径仅支持买入，卖出未提交",
 }
 
 
@@ -528,6 +529,15 @@ REASON_PATTERNS = [
 
 #: Written by the engine when a resting maker order ends without a fill.
 GTD_EXPIRED_REASON = "post-only GTD expired or cancelled without a fill"
+
+SHARE_MINIMUM = re.compile(
+    r"^(?:maker-only envelope preparation failed: )?(?:maker-only|post-only) GTD size "
+    r"(?P<size>[\d.]+) is below market minimum (?P<minimum>[\d.]+) shares"
+)
+VALUE_MINIMUM = re.compile(
+    r"^size_ratio target (?P<target>[\d.]+) sh rounds to (?P<size>[\d.]+) sh "
+    r"at price (?P<price>[\d.]+): (?P<amount>[\d.]+) USDC; requires positive shares and at least 1 USDC"
+)
 
 
 def _money(value: Decimal) -> str:
@@ -563,6 +573,12 @@ def _limit_details(raw: str) -> str:
 def _reason(raw: str) -> str:
     if not raw:
         return "(未记录)"
+    if match := SHARE_MINIMUM.match(raw):
+        return (f"跟单股数低于市场最小下单股数，未提交\n本单股数：{match['size']} shares\n"
+                f"市场最低：{match['minimum']} shares")
+    if match := VALUE_MINIMUM.match(raw):
+        return (f"按当前比例计算的下单金额不足，未提交\n本单金额：{match['amount']} USDC\n"
+                f"交易所最低：1 USDC\n目标股数：{match['target']} → 可下单：{match['size']} shares")
     for english, chinese in REASON_TEXT.items():
         if raw.startswith(english):
             extra = raw[len(english):].strip().lstrip(":").strip()
@@ -823,6 +839,10 @@ def not_copied_card(intent: dict, label: str, short_address: str) -> dict[str, A
 
 
 def refusal_category(raw: str) -> str:
+    if SHARE_MINIMUM.match(raw):
+        return "低于市场最小股数"
+    if VALUE_MINIMUM.match(raw):
+        return "低于最小下单金额"
     for pattern, _, category in REASON_PATTERNS:
         if pattern.match(raw):
             return category
@@ -838,6 +858,8 @@ def refusal_category(raw: str) -> str:
         ("no tracked virtual lot", "无可卖仓位"),
         ("maker-only price floor", "挂单价格保护"),
         ("taker fee parameters unavailable", "手续费参数不可用"),
+        ("computed buy notional is below", "低于最小下单金额"),
+        ("no-FAK best-ask retry is BUY-only", "下单路径不支持"),
     ):
         if raw.startswith(prefix):
             return category
