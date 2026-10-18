@@ -573,6 +573,10 @@ def _versus_leader(price: Any, leader_price: Any) -> str:
         return "-"
 
 
+def participates_in_copy(event: dict) -> bool:
+    return bool(event.get("realtime") or event.get("execution_queued") or event.get("has_intent"))
+
+
 def leader_card(event: dict, label: str, short_address: str) -> dict[str, Any]:
     direction = "买入" if event["side"] == "BUY" else "卖出"
     who = f"{label} · id={event['leader_id']}"
@@ -590,18 +594,19 @@ def leader_card(event: dict, label: str, short_address: str) -> dict[str, Any]:
     if event["realtime"]:
         colour = "green" if event["side"] == "BUY" else "orange"
         return _card(f"{direction} · Leader 出手(实时)", colour, fields, event["event_slug"])
-    if event.get("execution_queued") or event.get("has_intent"):
+    if participates_in_copy(event):
         fields.append(_field("来源", "REST 信号：参与跟单流程，实际结果以跟单回执为准", short=False))
         return _card(f"{direction} · Leader 出手(REST 信号,参与跟单)", "blue", fields, event["event_slug"])
     fields.append(_field("成交时间", _local_time(event["occurred_at"], "%m-%d %H:%M:%S")))
-    fields.append(_field("来源", "REST 回填:事后补抓到的,已过时效,不会跟单", short=False))
-    return _card(f"{direction} · Leader 出手(REST 回填,不跟单)", "grey", fields, event["event_slug"])
+    fields.append(_field("来源", "REST 仅记录：账本尚未进入跟单流程；若后续生成任务，结果会另行通知", short=False))
+    return _card(f"{direction} · Leader 出手(REST 仅记录)", "grey", fields, event["event_slug"])
 
 
 def backfill_summary_card(events: list[dict], label: str) -> dict[str, Any]:
-    """Many backfilled trades at once (after a restart or an outage) become
-    one card: none of them will be copied, and a card each only buries the
-    live ones that will."""
+    """Summarize only REST observations with no durable execution work.
+
+    Absence of work now does not prove expiry or forbid a later promotion.
+    """
 
     total = 0.0
     for event in events:
@@ -616,9 +621,9 @@ def backfill_summary_card(events: list[dict], label: str) -> dict[str, Any]:
         _field("笔数", str(len(events))),
         _field("金额合计", f"{total:.2f} USDC"),
         _field("成交时间", f"{first} ~ {last}", short=False),
-        _field("来源", "REST 回填:事后补抓到的,已过时效,不会跟单", short=False),
+        _field("来源", "REST 仅记录：账本尚未进入跟单流程，后续跟单结果另行通知", short=False),
     ]
-    return _card(f"Leader 成交 · REST 回填 {len(events)} 笔(不跟单)", "grey", fields)
+    return _card(f"Leader 成交 · REST 仅记录 {len(events)} 笔", "grey", fields)
 
 
 def outcome_kind(intent: dict) -> str:
@@ -840,13 +845,13 @@ def process_events(db, state: dict, sender, names: dict[str, str]) -> bool:
     events = new_leader_events(db, state["event_cursor"])
     backfilled: dict[int, list[dict]] = {}
     for event in events:
-        if not event["realtime"]:
+        if not participates_in_copy(event):
             backfilled.setdefault(event["leader_id"], []).append(event)
     summarize = sum(len(group) for group in backfilled.values()) > BACKFILL_SUMMARY_AT
     for event in events:
         label, short = leader_identity(db, event["leader_id"])
         label = names.get(label, label)
-        if summarize and not event["realtime"]:
+        if summarize and not participates_in_copy(event):
             continue
         sender.send(
             leader_card(event, label, short),

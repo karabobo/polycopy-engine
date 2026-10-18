@@ -308,7 +308,7 @@ class Backfill(unittest.TestCase):
         notify.process_events(None, state, sender, {})
         self.assertEqual(
             sorted(sender.titles()),
-            sorted(["买入 · Leader 出手(实时)", "Leader 成交 · REST 回填 5 笔(不跟单)"]),
+            sorted(["买入 · Leader 出手(实时)", "Leader 成交 · REST 仅记录 5 笔"]),
         )
         self.assertEqual(state["event_cursor"], 6)
 
@@ -316,7 +316,7 @@ class Backfill(unittest.TestCase):
         notify.new_leader_events = lambda db, after: [self.event(1, realtime=False)]
         sender = FakeSender()
         notify.process_events(None, {"event_cursor": 0}, sender, {})
-        self.assertEqual(sender.titles(), ["买入 · Leader 出手(REST 回填,不跟单)"])
+        self.assertEqual(sender.titles(), ["买入 · Leader 出手(REST 仅记录)"])
 
 
 class DisplayNames(unittest.TestCase):
