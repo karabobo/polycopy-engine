@@ -90,5 +90,5 @@ polling interval in the unified configuration, and follow `docs/OPERATIONS.md`.
 Panel/notifier remain read-only and cannot apply migrations. Check both feed
 states, source observations, queue consumption, intent uniqueness, stale-signal
 rejections and financial recovery state after startup. A new live execution has
-not been established by synthetic tests; this PR does not deploy or enable
-additional execution lanes.
+not been established by synthetic tests. See `RELEASES.md` for deployment
+verification; this change does not enable additional execution lanes.

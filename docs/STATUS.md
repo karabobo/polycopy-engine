@@ -6,13 +6,18 @@ Hand-off specifications live with the owner's reviewer; the file name is given w
 
 ## Current deployment (2026-10-18)
 
-Owner-authorized deployment of merged `main` commit `3401090` completed at
-05:33:55 CST. Migration 0023–0025 applied after a stopped-engine, integrity-checked
-schema-22 backup. The runner and venue-funding changes are live with
-`execution_schedule.lane_count = 1`; trading configuration is unchanged.
-CI, 646 local tests and all-target Clippy passed. Startup verification found
-active/running, WS connected and zero open cases, uncertain attempts or fuse
-rows. Fresh execution and production latency remain subject to live observation.
+Owner-authorized merge and deployment of PR #2, merged `main` commit `0ecd736`,
+completed at 18:37:35 CST. Migration 0026 applied after a stopped-engine,
+integrity-checked schema-25 backup. Fresh WS and REST signals share execution;
+the owner-approved polling interval is now two seconds per enabled alias.
+JSON, public environment and database agree. All 22 other existing tables matched
+the backup before restart; policy, budgets and `execution_schedule.lane_count = 1`
+are unchanged. Both PR and main CI, 666 local tests, all-target Clippy and dual
+independent review passed. Startup verification found one active/running engine,
+no automatic restarts, WS connected and advancing REST completion cursors for both
+enabled aliases. Open cases, uncertain attempts and fuse rows were zero.
+No new post-deploy order or fill was observed during startup verification; live
+execution and production latency remain subject to fresh-trade observation.
 See `RELEASES.md` for backup, cutover and rollback details.
 
 ## Current funding decision (2026-10-16)
@@ -39,7 +44,6 @@ The main-branch CI run also passed; deployment is recorded above.
 
 | Item | Owner | Branch | Notes |
 |---|---|---|---|
-| Dual WS/REST execution and reconciliation | reviewer | `codex/rest-ws-execution`, off deployed `3401090` | Fresh REST signals share canonical events and intents with WS. Durable planning queue covers events behind the cursor; duplicate source observations retain each fill. Migration 0026; Independent per-alias polling, completion cursors and source-health gates are implemented; defaults to two seconds without overriding explicit intervals. Review follow-up stages REST observations, checkpoints split windows, and preserves legacy source-observation uniqueness. Interrupted passes retain a conservative decision bound for unstaged tails and overlapping WS observations, without replacing actual source receipt metadata. 666 tests and all-target Clippy pass; third-round independent dual review passed with no must-fix or should-fix findings. Awaiting owner review and release. No production changes. |
 | Collateral prerequisite evidence, three parallel checks | reviewer | `codex/collateral-evidence-verification`, off `62ffacd` | `docs/BLOCK_ANCHORED_COLLATERAL.md` section 11 records first-party sources and local code checks. Official token source/deployment map establishes pUSD and six decimals, without live account metadata verification. Keccak verification resolves the alleged topic conflict as V1 versus V2; the existing V2 topic and layout agree with official source, while its fill proof covers principal only. Balance getter and refresh endpoints are distinct; the local parser accepts both allowance response shapes. Official docs describe checks, open-order reservations and settlement lifecycle, but no snapshot-bound concurrent admission guarantee was found. Read/write client identity and ledger startup binding exist; actual holder, known allowance values, external signatures and proxy control remain unverified. EIP-1898 and Polygon milestone/finalized documentation are linked for provider evaluation. Documentation only; no runtime or schema change, no production access, no release or multi-lane approval. |
 | First-phase review: six P1s | reviewer | `abfb065`, `cf7fb21` | The first review returned six P1s and a do-not-merge verdict. All six are addressed; each has a named regression test, and five of the six were confirmed to fail with their fix reverted. P1-6's specific failure mode (a leaked write transaction poisoning the pool) could **not** be reproduced: SQLx resets a SQLite connection when it returns one to the pool. The transaction is now a real `Transaction` anyway, so rollback is explicit and covers cancellation. Awaiting re-review. |
 | Second-phase review: four P1s | reviewer | this branch, off `75ac2a1` | The re-review returned four P1s on top of the first phase, plus a request to retract the P1-6 framing. All four are addressed; each has a named regression test, and the fix for each was confirmed to fail with the fix reverted. P2-1 binds `next_read_sequence` to the persisted `last_applied_read_seq` watermark so a restart cannot issue sequences below the persisted floor. P2-2 makes the scheduler's timer arm a real `select!` participant, so an idle lane can pick up mid-drain signals instead of waiting on the slow lane. P2-3 adds a per-attempt `last_polled_at` cooldown on the GTD poll queue so perpetually resting intents cannot starve the rest. P2-4 binds spend retirement to `created_at <= observed_at` of the snapshot, so a spend committed after the figure was read cannot be retired by an unrelated decrease. The P1-6 regression test now only guards the ledger invariant (failed admission leaves no decision, no reservation, and the pool is immediately usable again); the original "leaked transaction poisons the pool" claim is retracted, as the driver-level symptom could not be reproduced. |
@@ -76,6 +80,7 @@ The main-branch CI run also passed; deployment is recorded above.
 
 | Item | Release |
 |---|---|
+| Dual WS/REST execution, durable deduplication and independent two-second REST polling | `0ecd736`, 2026-10-18; migration 0026; startup checks passed, fresh live execution not yet observed |
 | Lane dispatcher and venue funding without permanent shadow holds deployed with one lane | `3401090`, 2026-10-18; migrations 0023–0025 |
 | Tenth-phase review: attribution P1 still open as a merge blocker (balance observations no longer retire holds; the ninth-round pool scoping retracted as insufficient) | `codex/concurrent-execution`, this branch |
 | Ninth-phase review: two P1s, one P2 (pool scoped to the venue-named spend set, atomic retirement + pool debit + baseline, per-candidate failure isolation and pass rotation) | `codex/concurrent-execution`, this branch |

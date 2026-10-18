@@ -11,6 +11,17 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 0ecd736 — 2026-10-18 18:37 (`main`, PR #2)
+
+- **Owner-authorized merge and deployment:** deployed merged commit `0ecd7368bc9b75729cab4f0606c1e6df10f8cae4`. PR and merged-main CI passed every job; the reviewed code passed 666 locked all-features tests, all-target Clippy with warnings denied, and independent dual review.
+- **Dual feeds:** fresh Activity REST signals can execute through the canonical WS ledger and planner, with per-alias polling, durable completion cursors, queue-based planning, replay protection and preserved decision deadlines. Either healthy feed can admit work; financial fuses remain independent. Protocol and limitations: `docs/DUAL_ACTIVITY_EXECUTION.md`.
+- **Migration:** **0026**, applied by the new `persistent_control reconfigure` while the engine was stopped. Existing migration checksums 0001–0025 matched before cutover. Migration did not enqueue historical audit rows.
+- **Backup:** paused submissions and let the old engine exit, then stopped the unit and took the integrity-checked schema-25 backup `/var/lib/polycopy-engine/backups/polycopy-20261018T103655Z-pre-0026-0ecd736.sqlite`. Previous config and public environment are archived root-only under `/var/lib/polycopy-engine/backups/deploy-dual-feed-20261018T103702Z`.
+- **Configuration:** owner-approved `runtime.backfill_every_seconds` changed from **600 to 2 seconds per enabled alias**. Unified JSON, public environment and database agree. Account and leader policy, budgets, sizing, order forms and the persisted single-lane schedule are unchanged. Before restart, all 22 other existing tables matched the stopped-engine backup exactly.
+- **Cutover:** remote optimized build completed in 9 min 41 s; all required binaries and the embedded release commit were verified. Only the deployment pause was cleared. New engine started at **18:37:35 CST**.
+- **Verification:** executable path matches the release; exactly one engine process, active/running and zero automatic restarts. WS connected; both enabled aliases completed REST polls and their durable cursors advanced at the configured cadence. Integrity OK, schema 26, queue drained, no open cases, uncertain attempts, fuse rows or DB-busy events. Notifier and book sampler remained active without restart. No fresh post-deploy order or fill was observed during the startup checks, so live execution latency and real-fill behavior remain unproven.
+- **Rollback:** preserve the previous release and schema-25/config backups. This release adds a migration; switching the symlink alone is not a rollback. Any restore must account for post-deploy activity before replacing live state.
+
 ## 3401090 — 2026-10-18 05:33 (`main`, PR #1)
 
 - **Owner-authorized deployment:** deployed merged commit `340109077a6620a9263c80b346f53241af3adf24` after its complete CI gate passed. The local locked all-features test suite passed 646 tests; all-target Clippy with warnings denied passed.
