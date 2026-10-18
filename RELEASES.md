@@ -11,6 +11,14 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## Notifier only: 405c532 — 2026-10-19 02:02 (`codex/notify-execution-reasons`)
+
+- **REST participation:** cards use durable queue/intent evidence instead of treating every REST event as audit-only. Currently record-only observations can still be summarized; participating signals stay individual. This does not promise execution or infer expiry from missing work.
+- **Copy refusal details:** distinguish leader/account rolling limits, single-order principal caps, collateral shortages, market minimum shares/value, same-direction duplicates and stale signals. Recorded limit amounts show required, remaining and shortfall; individual account-budget refusals are no longer intentionally suppressed. Existing global sending cap remains.
+- **Context:** outcome cards include market, direction, WS/REST provenance and market links. Safe REST Activity Debug parsing and field-level fallback preserve metadata when WS fields are missing. Unknown reasons and unavailable amounts are not guessed.
+- **Verification:** 27 Python tests, 668 locked all-features Rust tests, all-target Clippy, dual independent final review and PR #6 CI pass. Local final Rust verification bypassed the system proxy for loopback mock servers. Read-only production previews recovered market metadata for 50 recent events and 15 outcomes; no test messages were sent.
+- **Deployment:** only the notifier script and its identical unit were installed, then `polycopy-engine-notify` was restarted. Script checksums match. Existing notification cursor was retained. The trading engine remains on `10fc66e`, with the same process and configuration; no database migration. Previous notifier script retained as `notify.py.before-405c532`. Component tag: `prod-notify-20261019-405c532`.
+
 ## 10fc66e — 2026-10-18 23:42 (`codex/gtd-pool-progress`)
 
 - **GTD database progress:** bounded poll workers run independently of scheduler database waits. An abort-on-drop guard cancels pending poll workers when the scheduler exits. Replaces deployed `0ecd736`; the source tree matches merge `acf6edb` (PR #4).
