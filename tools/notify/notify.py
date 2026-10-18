@@ -156,6 +156,23 @@ def _source_label(realtime: bool, rest_observed: bool) -> str:
     return "WS + REST" if realtime and rest_observed else "WS 实时" if realtime else "REST"
 
 
+def _event_metadata(raw: str | None) -> dict:
+    """WS fields take precedence; missing fields can come from REST.
+
+    SQL supplies observations in source preference order, as JSON strings.
+    """
+    observations = json.loads(raw or "[]")
+    metadata = {}
+    for observation in observations:
+        payload = _observation_payload(observation)
+        values = {"title": payload.get("title"), "outcome": payload.get("outcome"),
+                  "event_slug": payload.get("eventSlug") or payload.get("event_slug")}
+        for key, value in values.items():
+            if isinstance(value, str) and value.strip() and not metadata.get(key):
+                metadata[key] = value
+    return metadata
+
+
 def new_leader_events(db: sqlite3.Connection, after_id: int) -> list[dict[str, Any]]:
     """Every new fill by a watched leader, with the market name recovered from
     the raw observation. `leader_events` stores only a condition id; the human
@@ -164,9 +181,9 @@ def new_leader_events(db: sqlite3.Connection, after_id: int) -> list[dict[str, A
     rows = db.execute(
         "SELECT e.id, e.leader_id, e.side, e.size, e.price, e.outcome_index,"
         "       e.occurred_at, e.realtime_observed,"
-        "       (SELECT o.payload FROM leader_event_observations o"
+        "       (SELECT json_group_array(payload) FROM (SELECT o.payload FROM leader_event_observations o"
         "        WHERE o.leader_event_id = e.id AND o.source IN ('activity_ws','activity_backfill')"
-        "        ORDER BY (o.source='activity_ws') DESC,o.id LIMIT 1),"
+        "        ORDER BY (o.source='activity_ws') DESC,o.id)),"
         "       EXISTS(SELECT 1 FROM leader_event_execution_queue q WHERE q.event_id=e.id),"
         "       EXISTS(SELECT 1 FROM copy_intents i WHERE i.event_id=e.id),"
         "       EXISTS(SELECT 1 FROM leader_event_observations o WHERE o.leader_event_id=e.id AND o.source='activity_backfill')"
@@ -176,7 +193,7 @@ def new_leader_events(db: sqlite3.Connection, after_id: int) -> list[dict[str, A
 
     events = []
     for row in rows:
-        payload = _observation_payload(row[8])
+        payload = _event_metadata(row[8])
         events.append(
             {
                 "id": row[0],
@@ -221,8 +238,8 @@ def intent_rows(db: sqlite3.Connection, after_id: int, watching: list[int]) -> l
         "        ORDER BY a.id DESC LIMIT 1),"
         "       (SELECT a.status FROM order_attempts a"
         "        WHERE a.intent_id = i.id ORDER BY a.id DESC LIMIT 1),"
-        "       (SELECT o.payload FROM leader_event_observations o WHERE o.leader_event_id=e.id"
-        "        AND o.source IN ('activity_ws','activity_backfill') ORDER BY (o.source='activity_ws') DESC,o.id LIMIT 1),"
+        "       (SELECT json_group_array(payload) FROM (SELECT o.payload FROM leader_event_observations o WHERE o.leader_event_id=e.id"
+        "        AND o.source IN ('activity_ws','activity_backfill') ORDER BY (o.source='activity_ws') DESC,o.id)),"
         "       e.realtime_observed,"
         "       EXISTS(SELECT 1 FROM leader_event_observations o WHERE o.leader_event_id=e.id AND o.source='activity_backfill'),"
         "       (SELECT a.failure_detail FROM order_attempts a WHERE a.intent_id=i.id ORDER BY a.id DESC LIMIT 1)"
@@ -233,7 +250,7 @@ def intent_rows(db: sqlite3.Connection, after_id: int, watching: list[int]) -> l
 
     intents = []
     for row in rows:
-        payload = _observation_payload(row[11])
+        payload = _event_metadata(row[11])
         envelope = {}
         if row[8]:
             try:
