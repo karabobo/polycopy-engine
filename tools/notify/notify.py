@@ -32,6 +32,7 @@ import subprocess
 import urllib.error
 import urllib.request
 from typing import Any
+from decimal import Decimal, InvalidOperation
 
 # --- configuration -------------------------------------------------------
 
@@ -117,6 +118,61 @@ def leader_identity(db: sqlite3.Connection, leader_id: int) -> tuple[str, str]:
     return label, short
 
 
+def _observation_payload(raw: str | None) -> dict:
+    try:
+        value = json.loads(raw or "{}")
+        payload = value.get("payload", value) if isinstance(value, dict) else {}
+        return payload if isinstance(payload, dict) else {}
+    except ValueError:
+        return _rust_activity_payload(raw or "")
+
+
+def _rust_activity_payload(raw: str) -> dict:
+    """Read display strings from the SDK's persisted Activity Debug form.
+
+    Decode only string literals; never evaluate the surrounding Rust text.
+    """
+    if not raw.lstrip().startswith("Activity {"):
+        return {}
+    fields = {}
+    for name in ("title", "event_slug", "outcome"):
+        match = re.search(rf'(?:^|[,{{])\s*{name}:\s*(?:Some\()?("(?:[^"\\]|\\.)*")', raw)
+        if match:
+            try:
+                quoted = re.sub(r"\\(?:u\{([0-9a-fA-F]{1,6})\}|0|.)", _rust_escape, match[1])
+                fields[name] = json.loads(quoted)
+            except ValueError:
+                continue
+    return fields
+
+
+def _rust_escape(match: re.Match) -> str:
+    if match[1] is not None:
+        return json.dumps(chr(int(match[1], 16)))[1:-1]
+    return r"\u0000" if match[0] == r"\0" else match[0]
+
+
+def _source_label(realtime: bool, rest_observed: bool) -> str:
+    return "WS + REST" if realtime and rest_observed else "WS 实时" if realtime else "REST"
+
+
+def _event_metadata(raw: str | None) -> dict:
+    """WS fields take precedence; missing fields can come from REST.
+
+    SQL supplies observations in source preference order, as JSON strings.
+    """
+    observations = json.loads(raw or "[]")
+    metadata = {}
+    for observation in observations:
+        payload = _observation_payload(observation)
+        values = {"title": payload.get("title"), "outcome": payload.get("outcome"),
+                  "event_slug": payload.get("eventSlug") or payload.get("event_slug")}
+        for key, value in values.items():
+            if isinstance(value, str) and value.strip() and not metadata.get(key):
+                metadata[key] = value
+    return metadata
+
+
 def new_leader_events(db: sqlite3.Connection, after_id: int) -> list[dict[str, Any]]:
     """Every new fill by a watched leader, with the market name recovered from
     the raw observation. `leader_events` stores only a condition id; the human
@@ -125,20 +181,19 @@ def new_leader_events(db: sqlite3.Connection, after_id: int) -> list[dict[str, A
     rows = db.execute(
         "SELECT e.id, e.leader_id, e.side, e.size, e.price, e.outcome_index,"
         "       e.occurred_at, e.realtime_observed,"
-        "       (SELECT o.payload FROM leader_event_observations o"
-        "        WHERE o.leader_event_id = e.id ORDER BY o.id LIMIT 1)"
+        "       (SELECT json_group_array(payload) FROM (SELECT o.payload FROM leader_event_observations o"
+        "        WHERE o.leader_event_id = e.id AND o.source IN ('activity_ws','activity_backfill')"
+        "        ORDER BY (o.source='activity_ws') DESC,o.id)),"
+        "       EXISTS(SELECT 1 FROM leader_event_execution_queue q WHERE q.event_id=e.id),"
+        "       EXISTS(SELECT 1 FROM copy_intents i WHERE i.event_id=e.id),"
+        "       EXISTS(SELECT 1 FROM leader_event_observations o WHERE o.leader_event_id=e.id AND o.source='activity_backfill')"
         " FROM leader_events e WHERE e.id > ? ORDER BY e.id",
         (after_id,),
     ).fetchall()
 
     events = []
     for row in rows:
-        payload = {}
-        if row[8]:
-            try:
-                payload = json.loads(row[8]).get("payload") or {}
-            except (ValueError, AttributeError):
-                payload = {}
+        payload = _event_metadata(row[8])
         events.append(
             {
                 "id": row[0],
@@ -149,9 +204,12 @@ def new_leader_events(db: sqlite3.Connection, after_id: int) -> list[dict[str, A
                 "outcome_index": row[5],
                 "occurred_at": row[6],
                 "realtime": bool(row[7]),
+                "execution_queued": bool(row[9]),
+                "has_intent": bool(row[10]),
+                "signal_source": _source_label(bool(row[7]), bool(row[11])),
                 "title": payload.get("title") or "",
                 "outcome": payload.get("outcome") or "",
-                "event_slug": payload.get("eventSlug") or "",
+                "event_slug": payload.get("eventSlug") or payload.get("event_slug") or "",
             }
         )
     return events
@@ -179,7 +237,12 @@ def intent_rows(db: sqlite3.Connection, after_id: int, watching: list[int]) -> l
         "        WHERE a.intent_id = i.id AND a.accounted_filled_qty > 0"
         "        ORDER BY a.id DESC LIMIT 1),"
         "       (SELECT a.status FROM order_attempts a"
-        "        WHERE a.intent_id = i.id ORDER BY a.id DESC LIMIT 1)"
+        "        WHERE a.intent_id = i.id ORDER BY a.id DESC LIMIT 1),"
+        "       (SELECT json_group_array(payload) FROM (SELECT o.payload FROM leader_event_observations o WHERE o.leader_event_id=e.id"
+        "        AND o.source IN ('activity_ws','activity_backfill') ORDER BY (o.source='activity_ws') DESC,o.id)),"
+        "       e.realtime_observed,"
+        "       EXISTS(SELECT 1 FROM leader_event_observations o WHERE o.leader_event_id=e.id AND o.source='activity_backfill'),"
+        "       (SELECT a.failure_detail FROM order_attempts a WHERE a.intent_id=i.id ORDER BY a.id DESC LIMIT 1)"
         f" FROM copy_intents i JOIN leader_events e ON e.id = i.event_id"
         f" WHERE {clause} ORDER BY i.id",
         (after_id,),
@@ -187,6 +250,7 @@ def intent_rows(db: sqlite3.Connection, after_id: int, watching: list[int]) -> l
 
     intents = []
     for row in rows:
+        payload = _event_metadata(row[11])
         envelope = {}
         if row[8]:
             try:
@@ -197,7 +261,11 @@ def intent_rows(db: sqlite3.Connection, after_id: int, watching: list[int]) -> l
             {
                 "id": row[0],
                 "status": row[2],
-                "reason": row[3] or "",
+                "reason": row[3] or row[14] or "",
+                "title": payload.get("title") or "",
+                "outcome": payload.get("outcome") or "",
+                "event_slug": payload.get("eventSlug") or payload.get("event_slug") or "",
+                "signal_source": _source_label(bool(row[12]), bool(row[13])),
                 "planned_price": row[4],
                 "leader_price": row[5],
                 "leader_id": row[6],
@@ -469,6 +537,23 @@ REASON_TEXT = {
         "取不到该市场的吃单手续费参数,未下单",
     "leader sell arrived before this account's own fill was visible on the venue":
         "本账户的买入尚未在场馆可见,leader 卖出先到",
+    "market direction already has a copy order for this account":
+        "该市场同方向已有跟单，跳过重复信号；不限制反方向",
+    "fixed-share buy budget exceeds available collateral":
+        "可用资金不足，无法按固定股数下单（需计入手续费及现有预留）",
+    "size_ratio buy budget exceeds available collateral":
+        "可用资金不足，无法按跟单比例下单（需计入手续费及现有预留）",
+    "same-market balancing buy budget exceeds available collateral":
+        "可用资金不足，无法执行同市场仓位平衡买入",
+    "fresh-book sweep fixed-share buy exceeds available collateral":
+        "可用资金不足，无法按固定股数扫单",
+    "concurrent reservations consumed the available collateral":
+        "其他在途订单已占用可用资金，本单未提交",
+    "decision deadline expired": "已超过本单允许提交的期限",
+    "persistent decision deadline expired before submit": "提交前下单期限已过，本单未提交",
+    "leader is disabled": "该 leader 当前未启用跟单",
+    "no tracked virtual lot for leader sell": "该 leader 没有可归属的已入账仓位，未跟随卖出",
+    "no-FAK best-ask retry is BUY-only": "这条补单路径仅支持买入，卖出未提交",
 }
 
 
@@ -477,30 +562,75 @@ REASON_TEXT = {
 #: verbatim as the rejection reason: "leader 2 rolling budget exhausted: ...".
 REASON_PATTERNS = [
     (re.compile(r"^leader \d+ rolling budget exhausted:?"),
-     "该 leader 的滚动预算已用尽,跳过这个信号"),
+     "该 leader 的滚动额度不足，跳过本次信号", "Leader 额度不足"),
     (re.compile(r"^account rolling budget exhausted:?"),
-     "账户滚动额度已用满,跳过这个信号(额度释放后自动恢复)"),
+     "账户滚动额度不足，跳过本次信号", "账户额度不足"),
     (re.compile(r"^account per-order notional exceeded:?"),
-     "超过账户单笔上限,跳过这个信号"),
+     "本单本金超过账户单笔上限，跳过本次信号", "单笔本金超限"),
     (re.compile(r"^account cumulative-turnover circuit breaker exceeded:?"),
-     "账户滚动额度已用满,交易服务已停止"),
+     "账户累计成交额度触发风控熔断，交易服务已停止", "账户风控熔断"),
 ]
 
 #: Written by the engine when a resting maker order ends without a fill.
 GTD_EXPIRED_REASON = "post-only GTD expired or cancelled without a fill"
 
+SHARE_MINIMUM = re.compile(
+    r"^(?:maker-only envelope preparation failed: )?(?:maker-only|post-only) GTD size "
+    r"(?P<size>[\d.]+) is below market minimum (?P<minimum>[\d.]+) shares"
+)
+VALUE_MINIMUM = re.compile(
+    r"^size_ratio target (?P<target>[\d.]+) sh rounds to (?P<size>[\d.]+) sh "
+    r"at price (?P<price>[\d.]+): (?P<amount>[\d.]+) USDC; requires positive shares and at least 1 USDC"
+)
+
+
+def _money(value: Decimal) -> str:
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _limit_details(raw: str) -> str:
+    values = dict(re.findall(r"\b(used|requested|cap)=([^\s,;]+)", raw))
+    required = {"requested", "cap"}
+    per_order = raw.startswith("account per-order notional exceeded")
+    if not per_order:
+        required.add("used")
+    if not required.issubset(values):
+        return ""
+    try:
+        amounts = {key: Decimal(values[key]) for key in required}
+    except InvalidOperation:
+        return ""
+    if any(not value.is_finite() or value < 0 for value in amounts.values()):
+        return ""
+    requested, cap = amounts["requested"], amounts["cap"]
+    if per_order:
+        return (f"本单本金：{_money(requested)} USDC\n单笔上限：{_money(cap)} USDC\n"
+                f"超出：{_money(max(requested - cap, Decimal(0)))} USDC")
+    used = amounts["used"]
+    remaining = max(cap - used, Decimal(0))
+    return (f"本次需要：{_money(requested)} USDC\n剩余额度：{_money(remaining)} USDC\n"
+            f"缺口：{_money(max(requested - remaining, Decimal(0)))} USDC\n"
+            f"已占用：{_money(used)} / {_money(cap)} USDC")
+
 
 def _reason(raw: str) -> str:
     if not raw:
         return "(未记录)"
+    if match := SHARE_MINIMUM.match(raw):
+        return (f"跟单股数低于市场最小下单股数，未提交\n本单股数：{match['size']} shares\n"
+                f"市场最低：{match['minimum']} shares")
+    if match := VALUE_MINIMUM.match(raw):
+        return (f"按当前比例计算的下单金额不足，未提交\n本单金额：{match['amount']} USDC\n"
+                f"交易所最低：1 USDC\n目标股数：{match['target']} → 可下单：{match['size']} shares")
     for english, chinese in REASON_TEXT.items():
         if raw.startswith(english):
             extra = raw[len(english):].strip().lstrip(":").strip()
             return f"{chinese}{(' ' + extra) if extra else ''}"
-    for pattern, chinese in REASON_PATTERNS:
+    for pattern, chinese, _ in REASON_PATTERNS:
         match = pattern.match(raw)
         if match:
-            extra = raw[match.end():].strip()
+            extra = _limit_details(raw) or raw[match.end():].strip()
             return f"{chinese}{chr(10) + extra if extra else ''}"
     return raw
 
@@ -569,6 +699,10 @@ def _versus_leader(price: Any, leader_price: Any) -> str:
         return "-"
 
 
+def participates_in_copy(event: dict) -> bool:
+    return bool(event.get("realtime") or event.get("execution_queued") or event.get("has_intent"))
+
+
 def leader_card(event: dict, label: str, short_address: str) -> dict[str, Any]:
     direction = "买入" if event["side"] == "BUY" else "卖出"
     who = f"{label} · id={event['leader_id']}"
@@ -586,15 +720,19 @@ def leader_card(event: dict, label: str, short_address: str) -> dict[str, Any]:
     if event["realtime"]:
         colour = "green" if event["side"] == "BUY" else "orange"
         return _card(f"{direction} · Leader 出手(实时)", colour, fields, event["event_slug"])
+    if participates_in_copy(event):
+        fields.append(_field("来源", "REST 信号：参与跟单流程，实际结果以跟单回执为准", short=False))
+        return _card(f"{direction} · Leader 出手(REST 信号,参与跟单)", "blue", fields, event["event_slug"])
     fields.append(_field("成交时间", _local_time(event["occurred_at"], "%m-%d %H:%M:%S")))
-    fields.append(_field("来源", "REST 回填:事后补抓到的,已过时效,不会跟单", short=False))
-    return _card(f"{direction} · Leader 出手(REST 回填,不跟单)", "grey", fields, event["event_slug"])
+    fields.append(_field("来源", "REST 仅记录：账本尚未进入跟单流程；若后续生成任务，结果会另行通知", short=False))
+    return _card(f"{direction} · Leader 出手(REST 仅记录)", "grey", fields, event["event_slug"])
 
 
 def backfill_summary_card(events: list[dict], label: str) -> dict[str, Any]:
-    """Many backfilled trades at once (after a restart or an outage) become
-    one card: none of them will be copied, and a card each only buries the
-    live ones that will."""
+    """Summarize only REST observations with no durable execution work.
+
+    Absence of work now does not prove expiry or forbid a later promotion.
+    """
 
     total = 0.0
     for event in events:
@@ -609,9 +747,9 @@ def backfill_summary_card(events: list[dict], label: str) -> dict[str, Any]:
         _field("笔数", str(len(events))),
         _field("金额合计", f"{total:.2f} USDC"),
         _field("成交时间", f"{first} ~ {last}", short=False),
-        _field("来源", "REST 回填:事后补抓到的,已过时效,不会跟单", short=False),
+        _field("来源", "REST 仅记录：账本尚未进入跟单流程，后续跟单结果另行通知", short=False),
     ]
-    return _card(f"Leader 成交 · REST 回填 {len(events)} 笔(不跟单)", "grey", fields)
+    return _card(f"Leader 成交 · REST 仅记录 {len(events)} 笔", "grey", fields)
 
 
 def outcome_kind(intent: dict) -> str:
@@ -652,6 +790,15 @@ def _who(intent: dict, label: str, short_address: str) -> str:
     return f"{who} · {short_address}" if short_address else who
 
 
+def _intent_context_fields(intent: dict) -> list[dict]:
+    direction = "买入" if intent["side"] == "BUY" else "卖出"
+    return [
+        _field("市场", intent.get("title") or "(标题未知)", short=False),
+        _field("方向", f"{direction} {intent.get('outcome') or ''}".strip()),
+        _field("信号来源", intent.get("signal_source") or "(未记录)"),
+    ]
+
+
 def fak_card(intent: dict, label: str, short_address: str) -> dict[str, Any]:
     # A FAK BUY spends its USDC budget and the venue fills as many shares as
     # that buys at or under the limit, so the price actually paid is
@@ -664,6 +811,7 @@ def fak_card(intent: dict, label: str, short_address: str) -> dict[str, Any]:
     spent = f"{float(intent['budget']):.2f} USDC" if intent["budget"] else "-"
     fields = [
         _field("Leader", _who(intent, label, short_address), short=False),
+        *_intent_context_fields(intent),
         _field("成交股数", _decimal(intent["filled_qty"], 4)),
         _field("花费", spent),
         _field("实付均价", _decimal(effective) if effective is not None else "-"),
@@ -671,12 +819,13 @@ def fak_card(intent: dict, label: str, short_address: str) -> dict[str, Any]:
         _field("限价", _decimal(intent["limit_price"], 2)),
         _field("比 Leader 价", _versus_leader(effective, intent["leader_price"]) if effective else "-"),
     ]
-    return _card("FAK 吃单跟单成交", "green", fields)
+    return _card("FAK 吃单跟单成交", "green", fields, intent.get("event_slug", ""))
 
 
 def resting_card(intent: dict, label: str, short_address: str) -> dict[str, Any]:
     fields = [
         _field("Leader", _who(intent, label, short_address), short=False),
+        *_intent_context_fields(intent),
         _field("挂单价", _decimal(intent["limit_price"], 3)),
         _field("股数", _decimal(intent["size"], 4)),
         _field("金额", _notional(intent["size"], intent["limit_price"])),
@@ -684,7 +833,7 @@ def resting_card(intent: dict, label: str, short_address: str) -> dict[str, Any]
         _field("比 Leader 价", _versus_leader(intent["limit_price"], intent["leader_price"])),
         _field("到期", _local_time(intent["expires_at"]) if intent["expires_at"] else "-"),
     ]
-    return _card("开始挂单(maker,等对手成交)", "blue", fields)
+    return _card("开始挂单(maker,等对手成交)", "blue", fields, intent.get("event_slug", ""))
 
 
 def maker_filled_card(intent: dict, label: str, short_address: str) -> dict[str, Any]:
@@ -699,35 +848,66 @@ def maker_filled_card(intent: dict, label: str, short_address: str) -> dict[str,
         partial = intent["status"] == "partially_filled"
     fields = [
         _field("Leader", _who(intent, label, short_address), short=False),
+        *_intent_context_fields(intent),
         _field("成交股数", f"{_decimal(intent['filled_qty'], 4)} / {_decimal(intent['size'], 4)}"),
         _field("成交价", _decimal(intent["limit_price"], 3)),
         _field("花费", _notional(intent["filled_qty"], intent["limit_price"])),
         _field("Leader 价", _decimal(intent["leader_price"])),
         _field("比 Leader 价", _versus_leader(intent["limit_price"], intent["leader_price"])),
     ]
-    return _card("挂单部分成交" if partial else "挂单成交", "green", fields)
+    return _card("挂单部分成交" if partial else "挂单成交", "green", fields, intent.get("event_slug", ""))
 
 
 def maker_expired_card(intent: dict, label: str, short_address: str) -> dict[str, Any]:
     fields = [
         _field("Leader", _who(intent, label, short_address), short=False),
+        *_intent_context_fields(intent),
         _field("挂单价", _decimal(intent["limit_price"], 3)),
         _field("股数", _decimal(intent["size"], 4)),
         _field("Leader 价", _decimal(intent["leader_price"])),
         _field("结果", "到期无人成交,挂单已取消,没有买入", short=False),
     ]
-    return _card("挂单到期取消(未成交)", "grey", fields)
+    return _card("挂单到期取消(未成交)", "grey", fields, intent.get("event_slug", ""))
 
 
 def not_copied_card(intent: dict, label: str, short_address: str) -> dict[str, Any]:
     fields = [
         _field("Leader", _who(intent, label, short_address), short=False),
+        *_intent_context_fields(intent),
         _field("Leader 价", _decimal(intent["leader_price"])),
         _field("限价", _decimal(intent["limit_price"], 2)),
-        _field("结果", intent["status"]),
+        _field("结果", {"rejected": "已拒绝", "cancelled": "已取消", "dead_letter": "异常终止"}.get(intent["status"], intent["status"])),
         _field("原因", _reason(intent["reason"]), short=False),
     ]
-    return _card("未跟上", "red", fields)
+    return _card(f"未跟上 · {refusal_category(intent['reason'])}", "red", fields, intent.get("event_slug", ""))
+
+
+def refusal_category(raw: str) -> str:
+    if SHARE_MINIMUM.match(raw):
+        return "低于市场最小股数"
+    if VALUE_MINIMUM.match(raw):
+        return "低于最小下单金额"
+    for pattern, _, category in REASON_PATTERNS:
+        if pattern.match(raw):
+            return category
+    if "exceeds available collateral" in raw or raw.startswith("concurrent reservations consumed"):
+        return "可用资金不足"
+    for prefix, category in (
+        ("market direction already", "同方向已有跟单"),
+        ("signal age exceeds", "信号过期"),
+        ("decision deadline expired", "下单超时"),
+        ("persistent decision deadline expired", "下单超时"),
+        ("venue found no matching liquidity", "FAK 未成交"),
+        ("leader is disabled", "Leader 未启用"),
+        ("no tracked virtual lot", "无可卖仓位"),
+        ("maker-only price floor", "挂单价格保护"),
+        ("taker fee parameters unavailable", "手续费参数不可用"),
+        ("computed buy notional is below", "低于最小下单金额"),
+        ("no-FAK best-ask retry is BUY-only", "下单路径不支持"),
+    ):
+        if raw.startswith(prefix):
+            return category
+    return "其他原因"
 
 
 CARD_FOR_KIND = {
@@ -765,8 +945,8 @@ def budget_card(budget: dict, high: bool, skipped: int = 0) -> dict[str, Any]:
             _field("最早的占用", release, short=False),
             _field(
                 "影响",
-                "额度用满后不能再跟新的单,直到最早的占用释放。"
-                "挂出去没成交的单也占额度,直到过了窗口。",
+                "剩余额度不足以覆盖下一单时会跳过该信号。"
+                "已成交和未结清挂单会占用额度；确认无成交并释放后，或占用滚出窗口后，额度恢复。",
                 short=False,
             ),
         ]
@@ -833,13 +1013,13 @@ def process_events(db, state: dict, sender, names: dict[str, str]) -> bool:
     events = new_leader_events(db, state["event_cursor"])
     backfilled: dict[int, list[dict]] = {}
     for event in events:
-        if not event["realtime"]:
+        if not participates_in_copy(event):
             backfilled.setdefault(event["leader_id"], []).append(event)
     summarize = sum(len(group) for group in backfilled.values()) > BACKFILL_SUMMARY_AT
     for event in events:
         label, short = leader_identity(db, event["leader_id"])
         label = names.get(label, label)
-        if summarize and not event["realtime"]:
+        if summarize and not participates_in_copy(event):
             continue
         sender.send(
             leader_card(event, label, short),
@@ -885,10 +1065,8 @@ def process_intents(db, state: dict, sender, names: dict[str, str]) -> bool:
         rested.discard(intent["id"])
         if is_account_budget_refusal(intent["reason"]):
             if not state.get("budget_high"):
-                check_budget(db, state, sender, force_high=True)
+                check_budget(db, state, sender)
             state["budget_skipped"] = int(state.get("budget_skipped", 0)) + 1
-            log(f"intent {intent['id']} skipped for the account budget (card suppressed)")
-            continue
         sender.send(
             CARD_FOR_KIND.get(kind, not_copied_card)(intent, label, short),
             f"intent {intent['id']} {kind}",
@@ -899,22 +1077,22 @@ def process_intents(db, state: dict, sender, names: dict[str, str]) -> bool:
     return bool(intents)
 
 
-def check_budget(db, state: dict, sender, force_high: bool = False) -> bool:
+def check_budget(db, state: dict, sender) -> bool:
     """One card when the rolling window gets nearly full, one when it has
-    room again. While it is full, each refused signal is counted instead of
-    carded, so a full day does not become a wall of red."""
+    room again. Refused signals keep their own reason cards and are counted
+    for the recovery summary."""
 
     budget = account_budget(db)
     if budget is None or budget["cap"] <= 0:
         return False
     ratio = budget["used"] / budget["cap"]
     high = bool(state.get("budget_high"))
-    if not high and (force_high or ratio >= BUDGET_HIGH):
+    if not high and ratio >= BUDGET_HIGH:
         sender.send(budget_card(budget, True), f"account budget high {ratio:.2f}")
         state["budget_high"] = True
-        state["budget_skipped"] = 0
+        state.setdefault("budget_skipped", 0)
         return True
-    if high and not force_high and ratio < BUDGET_CLEAR:
+    if high and ratio < BUDGET_CLEAR:
         sender.send(
             budget_card(budget, False, int(state.get("budget_skipped", 0))),
             f"account budget clear {ratio:.2f}",

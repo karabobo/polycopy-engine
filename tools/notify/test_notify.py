@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -62,17 +63,182 @@ def intent(**overrides):
     return base
 
 
+def notification_db():
+    db = sqlite3.connect(":memory:")
+    for migration in sorted((Path(__file__).resolve().parents[2] / "migrations").glob("*.sql")):
+        db.executescript(migration.read_text())
+    db.execute("INSERT INTO accounts (id,label,signing_address,signature_type) VALUES (1,'test','synthetic-signer','eoa')")
+    db.execute("INSERT INTO leader_config (id,label) VALUES (2,'synthetic-leader')")
+    return db
+
+
+def notice_event(db, event_id, *, realtime=False, queued=False, status=None, reason=""):
+    db.execute(
+        "INSERT INTO leader_events (id,canonical_event_key,leader_id,condition_id,token_id,"
+        "outcome_index,side,size,price,occurred_at,observed_at,realtime_observed)"
+        " VALUES (?,?,2,'synthetic-condition','1001',0,'BUY','10','0.5',?,?,?)",
+        (event_id, f"synthetic-event-{event_id}", "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z", int(realtime)),
+    )
+    db.execute(
+        "INSERT INTO leader_event_observations (leader_event_id,source,payload) VALUES (?,?,?)",
+        (event_id, "activity_ws" if realtime else "activity_backfill",
+         json.dumps({"payload": {"title": "Synthetic market", "outcome": "Up", "eventSlug": "synthetic-market"}})),
+    )
+    if queued:
+        db.execute("INSERT INTO leader_event_execution_queue VALUES (1,?)", (event_id,))
+    if status:
+        db.execute(
+            "INSERT INTO copy_intents (id,event_id,account_id,leader_id,token_id,side,config_snapshot_json,"
+            "config_snapshot_hash,shard_scheme_version,lane_count,shard_id,status,rejection_reason)"
+            " VALUES (?,?,1,2,'1001','BUY','{}','synthetic-policy',1,1,0,?,?)",
+            (event_id, event_id, status, reason),
+        )
+
+
+class ExecutionSources(unittest.TestCase):
+    def test_real_rest_debug_payload_keeps_market_metadata_and_escaped_text(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        notice_event(db, 1, status="rejected", reason="signal age exceeds policy")
+        raw = r'Activity { proxy_wallet: synthetic-signer, timestamp: 1767225600, title: Some("Synthetic \"market\" \\ chart \u{200b}"), event_slug: Some("synthetic-market"), outcome: Some("Up"), name: None }'
+        db.execute("UPDATE leader_event_observations SET payload=?", (raw,))
+        event = notify.new_leader_events(db, 0)[0]
+        self.assertEqual(event["title"], 'Synthetic "market" \\ chart \u200b')
+        card = notify.not_copied_card(notify.intent_rows(db, 0, [])[0], "test", "")
+        text = json.dumps(card, ensure_ascii=False)
+        self.assertIn("买入 Up", text)
+        self.assertIn("https://polymarket.com/event/synthetic-market", text)
+
+    def test_queued_rest_signal_is_shown_as_participating_not_audit_only(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        notice_event(db, 1, queued=True)
+        card = notify.leader_card(notify.new_leader_events(db, 0)[0], "test", "")
+        text = json.dumps(card, ensure_ascii=False)
+        self.assertIn("REST 信号", text)
+        self.assertIn("参与跟单", text)
+        self.assertNotIn("不会跟单", text)
+
+    def test_rest_with_an_intent_stays_participating_after_queue_consumption(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        notice_event(db, 1, status="pending")
+        card = notify.leader_card(notify.new_leader_events(db, 0)[0], "test", "")
+        self.assertIn("参与跟单", card["header"]["title"]["content"])
+
+    def test_only_record_only_rest_events_are_summarized(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        for event_id in range(1, 6):
+            notice_event(db, event_id, queued=True)
+        for event_id in range(6, 11):
+            notice_event(db, event_id)
+        sender, state = FakeSender(), {"event_cursor": 0}
+        notify.process_events(db, state, sender, {})
+        self.assertEqual(len(sender.sent), 6)
+        self.assertEqual(sum("参与跟单" in title for title in sender.titles()), 5)
+        self.assertEqual(sum("仅记录" in title for title in sender.titles()), 1)
+        self.assertEqual(state["event_cursor"], 10)
+
+    def test_unqueued_rest_does_not_invent_an_expiry_or_a_permanent_skip(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        notice_event(db, 1)
+        text = json.dumps(notify.leader_card(notify.new_leader_events(db, 0)[0], "test", ""), ensure_ascii=False)
+        self.assertIn("尚未进入跟单流程", text)
+        self.assertNotIn("已过时效", text)
+        self.assertNotIn("不会跟单", text)
+
+    def test_refusal_card_identifies_the_market_direction_and_rest_source(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        notice_event(db, 1, status="rejected", reason="account per-order notional exceeded: requested=12 cap=10")
+        row = notify.intent_rows(db, 0, [])[0]
+        card = notify.not_copied_card(row, "test", "")
+        text = json.dumps(card, ensure_ascii=False)
+        for expected in ("Synthetic market", "买入 Up", "REST", "本单本金：12 USDC", "超出：2 USDC"):
+            self.assertIn(expected, text)
+        self.assertIn("https://polymarket.com/event/synthetic-market", text)
+
+    def test_ws_and_rest_observations_keep_one_event_and_show_both_sources(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        notice_event(db, 1, realtime=True, status="rejected", reason="signal age exceeds policy")
+        db.execute("INSERT INTO leader_event_observations (leader_event_id,source,payload) VALUES (1,'activity_backfill','{}')")
+        self.assertEqual(len(notify.new_leader_events(db, 0)), 1)
+        row = notify.intent_rows(db, 0, [])[0]
+        self.assertIn("WS + REST", json.dumps(notify.not_copied_card(row, "test", ""), ensure_ascii=False))
+
+    def test_partial_ws_metadata_is_completed_from_rest_without_overwriting_ws(self):
+        for ws, expected_title in (({}, "Synthetic market"), ({"title": "WS market"}, "WS market")):
+            with self.subTest(ws=ws):
+                db = notification_db()
+                self.addCleanup(db.close)
+                notice_event(db, 1, status="rejected", reason="signal age exceeds policy")
+                db.execute("UPDATE leader_events SET realtime_observed=1")
+                db.execute("INSERT INTO leader_event_observations (leader_event_id,source,payload) VALUES (1,'activity_ws',?)",
+                           (json.dumps({"payload": ws}),))
+                for row in (notify.new_leader_events(db, 0)[0], notify.intent_rows(db, 0, [])[0]):
+                    self.assertEqual(row["title"], expected_title)
+                    self.assertEqual(row["outcome"], "Up")
+                    self.assertEqual(row["event_slug"], "synthetic-market")
+
+
 class ReasonText(unittest.TestCase):
+    def test_malformed_limit_numbers_are_preserved_without_inventing_a_shortfall(self):
+        raw = "account rolling budget exhausted: used=80 requested=NaN cap=100"
+        text = json.dumps(notify.not_copied_card(intent(status="rejected", reason=raw), "test", ""), ensure_ascii=False)
+        self.assertIn("requested=NaN", text)
+        self.assertNotIn("缺口：", text)
+
+    def test_market_share_minimum_and_usdc_minimum_have_distinct_causes(self):
+        cases = [
+            ("maker-only envelope preparation failed: maker-only GTD size 2.0 is below market minimum 5 shares",
+             "未跟上 · 低于市场最小股数", "本单股数：2.0 shares", "市场最低：5 shares"),
+            ("post-only GTD size 3.6 is below market minimum 5 shares",
+             "未跟上 · 低于市场最小股数", "本单股数：3.6 shares", "市场最低：5 shares"),
+            ("size_ratio target 3.6 sh rounds to 3.6 sh at price 0.15: 0.5 USDC; requires positive shares and at least 1 USDC",
+             "未跟上 · 低于最小下单金额", "本单金额：0.5 USDC", "交易所最低：1 USDC"),
+        ]
+        for raw, title, amount, minimum in cases:
+            with self.subTest(raw=raw):
+                card = notify.not_copied_card(intent(status="rejected", reason=raw), "test", "")
+                self.assertEqual(card["header"]["title"]["content"], title)
+                text = json.dumps(card, ensure_ascii=False)
+                self.assertIn(amount, text)
+                self.assertIn(minimum, text)
+
+    def test_leader_limit_card_explains_required_remaining_and_shortfall(self):
+        card = notify.not_copied_card(intent(
+            status="rejected", reason="leader 2 rolling budget exhausted: used=9.36 requested=9.3590 cap=10"
+        ), "test", "")
+        self.assertEqual(card["header"]["title"]["content"], "未跟上 · Leader 额度不足")
+        text = json.dumps(card, ensure_ascii=False)
+        for amount in ("本次需要：9.359 USDC", "剩余额度：0.64 USDC", "缺口：8.719 USDC", "已占用：9.36 / 10 USDC"):
+            self.assertIn(amount, text)
+
+    def test_single_order_limit_is_distinct_from_collateral_and_market_limits(self):
+        cases = [
+            ("account per-order notional exceeded: requested=12 cap=10", "未跟上 · 单笔本金超限"),
+            ("fixed-share buy budget exceeds available collateral", "未跟上 · 可用资金不足"),
+            ("market direction already has a copy order for this account", "未跟上 · 同方向已有跟单"),
+            ("signal age exceeds policy", "未跟上 · 信号过期"),
+        ]
+        for raw, title in cases:
+            with self.subTest(raw=raw):
+                card = notify.not_copied_card(intent(status="rejected", reason=raw), "test", "")
+                self.assertEqual(card["header"]["title"]["content"], title)
+
     def test_engine_budget_wording_is_translated(self):
         self.assertTrue(
             notify._reason("leader 2 rolling budget exhausted: used=9.36 requested=9.3590 cap=10")
-            .startswith("该 leader 的滚动预算已用尽")
+            .startswith("该 leader 的滚动额度不足")
         )
         account = notify._reason("account rolling budget exhausted: used=595 requested=8 cap=600")
-        self.assertTrue(account.startswith("账户滚动额度已用满"))
-        self.assertIn("used=595", account)
+        self.assertTrue(account.startswith("账户滚动额度不足"))
+        self.assertIn("已占用：595 / 600 USDC", account)
         self.assertTrue(
-            notify._reason("account per-order notional exceeded: requested=12 cap=10").startswith("超过账户单笔上限")
+            notify._reason("account per-order notional exceeded: requested=12 cap=10").startswith("本单本金超过账户单笔上限")
         )
         self.assertEqual(
             notify._reason("computed buy notional is below the CLOB minimum of 1 USDC"),
@@ -183,7 +349,33 @@ class Flow(unittest.TestCase):
         self.assertEqual(state["watching"], [])
         self.assertEqual(state["rested"], [])
 
-    def test_account_budget_refusals_become_one_warning_and_a_count(self):
+    def test_account_refusal_is_visible_even_below_the_nearly_full_warning_mark(self):
+        db = budget_db(cap="100")
+        self.addCleanup(db.close)
+        reserve(db, 80, time.time() - 60)
+        sender, state = FakeSender(), {"intent_cursor": 0, "watching": []}
+        self.rows = [intent(status="rejected", reason="account rolling budget exhausted: used=80 requested=25 cap=100")]
+        notify.process_intents(db, state, sender, {})
+        self.assertEqual(sender.titles(), ["未跟上 · 账户额度不足"])
+        text = json.dumps(sender.sent[0][2], ensure_ascii=False)
+        self.assertIn("剩余额度：20 USDC", text)
+        self.assertIn("缺口：5 USDC", text)
+        self.assertEqual(state["budget_skipped"], 1)
+
+    def test_warning_threshold_does_not_erase_earlier_account_refusals(self):
+        db = budget_db(cap="100")
+        self.addCleanup(db.close)
+        reserve(db, 80, time.time() - 60)
+        sender, state = FakeSender(), {"intent_cursor": 0, "watching": []}
+        self.rows = [intent(status="rejected", reason="account rolling budget exhausted: used=80 requested=25 cap=100")]
+        notify.process_intents(db, state, sender, {})
+        db.execute("UPDATE persistent_budget_reservations SET amount_usdc='95'")
+        notify.check_budget(db, state, sender)
+        db.execute("DELETE FROM persistent_budget_reservations")
+        notify.check_budget(db, state, sender)
+        self.assertIn("1 个", json.dumps(sender.sent[-1][2], ensure_ascii=False))
+
+    def test_account_budget_refusals_keep_warning_counts_and_individual_causes(self):
         db = budget_db(cap="100")
         now = time.time()
         reserve(db, 95, now - 3600)
@@ -191,7 +383,7 @@ class Flow(unittest.TestCase):
         refusal = "account rolling budget exhausted: used=95 requested=8 cap=100"
         self.rows = [intent(id=i, status="rejected", order_type="GTD", reason=refusal) for i in (1, 2, 3)]
         notify.process_intents(db, state, sender, {})
-        self.assertEqual(sender.titles(), ["账户额度即将用满"])
+        self.assertEqual(sender.titles(), ["账户额度即将用满"] + ["未跟上 · 账户额度不足"] * 3)
         self.assertIn("95.00 / 100 USDC(95%)", json.dumps(sender.sent[0][2], ensure_ascii=False))
         self.assertEqual(state["budget_skipped"], 3)
         # The window rolls: usage falls below the clear mark.
@@ -233,7 +425,7 @@ class Backfill(unittest.TestCase):
         notify.process_events(None, state, sender, {})
         self.assertEqual(
             sorted(sender.titles()),
-            sorted(["买入 · Leader 出手(实时)", "Leader 成交 · REST 回填 5 笔(不跟单)"]),
+            sorted(["买入 · Leader 出手(实时)", "Leader 成交 · REST 仅记录 5 笔"]),
         )
         self.assertEqual(state["event_cursor"], 6)
 
@@ -241,7 +433,7 @@ class Backfill(unittest.TestCase):
         notify.new_leader_events = lambda db, after: [self.event(1, realtime=False)]
         sender = FakeSender()
         notify.process_events(None, {"event_cursor": 0}, sender, {})
-        self.assertEqual(sender.titles(), ["买入 · Leader 出手(REST 回填,不跟单)"])
+        self.assertEqual(sender.titles(), ["买入 · Leader 出手(REST 仅记录)"])
 
 
 class DisplayNames(unittest.TestCase):
