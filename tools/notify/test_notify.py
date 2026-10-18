@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -60,6 +61,50 @@ def intent(**overrides):
     }
     base.update(overrides)
     return base
+
+
+def notification_db():
+    db = sqlite3.connect(":memory:")
+    for migration in sorted((Path(__file__).resolve().parents[2] / "migrations").glob("*.sql")):
+        db.executescript(migration.read_text())
+    db.execute("INSERT INTO accounts (id,label,signing_address,signature_type) VALUES (1,'test','synthetic-signer','eoa')")
+    db.execute("INSERT INTO leader_config (id,label) VALUES (2,'synthetic-leader')")
+    return db
+
+
+def notice_event(db, event_id, *, realtime=False, queued=False, status=None, reason=""):
+    db.execute(
+        "INSERT INTO leader_events (id,canonical_event_key,leader_id,condition_id,token_id,"
+        "outcome_index,side,size,price,occurred_at,observed_at,realtime_observed)"
+        " VALUES (?,?,2,'synthetic-condition','1001',0,'BUY','10','0.5',?,?,?)",
+        (event_id, f"synthetic-event-{event_id}", "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z", int(realtime)),
+    )
+    db.execute(
+        "INSERT INTO leader_event_observations (leader_event_id,source,payload) VALUES (?,?,?)",
+        (event_id, "activity_ws" if realtime else "activity_backfill",
+         json.dumps({"payload": {"title": "Synthetic market", "outcome": "Up", "eventSlug": "synthetic-market"}})),
+    )
+    if queued:
+        db.execute("INSERT INTO leader_event_execution_queue VALUES (1,?)", (event_id,))
+    if status:
+        db.execute(
+            "INSERT INTO copy_intents (id,event_id,account_id,leader_id,token_id,side,config_snapshot_json,"
+            "config_snapshot_hash,shard_scheme_version,lane_count,shard_id,status,rejection_reason)"
+            " VALUES (?,?,1,2,'1001','BUY','{}','synthetic-policy',1,1,0,?,?)",
+            (event_id, event_id, status, reason),
+        )
+
+
+class ExecutionSources(unittest.TestCase):
+    def test_queued_rest_signal_is_shown_as_participating_not_audit_only(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        notice_event(db, 1, queued=True)
+        card = notify.leader_card(notify.new_leader_events(db, 0)[0], "test", "")
+        text = json.dumps(card, ensure_ascii=False)
+        self.assertIn("REST 信号", text)
+        self.assertIn("参与跟单", text)
+        self.assertNotIn("不会跟单", text)
 
 
 class ReasonText(unittest.TestCase):
