@@ -162,13 +162,13 @@ class ReasonText(unittest.TestCase):
     def test_engine_budget_wording_is_translated(self):
         self.assertTrue(
             notify._reason("leader 2 rolling budget exhausted: used=9.36 requested=9.3590 cap=10")
-            .startswith("该 leader 的滚动预算已用尽")
+            .startswith("该 leader 的滚动额度不足")
         )
         account = notify._reason("account rolling budget exhausted: used=595 requested=8 cap=600")
-        self.assertTrue(account.startswith("账户滚动额度已用满"))
-        self.assertIn("used=595", account)
+        self.assertTrue(account.startswith("账户滚动额度不足"))
+        self.assertIn("已占用：595 / 600 USDC", account)
         self.assertTrue(
-            notify._reason("account per-order notional exceeded: requested=12 cap=10").startswith("超过账户单笔上限")
+            notify._reason("account per-order notional exceeded: requested=12 cap=10").startswith("本单本金超过账户单笔上限")
         )
         self.assertEqual(
             notify._reason("computed buy notional is below the CLOB minimum of 1 USDC"),
@@ -292,7 +292,7 @@ class Flow(unittest.TestCase):
         self.assertIn("缺口：5 USDC", text)
         self.assertEqual(state["budget_skipped"], 1)
 
-    def test_account_budget_refusals_become_one_warning_and_a_count(self):
+    def test_account_budget_refusals_keep_warning_counts_and_individual_causes(self):
         db = budget_db(cap="100")
         now = time.time()
         reserve(db, 95, now - 3600)
@@ -300,7 +300,7 @@ class Flow(unittest.TestCase):
         refusal = "account rolling budget exhausted: used=95 requested=8 cap=100"
         self.rows = [intent(id=i, status="rejected", order_type="GTD", reason=refusal) for i in (1, 2, 3)]
         notify.process_intents(db, state, sender, {})
-        self.assertEqual(sender.titles(), ["账户额度即将用满"])
+        self.assertEqual(sender.titles(), ["账户额度即将用满"] + ["未跟上 · 账户额度不足"] * 3)
         self.assertIn("95.00 / 100 USDC(95%)", json.dumps(sender.sent[0][2], ensure_ascii=False))
         self.assertEqual(state["budget_skipped"], 3)
         # The window rolls: usage falls below the clear mark.
