@@ -136,6 +136,17 @@ class ExecutionSources(unittest.TestCase):
         self.assertNotIn("已过时效", text)
         self.assertNotIn("不会跟单", text)
 
+    def test_refusal_card_identifies_the_market_direction_and_rest_source(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        notice_event(db, 1, status="rejected", reason="account per-order notional exceeded: requested=12 cap=10")
+        row = notify.intent_rows(db, 0, [])[0]
+        card = notify.not_copied_card(row, "test", "")
+        text = json.dumps(card, ensure_ascii=False)
+        for expected in ("Synthetic market", "买入 Up", "REST", "本单本金：12 USDC", "超出：2 USDC"):
+            self.assertIn(expected, text)
+        self.assertIn("https://polymarket.com/event/synthetic-market", text)
+
 
 class ReasonText(unittest.TestCase):
     def test_leader_limit_card_explains_required_remaining_and_shortfall(self):
