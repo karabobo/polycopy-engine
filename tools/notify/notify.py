@@ -124,7 +124,32 @@ def _observation_payload(raw: str | None) -> dict:
         payload = value.get("payload", value) if isinstance(value, dict) else {}
         return payload if isinstance(payload, dict) else {}
     except ValueError:
+        return _rust_activity_payload(raw or "")
+
+
+def _rust_activity_payload(raw: str) -> dict:
+    """Read display strings from the SDK's persisted Activity Debug form.
+
+    Decode only string literals; never evaluate the surrounding Rust text.
+    """
+    if not raw.lstrip().startswith("Activity {"):
         return {}
+    fields = {}
+    for name in ("title", "event_slug", "outcome"):
+        match = re.search(rf'(?:^|[,{{])\s*{name}:\s*(?:Some\()?("(?:[^"\\]|\\.)*")', raw)
+        if match:
+            try:
+                quoted = re.sub(r"\\(?:u\{([0-9a-fA-F]{1,6})\}|0|.)", _rust_escape, match[1])
+                fields[name] = json.loads(quoted)
+            except ValueError:
+                continue
+    return fields
+
+
+def _rust_escape(match: re.Match) -> str:
+    if match[1] is not None:
+        return json.dumps(chr(int(match[1], 16)))[1:-1]
+    return r"\u0000" if match[0] == r"\0" else match[0]
 
 
 def _source_label(realtime: bool, rest_observed: bool) -> str:
@@ -140,7 +165,8 @@ def new_leader_events(db: sqlite3.Connection, after_id: int) -> list[dict[str, A
         "SELECT e.id, e.leader_id, e.side, e.size, e.price, e.outcome_index,"
         "       e.occurred_at, e.realtime_observed,"
         "       (SELECT o.payload FROM leader_event_observations o"
-        "        WHERE o.leader_event_id = e.id ORDER BY o.id LIMIT 1),"
+        "        WHERE o.leader_event_id = e.id AND o.source IN ('activity_ws','activity_backfill')"
+        "        ORDER BY (o.source='activity_ws') DESC,o.id LIMIT 1),"
         "       EXISTS(SELECT 1 FROM leader_event_execution_queue q WHERE q.event_id=e.id),"
         "       EXISTS(SELECT 1 FROM copy_intents i WHERE i.event_id=e.id),"
         "       EXISTS(SELECT 1 FROM leader_event_observations o WHERE o.leader_event_id=e.id AND o.source='activity_backfill')"
@@ -195,7 +221,8 @@ def intent_rows(db: sqlite3.Connection, after_id: int, watching: list[int]) -> l
         "        ORDER BY a.id DESC LIMIT 1),"
         "       (SELECT a.status FROM order_attempts a"
         "        WHERE a.intent_id = i.id ORDER BY a.id DESC LIMIT 1),"
-        "       (SELECT o.payload FROM leader_event_observations o WHERE o.leader_event_id=e.id ORDER BY o.id LIMIT 1),"
+        "       (SELECT o.payload FROM leader_event_observations o WHERE o.leader_event_id=e.id"
+        "        AND o.source IN ('activity_ws','activity_backfill') ORDER BY (o.source='activity_ws') DESC,o.id LIMIT 1),"
         "       e.realtime_observed,"
         "       EXISTS(SELECT 1 FROM leader_event_observations o WHERE o.leader_event_id=e.id AND o.source='activity_backfill'),"
         "       (SELECT a.failure_detail FROM order_attempts a WHERE a.intent_id=i.id ORDER BY a.id DESC LIMIT 1)"
@@ -1046,7 +1073,7 @@ def check_budget(db, state: dict, sender) -> bool:
     if not high and ratio >= BUDGET_HIGH:
         sender.send(budget_card(budget, True), f"account budget high {ratio:.2f}")
         state["budget_high"] = True
-        state["budget_skipped"] = 0
+        state.setdefault("budget_skipped", 0)
         return True
     if high and ratio < BUDGET_CLEAR:
         sender.send(
