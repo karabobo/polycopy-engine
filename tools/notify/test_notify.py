@@ -96,6 +96,19 @@ def notice_event(db, event_id, *, realtime=False, queued=False, status=None, rea
 
 
 class ExecutionSources(unittest.TestCase):
+    def test_real_rest_debug_payload_keeps_market_metadata_and_escaped_text(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        notice_event(db, 1, status="rejected", reason="signal age exceeds policy")
+        raw = r'Activity { proxy_wallet: synthetic-signer, timestamp: 1767225600, title: Some("Synthetic \"market\" \\ chart \u{200b}"), event_slug: Some("synthetic-market"), outcome: Some("Up"), name: None }'
+        db.execute("UPDATE leader_event_observations SET payload=?", (raw,))
+        event = notify.new_leader_events(db, 0)[0]
+        self.assertEqual(event["title"], 'Synthetic "market" \\ chart \u200b')
+        card = notify.not_copied_card(notify.intent_rows(db, 0, [])[0], "test", "")
+        text = json.dumps(card, ensure_ascii=False)
+        self.assertIn("买入 Up", text)
+        self.assertIn("https://polymarket.com/event/synthetic-market", text)
+
     def test_queued_rest_signal_is_shown_as_participating_not_audit_only(self):
         db = notification_db()
         self.addCleanup(db.close)
@@ -147,8 +160,23 @@ class ExecutionSources(unittest.TestCase):
             self.assertIn(expected, text)
         self.assertIn("https://polymarket.com/event/synthetic-market", text)
 
+    def test_ws_and_rest_observations_keep_one_event_and_show_both_sources(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        notice_event(db, 1, realtime=True, status="rejected", reason="signal age exceeds policy")
+        db.execute("INSERT INTO leader_event_observations (leader_event_id,source,payload) VALUES (1,'activity_backfill','{}')")
+        self.assertEqual(len(notify.new_leader_events(db, 0)), 1)
+        row = notify.intent_rows(db, 0, [])[0]
+        self.assertIn("WS + REST", json.dumps(notify.not_copied_card(row, "test", ""), ensure_ascii=False))
+
 
 class ReasonText(unittest.TestCase):
+    def test_malformed_limit_numbers_are_preserved_without_inventing_a_shortfall(self):
+        raw = "account rolling budget exhausted: used=80 requested=NaN cap=100"
+        text = json.dumps(notify.not_copied_card(intent(status="rejected", reason=raw), "test", ""), ensure_ascii=False)
+        self.assertIn("requested=NaN", text)
+        self.assertNotIn("缺口：", text)
+
     def test_market_share_minimum_and_usdc_minimum_have_distinct_causes(self):
         cases = [
             ("maker-only envelope preparation failed: maker-only GTD size 2.0 is below market minimum 5 shares",
@@ -319,6 +347,19 @@ class Flow(unittest.TestCase):
         self.assertIn("剩余额度：20 USDC", text)
         self.assertIn("缺口：5 USDC", text)
         self.assertEqual(state["budget_skipped"], 1)
+
+    def test_warning_threshold_does_not_erase_earlier_account_refusals(self):
+        db = budget_db(cap="100")
+        self.addCleanup(db.close)
+        reserve(db, 80, time.time() - 60)
+        sender, state = FakeSender(), {"intent_cursor": 0, "watching": []}
+        self.rows = [intent(status="rejected", reason="account rolling budget exhausted: used=80 requested=25 cap=100")]
+        notify.process_intents(db, state, sender, {})
+        db.execute("UPDATE persistent_budget_reservations SET amount_usdc='95'")
+        notify.check_budget(db, state, sender)
+        db.execute("DELETE FROM persistent_budget_reservations")
+        notify.check_budget(db, state, sender)
+        self.assertIn("1 个", json.dumps(sender.sent[-1][2], ensure_ascii=False))
 
     def test_account_budget_refusals_keep_warning_counts_and_individual_causes(self):
         db = budget_db(cap="100")
