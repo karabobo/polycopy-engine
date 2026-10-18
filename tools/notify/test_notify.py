@@ -169,6 +169,20 @@ class ExecutionSources(unittest.TestCase):
         row = notify.intent_rows(db, 0, [])[0]
         self.assertIn("WS + REST", json.dumps(notify.not_copied_card(row, "test", ""), ensure_ascii=False))
 
+    def test_partial_ws_metadata_is_completed_from_rest_without_overwriting_ws(self):
+        for ws, expected_title in (({}, "Synthetic market"), ({"title": "WS market"}, "WS market")):
+            with self.subTest(ws=ws):
+                db = notification_db()
+                self.addCleanup(db.close)
+                notice_event(db, 1, status="rejected", reason="signal age exceeds policy")
+                db.execute("UPDATE leader_events SET realtime_observed=1")
+                db.execute("INSERT INTO leader_event_observations (leader_event_id,source,payload) VALUES (1,'activity_ws',?)",
+                           (json.dumps({"payload": ws}),))
+                for row in (notify.new_leader_events(db, 0)[0], notify.intent_rows(db, 0, [])[0]):
+                    self.assertEqual(row["title"], expected_title)
+                    self.assertEqual(row["outcome"], "Up")
+                    self.assertEqual(row["event_slug"], "synthetic-market")
+
 
 class ReasonText(unittest.TestCase):
     def test_malformed_limit_numbers_are_preserved_without_inventing_a_shortfall(self):
