@@ -732,6 +732,68 @@ async fn lifecycle_gtd_keeps_progressing_while_supervision_waits_for_the_databas
     assert_eq!(log.submit_count(), 0, "an accepted GTD must never be resubmitted");
 }
 
+/// Cancelling the runner must cancel its poll workers too; otherwise a
+/// dropped runner can retain the only connection and later apply a receipt.
+#[tokio::test]
+async fn lifecycle_cancelling_the_runner_releases_its_pending_gtd_database_work() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct PendingAcquisition(Arc<tokio::sync::Notify>);
+    impl Drop for PendingAcquisition {
+        fn drop(&mut self) { self.0.notify_one(); }
+    }
+
+    let seed_pool = common::open_temp_db("gtd-pool-cancellation").await;
+    seed_account_and_schedule(&seed_pool, 1).await;
+    let intent = seed_intent(&seed_pool, "980003", Side::Buy, "10", "0.50", "pool-cancel").await;
+    common::make_maker_only_and_resting(&seed_pool, intent).await;
+    let options = seed_pool.connect_options();
+    seed_pool.close().await;
+    let (venue, log) = FakeVenue::new(VenueScript::new("100"));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let held = Arc::new(AtomicBool::new(false));
+    let callback_log = log.clone();
+    let callback_entered = entered.clone();
+    let callback_dropped = dropped.clone();
+    let callback_release = release.clone();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .before_acquire(move |_, _| {
+            let (held, log, entered, dropped, release) = (
+                held.clone(), callback_log.clone(), callback_entered.clone(),
+                callback_dropped.clone(), callback_release.clone(),
+            );
+            Box::pin(async move {
+                if log.order_lookups.load(Ordering::SeqCst) > 0
+                    && !held.swap(true, Ordering::SeqCst)
+                {
+                    let _pending = PendingAcquisition(dropped);
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                Ok(true)
+            })
+        })
+        .connect_with(options.as_ref().clone()).await.unwrap();
+    let runner = Runner::new_standard(
+        pool.clone(), settings(), venue.clone(), venue.clone(), venue.clone(), venue.clone(),
+    );
+    let task = tokio::spawn(async move { runner.run().await });
+    tokio::time::timeout(Duration::from_secs(3), entered.notified()).await
+        .expect("the GTD apply must reach the held database acquisition");
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let cancelled = tokio::time::timeout(Duration::from_millis(500), dropped.notified()).await;
+    // Also release a broken implementation so a red test leaves no worker
+    // waiting indefinitely in the test runtime.
+    release.notify_one();
+    assert!(cancelled.is_ok(), "dropping the runner left its GTD worker holding the database");
+    assert_eq!(common::intent_row(&pool, intent).await.status, "in_progress");
+    assert_eq!(log.submit_count(), 0);
+}
+
 /// P01: many resting GTD orders and fresh hot work at the same time. Venue
 /// lookups are bounded, and the hot lanes still submit.
 #[tokio::test]
