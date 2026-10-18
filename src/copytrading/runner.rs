@@ -242,6 +242,17 @@ type PollCompletion = Pin<
     >,
 >;
 
+/// Poll workers may progress independently, but must not outlive their
+/// scheduler. Cancelling a pending query drops its transaction/acquisition;
+/// the accepted venue order remains in the ledger for the next runner.
+struct AbortPollOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortPollOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Live scheduling state. In-flight work is held as futures that resolve to
 /// their outcome, so "whichever finishes first" is a real join rather than a
 /// poll loop, and a finished lane is refilled on the very next dispatch.
@@ -747,9 +758,11 @@ where
                     // scheduler awaits its own DB work (supervision, dispatch
                     // or another completion), or neither side can progress.
                     let task = tokio::spawn(async move { poll_owned(deps, intent_id).await });
+                    let abort_on_drop = AbortPollOnDrop(task.abort_handle());
                     state
                         .polls
                         .push(Box::pin(async move {
+                            let _abort_on_drop = abort_on_drop;
                             (intent_id, unwrap_join(task.await, "GTD poll task"))
                         }));
                 }
