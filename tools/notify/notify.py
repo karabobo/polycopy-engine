@@ -126,7 +126,9 @@ def new_leader_events(db: sqlite3.Connection, after_id: int) -> list[dict[str, A
         "SELECT e.id, e.leader_id, e.side, e.size, e.price, e.outcome_index,"
         "       e.occurred_at, e.realtime_observed,"
         "       (SELECT o.payload FROM leader_event_observations o"
-        "        WHERE o.leader_event_id = e.id ORDER BY o.id LIMIT 1)"
+        "        WHERE o.leader_event_id = e.id ORDER BY o.id LIMIT 1),"
+        "       EXISTS(SELECT 1 FROM leader_event_execution_queue q WHERE q.event_id=e.id),"
+        "       EXISTS(SELECT 1 FROM copy_intents i WHERE i.event_id=e.id)"
         " FROM leader_events e WHERE e.id > ? ORDER BY e.id",
         (after_id,),
     ).fetchall()
@@ -149,6 +151,8 @@ def new_leader_events(db: sqlite3.Connection, after_id: int) -> list[dict[str, A
                 "outcome_index": row[5],
                 "occurred_at": row[6],
                 "realtime": bool(row[7]),
+                "execution_queued": bool(row[9]),
+                "has_intent": bool(row[10]),
                 "title": payload.get("title") or "",
                 "outcome": payload.get("outcome") or "",
                 "event_slug": payload.get("eventSlug") or "",
@@ -586,6 +590,9 @@ def leader_card(event: dict, label: str, short_address: str) -> dict[str, Any]:
     if event["realtime"]:
         colour = "green" if event["side"] == "BUY" else "orange"
         return _card(f"{direction} · Leader 出手(实时)", colour, fields, event["event_slug"])
+    if event.get("execution_queued") or event.get("has_intent"):
+        fields.append(_field("来源", "REST 信号：参与跟单流程，实际结果以跟单回执为准", short=False))
+        return _card(f"{direction} · Leader 出手(REST 信号,参与跟单)", "blue", fields, event["event_slug"])
     fields.append(_field("成交时间", _local_time(event["occurred_at"], "%m-%d %H:%M:%S")))
     fields.append(_field("来源", "REST 回填:事后补抓到的,已过时效,不会跟单", short=False))
     return _card(f"{direction} · Leader 出手(REST 回填,不跟单)", "grey", fields, event["event_slug"])
