@@ -11,6 +11,38 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## Configuration only: three lanes — 2026-10-20 14:57
+
+- **Authorization:** the owner explicitly approved production database/service
+  operations for this switch and requested three lanes. The existing `10fc66e`
+  binary was not replaced; this is one engine with three internal lanes, not
+  three processes. Shard algorithm/version remain `hash_mod_lane_count` / 1.
+- **Change:** persisted `execution_schedule.lane_count` 1 → 3. Shares, pricing,
+  policy/budgets and the trading-configuration file were unchanged. No schema
+  migration. Notifier and sampler processes were not restarted.
+- **Procedure:** made a consistent pre-pause backup, administratively paused
+  admission, waited for runner exit, stopped the service, and rechecked that
+  all intents/attempts were terminal with no queue or open cases. Only that
+  operation's administrative pause was resumed. The reviewed offline operator
+  took the engine lock, created an integrity-checked mode-0600 backup, then
+  updated the schedule in one transaction. Fingerprints of every other table
+  were identical before restart; neither lots nor financial history changed.
+- **Verification:** engine restarted at 14:57:38 CST, active/running with one
+  process and no automatic restart. Binary and trading-config checksums matched
+  their pre-switch values. WS connected, both REST cursors advanced, and there
+  were no new open cases, fuse or queue backlog. The initial window had no new
+  order, so this proves activation/startup, not measured live three-lane overlap
+  or a latency gain.
+- **Local gate:** 16 offline operator tests (including live-lock/symlink-lock
+  rejection, unresolved work, WAL-backed financial-table preservation, failed
+  backup publication, rollback and replay), 27 notifier tests, all 668 locked
+  all-features Rust tests and all-target Clippy pass. Two independent reviewers
+  approved the corrected operator. No new dependency, vendor or execution-path
+  code change.
+- **Recovery:** backups labeled `pre-three-lanes` and `pre-three-lanes-locked`
+  retained on the host. To return to one lane, drain again and use the operator
+  with expected count 3 and target 1; never restore a backup over later trades.
+
 ## Notifier only: 405c532 — 2026-10-19 02:02 (`codex/notify-execution-reasons`)
 
 - **REST participation:** cards use durable queue/intent evidence instead of treating every REST event as audit-only. Currently record-only observations can still be summarized; participating signals stay individual. This does not promise execution or infer expiry from missing work.
