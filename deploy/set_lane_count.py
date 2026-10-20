@@ -6,20 +6,34 @@ import fcntl
 import json
 import os
 import sqlite3
+import tempfile
 from contextlib import closing
 from pathlib import Path
 
 
 def checked_backup(database: Path, target: Path) -> None:
-    # Exclusive creation prevents overwriting an earlier recovery snapshot.
-    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    os.close(fd)
-    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as source:
-        with closing(sqlite3.connect(target)) as backup:
-            source.backup(backup)
-            backup.execute("PRAGMA journal_mode=DELETE")
-            if backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                raise ValueError("backup integrity check failed; schedule unchanged")
+    # Publish only a complete, synced snapshot. link() is atomic/no-overwrite;
+    # both paths are inside the operator-selected private backup directory.
+    fd, temporary = tempfile.mkstemp(prefix=".lane-backup-", dir=target.parent)
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as source:
+            with closing(sqlite3.connect(temporary)) as backup:
+                source.backup(backup)
+                backup.execute("PRAGMA journal_mode=DELETE")
+                if backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise ValueError("integrity check failed")
+        os.fsync(fd)
+        os.link(temporary, target)
+        directory_fd = os.open(target.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except (OSError, sqlite3.Error, ValueError) as error:
+        raise ValueError(f"backup failed; schedule unchanged: {error}") from error
+    finally:
+        os.close(fd)
+        os.unlink(temporary)
 
 
 def require_drained(db: sqlite3.Connection) -> None:
@@ -62,12 +76,14 @@ def main() -> None:
     parser.add_argument("--expected-lanes", type=int, required=True)
     parser.add_argument("--lanes", type=int, required=True)
     args = parser.parse_args()
-    if not 1 <= args.lanes <= 4294967295 or args.expected_lanes < 1:
+    if not all(1 <= count <= 4294967295 for count in (args.lanes, args.expected_lanes)):
         parser.error("lane counts must be positive u32 values")
     try:
         # Match EngineLock's .sqlite.lock, held for the engine's full lifetime.
         # Require its existing file: a mistyped path must never create a DB/lock.
-        database = args.database.resolve()
+        # Do not resolve symlinks: Rust appends .lock to the configured path,
+        # not to its realpath. A file alias must use that same alias's lock.
+        database = args.database.absolute()
         with open(str(database) + ".lock", "r+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             change_lanes(database, args.backup.resolve(),
