@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Offline schedule operator. Stop the engine first; never submits orders."""
+
+import argparse
+import fcntl
+import json
+import os
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+
+def checked_backup(database: Path, target: Path) -> None:
+    # Exclusive creation prevents overwriting an earlier recovery snapshot.
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.close(fd)
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as source:
+        with closing(sqlite3.connect(target)) as backup:
+            source.backup(backup)
+            backup.execute("PRAGMA journal_mode=DELETE")
+            if backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise ValueError("backup integrity check failed; schedule unchanged")
+
+
+def change_lanes(database: Path, backup: Path, expected: int, lanes: int) -> None:
+    with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True,
+                                isolation_level=None, timeout=5)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            row = db.execute("SELECT shard_scheme_version,shard_algorithm,lane_count FROM execution_schedule WHERE id=1").fetchone()
+            if row != (1, "hash_mod_lane_count", expected):
+                raise ValueError("schedule differs from the expected version, algorithm or lane count")
+            checked_backup(database, backup)
+            db.execute("UPDATE execution_schedule SET lane_count=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=1", (lanes,))
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+    print(json.dumps({"previous_lanes": expected, "lane_count": lanes,
+                      "backup": str(backup), "restart_required": True}))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--database", type=Path, required=True)
+    parser.add_argument("--backup", type=Path, required=True)
+    parser.add_argument("--expected-lanes", type=int, required=True)
+    parser.add_argument("--lanes", type=int, required=True)
+    args = parser.parse_args()
+    if not 1 <= args.lanes <= 4294967295 or args.expected_lanes < 1:
+        parser.error("lane counts must be positive u32 values")
+    try:
+        change_lanes(args.database.resolve(), args.backup.resolve(),
+                     args.expected_lanes, args.lanes)
+    except (OSError, sqlite3.Error, ValueError) as error:
+        parser.exit(1, f"lane change refused: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
