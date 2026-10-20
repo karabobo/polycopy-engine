@@ -18,6 +18,7 @@ class LaneScheduleChange(unittest.TestCase):
         self.addCleanup(self.scratch.cleanup)
         self.database = Path(self.scratch.name) / "engine.sqlite"
         self.backup = Path(self.scratch.name) / "before.sqlite"
+        Path(str(self.database) + ".lock").touch()
         with sqlite3.connect(self.database) as db:
             for migration in sorted((ROOT / "migrations").glob("*.sql")):
                 db.executescript(migration.read_text())
@@ -51,6 +52,85 @@ class LaneScheduleChange(unittest.TestCase):
         self.assertEqual(self.backup.stat().st_mode & 0o777, 0o600)
         with sqlite3.connect(self.backup) as db:
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
+    def assert_refused_without_changes(self):
+        before = self.rows(self.database, "execution_schedule")
+        result = self.run_operator()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("lane change refused", result.stderr)
+        self.assertEqual(self.rows(self.database, "execution_schedule"), before)
+        self.assertFalse(self.backup.exists())
+
+    def test_running_engine_lock_refuses_the_change(self):
+        with open(str(self.database) + ".lock", "r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assert_refused_without_changes()
+
+    def test_every_nonterminal_intent_blocks_a_schedule_change(self):
+        for status in ("pending", "in_progress", "needs_reconcile"):
+            with self.subTest(status=status):
+                with sqlite3.connect(self.database) as db:
+                    db.execute("UPDATE copy_intents SET status=?", (status,))
+                self.assert_refused_without_changes()
+
+    def test_an_unfinished_attempt_blocks_even_when_its_intent_looks_terminal(self):
+        with sqlite3.connect(self.database) as db:
+            db.execute("INSERT INTO order_attempts (id,intent_id,attempt_number,envelope_json,status,requested_qty) VALUES (1,1,1,'{}','prepared','10')")
+        for status in ("prepared", "submitting", "uncertain", "accepted", "error"):
+            with self.subTest(status=status):
+                with sqlite3.connect(self.database) as db:
+                    db.execute("UPDATE order_attempts SET status=?", (status,))
+                self.assert_refused_without_changes()
+
+    def test_queued_events_block_the_change(self):
+        with sqlite3.connect(self.database) as db:
+            db.execute("INSERT INTO leader_event_execution_queue VALUES (1,1)")
+        self.assert_refused_without_changes()
+
+    def test_open_reconciliation_blocks_the_change(self):
+        with sqlite3.connect(self.database) as db:
+            db.execute("INSERT INTO reconciliation_cases (account_id,token_id,case_type,detail) VALUES (1,'1001','unknown_submission','synthetic-case')")
+        self.assert_refused_without_changes()
+
+    def test_a_paused_fuse_is_preserved_and_blocks_activation(self):
+        with sqlite3.connect(self.database) as db:
+            db.execute("INSERT INTO persistent_execution_fuse (account_id,paused_at,reason,actor_source) VALUES (1,'2026-01-01T00:00:00Z','synthetic-pause','operator')")
+        self.assert_refused_without_changes()
+        self.assertEqual(len(self.rows(self.database, "persistent_execution_fuse")), 1)
+
+    def test_stale_expected_schedule_is_refused(self):
+        with sqlite3.connect(self.database) as db:
+            db.execute("UPDATE execution_schedule SET lane_count=2")
+        self.assert_refused_without_changes()
+
+    def test_failed_schedule_write_rolls_back_and_keeps_the_backup(self):
+        with sqlite3.connect(self.database) as db:
+            db.execute("CREATE TRIGGER fail_change AFTER UPDATE ON execution_schedule BEGIN SELECT RAISE(ABORT,'synthetic-write-failure'); END")
+        result = self.run_operator()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.rows(self.database, "execution_schedule")[0][3], 1)
+        self.assertEqual(self.rows(self.backup, "execution_schedule")[0][3], 1)
+
+    def test_existing_backup_is_never_overwritten(self):
+        self.backup.write_text("synthetic-existing-backup")
+        result = self.run_operator()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.backup.read_text(), "synthetic-existing-backup")
+        self.assertEqual(self.rows(self.database, "execution_schedule")[0][3], 1)
+
+    def test_operator_does_not_create_a_missing_database(self):
+        self.database.unlink()
+        result = self.run_operator()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.database.exists())
+        self.assertFalse(self.backup.exists())
+
+    def test_replay_with_the_old_expected_count_cannot_repeat_the_write(self):
+        self.assertEqual(self.run_operator().returncode, 0)
+        original = self.rows(self.database, "execution_schedule")
+        result = self.run_operator()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.rows(self.database, "execution_schedule"), original)
 
 
 if __name__ == "__main__":
