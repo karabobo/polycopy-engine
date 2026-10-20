@@ -1,6 +1,9 @@
 # Operations
 
-Day-to-day commands for the production host. The owner runs everything here: deploys, restarts, configuration changes and fuse controls.
+Day-to-day commands for the production host. Agents may perform service,
+configuration and database operations only after explicit owner confirmation,
+within that scope and under the safeguards in `AGENTS.md`. Deployment needs
+separate authorization.
 
 The deploy scripts accept only the approved ssh alias `aliyun-8-220-180-39`.
 - Run local commands from a checkout of the release being deployed.
@@ -58,6 +61,39 @@ ssh aliyun-8-220-180-39 systemctl restart polycopy-engine-persistent
 ```
 
 The engine reconnects the activity websocket after 60 s without a message. The `reconnecting in 3s` lines that follow are normal.
+
+## Change execution lane count
+
+This changes concurrency inside one engine, not the number of engine processes.
+It does not change shares, prices, budgets, or the shard algorithm/version.
+
+1. Obtain explicit owner confirmation for the target lane count. Verify the
+   installed engine reads `execution_schedule.lane_count` at startup.
+2. Make a backup before any administrative fuse change. Use `pause` below to
+   close admission and let in-flight work finish. Check that the engine exits;
+   stop its service before continuing. Do not force a hung submission into a
+   terminal state.
+3. Inspect all accounts for non-terminal intents, unfinished attempts, queued
+   events and open cases. If any remain, reconcile/drain under the old schedule
+   and defer the switch. Only undo the administrative pause created for this
+   operation; do not clear a pre-existing or newly raised financial fuse.
+4. Run the reviewed `deploy/set_lane_count.py` as the engine service user, using
+   the exact canonical database path configured for the engine and a new backup
+   path inside the existing private backup directory. Example arguments:
+   `--database <database> --backup <new-backup> --expected-lanes 1 --lanes 3`.
+   The operator takes the engine lock, rejects live/unresolved work, creates an
+   integrity-checked mode-0600 SQLite backup, and atomically updates only the
+   schedule's count/timestamp. It never migrates or submits an order. A mismatch
+   or error refuses the change; inspect the exit status before restarting.
+5. Restart the same engine service. Verify the single process, unchanged binary
+   and trading configuration, persisted target count, ingestion progress and
+   absence of startup/reconciliation errors. Record the change in `RELEASES.md`.
+
+To revert the count, repeat this procedure with the current count as
+`--expected-lanes` and the old count as `--lanes`. Never restore a whole backup
+over trades made since the switch, or rewrite the schedule while work remains.
+
+Offline verification: `python3 -m unittest deploy/test_set_lane_count.py`.
 
 ## Fuse: status, pause, resume
 

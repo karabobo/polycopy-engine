@@ -26,6 +26,9 @@ jobs:
       - name: Test Feishu notifications
         run: python3 -m unittest tools/notify/test_notify.py
 
+      - name: Test offline lane schedule operator
+        run: python3 -m unittest deploy/test_set_lane_count.py
+
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:

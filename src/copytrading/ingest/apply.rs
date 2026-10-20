@@ -163,6 +163,13 @@ async fn apply_trade_once(
         return ProcessOutcome::NotWatched;
     };
 
+    // Only binary outcomes are supported. An unresolved index must not split
+    // one token's fill into a second executable identity across WS and REST.
+    // Reject before writing anything; do not guess an index from its label.
+    if !matches!(trade.outcome_index, 0 | 1) {
+        return ProcessOutcome::Rejected("invalid binary outcome index");
+    }
+
     let activation_at: Option<String> =
         match sqlx::query_scalar("SELECT activation_at FROM leader_config WHERE id = ?")
             .bind(leader_id)
