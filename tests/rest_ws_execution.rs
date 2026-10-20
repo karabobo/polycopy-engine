@@ -286,7 +286,74 @@ async fn malformed_rest_outcome_cannot_create_a_second_executable_copy() {
             .await
             .unwrap();
         assert_eq!(rows, 1, "invalid input must not pollute the event ledger");
+        let mut corrected = activity_json(chrono::Utc::now().timestamp());
+        corrected["asset"] = trade.token_id.clone().into();
+        corrected["size"] = serde_json::json!(20);
+        corrected["usdcSize"] = serde_json::json!(10);
+        corrected["outcomeIndex"] = serde_json::json!(1);
+        let client = rest_fixture_response(200, &serde_json::json!([corrected]).to_string()).await;
+        backfill_leader(&pool, &resolver, &client, 1, address)
+            .await
+            .unwrap();
+        assert_eq!(
+            submit_once(&pool).await,
+            0,
+            "corrected replay must reuse the valid identity"
+        );
+        let observations: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM leader_event_observations")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(observations, 2, "valid WS and REST provenance is retained");
     }
+}
+
+#[tokio::test]
+async fn invalid_outcome_indices_leave_no_executable_or_accounting_residue() {
+    let (pool, resolver, mut trade) = fixture("invalid-outcome-boundary").await;
+    for source in ["activity_ws", "activity_backfill"] {
+        for index in [-1, 2, 999, i64::MAX] {
+            trade.outcome_index = index;
+            assert!(
+                matches!(
+                    apply_trade(
+                        &pool,
+                        &resolver,
+                        &trade,
+                        source,
+                        "synthetic-invalid-index",
+                        "{}"
+                    )
+                    .await,
+                    ProcessOutcome::Rejected("invalid binary outcome index")
+                ),
+                "source={source} index={index}"
+            );
+        }
+    }
+    assert_eq!(submit_once(&pool).await, 0);
+    for table in [
+        "leader_events",
+        "leader_event_observations",
+        "leader_event_execution_queue",
+        "copy_intents",
+        "order_attempts",
+        "position_lots",
+        "persistent_budget_reservations",
+    ] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "invalid input left rows in {table}");
+    }
+    // Rejection must not claim a dedup key or poison a later valid REST row.
+    trade.outcome_index = 0;
+    observe(&pool, &resolver, &trade, "activity_backfill").await;
+    assert_eq!(submit_once(&pool).await, 1);
+    observe(&pool, &resolver, &trade, "activity_backfill").await;
+    assert_eq!(submit_once(&pool).await, 0);
 }
 
 #[tokio::test]
@@ -628,13 +695,31 @@ async fn interrupted_distinct_page_tail_keeps_the_conservative_pass_time() {
         .await
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    ws_tail.trader_address=address.to_owned(); ws_tail.token_id="980003".into();
-    ws_tail.condition_id=format!("0x{}","11".repeat(32)); ws_tail.transaction_hash=format!("0x{}","22".repeat(32)); ws_tail.size="5".into();
-    observe(&pool,&resolver,&ws_tail,"activity_ws").await;
-    let ws_time:String=sqlx::query_scalar("SELECT observed_at FROM leader_events WHERE token_id='980003'").fetch_one(&pool).await.unwrap();
-    assert_eq!(ws_time,earlier,"a WS arrival cannot bypass the durable REST pass bound for the received tail");
-    let source_time:String=sqlx::query_scalar("SELECT observed_at FROM leader_event_observations WHERE source='activity_ws'").fetch_one(&pool).await.unwrap();
-    assert!(source_time>earlier,"actual WS receipt metadata must remain distinct from the conservative decision bound");
+    ws_tail.trader_address = address.to_owned();
+    ws_tail.token_id = "980003".into();
+    ws_tail.condition_id = format!("0x{}", "11".repeat(32));
+    ws_tail.transaction_hash = format!("0x{}", "22".repeat(32));
+    ws_tail.size = "5".into();
+    observe(&pool, &resolver, &ws_tail, "activity_ws").await;
+    let ws_time: String =
+        sqlx::query_scalar("SELECT observed_at FROM leader_events WHERE token_id='980003'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        ws_time, earlier,
+        "a WS arrival cannot bypass the durable REST pass bound for the received tail"
+    );
+    let source_time: String = sqlx::query_scalar(
+        "SELECT observed_at FROM leader_event_observations WHERE source='activity_ws'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        source_time > earlier,
+        "actual WS receipt metadata must remain distinct from the conservative decision bound"
+    );
     let retry = rest_fixture_response(200, &body).await;
     backfill_leader(&pool, &resolver, &retry, 1, address)
         .await
