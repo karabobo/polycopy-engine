@@ -20,8 +20,9 @@ observed unsupported index rather than inferring a value from `Down`/`No`.
 
 Production admission was paused at 15:23 CST using the existing operator;
 the engine exited with its expected fuse status, no unfinished attempts or
-open cases remained, and a consistent schema-26 backup was retained. Keep the
-pause in place: no authorization to resume or deploy a new binary is implied.
+open cases remained, and a consistent schema-26 backup was retained. The owner
+subsequently authorized deploying the repair while retaining this pause;
+there is still no authorization to resume trading.
 Previously booked duplicate fills are real holdings and are not reversed,
 deleted, or sold by this repair.
 
@@ -34,7 +35,14 @@ reproduce the second submission. REST-first/WS-first and corrected replays,
 both ingress sources, invalid-index boundaries and all empty financial tables
 are covered. All 670 locked all-features Rust tests, all-target Clippy and
 43 Python tests pass. Two independent reviews passed (94/100 and 96/100).
-The fix is not deployed and trading remains paused. It does not resolve a
+PR #8 merged as `a2e908b` after every PR CI job passed; the post-merge main CI
+also passed. The production host completed its native release build in
+10m 09s and made that release current on 2026-10-20 at 15:52 CST. All ten
+expected ELF binaries, the compiled guard and embedded source provenance
+were verified. The new read-only control binary reports the retained pause;
+no engine service was started. Every database table, the trading configuration
+and installed notifier were unchanged. This verifies a paused installation,
+not live execution of the fix. See `RELEASES.md`. It does not resolve a
 different defect where two sources disagree between otherwise valid 0/1
 indices, and does not rewrite or requeue historical unsupported-index rows.
 
