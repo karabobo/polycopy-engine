@@ -4,6 +4,29 @@ Single list of open, waiting and recently closed work. Update it in the same com
 
 Hand-off specifications live with the owner's reviewer; the file name is given where one exists.
 
+## Duplicate-signal incident (2026-10-20)
+
+The owner requested a pause and a fix after read-only inspection found that
+the same fill's WS outcome index was 1 while some REST observations reported
+999. Since the existing canonical identity includes the index, malformed REST
+rows created additional executable events. This is an ingestion defect, not
+cross-lane execution of one token: that token stayed serialized as required.
+
+Production admission was paused at 15:23 CST using the existing operator;
+the engine exited with its expected fuse status, no unfinished attempts or
+open cases remained, and a consistent schema-26 backup was retained. Keep the
+pause in place: no authorization to resume or deploy a new binary is implied.
+Previously booked duplicate fills are real holdings and are not reversed,
+deleted, or sold by this repair.
+
+The source fix rejects unsupported indices before any durable event,
+observation or execution-queue write, at the shared WS/REST ingestion boundary.
+It preserves valid canonical keys, price precision, policy and trading paths;
+there is no schema/vendor change or added network call. A red-first test uses
+the real REST DTO, backfill, planner and runner against a synthetic venue to
+reproduce the second submission. Verification and review are in progress; the
+fix is not deployed and trading remains paused.
+
 ## Current funding decision (2026-10-16)
 
 Production authorization update (2026-10-19): the owner explicitly permits
