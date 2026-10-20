@@ -247,6 +247,49 @@ async fn rest_cursor_advances_only_after_a_complete_successful_poll() {
 }
 
 #[tokio::test]
+async fn malformed_rest_outcome_cannot_create_a_second_executable_copy() {
+    use polycopy_engine::copytrading::ingest::backfill_leader;
+    for rest_first in [false, true] {
+        let (pool, resolver, mut trade) = fixture("invalid-rest-outcome").await;
+        common::set_allow_repeated_market_direction(&pool).await;
+        let address = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        resolver.reload([(address.into(), 1)]);
+        trade.trader_address = address.into();
+        trade.condition_id = format!("0x{}", "11".repeat(32));
+        trade.transaction_hash = format!("0x{}", "22".repeat(32));
+        trade.outcome_index = 1;
+        if !rest_first {
+            observe(&pool, &resolver, &trade, "activity_ws").await;
+            assert_eq!(submit_once(&pool).await, 1);
+        }
+        let mut activity = activity_json(chrono::Utc::now().timestamp());
+        activity["asset"] = trade.token_id.clone().into();
+        activity["size"] = serde_json::json!(20);
+        activity["usdcSize"] = serde_json::json!(10);
+        activity["outcomeIndex"] = serde_json::json!(999);
+        let client = rest_fixture_response(200, &serde_json::json!([activity]).to_string()).await;
+        let summary = backfill_leader(&pool, &resolver, &client, 1, address)
+            .await
+            .unwrap();
+        assert_eq!(
+            submit_once(&pool).await,
+            0,
+            "a malformed REST index must not place a second order; rest_first={rest_first}"
+        );
+        assert_eq!(summary.rejected, 1);
+        if rest_first {
+            observe(&pool, &resolver, &trade, "activity_ws").await;
+            assert_eq!(submit_once(&pool).await, 1);
+        }
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leader_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1, "invalid input must not pollute the event ledger");
+    }
+}
+
+#[tokio::test]
 async fn late_confirmation_does_not_refresh_an_expired_decision_window() {
     let (pool, resolver, trade) = fixture("rest-expired-window").await;
     sqlx::query("UPDATE leader_policy SET decision_window_seconds=3")
