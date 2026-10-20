@@ -8,9 +8,15 @@ Hand-off specifications live with the owner's reviewer; the file name is given w
 
 The owner requested a pause and a fix after read-only inspection found that
 the same fill's WS outcome index was 1 while some REST observations reported
-999. Since the existing canonical identity includes the index, malformed REST
+999. Since the existing canonical identity includes the index, unresolved REST
 rows created additional executable events. This is an ingestion defect, not
 cross-lane execution of one token: that token stayed serialized as required.
+
+The [official Data API v2 conventions](https://data-api.polymarket.com/v2/docs)
+describe 999 as an unable-to-label sentinel, not an outcome. The production
+SDK still uses the older `/activity` route; that v2 statement is context, not
+a claim that both routes have identical schemas. The fix fails closed on the
+observed unsupported index rather than inferring a value from `Down`/`No`.
 
 Production admission was paused at 15:23 CST using the existing operator;
 the engine exited with its expected fuse status, no unfinished attempts or
@@ -24,8 +30,13 @@ observation or execution-queue write, at the shared WS/REST ingestion boundary.
 It preserves valid canonical keys, price precision, policy and trading paths;
 there is no schema/vendor change or added network call. A red-first test uses
 the real REST DTO, backfill, planner and runner against a synthetic venue to
-reproduce the second submission. Verification and review are in progress; the
-fix is not deployed and trading remains paused.
+reproduce the second submission. REST-first/WS-first and corrected replays,
+both ingress sources, invalid-index boundaries and all empty financial tables
+are covered. All 670 locked all-features Rust tests, all-target Clippy and
+43 Python tests pass. Two independent reviews passed (94/100 and 96/100).
+The fix is not deployed and trading remains paused. It does not resolve a
+different defect where two sources disagree between otherwise valid 0/1
+indices, and does not rewrite or requeue historical unsupported-index rows.
 
 ## Current funding decision (2026-10-16)
 

@@ -247,7 +247,7 @@ async fn rest_cursor_advances_only_after_a_complete_successful_poll() {
 }
 
 #[tokio::test]
-async fn malformed_rest_outcome_cannot_create_a_second_executable_copy() {
+async fn unresolved_rest_outcome_cannot_create_a_second_executable_copy() {
     use polycopy_engine::copytrading::ingest::backfill_leader;
     for rest_first in [false, true] {
         let (pool, resolver, mut trade) = fixture("invalid-rest-outcome").await;
@@ -274,7 +274,7 @@ async fn malformed_rest_outcome_cannot_create_a_second_executable_copy() {
         assert_eq!(
             submit_once(&pool).await,
             0,
-            "a malformed REST index must not place a second order; rest_first={rest_first}"
+            "an unresolved REST index must not place a second order; rest_first={rest_first}"
         );
         assert_eq!(summary.rejected, 1);
         if rest_first {

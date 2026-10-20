@@ -11,6 +11,25 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## Operations only: duplicate-signal pause — 2026-10-20 15:23
+
+- **Owner action:** explicitly requested pausing and repairing duplicate WS/REST
+  signals. `persistent_control pause` closed admission and the runner exited
+  with the expected fuse status 21. No unfinished attempts or open cases
+  remained; the fuse is retained and trading stays paused.
+- **Cause:** outcome index 999 on some REST observations split the canonical
+  identity from the same fill's valid WS index. Source code now rejects
+  unresolved/unsupported indices before any event/queue write. The red-first
+  regression demonstrated the additional submit on the old code and no extra
+  submit with the guard. Local verification: 670 Rust tests, 43 Python tests,
+  all-target Clippy, and two independent reviews pass.
+- **Not a deployment:** the live binary remains `10fc66e`; this repair has not
+  been installed, pushed or merged. No automatic resume is authorized. Persisted
+  lane count remains 3; no policy, reservation, receipt or lot was rewritten,
+  and no corrective sale was submitted.
+- **Backup:** a consistent, integrity-checked mode-0600 schema-26 snapshot
+  labeled `duplicate-signal-paused` is retained on the production host.
+
 ## Configuration only: three lanes — 2026-10-20 14:57
 
 - **Authorization:** the owner explicitly approved production database/service
