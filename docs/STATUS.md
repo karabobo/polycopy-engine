@@ -6,6 +6,12 @@ Hand-off specifications live with the owner's reviewer; the file name is given w
 
 ## Current funding decision (2026-10-16)
 
+Production authorization update (2026-10-19): the owner explicitly permits
+confirmed service/configuration/database operations by agents and requests
+three execution lanes. The switch is not yet applied: first verify an offline,
+locked, backed-up schedule change and recheck that all executable work is
+terminal. Unrelated primary-checkout files remain untouched.
+
 The owner accepts the existing production reliance on venue collateral/allowance
 and venue funds checks. Earlier review entries below are history; the permanent
 shadow-spend model and its chain-evidence merge gate are superseded. This does

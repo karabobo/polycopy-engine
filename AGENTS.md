@@ -31,7 +31,8 @@ decision.
 - `docs/COPY_ENGINE_BLUEPRINT.md` is the implementation specification.
 - `RELEASES.md` and `docs/STATUS.md` describe the deployed and in-flight state.
 - `docs/OPERATIONS.md` holds the owner's production commands (panel, fuse,
-  deploy, backups). Agents never run them against production.
+  deploy, backups). Agent permissions are defined under **Production operations**
+  below.
 - This repository does **not** use a `specs/` directory (`state.yaml`,
   `release-plan.yaml` or similar). Do not create one, and do not commit
   planning, verification or report files that tooling generates. Put such
@@ -45,8 +46,8 @@ decision.
   - **Never push to any `release/*` branch.**
   - **Never force-push** (`--force`, `--force-with-lease`, `+refspec`).
   - **Never delete remote branches or tags.**
-  - The owner's reviewer merges reviewed branches into a release branch; you do
-    not merge or deploy.
+  - The owner's reviewer merges reviewed branches into a release branch. Agents
+    merge or deploy only when separately authorized by the owner.
 - **Work in a new git worktree on a new branch** off the commit named in your
   task (normally the deployed release in `RELEASES.md`). Never edit the main
   checkout; it may hold parked work.
@@ -66,9 +67,15 @@ decision.
   private: test fixtures and docs get copied around. Do not put wallet
   addresses, order hashes, transaction hashes or real token ids in code, tests,
   comments, docs or commit messages. Use synthetic fixtures.
-- **Production is off limits.** Do not deploy, restart services, edit
-  production configuration or write to the production database. The owner does
-  all of these.
+- **Production operations:** read-only diagnosis is allowed. After explicit
+  owner confirmation, agents may start, stop or restart production services,
+  change production configuration, or write to the production database within
+  the confirmed scope. Existing confirmation remains valid for that operation;
+  diagnosis or a rule change alone is not authorization. Follow
+  `docs/OPERATIONS.md`, back up before database writes, use reviewed transactional
+  operator tools with the engine lock for offline changes, and verify and report
+  the resulting state. Never clear financial safety gates merely to make a
+  change succeed. Deployment remains owner-only unless separately authorized.
 
 ## Financial-Correctness Gates
 
@@ -119,8 +126,9 @@ true:
   order artifacts out of Git.
 - **DRADIS:** do not vendor DRADIS or carry its commit history into this
   repository.
-- **Schema:** make schema changes through versioned, additive migrations. Do not
-  edit runtime database files by hand. Panel and notifier read the database
+- **Schema:** make schema changes through versioned, additive migrations. Use
+  operator tools, not manual file edits, for authorized production data changes.
+  Panel and notifier read the database
   read-only, so a release with a migration must say so; the owner's deploy steps
   depend on it.
 - **Money-moving paths:** add failure-injection and replay tests before

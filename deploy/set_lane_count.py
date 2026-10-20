@@ -22,6 +22,19 @@ def checked_backup(database: Path, target: Path) -> None:
                 raise ValueError("backup integrity check failed; schedule unchanged")
 
 
+def require_drained(db: sqlite3.Connection) -> None:
+    checks = (
+        ("nonterminal intents", "SELECT COUNT(*) FROM copy_intents WHERE status NOT IN ('completed','rejected','cancelled','dead_letter','partially_filled')"),
+        ("unfinished attempts", "SELECT COUNT(*) FROM order_attempts WHERE status NOT IN ('finalized','rejected')"),
+        ("queued events", "SELECT COUNT(*) FROM leader_event_execution_queue"),
+        ("open reconciliation cases", "SELECT COUNT(*) FROM reconciliation_cases WHERE resolved_at IS NULL"),
+        ("paused fuse", "SELECT COUNT(*) FROM persistent_execution_fuse"),
+    )
+    for label, query in checks:
+        if db.execute(query).fetchone()[0]:
+            raise ValueError(f"{label} remain; drain or reconcile before changing lanes")
+
+
 def change_lanes(database: Path, backup: Path, expected: int, lanes: int) -> None:
     with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True,
                                 isolation_level=None, timeout=5)) as db:
@@ -30,6 +43,7 @@ def change_lanes(database: Path, backup: Path, expected: int, lanes: int) -> Non
             row = db.execute("SELECT shard_scheme_version,shard_algorithm,lane_count FROM execution_schedule WHERE id=1").fetchone()
             if row != (1, "hash_mod_lane_count", expected):
                 raise ValueError("schedule differs from the expected version, algorithm or lane count")
+            require_drained(db)
             checked_backup(database, backup)
             db.execute("UPDATE execution_schedule SET lane_count=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=1", (lanes,))
             db.execute("COMMIT")
@@ -51,8 +65,13 @@ def main() -> None:
     if not 1 <= args.lanes <= 4294967295 or args.expected_lanes < 1:
         parser.error("lane counts must be positive u32 values")
     try:
-        change_lanes(args.database.resolve(), args.backup.resolve(),
-                     args.expected_lanes, args.lanes)
+        # Match EngineLock's .sqlite.lock, held for the engine's full lifetime.
+        # Require its existing file: a mistyped path must never create a DB/lock.
+        database = args.database.resolve()
+        with open(str(database) + ".lock", "r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            change_lanes(database, args.backup.resolve(),
+                         args.expected_lanes, args.lanes)
     except (OSError, sqlite3.Error, ValueError) as error:
         parser.exit(1, f"lane change refused: {error}\n")
 
