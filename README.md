@@ -1,5 +1,10 @@
 # polycopy-engine
 
+Start with [AGENTS.md](AGENTS.md) for agent permissions and task entry,
+[the document index](docs/README.md) for applicability, [current work](PLAN.md)
+and [verified releases](RELEASES.md). The phase descriptions below are background,
+not a current production-health report.
+
 `polycopy-engine` is the standalone implementation project for a Polymarket copy engine.
 It begins with the financial-correctness blueprint in
 [`docs/COPY_ENGINE_BLUEPRINT.md`](docs/COPY_ENGINE_BLUEPRINT.md).

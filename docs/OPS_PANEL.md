@@ -74,3 +74,7 @@ leader 名称显示 `trading-config.json` 里的 `display_name`,没有设置时�
 ## 发布前提
 
 配置页"单笔上限"的说明,描述的是"比例单超过上限时把份数压到上限以内"的行为(执行路径修复 89117c7)。面板必须和这个修复一起发布,或在它之后发布。
+
+## Related decision
+
+[Declarative configuration application](adr/0001-trading-config-apply-is-declarative.md) explains why omitted leaders are disabled.

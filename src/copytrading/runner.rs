@@ -5,7 +5,7 @@
 //! test. Before it, the loop lived entirely inside
 //! `src/bin/copy_persistent.rs::live::run`: a `for` over the runnable intents
 //! that awaited every operation before starting the next. That made it
-//! impossible to test anything about the loop itself -- `docs/STATUS.md`
+//! impossible to test anything about the loop itself -- `docs/archive/concurrency-review-history.md`
 //! records the resulting gap ("Runner drain: loop wiring untested", where
 //! reverting the loop to the old behaviour still passed every test).
 //!

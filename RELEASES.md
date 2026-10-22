@@ -151,7 +151,7 @@ Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 ## 0ce6279 — 2026-10-10 03:59 (`release/per-order-cap`)
 
 - **Per-order cap:** the hidden 10 USDC code constant is removed. `runtime.max_order_notional_usdc` is the only per-order limit, bounded by the account rolling budget. The panel warns when any per-order cap more than doubles in one edit.
-- **Docs:** current-state `AGENTS.md`, `RELEASES.md`, `docs/STATUS.md`.
+- **Docs:** current-state `AGENTS.md`, `RELEASES.md`, `docs/STATUS.md` (historical path; current work is in [PLAN.md](PLAN.md)).
 - **CI:** the isolated systemd unit check passes again (placeholders for `book_sampler` and `python3`, host target units copied into the isolated root).
 - **Migration:** none.
 
