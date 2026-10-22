@@ -46,8 +46,7 @@ to produce the evidence this required test asks for:
 
 ```sh
 # Every 5 minutes, for 12 hours: run ghost_verify with the operator's own
-# credentials and snapshot values (see README.md's "Authenticated GHOST
-# verification" section), append its output to one log.
+# credentials and snapshot values (see docs/DIAGNOSTICS.md), append its output to one log.
 ghost_verify >> ghost-12h.log 2>&1
 ```
 

@@ -40,7 +40,7 @@ a release record is not a live health check.
   - You may push reviewed changes to `main` when the owner requests it.
   - **Never push to any `release/*` branch.**
   - **Never force-push** (`--force`, `--force-with-lease`, `+refspec`).
-  - **Never delete remote branches or tags.**
+  - Preserve remote tags.
   - The owner's reviewer merges reviewed branches into a release branch. Agents
     merge or deploy only when separately authorized by the owner.
 - **Work in a new git worktree on a new branch** off the commit named in your

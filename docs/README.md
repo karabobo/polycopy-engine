@@ -9,7 +9,7 @@ production state. Operations still require the authorization in AGENTS.
 
 | Topic | Read here | Use |
 |---|---|---|
-| Project and local commands | [README](../README.md) | Build and entry points; phase narratives are background |
+| Project and local commands | [README](../README.md) | Build commands, execution overview and entry points |
 | Vocabulary | [CONTEXT](../CONTEXT.md) | Shared domain terms |
 | Implementation intent | [Blueprint](COPY_ENGINE_BLUEPRINT.md) | Execution intent and financial correctness; phase labels organize the design |
 | Execution lanes | [Concurrency](CONCURRENT_EXECUTION.md) | Runner design and residual risks; old shadow-funding reviews are historical |
@@ -20,6 +20,7 @@ production state. Operations still require the authorization in AGENTS.
 | Read-only observations | [Book observation](BOOK_OBSERVATION.md) | Book sampling |
 | Research | [Public outcome and P&L](POLYMARKET_PUBLIC_OUTCOME_AND_PNL_RESEARCH.md) | Evidence collection method, not trading authorization |
 | Configuration decision | [ADR 0001](adr/0001-trading-config-apply-is-declarative.md) | Rationale for declarative apply; current behavior belongs in the panel topic |
+| Venue diagnostics | [GHOST and canary](DIAGNOSTICS.md) | Setup, evidence boundaries and links to reports |
 
 ## Where code belongs
 

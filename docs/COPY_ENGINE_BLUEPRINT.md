@@ -12,9 +12,7 @@ Phase labels organize the design; they are not a current task backlog.
 
 ## 1. Release Position and Non-Negotiable Invariants
 
-The engine may be built and operated when its explicit runtime safeguards are
-satisfied. Phase 0.5 canary and Phase 7 GHOST evidence are optional diagnostics,
-not prerequisites for starting persistent execution.
+The following invariants govern ingestion, execution and recovery.
 
 1. **Leader events are durable facts.** A WebSocket, `broadcast`, or `mpsc`
    message is only a notification. The durable event ledger is the only input to

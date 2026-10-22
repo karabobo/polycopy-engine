@@ -4,9 +4,8 @@
 
 The designated execution server is the only environment allowed to contact
 Polymarket for this project. Developer machines are for source editing and
-offline tests only. Persistent execution starts according to its explicit
-runtime configuration; Phase 0.5 and GHOST are optional diagnostics, not
-startup prerequisites.
+offline tests only. Service operation and configuration follow
+[OPERATIONS.md](OPERATIONS.md) and [OPS_PANEL.md](OPS_PANEL.md).
 
 The repository contains a bounded copy-execution binary, including a real
 `submit_exact_envelope` adapter. It refuses to write unless its runtime
@@ -22,8 +21,8 @@ All paths below are on the execution server's local block storage:
   releases/<immutable-git-commit>/   source archive and verified binaries
   current -> releases/<commit>       atomically selected release
 /etc/polycopy-engine/                root-only configuration; never in Git
-/var/lib/polycopy-engine/             future SQLite database and lock file
-/var/log/polycopy-engine/             future non-secret operational logs
+/var/lib/polycopy-engine/             SQLite database and lock file
+/var/log/polycopy-engine/             non-secret operational logs
 ```
 
 The database must never be stored on NFS, SMB, a shared folder, or another
@@ -176,12 +175,12 @@ journalctl -u polycopy-engine-canary.service --since '-10 min' --no-pager
 Success must explicitly include `DRY RUN: no order was submitted to
 Polymarket.` plus a byte-identical-signature result and an expected order ID.
 The unit has no `[Install]` section, so it cannot be enabled as a timer. A
-successful signing dry run is optional diagnostic evidence; it does not alter
+successful signing dry run records construction behavior; it does not alter
 persistent-service configuration.
 
 ## Evidence, backups, and operation
 
-Keep raw canary artifacts and the future SQLite database only on the server,
+Keep raw canary artifacts and the SQLite database only on the server,
 with root-only permissions. Before each migration or release promotion, make a
 timestamped, SQLite-consistent backup using SQLite's `.backup` command; verify
 the copied database opens and run an integrity check before relying on it.

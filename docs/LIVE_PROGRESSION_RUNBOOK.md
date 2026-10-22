@@ -1,128 +1,22 @@
-# Persistent execution and optional live-progression runbook
+# Persistent runtime reference
 
-This runbook describes persistent execution configuration and optional
-diagnostics. Phase 0.5 canary and GHOST evidence are not prerequisites for
-starting the persistent service.
+Use [OPERATIONS](OPERATIONS.md) for service/release commands and
+[OPS_PANEL](OPS_PANEL.md) to edit unified `trading-config.json`. This reference
+covers initialization, dashboard access and recovery. Diagnostic setup and
+observation procedures live in [DIAGNOSTICS](DIAGNOSTICS.md).
 
-## Optional diagnostics and operational hygiene
+## Configuration model
 
-1. A Phase 0.5 real matched canary can prove whether
-   `GET /data/trades.taker_order_id` equals the persisted precomputed ID.
-2. A current commit review, remote build, and verified SQLite `.backup` are
-   recommended before a release change.
-3. A 12-hour GHOST timer window can identify mismatches and run gaps.
-4. The signing key should be a new server-local credential, not a key ever pasted in
-   chat. The credential file is root-owned mode `0600`; it contains only
-   `POLYCOPY_CLOB_PRIVATE_KEY` and optional complete L2 fields.
+`copy_persistent` runs the persistent engine. The panel exports the current
+ledger configuration, previews edits on a database copy and applies confirmed
+changes through `copy_config_apply` and `persistent_control reconfigure`.
+`persistent-public.env` is generated from the unified configuration; per-order
+limits, rolling budgets and window lengths are configured values.
 
-## Persistent production-test mode
-
-`copy_persistent` is the separate always-on runner for the current controlled
-production test. Do not emulate persistence by restarting `copy_run`.
-
-The public persistent file is `/etc/polycopy-engine/persistent-public.env`.
-The file defines the complete enabled leader set, a one-USDC per-order cap,
-and the operator-selected rolling 24-hour budget. The budget is an explicit
-positive decimal, persisted in the database, and is not silently capped by
-the binary. Raising it is a risk decision; it does not bypass the separate
-strict balance/allowance check before every order.
-
-```text
-POLYCOPY_ENGINE_EXECUTE=yes
-POLYCOPY_PERSISTENT_EXECUTE=yes
-POLYCOPY_DB_PATH=/var/lib/polycopy-engine/polycopy.sqlite
-POLYCOPY_PERSISTENT_ACCOUNT_ID=1
-POLYCOPY_PERSISTENT_ALLOWED_LEADER_IDS=1,2,3
-POLYCOPY_PERSISTENT_MAX_ORDER_NOTIONAL=1
-# Account 24-hour cumulative-turnover circuit breaker, not an exposure cap.
-# Settled fills remain counted until this window rolls off; leader policies
-# below provide the normal 10-minute throughput limits.
-POLYCOPY_PERSISTENT_ROLLING_BUDGET_USDC=[positive decimal, for example 600]
-POLYCOPY_PERSISTENT_BUDGET_WINDOW_SECONDS=86400
-POLYCOPY_PERSISTENT_TICK_SECONDS=1
-# REST is low-frequency audit/reconciliation only; WS is the realtime trigger.
-POLYCOPY_PERSISTENT_BACKFILL_EVERY_SECONDS=600
-POLYCOPY_CLOB_SIGNATURE_TYPE=gnosis_safe
-POLYCOPY_CLOB_FUNDER=[configured funder address]
-```
-
-`copy-public.env`, `copy_run`, and the removed `copy_setup` command are legacy
-bounded-run surfaces. They are not the initializer or configuration source for
-this persistent production-test workflow. Do not create a `copy-public.env` or
-mix its old scattered `POLYCOPY_ACCOUNT_ID` / `POLYCOPY_MAX_*` values into the
-persistent service.
-
-## Database configuration
-
-With `polycopy-engine-persistent.service` stopped, use
-`copy_config_apply` for both a fresh database and later safe configuration
-reconciliation. It replaces the former `copy_setup` and `copy_policy_setup`
-tools. The command is derive-only with respect to CLOB authentication: it
-derives the existing signer address but cannot prepare, sign, submit, cancel,
-or modify a venue order. It takes the engine lock, so it refuses to run while
-either execution runner owns the database.
-
-Store a root-owned, non-secret JSON file outside Git, for example
-`/etc/polycopy-engine/trading-config.json`:
-
-```json
-{
-  "account": {
-    "label": "controlled-test-account",
-    "signature_type": "gnosis_safe",
-    "funder_address": "0x<funded-safe-address>"
-  },
-  "leaders": [
-    {
-      "label": "leader-one",
-      "enabled": true,
-      "addresses": ["0x<leader-address>"],
-      "policy": {
-        "max_signal_age_seconds": 3,
-        "decision_window_seconds": 3,
-        "price_tolerance_bps": 0,
-        "tick_size": "0.01",
-        "min_price": "0.01",
-        "max_price": "0.99",
-        "max_order_notional": "1",
-        "min_leader_trade_size": "0"
-      }
-    }
-  ]
-}
-```
-
-Run `copy_config_apply` only through a root systemd scope that supplies the
-same protected credential file as the persistent service. Do not source the
-private-key file into an interactive shell. The invocation needs the database
-path, the JSON path, and an explicit maximum configuration ceiling:
-
-```sh
-systemd-run --wait --collect --pipe \
-  --unit=polycopy-engine-config-apply \
-  --property='EnvironmentFile=/etc/polycopy-engine/persistent-public.env' \
-  --property='LoadCredential=polycopy-copy-secrets:/etc/polycopy-engine/credentials/copy-secrets.env' \
-  --setenv=POLYCOPY_SETUP_CONFIG=/etc/polycopy-engine/trading-config.json \
-  --setenv=POLYCOPY_CONFIG_MAX_NOTIONAL_CEILING=1 \
-  /opt/polycopy-engine/current/target/release/copy_config_apply
-```
-
-The command prints `CONFIG_APPLIED:` followed by an auditable summary. It may
-add or disable leader aliases and update leader policy. Once activity exists,
-it refuses to change the account's `funder_address` or `signature_type`; add a
-new account instead. It never deletes historical configuration or ledger rows.
-
-The file is the complete leader set, not a patch: leaving an existing leader
-out disables that leader (and preserves its historical lots and ledger rows).
-Keep every leader that should remain active in the JSON every time it is
-reapplied.
-
-`POLYCOPY_PERSISTENT_MAX_ORDER_NOTIONAL` remains an independent runtime gate:
-it must be positive and no greater than the account rolling budget
-(`POLYCOPY_PERSISTENT_ROLLING_BUDGET_USDC`). A runnable intent whose
-persisted leader-policy snapshot is above this cap fails closed. The example
-retains 1 USDC; raising it to 5 is an explicit configuration change, not an
-automatic service activation.
+Configuration application reconciles the complete leader set. Omitted leaders
+are disabled while lots and ledger history remain. The rationale is recorded in
+[ADR 0001](adr/0001-trading-config-apply-is-declarative.md). Once activity exists,
+changing the account's funder or signature type requires a new account.
 
 ## Read-only terminal dashboard
 
@@ -152,9 +46,8 @@ runtime configuration once, using exactly the values in
 /opt/polycopy-engine/current/target/release/persistent_control init-config
 ```
 
-For a later leader-set or budget change, stop the persistent service, back up
-the database, update both the Trading Config and `persistent-public.env`, then
-run the code-owned reconfiguration command:
+For later leader-set or budget changes, use the panel apply flow described in
+[OPS_PANEL](OPS_PANEL.md). Its runtime synchronization step calls:
 
 ```sh
 /opt/polycopy-engine/current/target/release/persistent_control reconfigure
@@ -172,8 +65,8 @@ unresolved reconciliation case, or any `submitting`/`uncertain` attempt. Before
 each order submit, it atomically reserves the persisted `planned_notional_usdc`
 and marks the attempt `submitting`. A definitive rejection releases that
 reservation; an uncertain submission remains counted against the account
-24-hour cumulative-turnover circuit breaker until it is reconciled or its
-timestamp ages out. This is deliberately a daily turnover limit, not a
+configured rolling-turnover budget until it is reconciled or its
+timestamp ages out. This is a rolling turnover limit, not a
 position/exposure limit; per-leader budgets are the normal short-window
 throughput controls.
 

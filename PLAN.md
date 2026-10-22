@@ -1,6 +1,6 @@
 # Current work
 
-Iteration: consolidate panel documentation and remove obsolete project-origin text.
+Iteration: consolidate current entry points and diagnostic/runtime references.
 Migrated on 2026-10-23 from repository records; production was not queried.
 [Latest deployment record](RELEASES.md) records a paused installation. This plan
 neither authorizes a resume nor treats a merged change as deployed.
@@ -27,6 +27,7 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 | OPS-02 | Establish evidence for the panel apply/rollback workflow on the target host; local tests do not prove production use | Needs verification; any writes require owner scope | Unassigned | | [Panel](docs/OPS_PANEL.md) |
 | OPS-03 | Assess pre-build disk checks and release-retention policy; current deploy script preserves old releases, so automatic deletion needs a separate decision | Backlog | Unassigned | | [Operations](docs/OPERATIONS.md) |
 | CONFIG-01 | Identify whether the old local trading-config copy still exists and is used before proposing removal; verify old leader-setting requests against current intent | Needs verification | Unassigned | | [Historical plan](docs/archive/ops-panel-implementation.md) |
+| DOC-03 | Replace stale phase narrative in README, centralize diagnostic commands and reconcile runtime guidance | Ready for review | Documentation agent | `docs/entry-cleanup` (based on PR #11) | [Navigation](docs/README.md), [diagnostics](docs/DIAGNOSTICS.md) |
 
 Previously listed WS/REST, venue-funding and notification implementation rows
 are not carried forward as pending releases: deployment/integration history
