@@ -27,7 +27,7 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 | OPS-02 | Establish evidence for the panel apply/rollback workflow on the target host; local tests do not prove production use | Needs verification; any writes require owner scope | Unassigned | | [Panel](docs/OPS_PANEL.md) |
 | OPS-03 | Assess pre-build disk checks and release-retention policy; current deploy script preserves old releases, so automatic deletion needs a separate decision | Backlog | Unassigned | | [Operations](docs/OPERATIONS.md) |
 | CONFIG-01 | Identify whether the old local trading-config copy still exists and is used before proposing removal; verify old leader-setting requests against current intent | Needs verification | Unassigned | | [Historical plan](docs/archive/ops-panel-implementation.md) |
-| DOC-03 | Replace stale phase narrative in README, centralize diagnostic commands and reconcile runtime guidance | Ready for review | Documentation agent | `docs/entry-cleanup` (based on PR #11) | [Navigation](docs/README.md), [diagnostics](docs/DIAGNOSTICS.md) |
+| DOC-03 | Replace stale phase narrative in README, centralize diagnostic commands and reconcile runtime guidance | Ready for review | Documentation agent | `docs/entry-cleanup` / [PR #12](https://github.com/karabobo/polycopy-engine/pull/12) (based on PR #11) | [Navigation](docs/README.md), [diagnostics](docs/DIAGNOSTICS.md) |
 
 Previously listed WS/REST, venue-funding and notification implementation rows
 are not carried forward as pending releases: deployment/integration history
