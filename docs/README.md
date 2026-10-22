@@ -11,7 +11,7 @@ production state. Operations still require the authorization in AGENTS.
 |---|---|---|
 | Project and local commands | [README](../README.md) | Build and entry points; phase narratives are background |
 | Vocabulary | [CONTEXT](../CONTEXT.md) | Shared domain terms |
-| Implementation intent | [Blueprint](COPY_ENGINE_BLUEPRINT.md) | Existing specification; opening legacy project names need cleanup, not a change of project identity |
+| Implementation intent | [Blueprint](COPY_ENGINE_BLUEPRINT.md) | Execution intent and financial correctness; phase labels organize the design |
 | Execution lanes | [Concurrency](CONCURRENT_EXECUTION.md) | Runner design and residual risks; old shadow-funding reviews are historical |
 | Signal ingestion | [Dual activity](DUAL_ACTIVITY_EXECUTION.md) | WS/REST canonical events and durable planning |
 | Operations | [Operations](OPERATIONS.md), [panel](OPS_PANEL.md) | Operator commands and configuration |
@@ -62,8 +62,8 @@ Keep these at their existing paths for now. Their old "live", "pending" or
   [Phase 7 verification](PHASE_7_VERIFICATION.md). A template is not a completed test.
 - Design history: [live handoff](LIVE_EXECUTION_HANDOFF.md),
   [DRADIS reference baseline](DRADIS_REFERENCE_BASELINE.md),
-  [panel implementation plan](OPS_PANEL_PLAN.md). Reconcile panel pending items
-  with implementation/deployments under DOC-02 before treating them as work.
+  [panel implementation history](archive/ops-panel-implementation.md).
+  Remaining panel/deployment checks are tracked in PLAN.
 - Superseded alternative: [block-anchored collateral](BLOCK_ANCHORED_COLLATERAL.md).
   It is not a merge prerequisite for the accepted venue-funding model.
 - [Concurrency review archive](archive/concurrency-review-history.md) preserves
@@ -112,6 +112,6 @@ Keep these at their existing paths for now. Their old "live", "pending" or
   intact; no mandatory document-state enums, full inventory schema or new CI gate
   is introduced by this migration.
 
-Known wording drift is handled when the topic is next touched, rather than by a
+Remaining wording drift is handled when the topic is next touched, rather than by a
 mass rewrite. If a stale statement affects the current task's safety or correctness,
 resolve it before relying on it; historical text does not override AGENTS.

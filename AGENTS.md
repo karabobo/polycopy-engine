@@ -1,11 +1,5 @@
 # polycopy-engine
 
-`polycopy-engine` is a standalone Polymarket copy-execution engine. It is not a
-DRADIS fork, not PolyHermes, and not part of the `pm-robot` wallet-research
-pipeline. DRADIS may be read as a reference for selected venue concepts, but its
-source and history must not be copied into this repository without an explicit
-decision.
-
 ## Start here
 
 Read [PLAN.md](PLAN.md) for current work, [docs/README.md](docs/README.md) for
