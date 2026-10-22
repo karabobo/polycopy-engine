@@ -14,7 +14,7 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 
 | ID | Task / completion evidence | State | Owner | Branch / PR | Relevant reference / ADR |
 |---|---|---|---|---|---|
-| DOC-01 | Consolidate entry points, migrate STATUS, verify links and unchanged safety clauses | Ready for review | Documentation agent | `docs/governance-foundation` | [Navigation](docs/README.md) |
+| DOC-01 | Consolidate entry points, migrate STATUS, verify links and unchanged safety clauses | Ready for review | Documentation agent | `docs/governance-foundation` / [PR #10](https://github.com/karabobo/polycopy-engine/pull/10) | [Navigation](docs/README.md) |
 | OPS-01 | Decide rollback procedure for migration 0023; verify binary/schema compatibility rather than assuming a symlink rollback | Owner decision needed | Owner; implementation unassigned | | [Concurrency](docs/CONCURRENT_EXECUTION.md) |
 | EXEC-01 | Verify current proportional SELL implementation/review/release status before scheduling remaining work | Needs verification | Unassigned | `fix/proportional-sell` (legacy record) | [Blueprint](docs/COPY_ENGINE_BLUEPRINT.md) |
 | EXEC-02 | Decide whether the share-capped FAK canary is still needed; execution requires owner authorization | Owner decision needed | Owner | | [Canary evidence/procedure](docs/PHASE_0_5_CANARY_REPORT.md) |
