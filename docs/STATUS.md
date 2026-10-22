@@ -84,6 +84,10 @@ on the replacement run passing all jobs.
 
 ## In progress
 
+Documentation governance is open on `docs/governance-foundation`, based on
+`4f714e5`. Inventory and lifecycle contract tests reproduce the missing
+document registry before the documentation repair. This is local work only.
+
 | Item | Owner | Branch | Notes |
 |---|---|---|---|
 | Feishu source and refusal details | deployed | `codex/notify-execution-reasons`, off `0afba6c` | PR #6 merged after green CI and dual final review. Red-first regressions cover REST participation, mixed batches, refusal amounts and market context. Only currently record-only REST is summarized; absent work does not prove expiry. Cards distinguish rolling limits, per-order principal, collateral, market minimums, duplicate direction and stale signals; recorded amounts show need/remaining/shortfall. Safe REST Debug parsing fills missing WS metadata; refusal counts survive threshold crossings. 27 Python tests, 668 Rust tests and all-target Clippy pass. Notifier `405c532` deployed 2026-10-19 02:02 with cursor preserved and script checksum verified. Trading engine process/config unchanged; no migration. Existing global send cap retained. See `RELEASES.md`. |
