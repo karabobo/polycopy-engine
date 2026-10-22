@@ -23,6 +23,7 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 | FUND-01 | Measure venue balance-read lag and refusal/uncertain rates; do not infer block-bound settlement consistency | Backlog | Unassigned | | [Concurrency](docs/CONCURRENT_EXECUTION.md) |
 | REVIEW-01 | Obtain full review report and triage remaining Medium/Low items beyond M1/M2/M5 | Blocked on review report | Unassigned | | |
 | RESEARCH-01 | Review leader 2/3/4 sizing, slippage, fees, latency, SELL following and P&L over an identified settings/window | Backlog | Unassigned | | [Research method](docs/POLYMARKET_PUBLIC_OUTCOME_AND_PNL_RESEARCH.md) |
+| INGEST-01 | Assess conflicting valid outcome indices between feeds and historical unsupported-index rows; sentinel rejection does not resolve or replay them | Backlog | Unassigned | | [Dual activity](docs/DUAL_ACTIVITY_EXECUTION.md), [deployment limits](RELEASES.md) |
 | DOC-02 | Reconcile stale panel-plan claims and blueprint identity wording when those topics are next touched; verify unresolved actions before carrying them forward | Backlog | Unassigned | | [Panel plan](docs/OPS_PANEL_PLAN.md), [blueprint](docs/COPY_ENGINE_BLUEPRINT.md) |
 
 Previously listed WS/REST, venue-funding and notification implementation rows
