@@ -1,9 +1,10 @@
-//! Core local-safety primitives for the copy-execution engine.
+//! Safety-first Polymarket copy-execution engine.
 //!
-//! `venue` has no order-submission surface (see that module's own doc
-//! comment). The only order-writing code in this crate is the narrowly
-//! scoped Phase 0.5 canary in `canary_run`, gated behind an explicit
-//! operator-set environment variable — see `src/bin/canary_probe.rs`.
+//! Production runs through `copy_persistent`; `copy_run` is a bounded execution
+//! entry point and `canary_run` is a separately authorized live probe. The venue
+//! execution adapter can submit orders. Runtime gates, persisted decisions,
+//! account binding and the engine lock constrain live execution; see
+//! `docs/COPY_ENGINE_BLUEPRINT.md` and `RELEASES.md`.
 
 pub mod canary;
 pub mod engine_lock;

@@ -7,9 +7,23 @@ Hand-off specifications live with the owner's reviewer; the file name is given w
 ## Architecture governance (2026-10-24)
 
 In progress on `codex/architecture-governance`, based on deployed `a2e908b`.
-A structural regression checks that production venue modules do not depend on
-application policy or SQLx. The base currently violates this boundary in
-adapter account binding and signed GTD identity imports. Archyl's reported 42%
+Regression commit `94cdbad` fails on the deployed source for two production
+venue dependencies on application policy/SQLx. Account binding now lives in the
+application layer with unchanged call sites and error behavior; signed GTD
+identity imports its envelope from the canonical venue contract. CI uses locked
+dependencies; blueprint and module summaries identify the standalone engine,
+SQLite ledger and persistent production entry point; README now describes
+eligible REST execution rather than obsolete WS-only admission. All 672 locked
+all-features Rust tests, all-target Clippy with warnings denied and 43 Python
+tests pass. No runtime dependency, migration, vendor semantics, order form,
+network call or production change. `syn` is a test-only parser dependency.
+
+Archyl system/runtime/database descriptions were corrected in place. Remaining
+model work: reconcile logical C4 containers with the scanner's `Src` container,
+then verify component source mappings and relationship technologies. The 182
+missing-item report must not be treated as 182 absent implementations. Archyl
+conformance returned no violations but no evaluated-rule list; it is not a
+substitute for the repository's executable boundary and financial tests. Archyl's reported 42%
 matching score also includes missing-parent-container detections; it is not
 proof that the reported missing components are absent from the repository.
 No production changes are authorized by this work.

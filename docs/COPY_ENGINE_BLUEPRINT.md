@@ -1,19 +1,54 @@
-# DRADIS Copy Engine Blueprint
+# Polycopy Engine Blueprint
 
 **Status:** implementation specification; persistent execution is controlled by runtime safeguards
 **Scope:** one account, multiple leaders, leader-specific policy, Polymarket Intl CLOB
 **Out of scope:** pm-robot integration, automated leader import, paper trading, multi-instance HA,
 generic multi-venue support, and proportional leader exits in the first release.
 
-This document is the repository source of truth for the PolyHermes-to-DRADIS copy
-engine rebuild. It replaces external planning artifacts. `pm-robot` remains a
+This document is the implementation specification for the standalone
+`polycopy-engine`. DRADIS is a read-only reference, not this project's source or
+lineage. Current deployment and work status are recorded in `RELEASES.md` and
+`docs/STATUS.md`; phase sections below describe the original implementation sequence. `pm-robot` remains a
 research product; it neither starts this engine nor changes its configuration.
+
+## Runtime and dependency map
+
+- `src/bin/copy_persistent.rs` / `polycopy-engine-persistent.service`: production
+  execution entry point, one engine process with persisted execution lanes.
+- `src/bin/copy_run.rs`: bounded execution entry point; not a second production
+  worker to run alongside the persistent service against the same database.
+- `src/copytrading/ingest/`: Activity WS and REST normalize into the shared
+  canonical event ledger. `plan.rs`, `runner.rs`, and `orchestrate/` turn durable
+  work into prepared attempts, submissions, polling and reconciliation.
+- `src/venue/`: execution contracts, receipts, strict readers and venue adapters.
+  Production modules must not depend on `copytrading` or SQLx. Account-to-ledger
+  binding belongs in `src/copytrading/account_identity.rs`; venue adapters expose
+  their authenticated identity without querying the application database.
+- `src/copytrading/db.rs` and `migrations/`: SQLx **SQLite**, with WAL and versioned
+  migrations. There is no PostgreSQL service in this implementation.
+- `src/copytrading/ops/`, `control_tower.rs`, and `tools/notify/`: operational
+  interfaces and reporting. Operator-authorized configuration/recovery actions
+  are distinct from read-only reporting.
+- Canary, ghost verification and book sampling are separate diagnostic tools;
+  their presence in a C4 diagram does not establish that they are live services.
+
+The venue dependency boundary is checked by `tests/architecture_boundaries.rs`
+using parsed Rust production modules, including feature-gated modules. Test-only
+modules may use application fixtures. This structural check supplements the
+financial behavior/replay suite; it does not prove safe live trading.
+
+C4 logical components must map to the actual paths and deployed entry points
+above. A scanner's missing-parent-container result requires checking its source
+mapping before treating child components as missing implementation. Model labels
+and scores do not override the implementation specification or release record.
 
 ## 1. Release Position and Non-Negotiable Invariants
 
 The engine may be built and operated when its explicit runtime safeguards are
 satisfied. Phase 0.5 canary and Phase 7 GHOST evidence are optional diagnostics,
-not prerequisites for starting persistent execution.
+not prerequisites to repeat before every persistent startup. A new order form
+still requires its own owner-approved canary before live use, as required by
+`AGENTS.md`.
 
 1. **Leader events are durable facts.** A WebSocket, `broadcast`, or `mpsc`
    message is only a notification. The durable event ledger is the only input to

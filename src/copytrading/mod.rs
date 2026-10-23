@@ -1,11 +1,9 @@
-//! Phase 1 (durable account/leader state, section 6) through Phase 6
-//! (Squadron, CAG, and Control Tower, section 11) of
-//! `docs/COPY_ENGINE_BLUEPRINT.md`.
+//! Durable ingestion, planning, execution, reconciliation and operations.
 //!
-//! Schema covers every table blueprint section 6 lists.
-//! Live venue writes live behind `CopyExecution` / `execute_one_intent` and
-//! the `copy_run` binary, gated by `POLYCOPY_ENGINE_EXECUTE=yes`. Tests use
-//! fakes and never contact the venue.
+//! `copy_persistent` runs the production scheduler; `copy_run` is bounded.
+//! Venue writes use the dedicated `CopyExecution` contract, with persisted
+//! decisions, account binding and runtime safety gates. SQLite is the durable
+//! ledger; channels are wakeups. See `docs/COPY_ENGINE_BLUEPRINT.md`.
 
 pub mod control_tower;
 pub mod db;

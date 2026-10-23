@@ -1,7 +1,7 @@
 # polycopy-engine
 
 `polycopy-engine` is the standalone implementation project for a Polymarket copy engine.
-It begins with the financial-correctness blueprint in
+Its implementation specification is
 [`docs/COPY_ENGINE_BLUEPRINT.md`](docs/COPY_ENGINE_BLUEPRINT.md).
 
 The project uses DRADIS as a read-only reference for selected venue concepts. It
@@ -15,7 +15,14 @@ both a narrow Phase 0.5 canary and a bounded copy-execution binary. Persistent
 execution is governed by its explicit runtime configuration and safety limits;
 Phase 0.5 and GHOST are optional diagnostic evidence, not startup permission.
 
-## Current development status
+Production uses `copy_persistent` and the SQLite ledger. See
+[`RELEASES.md`](RELEASES.md) for the deployed commit and authorization state,
+[`docs/STATUS.md`](docs/STATUS.md) for current work, and the blueprint's runtime
+map for module ownership. The phase descriptions below are implementation
+history, not the current deployment plan. New order forms still require an
+owner-approved canary before live use.
+
+## Implementation history
 
 Phase 0 is closed (2026-08-30). Phase 0.5 canary and GHOST records are retained
 as optional diagnostics; they do not block persistent execution. The
@@ -277,8 +284,10 @@ available field rules that out entirely.
   distinct events from 500 fetched real activity rows for a real address
   (the 500th was the duplicate-transaction-hash fill described above,
   ingested as its own event once the fix above landed).
-  REST observations are durable audit/recovery data only: only a matching
-  Activity WS observation may make the canonical event executable.
+  Eligible fresh REST and Activity WS observations share canonical events and
+  the durable execution queue. Historical/out-of-bound observations remain
+  record-only; source provenance alone does not determine executability.
+  Unsupported outcome indices are rejected at the shared ingestion boundary.
 
 One easy-to-miss setup requirement: `rustls` 0.23+ does not select a default
 crypto backend on its own, and without installing one every TLS connect
@@ -369,7 +378,7 @@ The `execute` feature includes `polycopy_engine::copytrading::reconcile`
 venue. It defines a generic `CopyExecution` trait —
 `position_for_token_strict`, `order_for_receipt`,
 `query_prepared_envelope`, and `submit_exact_envelope`. The `execute` feature
-implements this adapter only for the bounded `copy_run` process. It accepts
+provides this adapter to both `copy_persistent` and bounded `copy_run`. It accepts
 one persisted envelope and never rebuilds it after a transport error. See
 [`docs/LIVE_PROGRESSION_RUNBOOK.md`](docs/LIVE_PROGRESSION_RUNBOOK.md).
 

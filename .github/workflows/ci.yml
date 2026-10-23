@@ -38,13 +38,13 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
 
       - name: Build (all features)
-        run: cargo build --all-features --tests
+        run: cargo build --all-features --tests --locked
 
       - name: Test (all features)
-        run: cargo test --all-features
+        run: cargo test --all-features --locked
 
       - name: Clippy (deny warnings)
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
 
   security_and_unit_policy:
     runs-on: ubuntu-latest

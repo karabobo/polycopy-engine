@@ -50,6 +50,14 @@ pub struct IntlClobCopyAdapter {
     markets: std::sync::Arc<tokio::sync::Mutex<HashMap<String, (tokio::time::Instant, polymarket_client_sdk_v2::clob::types::response::MarketResponse)>>>,
 }
 
+/// Credential identity exposed only to the application's startup binding check.
+/// Deliberately has no Debug implementation: identities should not enter logs.
+pub(crate) struct AuthenticatedIdentity {
+    pub signer: String,
+    pub funder: Option<String>,
+    pub signature_type: &'static str,
+}
+
 impl IntlClobCopyAdapter {
     pub async fn from_env() -> Result<Self, CopyAdapterError> {
         let systemd_secrets = load_systemd_secret_credential()?;
@@ -133,20 +141,21 @@ impl IntlClobCopyAdapter {
         })
     }
 
-    /// Validate the actual authenticated configuration, not a second reading
-    /// of environment variables. This must precede balance/history/sign calls.
-    pub async fn verify_account_identity(&self, pool: &sqlx::SqlitePool, account_id: i64)
-        -> Result<(), crate::copytrading::persistent::PersistentError> {
-        let kind = match self.signature_type {
+    /// Read the already authenticated identity without consulting application
+    /// policy, the ledger, environment variables, or the network.
+    pub(crate) fn authenticated_identity(&self) -> Result<AuthenticatedIdentity, &'static str> {
+        let signature_type = match self.signature_type {
             SignatureType::Eoa => "eoa",
             SignatureType::Proxy => "proxy",
             SignatureType::GnosisSafe => "gnosis_safe",
             SignatureType::Poly1271 => "poly1271",
-            _ => return Err(crate::copytrading::persistent::PersistentError::Config("unsupported signature type".into())),
+            _ => return Err("unsupported signature type"),
         };
-        let funder = self.funder.map(|value| value.to_string());
-        crate::copytrading::account_identity::verify_account_identity(pool, account_id,
-            &self.signer.address().to_string(), funder.as_deref(), kind).await
+        Ok(AuthenticatedIdentity {
+            signer: self.signer.address().to_string(),
+            funder: self.funder.map(|value| value.to_string()),
+            signature_type,
+        })
     }
 
     /// Populate the signing client's own metadata caches; never builds or signs.

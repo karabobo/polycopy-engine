@@ -2,7 +2,7 @@
 use std::str::FromStr;
 use alloy::primitives::{Address, B256, U256};
 use polymarket_client_sdk_v2::{clob::types::{OrderPayload, OrderV2}, POLYGON};
-use crate::{copytrading::PreparedOrderEnvelope, venue::{gtd_chain_evidence::EXCHANGES, order_hash::{expected_order_id, ExchangeAddresses}}};
+use crate::{venue::execution_contract::PreparedOrderEnvelope, venue::{gtd_chain_evidence::EXCHANGES, order_hash::{expected_order_id, ExchangeAddresses}}};
 
 pub fn verify_v2_identity(envelope: &PreparedOrderEnvelope, funder: &str, neg_risk: bool) -> Result<String,String> {
     let fail = || "persisted signed V2 identity mismatch or unsupported format".to_owned();
