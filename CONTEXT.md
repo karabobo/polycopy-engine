@@ -1,6 +1,9 @@
 # Polycopy Engine
 
-A Polymarket copy-trading engine that watches specific traders' on-chain activity and mirrors it into a bounded set of an operator's own orders.
+A Polymarket copy-execution engine that ingests Leader trades through Activity WS and REST and mirrors eligible events into bounded Account orders. On-chain data is confirmation/audit only; it does not create executable Leader events.
+
+See [AGENTS.md](AGENTS.md) for workflow and permissions, and the
+[document index](docs/README.md) for current references.
 
 ## Language
 

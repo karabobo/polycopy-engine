@@ -17,7 +17,7 @@ schedule, run the crash-left recovery gate, start supervised ingest and the
 metadata warmers, then drive the runner and render its report.
 
 That split exists because the loop was previously untestable -- reverting it
-to the old behaviour passed every test (recorded in `docs/STATUS.md`). It is
+to the old behaviour passed every test (recorded in `docs/archive/concurrency-review-history.md`). It is
 now driven directly by `tests/concurrent_execution.rs` through the same
 functions production calls.
 

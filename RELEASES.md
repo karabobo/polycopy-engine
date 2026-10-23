@@ -11,6 +11,35 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## a2e908b — 2026-10-20 15:52 (trading remains paused)
+
+- **Source:** PR #8 merged the reviewed unresolved-outcome guard and previously
+  approved operations tooling. Every PR CI job and the post-merge main CI
+  passed. The archived main commit has the same source tree as the reviewed
+  and tested feature head; test/fix history was preserved.
+- **Fix:** reject unsupported outcome indices at the shared WS/REST boundary
+  before durable event/queue writes. Valid canonical keys, price precision,
+  sizing, policy and order forms are unchanged. No new runtime network call.
+- **Build/install:** native Linux all-features locked release build completed
+  in 10m 09s; ten required ELF binaries were verified before atomically switching
+  `current`. The compiled guard and embedded commit were checked. Local release
+  tag: `prod-20261020-a2e908b`.
+- **Pause preserved:** deployment was explicitly authorized, resuming was not.
+  The engine service was not started or restarted, and its existing pause
+  reason was retained. The newly installed read-only `persistent_control status`
+  confirmed it is paused. No live submission or canary was attempted.
+- **State checks:** fingerprints of every database table matched before/after
+  installation. The trading-configuration and notifier-script checksums also
+  matched; notifier and sampler kept their existing processes. No unfinished
+  attempts, queue backlog or open cases. Persisted lane count stays 3.
+- **Verification boundary:** local 670 Rust tests, 43 Python tests, all-target
+  Clippy, dual independent review and Linux CI passed. This is verified paused
+  installation, not evidence of post-deploy live fills. Existing duplicate fills
+  and holdings are unchanged; legitimate-index conflicts remain outside this
+  specific sentinel fix.
+- **Migration/backup:** no migration, schema remains 26. Consistent,
+  integrity-checked mode-0600 backup labeled `pre-outcome-guard-release` retained.
+
 ## Operations only: duplicate-signal pause — 2026-10-20 15:23
 
 - **Owner action:** explicitly requested pausing and repairing duplicate WS/REST
@@ -23,8 +52,8 @@ Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
   regression demonstrated the additional submit on the old code and no extra
   submit with the guard. Local verification: 670 Rust tests, 43 Python tests,
   all-target Clippy, and two independent reviews pass.
-- **Not a deployment:** the live binary remains `10fc66e`; this repair has not
-  been installed, pushed or merged. No automatic resume is authorized. Persisted
+- **At the pause:** the installed binary was still `10fc66e`; the repair had not
+  yet been installed, pushed or merged. No automatic resume is authorized. Persisted
   lane count remains 3; no policy, reservation, receipt or lot was rewritten,
   and no corrective sale was submitted.
 - **Backup:** a consistent, integrity-checked mode-0600 schema-26 snapshot
@@ -122,7 +151,7 @@ Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 ## 0ce6279 — 2026-10-10 03:59 (`release/per-order-cap`)
 
 - **Per-order cap:** the hidden 10 USDC code constant is removed. `runtime.max_order_notional_usdc` is the only per-order limit, bounded by the account rolling budget. The panel warns when any per-order cap more than doubles in one edit.
-- **Docs:** current-state `AGENTS.md`, `RELEASES.md`, `docs/STATUS.md`.
+- **Docs:** current-state `AGENTS.md`, `RELEASES.md`, `docs/STATUS.md` (historical path; current work is in [PLAN.md](PLAN.md)).
 - **CI:** the isolated systemd unit check passes again (placeholders for `book_sampler` and `python3`, host target units copied into the isolated root).
 - **Migration:** none.
 

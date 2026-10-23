@@ -1,15 +1,14 @@
-# Polycopy Engine Blueprint
+# Copy Engine Blueprint
 
 **Status:** implementation specification; persistent execution is controlled by runtime safeguards
 **Scope:** one account, multiple leaders, leader-specific policy, Polymarket Intl CLOB
 **Out of scope:** pm-robot integration, automated leader import, paper trading, multi-instance HA,
 generic multi-venue support, and proportional leader exits in the first release.
 
-This document is the implementation specification for the standalone
-`polycopy-engine`. DRADIS is a read-only reference, not this project's source or
-lineage. Current deployment and work status are recorded in `RELEASES.md` and
-`docs/STATUS.md`; phase sections below describe the original implementation sequence. `pm-robot` remains a
-research product; it neither starts this engine nor changes its configuration.
+This document describes execution intent and financial correctness. See
+[documentation navigation](README.md) for related topics, [PLAN](../PLAN.md)
+for current work and [RELEASES](../RELEASES.md) for recorded deployments.
+Phase labels organize the design; they are not a current task backlog.
 
 ## Runtime and dependency map
 
@@ -479,10 +478,10 @@ it never becomes an empty balance.
 - Receipt finalization is idempotent under duplicate API reads and crash recovery.
 - A token query error blocks the key and produces a visible case.
 
-## 11. Phase 6: Squadron, CAG, and Control Tower
+## 11. Phase 6: Configuration and Control Tower
 
-The copy pipeline owns execution. DRADIS Squadron/CAG objects provide configuration
-and read-only status only.
+The copy pipeline owns execution. Configuration is applied through the setup
+and operator paths; Control Tower exposes read-only status and traceability.
 
 - A `CopyStrategyStatusShim` always returns `NoSignal`; it displays leader status,
   intents, attempts, lots, reservations, and reconciliation cases.

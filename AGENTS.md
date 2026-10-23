@@ -1,24 +1,30 @@
 # polycopy-engine
 
-`polycopy-engine` is a standalone Polymarket copy-execution engine. It is not a
-DRADIS fork, not PolyHermes, and not part of the `pm-robot` wallet-research
-pipeline. DRADIS may be read as a reference for selected venue concepts, but its
-source and history must not be copied into this repository without an explicit
-decision.
+## Start here
 
-## Current State (keep this section true)
+Read [PLAN.md](PLAN.md) for current work, [docs/README.md](docs/README.md) for
+relevant references and maintenance conventions, and [RELEASES.md](RELEASES.md)
+for recorded deployments. Inspect the actual branch/worktrees before starting;
+a release record is not a live health check.
 
-- **Live:** the engine places real orders for one account through
-  `copy_persistent` (systemd unit `polycopy-engine-persistent`). The deployed
-  commit, its migrations and the config changes made after each deploy are
-  recorded in `RELEASES.md`.
-- **Open work:** `docs/STATUS.md` lists what is in progress, what is waiting for
-  an owner decision, and what is fixed. Read it before starting work, and update
-  it in the same commit that fixes or opens an item.
-- **Phases:** Phases 0–6 of the blueprint are implemented and Phase 7
-  verification is recorded in `docs/PHASE_7_VERIFICATION.md`. Phase-era
-  handoffs (for example `docs/LIVE_EXECUTION_HANDOFF.md`) are historical; do not
-  plan work from them.
+- Use [CONTEXT.md](CONTEXT.md) for domain terms and the
+  [blueprint](docs/COPY_ENGINE_BLUEPRINT.md) for implementation intent.
+  The navigation distinguishes current references from historical evidence.
+- Work in an independent worktree. The coordinator records task ownership in
+  PLAN; agents keep implementation progress and verification in commits/PRs.
+  Coordinate overlapping scope before integrating changes. PLAN is an overview,
+  not a cross-worktree lock.
+- Update PLAN at assignment, substantive blocking/unblocking, merge completion
+  or cancellation. Update affected topic docs in the implementation PR.
+- ADRs record owner decisions with lasting constraints or high reversal cost.
+  Ordinary implementation choices belong in PRs; current rules belong in topic
+  docs. Link relevant decisions from the task and affected topic.
+- Main represents reviewed, integrated work; RELEASES records actual deployments.
+  Follow the task's explicit base; agree on the base when integration work and a
+  production hotfix require different versions. A branch ahead of main is normal.
+- Use PLAN as the authored work overview; this repository does not use `specs/`
+  or generated planning/report trees. Put routine test output in PRs or handoffs;
+  retain selected durable evidence only when it supports a concrete decision.
 - **Risk limits:** they are configuration, not code constants. They live in the
   unified `trading-config.json` (runtime and per-leader policy) and are edited
   through the ops panel (`docs/OPS_PANEL.md`). They are:
@@ -26,17 +32,6 @@ decision.
   - the per-leader and account rolling budgets;
   - the fuse.
 
-## Source of Truth
-
-- `docs/COPY_ENGINE_BLUEPRINT.md` is the implementation specification.
-- `RELEASES.md` and `docs/STATUS.md` describe the deployed and in-flight state.
-- `docs/OPERATIONS.md` holds the owner's production commands (panel, fuse,
-  deploy, backups). Agent permissions are defined under **Production operations**
-  below.
-- This repository does **not** use a `specs/` directory (`state.yaml`,
-  `release-plan.yaml` or similar). Do not create one, and do not commit
-  planning, verification or report files that tooling generates. Put such
-  material in your hand-off message instead.
 
 ## Agent Workflow (mandatory)
 

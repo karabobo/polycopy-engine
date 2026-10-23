@@ -1,14 +1,12 @@
 # polycopy-engine
 
-`polycopy-engine` is the standalone implementation project for a Polymarket copy engine.
-Its implementation specification is
-[`docs/COPY_ENGINE_BLUEPRINT.md`](docs/COPY_ENGINE_BLUEPRINT.md).
+A Polymarket copy-execution engine that turns eligible leader trades into
+bounded orders, with a durable ledger and query-first recovery.
 
-The project uses DRADIS as a read-only reference for selected venue concepts. It
-does not vendor DRADIS source code or preserve DRADIS commit history.
-
-The exact audit reference and this independent-implementation decision are
-recorded in [`docs/DRADIS_REFERENCE_BASELINE.md`](docs/DRADIS_REFERENCE_BASELINE.md).
+Start with [AGENTS.md](AGENTS.md) for agent permissions and task entry,
+[the document index](docs/README.md) for applicability, [current work](PLAN.md)
+and [verified releases](RELEASES.md). The phase descriptions below are background,
+not a current production-health report.
 
 No automated copy-trading client is enabled by default. The repository contains
 both a narrow Phase 0.5 canary and a bounded copy-execution binary. Persistent
@@ -17,7 +15,7 @@ Phase 0.5 and GHOST are optional diagnostic evidence, not startup permission.
 
 Production uses `copy_persistent` and the SQLite ledger. See
 [`RELEASES.md`](RELEASES.md) for the deployed commit and authorization state,
-[`docs/STATUS.md`](docs/STATUS.md) for current work, and the blueprint's runtime
+[`PLAN.md`](PLAN.md) for current work, and the blueprint's runtime
 map for module ownership. The phase descriptions below are implementation
 history, not the current deployment plan. New order forms still require an
 owner-approved canary before live use.
