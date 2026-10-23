@@ -4,6 +4,16 @@ Single list of open, waiting and recently closed work. Update it in the same com
 
 Hand-off specifications live with the owner's reviewer; the file name is given where one exists.
 
+## Architecture governance (2026-10-24)
+
+In progress on `codex/architecture-governance`, based on deployed `a2e908b`.
+A structural regression checks that production venue modules do not depend on
+application policy or SQLx. The base currently violates this boundary in
+adapter account binding and signed GTD identity imports. Archyl's reported 42%
+matching score also includes missing-parent-container detections; it is not
+proof that the reported missing components are absent from the repository.
+No production changes are authorized by this work.
+
 ## Duplicate-signal incident (2026-10-20)
 
 The owner requested a pause and a fix after read-only inspection found that
