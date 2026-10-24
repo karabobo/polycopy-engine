@@ -190,3 +190,34 @@ async fn direct_reprice_closed_gate_or_restart_finishes_cancel_without_new_write
         let old:i64=sqlx::query_scalar("SELECT COUNT(*) FROM post_only_cancel_holds WHERE intent_id=? AND retired=0").bind(id).fetch_one(&db.pool).await.unwrap();assert_eq!(old,1);
     }
 }
+
+struct SellBook<'a>{venue:&'a FakeVenue,bid:Mutex<Decimal>}
+impl EnvelopeFactory for SellBook<'_>{
+    async fn prepare(&self,d:&SizedDecision)->Result<PreparedOrderEnvelope,String>{self.venue.prepare(d).await}
+    fn market_spec_for_gtd<'a>(&'a self,c:&'a str)->Pin<Box<dyn Future<Output=Result<GtdMarketSpec,String>>+Send+'a>>{self.venue.market_spec_for_gtd(c)}
+    fn fetch_best_ask_for_maker_only<'a>(&'a self,_:&'a str,p:Decimal)->Pin<Box<dyn Future<Output=Result<BookObservation,String>>+Send+'a>>{
+        let bid=*self.bid.lock().unwrap();
+        Box::pin(async move{observe_book([(bid,Decimal::from(20))],[(bid+Decimal::new(2,2),Decimal::from(20))],p,Utc::now())})
+    }
+    fn prepare_post_only_gtd<'a>(&'a self,d:&'a SizedDecision,e:DateTime<Utc>)->Pin<Box<dyn Future<Output=Result<PreparedOrderEnvelope,String>>+Send+'a>>{self.venue.prepare_post_only_gtd_buy(d,e)}
+}
+#[tokio::test]
+async fn direct_reprice_sell_retains_other_intents_share_reservations() {
+    let db=TestDb::new().await;seed_account_and_schedule(&db).await;seed_leader(&db,1).await;
+    sqlx::query("INSERT INTO position_lots(account_id,leader_id,token_id,qty) VALUES(1,1,'123456','5')").execute(&db.pool).await.unwrap();
+    let id=seed_pending_sell(&db).await;
+    sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.execution_strategy','post_only_gtd_v1') WHERE id=?").bind(id).execute(&db.pool).await.unwrap();
+    fallback_pricing_enroll(&db,"100").await;
+    let venue=FakeVenue::succeeding(Decimal::ZERO);venue.set_order_status("LIVE");venue.with_size_matched(Decimal::ZERO);venue.with_minimum_order_size(Decimal::ONE);
+    let book=SellBook{venue:&venue,bid:Mutex::new(Decimal::new(60,2))};
+    let start=Utc::now();
+    execute_one_intent(&db,&FixedBalance(Decimal::from(10)),&venue,&book,&EmptyHistory,id,start).await.unwrap();
+    *book.bid.lock().unwrap()=Decimal::new(57,2);
+    execute_one_intent(&db,&FixedBalance(Decimal::from(10)),&venue,&book,&EmptyHistory,id,start+chrono::Duration::seconds(3)).await.unwrap();
+    assert_eq!(venue.cancel_count.load(Ordering::SeqCst),1);
+    let other=seed_pending_sell_with_event_key(&db,"synthetic-other-reservation").await;
+    sqlx::query("UPDATE copy_intents SET status='in_progress',reserved_qty='5' WHERE id=?").bind(other).execute(&db.pool).await.unwrap();
+    venue.set_order_status("CANCELED");venue.with_size_matched(Decimal::from(2));
+    execute_one_intent(&db,&FixedBalance(Decimal::from(7)),&venue,&book,&EmptyHistory,id,start+chrono::Duration::seconds(4)).await.unwrap();
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst),1,"7 live shares minus 5 reserved cannot cover a 3-share replacement");
+}
