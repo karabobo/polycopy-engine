@@ -153,13 +153,17 @@ fn default_fak_order_type() -> String {
     "FAK".to_owned()
 }
 
-/// What Phase 5 needs to actually talk to the venue. Only
-/// `position_for_token_strict` and the two lookup methods are read-only;
-/// `submit_exact_envelope` is the one order-writing call in this trait, and
-/// **no implementation of it exists anywhere in this crate's non-test
-/// code**. A real implementation would sign and POST a live order -- see
-/// `copytrading::reconcile`'s module doc comment.
+/// Venue boundary for execution and recovery. Submission and authenticated
+/// cancellation write to the venue; position, order and receipt queries read.
+/// Cancellation defaults to unavailable for alternate adapters.
 pub trait CopyExecution {
+    /// Authenticated exact-order acknowledgement only. This is not evidence
+    /// of final matched quantity; callers must subsequently query the order.
+    fn cancel_order(&self, _order_id: &OrderId)
+        -> impl std::future::Future<Output = Result<OrderId, String>> + Send {
+        async { Err("authenticated cancellation unavailable".into()) }
+    }
+
     fn position_for_token_strict(
         &self,
         token_id: &str,

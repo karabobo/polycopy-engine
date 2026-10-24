@@ -1307,7 +1307,9 @@ where
                         &identity.condition_id,
                     );
                     let _market = market_guard.lock().await;
-                    super::orchestrate::apply_gtd_status(&deps.pool, fetched, Utc::now()).await
+                    super::orchestrate::post_only_repricing::apply_with_repricing(
+                        &deps.pool, deps.balance.as_ref(), deps.execution.as_ref(),
+                        deps.envelopes.as_ref(), deps.marker.as_ref(), fetched, Utc::now()).await
                 }
             }
         }

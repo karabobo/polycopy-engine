@@ -95,6 +95,10 @@ true:
 - **No-fill decisions:** a missing match in authenticated trade history is not
   proof of no fill. A GTD no-fill or historical fill correction needs
   independent chain evidence (see the `persistent_control` chain commands).
+  Exception approved by the owner: direct post-only replacement may use an
+  authenticated exact-order cancel acknowledgement followed by a fresh terminal
+  order/filled-quantity query. This authorizes replacement only, not release of
+  old cash obligations; see [ADR 0002](docs/adr/0002-post-only-replacement-evidence.md).
 
 ## Architecture Boundaries
 

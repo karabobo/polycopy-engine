@@ -1660,7 +1660,7 @@ async fn sum_other_active_buy_reservation_notional(
 /// account/token, excluding this intent's own reservation (so recovery
 /// does not shrink its original sale). Summed in Rust from exact decimal
 /// text, never via SQL SUM, which would round through floating point.
-async fn sum_other_active_reservations(
+pub(crate) async fn sum_other_active_reservations(
     pool: &SqlitePool,
     account_id: i64,
     token_id: &str,
@@ -1950,7 +1950,48 @@ pub async fn sweep_expired_never_submitted_intents(
             cancelled += 1;
         }
     }
+    cancelled += sweep_expired_unsent_maker_replacements(pool, account_id).await?;
     Ok(cancelled)
+}
+
+/// A replacement can be unsent even though a prior, confirmed-cancelled order
+/// crossed the boundary. Close only that unsent tail; retain all old cash.
+async fn sweep_expired_unsent_maker_replacements(pool: &SqlitePool, account_id: i64) -> Result<usize, ExecuteError> {
+    let err = |e: sqlx::Error| ExecuteError::Database(e.to_string());
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(err)?;
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT i.id FROM copy_intents i JOIN post_only_repricing p ON p.intent_id=i.id
+         WHERE i.account_id=? AND i.status='in_progress' AND i.decision_deadline_at<=?
+         AND p.replacements>0 AND p.phase IN ('ready','resting')
+         AND NOT EXISTS(SELECT 1 FROM order_attempts a WHERE a.intent_id=i.id
+           AND (a.status IN ('accepted','submitting','uncertain')
+             OR (a.status='prepared' AND a.submission_started_at IS NOT NULL)
+             OR (a.status='finalized' AND NOT EXISTS(SELECT 1 FROM post_only_cancel_holds h WHERE h.attempt_id=a.id))))
+         AND NOT EXISTS(SELECT 1 FROM reconciliation_cases c WHERE c.account_id=i.account_id AND c.token_id=i.token_id AND c.resolved_at IS NULL)")
+        .bind(account_id).bind(&now).fetch_all(&mut *tx).await.map_err(err)?;
+    for id in &ids {
+        sqlx::query("UPDATE order_attempts SET status='rejected',failure_detail='replacement expired before submission' WHERE intent_id=? AND status='prepared' AND submission_started_at IS NULL")
+            .bind(id).execute(&mut *tx).await.map_err(err)?;
+        let quantities: Vec<String> = sqlx::query_scalar("SELECT accounted_filled_qty FROM order_attempts WHERE intent_id=?")
+            .bind(id).fetch_all(&mut *tx).await.map_err(err)?;
+        let mut filled = Decimal::ZERO;
+        for qty in quantities { filled += qty.parse::<Decimal>().map_err(|_|ExecuteError::InvalidDecimal("accounted maker fills"))?; }
+        let target: String = sqlx::query_scalar("SELECT original_qty FROM post_only_repricing WHERE intent_id=?")
+            .bind(id).fetch_one(&mut *tx).await.map_err(err)?;
+        let target = target.parse::<Decimal>().map_err(|_|ExecuteError::InvalidDecimal("original maker target"))?;
+        let status = if filled == target { "completed" } else if filled > Decimal::ZERO { "partially_filled" } else { "cancelled" };
+        sqlx::query("UPDATE copy_intents SET status=?,reserved_qty='0',rejection_reason=CASE WHEN ?='completed' THEN NULL ELSE 'replacement expired before submission' END WHERE id=?")
+            .bind(status).bind(status).bind(id).execute(&mut *tx).await.map_err(err)?;
+        sqlx::query("UPDATE post_only_repricing SET phase='stopped' WHERE intent_id=?").bind(id).execute(&mut *tx).await.map_err(err)?;
+        sqlx::query("UPDATE shared_funding_holds SET amount='0',phase='released' WHERE intent_id=? AND phase='reserved'")
+            .bind(id).execute(&mut *tx).await.map_err(err)?;
+    }
+    if !ids.is_empty() {
+        sqlx::query("UPDATE shared_funding_accounts SET revision=revision+1 WHERE account_id=?").bind(account_id).execute(&mut *tx).await.map_err(err)?;
+    }
+    tx.commit().await.map_err(err)?;
+    Ok(ids.len())
 }
 
 pub async fn next_attempt_number(pool: &SqlitePool, intent_id: i64) -> Result<i64, ExecuteError> {
@@ -2173,10 +2214,12 @@ pub(crate) async fn finalize_receipt_with_conn(
         "completed"
     };
     sqlx::query(
-        "UPDATE copy_intents SET status = ?, reserved_qty = '0', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+        "UPDATE copy_intents SET status = ?, reserved_qty = '0', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND NOT EXISTS (SELECT 1 FROM order_attempts newer WHERE newer.intent_id=copy_intents.id AND newer.id>?) AND NOT EXISTS (SELECT 1 FROM post_only_repricing p WHERE p.intent_id=copy_intents.id AND p.phase='ready' AND p.cancel_attempt_id=?)",
     )
     .bind(intent_status)
     .bind(intent_id)
+    .bind(attempt_id)
+    .bind(attempt_id)
     .execute(&mut *conn)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;

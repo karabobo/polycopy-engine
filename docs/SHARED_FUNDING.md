@@ -2,7 +2,7 @@
 
 This is an opt-in module under implementation, not a deployment or account
 activation. Existing accounts have no shared-funding row and retain venue-based
-collateral admission. Migrations 0027-0030 are additive; applying them alone
+collateral admission. Migrations 0027-0031 are additive; applying them alone
 neither enrolls an account nor selects a new strategy.
 
 Migration 0029 adds `copy_intents.execution_price_usdc`. The maker-only GTD path
@@ -20,6 +20,11 @@ that decision. Startup activation refuses while it is set; only a verified
 `rebase --apply` clears it in the transaction that installs the new baseline.
 Both the startup gate and this marker keep the independent safety gates (open
 cases, submitting/uncertain attempts, fuse) untouched.
+
+Migration 0031 adds the direct-maker replacement lifecycle and canceled-order
+cash holds. Orders prepared before this migration have no lifecycle row and
+continue their existing polling behavior. Existing accounts are not enrolled
+and no strategy configuration is changed by the migration.
 
 ## Scope
 
@@ -163,6 +168,63 @@ strategy selection or schema migration.
 
 Omitting the version preserves legacy per-leader BUY maker-only behavior and
 SELL FAK. Changing account configuration does not change existing snapshots.
+
+### Direct post-only bounded replacement
+
+This applies only to new `post_only_gtd_v1` decisions on an enrolled, healthy
+shared-funding account, under the [owner-approved evidence rule](adr/0002-post-only-replacement-evidence.md).
+FAK-first fallbacks and legacy `maker_only` decisions do not chase.
+
+Initial BUY price is `floor_tick(min(original_limit, best_ask - tick))`;
+SELL uses `ceil_tick(max(original_limit, best_bid + tick))`. The policy band,
+maker floor, fixed original target and original budget remain binding. Accepted
+orders may move toward the opposite book side only within those limits. Each
+intent persists a maximum of three cancellation cycles, at least two seconds
+apart, also respecting the existing five-attempt window. Market reads occur on
+the resting-order polling path; no network call is added to initial submission.
+The original decision deadline and signed expiry are never extended. No cycle
+starts with less than 180 seconds left on the original signed GTD expiry.
+
+The protocol persists `cancel_pending` before requesting exact-order cancellation.
+Only an authenticated acknowledgement naming that order plus a strictly later
+terminal `CANCELED`/`CANCELLED` query can permit replacement. The terminal matched
+quantity must not decrease or exceed the signed shares. A missing/wrong/lost
+acknowledgement never permits replacement; polling continues until the original
+order terminates. An acknowledgement followed by `LIVE` remains pending. A
+fully filled order ends normally. Unknown submissions retain query-first recovery.
+
+Confirmed shares are applied once, in the same transaction that finalizes the
+old attempt, transfers its remaining cash obligation, and records `ready` for
+replacement. The new quantity is the original target minus **all** previously
+confirmed fills. A remaining quantity below the venue minimum or not exactly
+representable at two decimals ends the intent; it is never rounded into an
+extra fill or resized for affordability. SELL rechecks strict holdings less
+other active reservations. A rejected replacement ends chasing rather than
+falling back to the original full quantity.
+
+A terminal matched quantity is not exact cash settlement evidence. Its lot
+quantity can be booked, but its full unproven cash amount stays in
+`post_only_cancel_holds`; it is included in account availability even when
+reserving the next order for the same intent. New orders require additional
+funds. The existing chain reconciliation must cover both old and new attempts
+before retiring old holds. Subsequent contradictory facts on an old receipt
+close funding admission and cannot debit the new order's reservation. Rolling
+budgets remain conservative and can stop chasing early.
+
+A restart resumes the persisted phase. Cancellation ambiguity never creates a
+new envelope. A crash after replacement preparation resumes the exact saved
+envelope. Closed admission permits confirmation/accounting but no new venue
+write. An expired, never-submitted replacement can be cleared even with prior
+finalized attempts, only when those old obligations are individually retained;
+this allows quiescent recovery without releasing old cash. A target fully filled
+during cancellation remains completed, including recovery after confirmation.
+Local regression coverage does not establish live venue cancel/fill finality;
+no production activation or cancel/replace canary is recorded by this change.
+
+GTD status observations must identify the exact signed order before they can
+change lots or release reservations; a mismatched order opens reconciliation
+and retains the reservation.
+
 Final GTD price, notional, tick and expiry are persisted before signing. Lane
 assignment and durable scheduling are unchanged. New order forms, particularly
 post-only SELL, still require owner-approved venue canary evidence before use.

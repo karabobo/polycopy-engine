@@ -275,6 +275,16 @@ pub fn classify_sdk_submit_error(error: &polymarket_client_sdk_v2::error::Error)
 
 #[allow(clippy::manual_async_fn)]
 impl CopyExecution for IntlClobCopyAdapter {
+    async fn cancel_order(&self, order_id: &OrderId) -> Result<OrderId, String> {
+        let response = self.client.cancel_order(&order_id.0).await.map_err(|e| e.to_string())?;
+        if response.canceled.iter().any(|id| id == &order_id.0)
+            && !response.not_canceled.contains_key(&order_id.0) {
+            Ok(order_id.clone())
+        } else {
+            Err("venue did not acknowledge cancellation of the exact order".into())
+        }
+    }
+
     fn position_for_token_strict(
         &self,
         token_id: &str,
