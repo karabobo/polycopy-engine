@@ -121,6 +121,11 @@ impl VerifiedReconciliation {
     pub fn settlements(&self) -> &[CashSettlement] {
         &self.settlements
     }
+
+    /// Attempt ids whose exact-hash absence proof is part of this evidence.
+    pub fn zero_fill_attempts(&self) -> &[i64] {
+        &self.zero_fill_attempts
+    }
     pub fn verified_at_ms(&self) -> i64 {
         self.verified_at_ms
     }

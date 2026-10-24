@@ -2,17 +2,52 @@
 
 This is an opt-in module under implementation, not a deployment or account
 activation. Existing accounts have no shared-funding row and retain venue-based
-collateral admission. Migrations 0027 and 0028 are additive; applying them alone
+collateral admission. Migrations 0027-0030 are additive; applying them alone
 neither enrolls an account nor selects a new strategy.
+
+Migration 0029 adds `copy_intents.execution_price_usdc`. The maker-only GTD path
+persists its executed price there instead of overwriting `planned_price`:
+`planned_price` is the sizing decision and is read back as the retry price
+ceiling, so overwriting it made a post-only crossing retry price only at or
+below the previous maker price. The executed notional continues to live in
+`execution_notional_usdc`; both are audit columns written in the pre-sign
+transaction, before the envelope exists.
+
+Migration 0030 adds `shared_funding_accounts.operator_maintenance`. An operator
+maintenance request sets it even when the gate stays `reconcile` (the stricter
+gate is preserved), so a restart can never auto-reconcile into trading against
+that decision. Startup activation refuses while it is set; only a verified
+`rebase --apply` clears it in the transaction that installs the new baseline.
+Both the startup gate and this marker keep the independent safety gates (open
+cases, submitting/uncertain attempts, fuse) untouched.
 
 ## Scope
 
 The module provides account-wide cash reservations, idempotent receipt debits,
 evidence-bound baseline replacement, and fail-closed recovery. Both versioned
-strategies use these same transactions. This delivery deliberately excludes new
-operator commands, automatic startup rebasing and a background lifecycle that
-would enable an account. Those integrations require a separate review before
-any live account can use local funding authority.
+strategies use these same transactions. The operator commands and the startup
+bridge are wired: `funding_control` status/enroll/maintenance/rebase/health plus
+an in-engine startup activation bridge. On every start the restart safety check
+clears the process session, the health lease and the ready gate; the trading
+process then re-proves a fresh quiescent baseline with the same verifier and
+atomic apply and reopens admission under its own session. A restart with
+unfinished work (accepted GTD, expired prepared attempt, open case) does not
+fail startup: new-order admission stays closed while the runner recovers and
+sweeps, and the proof is retried until the ledger is quiescent. An enrolled
+account started without `POLYCOPY_FUNDING_RPC_URLS` fails startup instead of
+trading on an unverifiable lease, and an operator `maintenance` gate is never
+auto-reopened.
+The health loop (interval default 10 s, clamped 1-20 s inside the 30 s lease)
+only extends freshness: it never raises the baseline or reopens a non-ready gate.
+
+FAK evidence: real taker FAK fills on the deployed account emit `OrderFilled`
+with the taker order hash as the indexed order topic, the account as maker, and
+side/token/makerAmount/takerAmount/fee words matching the venue receipt; six
+existing fills (BUY and SELL) were checked. The exact-hash absence scan is
+therefore applicable to FAK. Remaining window question: the FAK no-fill window
+currently ends at the submission instant, so a later fill is only caught by the
+cash-flow scan (a hard reconcile refusal, not a silent release); extending that
+boundary is tracked as FUND-03.
 
 ## Cash responsibilities
 

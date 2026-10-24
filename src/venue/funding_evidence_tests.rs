@@ -672,3 +672,65 @@ async fn zero_funding_proof_keeps_finality_controls_and_error_barriers() {
         assert!(rpc.prove_funding(req, &QuietVenue).await.is_err(), "{head}: {failure}");
     }
 }
+
+/// `prove_funding` refuses a provider that ignores EIP-1898 blockHash state
+/// requests, but `prove_funding_health` did not: a node could return latest
+/// state while the health proof claims the adopted finalized anchor. The same
+/// invalid-hash negative control must gate every hash-pinned balance read.
+#[tokio::test]
+async fn health_proof_requires_the_invalid_hash_negative_control() {
+    let now = chrono::Utc::now().timestamp();
+    let request = HealthRequest {
+        account_id: 1,
+        epoch: 0,
+        revision: 0,
+        binding: binding(),
+        anchor: Anchor {
+            number: 102,
+            hash: format!("0x{:064x}", 102),
+            timestamp_ms: (now - 5) * 1000,
+        },
+        minimum_balance: "1".into(),
+        required_allowance: "1".into(),
+    };
+    struct HealthyReader;
+    #[async_trait::async_trait]
+    impl crate::venue::intl_clob::StrictTokenBalanceReader for HealthyReader {
+        async fn position_for_token_strict(
+            &self,
+            _: &crate::venue::intl_clob::OutcomeTokenId,
+        ) -> Result<Decimal, crate::venue::intl_clob::StrictPositionError> {
+            unreachable!("health proof must not read token positions")
+        }
+    }
+    #[async_trait::async_trait]
+    impl crate::venue::intl_clob::StrictAccountBalanceReader for HealthyReader {
+        async fn collateral_balance_strict(
+            &self,
+        ) -> Result<Decimal, crate::venue::intl_clob::StrictCollateralError> {
+            Ok(Decimal::from(1000))
+        }
+        async fn collateral_allowance_strict(
+            &self,
+        ) -> Result<Decimal, crate::venue::intl_clob::StrictCollateralError> {
+            Ok(Decimal::from(1000))
+        }
+    }
+    let healthy = Rpc {
+        transport: Arc::new(FakeRpc { failure: "", now }),
+        endpoints: vec!["https://synthetic-a".into(), "https://synthetic-b".into()],
+    };
+    healthy
+        .prove_funding_health(request.clone(), &HealthyReader)
+        .await
+        .expect("a hash-honouring provider must prove health");
+    let ignoring = Rpc {
+        transport: Arc::new(FakeRpc { failure: "ignored-hash", now }),
+        endpoints: vec!["https://synthetic-a".into(), "https://synthetic-b".into()],
+    };
+    let error = match ignoring.prove_funding_health(request, &HealthyReader).await {
+        Ok(_) => panic!("a provider that ignores blockHash must be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.contains("ignores hash-pinned"), "{error}");
+}

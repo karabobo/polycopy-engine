@@ -14,6 +14,22 @@ impl Rpc {
             if hex(&self.call(url, "eth_chainId", json!([])).await?)? != request.binding.chain_id {
                 return Err("funding health chain changed".into());
             }
+            // Negative control: a provider that ignores blockHash would
+            // otherwise satisfy the health proof from latest state while the
+            // proof claims the adopted finalized anchor. Same barrier as
+            // prove_funding.
+            let impossible = Anchor {
+                number: 0,
+                hash: format!("0x{}", "0".repeat(64)),
+                timestamp_ms: 0,
+            };
+            if self
+                .funding_balance(url, &request.binding, &impossible)
+                .await
+                .is_ok()
+            {
+                return Err("RPC ignores hash-pinned state requests".into());
+            }
             if self
                 .funding_anchor(url, json!(format!("0x{:x}", request.anchor.number)))
                 .await?

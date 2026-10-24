@@ -6318,3 +6318,151 @@ async fn funding_regression_closed_gate_never_prepares_or_resubmits() {
         assert_eq!(fresh.submit_count.load(Ordering::SeqCst), 0);
     }
 }
+
+/// PR #18 regression: the maker-only GTD path wrote the executed maker price
+/// into `copy_intents.planned_price`, which `claim_or_resume_intent` later
+/// reads back as the retry's price ceiling. After a post-only crossing
+/// rejection the retry could therefore only price at or below the previous
+/// maker price, so a book that moved up was never re-priced toward. The
+/// executed price belongs in the audit column; the sizing decision (and its
+/// ceiling) must survive the attempt.
+#[tokio::test]
+async fn maker_only_crossing_retry_reprices_up_after_book_moves_above_previous_maker_price() {
+    let (db, id, cfg) = ratio_fak_fixture_with_price("38.46", "0.55").await;
+    set_maker_only_policy(&db, id).await;
+    let venue = FakeVenue::succeeding(Decimal::new(5, 0));
+    // First attempt: best ask 0.54 sits below the 0.55 sizing ceiling, so the
+    // maker price is 0.53; the venue rejects it because the book moved.
+    *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(54, 2)));
+    *venue.submit_result.lock().unwrap() = Err(SubmitError::Rejected(
+        "invalid post-only order: order crosses book".to_owned(),
+    ));
+    let first = execute_one_intent_with_marker(
+        &db,
+        &FixedBalance(Decimal::new(100, 0)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        &PersistentSubmitMarker { config: &cfg, gate: None },
+        id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first, OrchestrateOutcome::Rejected);
+    assert!(immediate_crossing_retry(&db, id).await.unwrap());
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
+
+    // Retry after the book moved up to 0.60. The signed sizing ceiling is
+    // still 0.55, so the retry must be allowed to price at 0.55. If the
+    // previous executed maker price (0.53) was written back into planned_price,
+    // the ceiling collapses to 0.53 and the retry can never re-price up.
+    *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(60, 2)));
+    *venue.submit_result.lock().unwrap() = Ok(OrderReceipt::from_fak_buy_shares(
+        Decimal::new(5, 0),
+        Decimal::new(5, 0),
+        Decimal::new(5, 0),
+    )
+    .unwrap());
+    let second = execute_one_intent_with_marker(
+        &db,
+        &FixedBalance(Decimal::new(100, 0)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        &PersistentSubmitMarker { config: &cfg, gate: None },
+        id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second, OrchestrateOutcome::Resting);
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst), 2);
+
+    let maker_prices: Vec<String> = sqlx::query_scalar(
+        "SELECT maker_price FROM intent_book_snapshots WHERE intent_id = ? ORDER BY rowid",
+    )
+    .bind(id)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        maker_prices,
+        vec!["0.53".to_owned(), "0.55".to_owned()],
+        "a post-only crossing retry must re-price against the fresh book up to the signed ceiling"
+    );
+    let planned_price: String =
+        sqlx::query_scalar("SELECT planned_price FROM copy_intents WHERE id = ?")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        planned_price, "0.55",
+        "the sizing ceiling must survive the maker attempt"
+    );
+}
+
+/// A marker that refuses at the venue boundary exactly like a closed
+/// shared-funding admission (the durable submit marker maps ADMISSION_CLOSED
+/// to `PersistentError::AdmissionClosed`).
+struct AdmissionClosedMarker;
+
+impl SubmitAttemptMarker for AdmissionClosedMarker {
+    fn mark_submitting<'a>(
+        &'a self,
+        _pool: &'a SqlitePool,
+        _intent_id: i64,
+        _attempt_id: i64,
+        _now: DateTime<Utc>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), OrchestrateError>> + Send + 'a>> {
+        Box::pin(async {
+            Err(OrchestrateError::Persistent(
+                crate::copytrading::persistent::PersistentError::AdmissionClosed,
+            ))
+        })
+    }
+}
+
+/// A closed admission is a refusal to act now, not a failed attempt. Rejecting
+/// the prepared attempt here stranded the intent: the recovery scheduler drops
+/// rejected attempts while admission is closed, planning is skipped, and the
+/// still-in_progress intent keeps the ledger non-quiescent so reconciliation
+/// can never reopen the gate. The attempt must stay `prepared` for a later
+/// round, with no submit request issued.
+#[tokio::test]
+async fn closed_admission_at_submit_boundary_keeps_the_prepared_attempt_for_retry() {
+    let (db, id, _cfg) = ratio_fak_fixture("38.46").await;
+    let venue = FakeVenue::succeeding(Decimal::new(5, 0));
+    let outcome = execute_one_intent_with_marker(
+        &db,
+        &FixedBalance(Decimal::new(100, 0)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        &AdmissionClosedMarker,
+        id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, OrchestrateOutcome::NotAdmitted);
+    assert_eq!(
+        venue.submit_count.load(Ordering::SeqCst),
+        0,
+        "a closed admission must not reach the venue"
+    );
+    let (attempt_status, intent_status): (String, String) = sqlx::query_as(
+        "SELECT a.status, i.status FROM order_attempts a JOIN copy_intents i ON i.id = a.intent_id \
+         WHERE a.intent_id = ? ORDER BY a.attempt_number DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (attempt_status.as_str(), intent_status.as_str()),
+        ("prepared", "in_progress"),
+        "the durable decision must survive a transient admission refusal"
+    );
+}

@@ -79,6 +79,7 @@ where
             cancel_expired_intent(pool, claimed.intent_id).await?;
             return Ok(Some(ExecutionOutcome::Expired));
         }
+        SizingOutcome::AdmissionClosed => return Ok(None),
         SizingOutcome::Rejected(reason) => {
             reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
             return Ok(Some(ExecutionOutcome::Rejected(reason)));
@@ -242,6 +243,12 @@ pub enum SizingOutcome {
     Decision(SizedDecision),
     NeedsReconcile(&'static str),
     Expired,
+    /// Shared-funding admission closed (health lease, maintenance or
+    /// reconciliation) between the runner's pre-check and the admission
+    /// transaction. This is a refusal to act now, not a fault: nothing was
+    /// persisted and the intent stays runnable for a later round. Callers
+    /// must return `NotAdmitted`, never a reason to latch the fuse.
+    AdmissionClosed,
     Rejected(&'static str),
     RejectedDetail(String),
 }
@@ -526,10 +533,18 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             if ratio_fak_buy && limit_price % tick_size != Decimal::ZERO {
                 return Ok(SizingOutcome::Rejected("size_ratio FAK policy band is not aligned to market tick"));
             }
-            let local_funds = super::shared_funding::available_with_conn(
+            let local_funds = match super::shared_funding::available_with_conn(
                 &mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?,
                 claimed.account_id,Some(claimed.intent_id),chrono::Utc::now().timestamp_millis(),
-            ).await.map_err(ExecuteError::Database)?;
+            ).await {
+                Ok(view) => view,
+                // A closed gate is a refusal to act now, not a database fault:
+                // the caller must skip this signal without latching the fuse.
+                Err(message) if message == super::shared_funding::ADMISSION_CLOSED => {
+                    return Ok(SizingOutcome::AdmissionClosed);
+                }
+                Err(message) => return Err(ExecuteError::Database(message)),
+            };
             let available_collateral = if let Some(view) = local_funds { view.available } else {
             let balance_span = super::timing::span(super::timing::Stage::Balance);
             let strict_collateral = match balance_reader.collateral_balance_strict().await {
@@ -780,7 +795,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     // lane can change -- reservations and the same confirmed
     // lots a balancing decision reads -- is re-derived here, in the same
     // short write transaction that persists the decision.
-    if let Some(reason) = reverify_admission(
+    match reverify_admission(
         &mut tx,
         claimed,
         &policy,
@@ -794,13 +809,22 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     )
     .await?
     {
-        tx.rollback()
-            .await
-            .map_err(|error| ExecuteError::Database(error.to_string()))?;
-        drop(admission_span);
-        return Ok(SizingOutcome::Rejected(reason));
-    }
-    let updated = sqlx::query(
+        AdmissionReverification::Admitted => {}
+        AdmissionReverification::AdmissionClosed => {
+            tx.rollback()
+                .await
+                .map_err(|error| ExecuteError::Database(error.to_string()))?;
+            drop(admission_span);
+            return Ok(SizingOutcome::AdmissionClosed);
+        }
+        AdmissionReverification::Refused(reason) => {
+            tx.rollback()
+                .await
+                .map_err(|error| ExecuteError::Database(error.to_string()))?;
+            drop(admission_span);
+            return Ok(SizingOutcome::Rejected(reason));
+        }
+    }    let updated = sqlx::query(
         "UPDATE copy_intents SET planned_qty = ?, planned_price = ?, tick_size = ?, \
          time_in_force = 'FAK', execution_tif = 'FAK', reserved_qty = ?, planned_notional_usdc = ?, \
          taker_fee_rate = ?, taker_fee_exponent = ?, planned_fee_usdc = ?, \
@@ -820,11 +844,20 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
     if updated.rows_affected() == 1 {
-        super::shared_funding::reserve_decision_with_conn(
+        if let Err(message) = super::shared_funding::reserve_decision_with_conn(
             &mut tx, claimed.intent_id,
             if claimed.side==Side::Buy {planned_notional+planned_fee} else {Decimal::ZERO},
             chrono::Utc::now().timestamp_millis(),
-        ).await.map_err(ExecuteError::Database)?;
+        ).await {
+            tx.rollback()
+                .await
+                .map_err(|error| ExecuteError::Database(error.to_string()))?;
+            drop(admission_span);
+            if message == super::shared_funding::ADMISSION_CLOSED {
+                return Ok(SizingOutcome::AdmissionClosed);
+            }
+            return Err(ExecuteError::Database(message));
+        }
     }
     tx.commit()
         .await
@@ -941,8 +974,14 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
             "GTD maker cost exceeds original FAK reservation",
         ));
     }
-    let local_funds=super::shared_funding::available_with_conn(&mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?,
-        claimed.account_id,Some(claimed.intent_id),chrono::Utc::now().timestamp_millis()).await.map_err(ExecuteError::Database)?;
+    let local_funds=match super::shared_funding::available_with_conn(&mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?,
+        claimed.account_id,Some(claimed.intent_id),chrono::Utc::now().timestamp_millis()).await {
+        Ok(view) => view,
+        Err(message) if message == super::shared_funding::ADMISSION_CLOSED => {
+            return Ok(SizingOutcome::AdmissionClosed);
+        }
+        Err(message) => return Err(ExecuteError::Database(message)),
+    };
     let available = if let Some(view)=local_funds {view.available} else {
     let balance_span = super::timing::span(super::timing::Stage::Balance);
     let collateral = match balance_reader.collateral_balance_strict().await {
@@ -977,8 +1016,13 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
     }
 
     let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(|e|ExecuteError::Database(e.to_string()))?;
-    super::shared_funding::reserve_decision_with_conn(&mut tx,claimed.intent_id,budget,chrono::Utc::now().timestamp_millis())
-        .await.map_err(ExecuteError::Database)?;
+    if let Err(message) = super::shared_funding::reserve_decision_with_conn(&mut tx,claimed.intent_id,budget,chrono::Utc::now().timestamp_millis()).await {
+        tx.rollback().await.map_err(|e|ExecuteError::Database(e.to_string()))?;
+        if message == super::shared_funding::ADMISSION_CLOSED {
+            return Ok(SizingOutcome::AdmissionClosed);
+        }
+        return Err(ExecuteError::Database(message));
+    }
     let updated = sqlx::query(
         "UPDATE copy_intents SET planned_qty = ?, planned_price = ?, reserved_qty = ?, \
          planned_notional_usdc = ?, planned_fee_usdc = '0', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
@@ -1319,11 +1363,18 @@ async fn read_collateral_atomically(
 /// Re-derives every quantity another lane could have changed, inside the
 /// transaction that is about to persist this decision.
 ///
-/// Returns a refusal reason, or `None` when the decision may be written. The
-/// rules are deliberately refusals rather than resizes: silently shrinking a
-/// fixed-share or balancing order would reintroduce exactly the drift those
+/// The rules are deliberately refusals rather than resizes: silently shrinking
+/// a fixed-share or balancing order would reintroduce exactly the drift those
 /// policies exist to prevent, so the intent is rejected and recomputed on a
-/// later round against fresh state.
+/// later round against fresh state. A closed shared-funding gate is a third
+/// outcome: nothing may be written and the refusal is not a fault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdmissionReverification {
+    Admitted,
+    Refused(&'static str),
+    AdmissionClosed,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn reverify_admission(
     conn: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -1336,11 +1387,17 @@ async fn reverify_admission(
     planned_fee: Decimal,
     balancing_applied: bool,
     sellable_basis: Option<Decimal>,
-) -> Result<Option<&'static str>, ExecuteError> {
+) -> Result<AdmissionReverification, ExecuteError> {
     match claimed.side {
         Side::Buy => {
-            let local = super::shared_funding::available_with_conn(conn,claimed.account_id,Some(claimed.intent_id),chrono::Utc::now().timestamp_millis())
-                .await.map_err(ExecuteError::Database)?;
+            let local = match super::shared_funding::available_with_conn(conn,claimed.account_id,Some(claimed.intent_id),chrono::Utc::now().timestamp_millis())
+                .await {
+                Ok(view) => view,
+                Err(message) if message == super::shared_funding::ADMISSION_CLOSED => {
+                    return Ok(AdmissionReverification::AdmissionClosed);
+                }
+                Err(message) => return Err(ExecuteError::Database(message)),
+            };
             let state = if let Some(view) = local {
                 super::funds::CollateralState {snapshot_min:view.baseline-view.debit,reserved_by_others:view.held,available:view.available}
             } else {
@@ -1367,7 +1424,7 @@ async fn reverify_admission(
                     claimed.intent_id, required, state.available, state.snapshot_min,
                     state.reserved_by_others,
                 );
-                return Ok(Some(
+                return Ok(AdmissionReverification::Refused(
                     "concurrent reservations consumed the available collateral",
                 ));
             }
@@ -1401,12 +1458,12 @@ async fn reverify_admission(
                          (balancing {}, {} USDC planned, now {}, {} USDC)",
                         claimed.intent_id, balancing_applied, planned_principal, applies_now, target_usdc,
                     );
-                    return Ok(Some(
+                    return Ok(AdmissionReverification::Refused(
                         "same-market confirmed lots changed before admission",
                     ));
                 }
             }
-            Ok(None)
+            Ok(AdmissionReverification::Admitted)
         }
         Side::Sell => {
             // Sizing bounded this order by min(lot, strict_available -
@@ -1439,9 +1496,11 @@ async fn reverify_admission(
                      strict {} less {} reserved by other in-flight intents",
                     claimed.intent_id, planned_qty, lot, strict_available, reserved,
                 );
-                return Ok(Some("concurrent work consumed the sellable quantity"));
+                return Ok(AdmissionReverification::Refused(
+                    "concurrent work consumed the sellable quantity",
+                ));
             }
-            Ok(None)
+            Ok(AdmissionReverification::Admitted)
         }
     }
 }
@@ -1790,6 +1849,100 @@ pub async fn cancel_overdue_pre_submit_intent(
         ));
     }
     cancel_expired_intent(pool, intent_id).await
+}
+
+/// Cancels one intent whose decision deadline expired while no attempt could
+/// have crossed the submission boundary, atomically rejecting its never-
+/// submitted prepared attempts and releasing the shared-funding hold. Returns
+/// false when the intent is not eligible (terminal, still fresh, or any
+/// attempt may have been submitted).
+pub async fn cancel_expired_never_submitted_intent(
+    pool: &SqlitePool,
+    intent_id: i64,
+) -> Result<bool, ExecuteError> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    // The eligibility recheck is part of the write transaction: an attempt
+    // that started submitting after the candidate list was read must never be
+    // cancelled out from under its durable responsibility.
+    let eligible: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM copy_intents i WHERE i.id = ? AND i.status = 'in_progress' \
+         AND i.decision_deadline_at IS NOT NULL AND i.decision_deadline_at <= ? \
+         AND NOT EXISTS(SELECT 1 FROM order_attempts a WHERE a.intent_id = i.id \
+            AND (a.status IN ('submitting', 'uncertain', 'accepted', 'finalized') \
+                 OR a.submission_started_at IS NOT NULL)))",
+    )
+    .bind(intent_id)
+    .bind(&now)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    if eligible == 0 {
+        tx.rollback()
+            .await
+            .map_err(|error| ExecuteError::Database(error.to_string()))?;
+        return Ok(false);
+    }
+    sqlx::query(
+        "UPDATE order_attempts SET status = 'rejected', \
+         failure_detail = 'decision deadline expired before submission', \
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+         WHERE intent_id = ? AND status = 'prepared' AND submission_started_at IS NULL",
+    )
+    .bind(intent_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    sqlx::query(
+        "UPDATE copy_intents SET status = 'cancelled', rejection_reason = 'decision deadline expired', \
+         reserved_qty = '0', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+    )
+    .bind(intent_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    super::shared_funding::release_unsent_with_conn(&mut tx, intent_id)
+        .await
+        .map_err(ExecuteError::Database)?;
+    tx.commit()
+        .await
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    Ok(true)
+}
+
+/// Sweeps every intent of `account_id` whose decision deadline expired while no
+/// attempt could have crossed the submission boundary. This is what lets a
+/// closed admission gate become quiescent again: the recovery scheduler skips
+/// rejected attempts and planning while closed, so without a sweep an
+/// in_progress row keeps reconciliation -- and therefore the rebase that
+/// reopens the gate -- permanently blocked.
+pub async fn sweep_expired_never_submitted_intents(
+    pool: &SqlitePool,
+    account_id: i64,
+) -> Result<usize, ExecuteError> {
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let candidates: Vec<i64> = sqlx::query_scalar(
+        "SELECT i.id FROM copy_intents i WHERE i.account_id = ? AND i.status = 'in_progress' \
+         AND i.decision_deadline_at IS NOT NULL AND i.decision_deadline_at <= ? \
+         AND NOT EXISTS(SELECT 1 FROM order_attempts a WHERE a.intent_id = i.id \
+            AND (a.status IN ('submitting', 'uncertain', 'accepted', 'finalized') \
+                 OR a.submission_started_at IS NOT NULL))",
+    )
+    .bind(account_id)
+    .bind(&now)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    let mut cancelled = 0usize;
+    for intent_id in candidates {
+        if cancel_expired_never_submitted_intent(pool, intent_id).await? {
+            cancelled += 1;
+        }
+    }
+    Ok(cancelled)
 }
 
 pub async fn next_attempt_number(pool: &SqlitePool, intent_id: i64) -> Result<i64, ExecuteError> {
