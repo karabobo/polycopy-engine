@@ -44,10 +44,17 @@ FAK evidence: real taker FAK fills on the deployed account emit `OrderFilled`
 with the taker order hash as the indexed order topic, the account as maker, and
 side/token/makerAmount/takerAmount/fee words matching the venue receipt; six
 existing fills (BUY and SELL) were checked. The exact-hash absence scan is
-therefore applicable to FAK. Remaining window question: the FAK no-fill window
-currently ends at the submission instant, so a later fill is only caught by the
-cash-flow scan (a hard reconcile refusal, not a silent release); extending that
-boundary is tracked as FUND-03.
+therefore applicable to FAK. For zero-filled FAK attempts, FUND-03 extends the
+absence window through submission plus the existing 30-minute recovery
+settlement margin. The endpoint is the first block at or after that timestamp
+(rounded upward to seconds), must be covered by the fresh cash anchor, and must
+have the existing 128 confirmations. A target event in that window forbids a
+zero-fill proof. Dual-RPC agreement, nonempty exchange controls and the complete
+cash-flow scan remain required, including rejection of conflicting cash evidence
+outside the absence window. The margin is a conservative recovery rule, not
+proof of a venue-wide maximum settlement delay. It adds no order-path calls or
+waits, but a rebase involving a recent zero-filled FAK must wait for this window
+to mature. Nonzero FAK receipts and GTD maturity rules are unchanged.
 
 ## Cash responsibilities
 
