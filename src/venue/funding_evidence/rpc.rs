@@ -373,10 +373,10 @@ impl Rpc {
             }) else {
                 continue;
             };
-            let exchange = verify_envelope_binding(&obligation.envelope, binding)?;
+            let signed = verify_envelope_binding(&obligation.envelope, binding)?;
             if log["address"]
                 .as_str()
-                .is_none_or(|address| !address.eq_ignore_ascii_case(&exchange))
+                .is_none_or(|address| !address.eq_ignore_ascii_case(&signed.exchange))
             {
                 return Err("settlement exchange differs from signed domain".into());
             }
@@ -393,9 +393,21 @@ impl Rpc {
             {
                 return Err("order settlement token/side mismatch".into());
             }
-            let limit = amount(&obligation.envelope.price)?;
-            if (side == "BUY" && principal > shares * limit + Decimal::new(1, 6))
-                || (side == "SELL" && principal + Decimal::new(1, 6) < shares * limit)
+            // A budget FAK's signed ratio includes SDK share truncation.
+            // Bind settlement to those exact amounts, retaining the existing
+            // one collateral atomic-unit allowance for fill rounding.
+            let limit_cost = if signed.budget_buy {
+                shares
+                    .checked_mul(signed.principal)
+                    .and_then(|cost| cost.checked_div(signed.shares))
+            } else {
+                shares.checked_mul(amount(&obligation.envelope.price)?)
+            }
+            .ok_or("settlement price overflow")?;
+            if (side == "BUY"
+                && principal > limit_cost.checked_add(Decimal::new(1, 6)).ok_or("settlement price overflow")?)
+                || (side == "SELL"
+                    && principal.checked_add(Decimal::new(1, 6)).ok_or("settlement price overflow")? < limit_cost)
             {
                 return Err("settlement violates signed price".into());
             }

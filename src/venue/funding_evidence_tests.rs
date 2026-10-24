@@ -345,8 +345,15 @@ async fn same_block_partial_buy_and_sell_use_exact_net_cash_and_order_membership
 fn rehash_envelope(env: &mut PreparedOrderEnvelope, raw: Value) {
     let signed = crate::venue::signed_order::reconstruct_signed_order(&raw.to_string()).unwrap();
     let config = polymarket_client_sdk_v2::contract_config(137, false).unwrap();
-    let hash = crate::venue::order_hash::expected_order_id(&signed.payload,
-        &crate::venue::order_hash::ExchangeAddresses { v1: config.exchange, v2: config.exchange_v2 }, 137).unwrap();
+    let hash = crate::venue::order_hash::expected_order_id(
+        &signed.payload,
+        &crate::venue::order_hash::ExchangeAddresses {
+            v1: config.exchange,
+            v2: config.exchange_v2,
+        },
+        137,
+    )
+    .unwrap();
     env.expected_taker_order_id = format!("{hash:#x}");
     env.signed_order_json = raw.to_string();
 }
@@ -371,21 +378,39 @@ fn funding_boundary_budget_fak_accepts_truncation_and_ratio_target() {
 }
 #[test]
 fn funding_boundary_budget_fak_rejects_changed_amounts_and_metadata() {
-    for change in ["budget", "price", "shares", "principal", "hash", "exact", "missing", "zero"] {
+    for change in [
+        "budget",
+        "price",
+        "shares",
+        "principal",
+        "hash",
+        "exact",
+        "missing",
+        "zero",
+    ] {
         let mut env = budget_fak("10");
         let mut raw: Value = serde_json::from_str(&env.signed_order_json).unwrap();
         match change {
             "budget" => env.buy_budget_usdc = Some("6".into()),
             "price" => env.price = "0.61".into(),
-            "shares" => { raw["order"]["takerAmount"] = json!("8333200"); rehash_envelope(&mut env, raw); }
-            "principal" => { raw["order"]["makerAmount"] = json!("5000001"); rehash_envelope(&mut env, raw); }
+            "shares" => {
+                raw["order"]["takerAmount"] = json!("8333200");
+                rehash_envelope(&mut env, raw);
+            }
+            "principal" => {
+                raw["order"]["makerAmount"] = json!("5000001");
+                rehash_envelope(&mut env, raw);
+            }
             "hash" => env.expected_taker_order_id = format!("0x{}", "e".repeat(64)),
             "exact" => env.buy_shares_exact = true,
             "missing" => env.buy_budget_usdc = None,
             "zero" => env.size = "0".into(),
             _ => unreachable!(),
         }
-        assert!(verify_envelope_binding(&env, &binding()).is_err(), "{change}");
+        assert!(
+            verify_envelope_binding(&env, &binding()).is_err(),
+            "{change}"
+        );
     }
 }
 #[tokio::test]
@@ -395,18 +420,30 @@ async fn funding_boundary_budget_fak_settlements_use_signed_ratio() {
         let now = chrono::Utc::now().timestamp();
         let mut req = request();
         req.obligations.push(CashObligation {
-            attempt_id: 1, intent_id: 1, envelope: env.clone(), filled_qty: "8.3333".into(),
-            debit: "5".into(), submitted_ms: (now - 8) * 1000, mature_after_ms: (now - 8) * 1000,
+            attempt_id: 1,
+            intent_id: 1,
+            envelope: env.clone(),
+            filled_qty: "8.3333".into(),
+            debit: "5".into(),
+            submitted_ms: (now - 8) * 1000,
+            mature_after_ms: (now - 8) * 1000,
         });
         let rpc = Rpc {
-            transport: Arc::new(SettlementRpc { base: FakeRpc { failure: "", now }, env,
-                bad_transfer: false, wrong_exchange: false,
+            transport: Arc::new(SettlementRpc {
+                base: FakeRpc { failure: "", now },
+                env,
+                bad_transfer: false,
+                wrong_exchange: false,
                 fill_amounts: Some((4_166_650, if bad_price { 2_500_100 } else { 2_500_000 })),
-            }), endpoints: vec!["https://synthetic-a".into(), "https://synthetic-b".into()],
+            }),
+            endpoints: vec!["https://synthetic-a".into(), "https://synthetic-b".into()],
         };
         let result = rpc.prove_funding(req, &QuietVenue).await;
         if bad_price {
-            assert!(result.err().unwrap().contains("settlement violates signed price"));
+            assert!(result
+                .err()
+                .unwrap()
+                .contains("settlement violates signed price"));
         } else {
             let proof = result.unwrap();
             assert_eq!(proof.balance().unwrap(), Decimal::new(945, 1));
@@ -420,7 +457,10 @@ async fn funding_boundary_accepts_sdk_signed_budget_fak_for_all_ticks() {
     use alloy::signers::local::PrivateKeySigner;
     use polymarket_client_sdk_v2::{
         auth::{Credentials, Signer as _},
-        clob::{Client, Config, types::{Amount, OrderType, Side, TickSize}},
+        clob::{
+            types::{Amount, OrderType, Side, TickSize},
+            Client, Config,
+        },
         POLYGON,
     };
     use std::io::{Read, Write};
@@ -429,7 +469,9 @@ async fn funding_boundary_accepts_sdk_signed_budget_fak_for_all_ticks() {
     let host = format!("http://{}", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         let mut headers = Vec::new();
         let mut byte = [0];
         while !headers.ends_with(b"\r\n\r\n") {
@@ -437,14 +479,25 @@ async fn funding_boundary_accepts_sdk_signed_budget_fak_for_all_ticks() {
             headers.push(byte[0]);
             assert!(headers.len() < 8192);
         }
-        assert!(String::from_utf8(headers).unwrap().starts_with("GET /version "));
+        assert!(String::from_utf8(headers)
+            .unwrap()
+            .starts_with("GET /version "));
         let body = r#"{"version":2}"#;
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     });
     let signer = PrivateKeySigner::random().with_chain_id(Some(POLYGON));
-    let credentials = Credentials::new(Default::default(), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(), "test".into());
-    let client = Client::new(&host, Config::default()).unwrap()
-        .authentication_builder(&signer).credentials(credentials).authenticate().await.unwrap();
+    let credentials = Credentials::new(
+        Default::default(),
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+        "test".into(),
+    );
+    let client = Client::new(&host, Config::default())
+        .unwrap()
+        .authentication_builder(&signer)
+        .credentials(credentials)
+        .authenticate()
+        .await
+        .unwrap();
     assert_eq!(client.version().await.unwrap(), 2);
     server.join().unwrap();
     let token = U256::from(900001);
@@ -452,15 +505,56 @@ async fn funding_boundary_accepts_sdk_signed_budget_fak_for_all_ticks() {
     let mut account = binding();
     account.holder = format!("{:#x}", signer.address());
     account.signer = account.holder.clone();
-    for tick in [TickSize::Tenth, TickSize::Hundredth, TickSize::HalfCent,
-        TickSize::QuarterCent, TickSize::Thousandth, TickSize::TenThousandth] {
+    for tick in [
+        TickSize::Tenth,
+        TickSize::Hundredth,
+        TickSize::HalfCent,
+        TickSize::QuarterCent,
+        TickSize::Thousandth,
+        TickSize::TenThousandth,
+    ] {
         client.set_tick_size(token, tick);
-        let order = client.market_order().token_id(token).side(Side::Buy)
-            .price(Decimal::new(6, 1)).amount(Amount::usdc(Decimal::from(5)).unwrap())
-            .order_type(OrderType::FAK).build().await.unwrap();
+        let order = client
+            .market_order()
+            .token_id(token)
+            .side(Side::Buy)
+            .price(Decimal::new(6, 1))
+            .amount(Amount::usdc(Decimal::from(5)).unwrap())
+            .order_type(OrderType::FAK)
+            .build()
+            .await
+            .unwrap();
         let signed = client.sign(&signer, order).await.unwrap();
         let mut env = budget_fak("10");
         rehash_envelope(&mut env, serde_json::to_value(signed).unwrap());
         verify_envelope_binding(&env, &account).unwrap();
+    }
+}
+
+#[test]
+fn funding_boundary_exact_share_fak_and_gtd_keep_strict_amount_binding() {
+    for side in ["BUY", "SELL"] {
+        for gtd in [false, true] {
+            let mut env = envelope(side);
+            if gtd {
+                let expiry = chrono::DateTime::parse_from_rfc3339("2099-01-01T00:00:00Z").unwrap();
+                let mut raw: Value = serde_json::from_str(&env.signed_order_json).unwrap();
+                raw["orderType"] = json!("GTD");
+                raw["postOnly"] = json!(true);
+                raw["order"]["expiration"] = json!(expiry.timestamp().to_string());
+                rehash_envelope(&mut env, raw);
+                env.order_type = "GTD".into();
+                env.post_only = true;
+                env.expires_at = Some(expiry.to_rfc3339());
+                // GTD does not use a budget-denominated market BUY.
+                env.buy_shares_exact = false;
+            }
+            verify_envelope_binding(&env, &binding()).unwrap();
+            let mut wrong_size = env.clone();
+            wrong_size.size = "57".into();
+            assert!(verify_envelope_binding(&wrong_size, &binding()).is_err());
+            env.price = "0.51".into();
+            assert!(verify_envelope_binding(&env, &binding()).is_err());
+        }
     }
 }

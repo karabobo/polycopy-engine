@@ -397,10 +397,18 @@ fn verify_receipt_cash(receipt: &Value, binding: &FundingBinding) -> Result<(), 
     }
     Ok(())
 }
+#[derive(Debug)]
+struct VerifiedFundingOrder {
+    exchange: String,
+    shares: Decimal,
+    principal: Decimal,
+    budget_buy: bool,
+}
+
 fn verify_envelope_binding(
     envelope: &PreparedOrderEnvelope,
     binding: &FundingBinding,
-) -> Result<String, String> {
+) -> Result<VerifiedFundingOrder, String> {
     let signed = super::signed_order::reconstruct_signed_order(&envelope.signed_order_json)
         .map_err(|_| "invalid funding signed envelope")?;
     let polymarket_client_sdk_v2::clob::types::OrderPayload::V2(payload) = &signed.payload else {
@@ -446,13 +454,55 @@ fn verify_envelope_binding(
     } else {
         (maker, taker)
     };
-    if shares != amount(&envelope.size)?
-        || shares == Decimal::ZERO
-        || (principal
-            - shares
-                .checked_mul(amount(&envelope.price)?)
-                .ok_or("signed cost overflow")?)
-        .abs()
+    let price = amount(&envelope.price)?;
+    let target = amount(&envelope.size)?;
+    let budget_buy =
+        envelope.side == "BUY" && envelope.order_type == "FAK" && !envelope.buy_shares_exact;
+    if shares == Decimal::ZERO
+        || principal == Decimal::ZERO
+        || target == Decimal::ZERO
+        || price == Decimal::ZERO
+        || price >= Decimal::ONE
+    {
+        return Err("funding signed amount/price mismatch".into());
+    }
+    if budget_buy {
+        let budget = amount(
+            envelope
+                .buy_budget_usdc
+                .as_deref()
+                .ok_or("missing FAK buy budget")?,
+        )?;
+        polymarket_client_sdk_v2::clob::types::Amount::usdc(budget)
+            .map_err(|_| "invalid FAK buy budget")?;
+        // The budget is maker USDC; size may instead be a ratio strategy's
+        // target at the leader price. The SDK truncates budget / limit using
+        // tick decimals + 2. Legacy envelopes omit the tick, so accept only an
+        // exact SDK construction for a supported tick compatible with price.
+        // The signed digest below still binds the actual executed amounts.
+        use polymarket_client_sdk_v2::clob::types::TickSize;
+        let unrounded = budget.checked_div(price).ok_or("signed shares overflow")?;
+        let matches_tick = [
+            TickSize::Tenth,
+            TickSize::Hundredth,
+            TickSize::HalfCent,
+            TickSize::QuarterCent,
+            TickSize::Thousandth,
+            TickSize::TenThousandth,
+        ]
+        .into_iter()
+        .any(|tick| {
+            let tick = tick.as_decimal();
+            price >= tick
+                && price <= Decimal::ONE - tick
+                && price % tick == Decimal::ZERO
+                && shares == unrounded.trunc_with_scale(tick.scale() + 2)
+        });
+        if principal != budget || !matches_tick {
+            return Err("funding signed amount/price mismatch".into());
+        }
+    } else if shares != target
+        || (principal - shares.checked_mul(price).ok_or("signed cost overflow")?).abs()
             > Decimal::new(1, 6)
     {
         return Err("funding signed amount/price mismatch".into());
@@ -478,7 +528,12 @@ fn verify_envelope_binding(
             ));
         }
     }
-    matched.ok_or_else(|| "funding order digest mismatch".into())
+    Ok(VerifiedFundingOrder {
+        exchange: matched.ok_or("funding order digest mismatch")?,
+        shares,
+        principal,
+        budget_buy,
+    })
 }
 
 #[cfg(test)]
