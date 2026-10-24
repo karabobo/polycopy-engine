@@ -704,3 +704,72 @@ async fn funding_regression_expiry_preserves_possible_submissions_and_rolls_back
     assert_eq!(status, ("in_progress".into(), "prepared".into()));
     assert_eq!(state(&pool).await.held, d("40"));
 }
+
+async fn assert_submit_after_lock(persistent: bool, expires_while_waiting: bool) {
+    let pool = seed().await;
+    reserve(&pool, 1, "40").await.unwrap();
+    sqlx::query("UPDATE copy_intents SET planned_notional_usdc='40' WHERE id=1")
+        .execute(&pool).await.unwrap();
+    let sampled_before_wait = chrono::Utc::now();
+    let until = sampled_before_wait.timestamp_millis()
+        + if expires_while_waiting { 100 } else { 60_000 };
+    let mut lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query("UPDATE shared_funding_accounts SET health_until_ms=? WHERE account_id=1")
+        .bind(until).execute(&mut *lock).await.unwrap();
+    let pool2 = pool.clone();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let waiting = tokio::spawn(async move {
+        started.send(()).unwrap();
+        if persistent {
+            let config = crate::copytrading::persistent::PersistentRuntimeConfig::from_values(
+                1, true, "1", "100", "1000", 3600, 1, 60).unwrap();
+            crate::copytrading::persistent::reserve_budget_and_mark_submitting(
+                &pool2, &config, 1, 1, sampled_before_wait).await.map_err(|e| e.to_string())
+        } else {
+            crate::copytrading::reconcile::mark_attempt_submitting(
+                &pool2, 1, 1, sampled_before_wait).await.map_err(|e| e.to_string())
+        }
+    });
+    ready.await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert!(!waiting.is_finished(), "submission must wait behind the write lock");
+    if expires_while_waiting { assert!(chrono::Utc::now().timestamp_millis() > until); }
+    lock.commit().await.unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
+        .await.unwrap().unwrap();
+    let attempt: (String, Option<String>) = sqlx::query_as(
+        "SELECT status,submission_started_at FROM order_attempts WHERE id=1")
+        .fetch_one(&pool).await.unwrap();
+    let hold: (String, String) = sqlx::query_as(
+        "SELECT phase,amount FROM shared_funding_holds WHERE intent_id=1")
+        .fetch_one(&pool).await.unwrap();
+    let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM shared_funding_receipts")
+        .fetch_one(&pool).await.unwrap();
+    let budgets: i64 = sqlx::query_scalar("SELECT count(*) FROM persistent_budget_reservations")
+        .fetch_one(&pool).await.unwrap();
+    if expires_while_waiting {
+        assert!(result.is_err(), "expired lease allowed submission: {result:?}");
+        assert_eq!(attempt, ("prepared".into(), None));
+        assert_eq!(hold, ("reserved".into(), "40".into()));
+        assert_eq!((receipts, budgets), (0, 0));
+    } else {
+        result.unwrap();
+        assert_eq!(attempt.0, "submitting");
+        assert!(attempt.1.is_some());
+        assert_eq!(hold, ("submitting".into(), "40".into()));
+        assert_eq!((receipts, budgets), (1, i64::from(persistent)));
+    }
+}
+
+#[tokio::test]
+async fn funding_boundary_standard_submit_rechecks_health_after_lock() {
+    assert_submit_after_lock(false, true).await;
+}
+#[tokio::test]
+async fn funding_boundary_persistent_submit_rechecks_health_after_lock() {
+    assert_submit_after_lock(true, true).await;
+}
+#[tokio::test]
+async fn funding_boundary_unexpired_health_allows_both_submit_markers() {
+    for persistent in [false, true] { assert_submit_after_lock(persistent, false).await; }
+}
