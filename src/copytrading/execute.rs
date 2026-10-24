@@ -1660,7 +1660,7 @@ async fn sum_other_active_buy_reservation_notional(
 /// account/token, excluding this intent's own reservation (so recovery
 /// does not shrink its original sale). Summed in Rust from exact decimal
 /// text, never via SQL SUM, which would round through floating point.
-async fn sum_other_active_reservations(
+pub(crate) async fn sum_other_active_reservations(
     pool: &SqlitePool,
     account_id: i64,
     token_id: &str,

@@ -445,8 +445,9 @@ pub(super) async fn resume_ready<
             .token_id
             .parse()
             .map_err(|_| ExecuteError::InvalidTokenId)?;
+        let other = super::super::execute::sum_other_active_reservations(pool, claimed.account_id, &claimed.token_id, id).await?;
         match balance.position_for_token_strict(&token).await {
-            Ok(available) if available >= qty => {}
+            Ok(available) if available - other >= qty => {}
             Ok(_) => return Ok(Some(stop_ready(pool, id).await?)),
             Err(_) => {
                 open_execute_case(pool, claimed, "strict replacement token query failed").await?;
