@@ -47,10 +47,10 @@ async fn admission(
         && !fused
         && super::super::shared_funding::is_enrolled(pool, claimed.account_id)
             .await
-            .map_err(|e| ExecuteError::Database(e))?
+            .map_err(ExecuteError::Database)?
         && super::super::shared_funding::admission_open(pool, claimed.account_id)
             .await
-            .map_err(|e| ExecuteError::Database(e))?)
+            .map_err(ExecuteError::Database)?)
 }
 fn lifetime(s: &State, claimed: &ClaimedIntent, now: DateTime<Utc>) -> bool {
     // Preserve the original expiry while respecting the venue's minimum GTD
@@ -200,7 +200,8 @@ pub async fn apply_with_repricing<
     if result != OrchestrateOutcome::Resting
         || s.phase != "resting"
         || s.replacements >= s.max_replacements
-        || attempts_in_window(pool,id).await? >= crate::copytrading::reconcile::MAX_ATTEMPTS_PER_WINDOW
+        || attempts_in_window(pool, id).await?
+            >= crate::copytrading::reconcile::MAX_ATTEMPTS_PER_WINDOW
         || now.timestamp_millis() - s.last_action_ms < s.min_interval_ms
         || !lifetime(&s, &claimed, now)
         || !admission(pool, &claimed, marker).await?
@@ -232,7 +233,8 @@ pub async fn apply_with_repricing<
         Utc::now().timestamp_millis(),
     )
     .await;
-    if !matches!(healthy, Ok(Some(ref view)) if claimed.side != super::super::execute::Side::Buy || view.available >= candidate * quantity) {
+    if !matches!(healthy, Ok(Some(ref view)) if claimed.side != super::super::execute::Side::Buy || view.available >= candidate * quantity)
+    {
         return Ok(OrchestrateOutcome::Resting);
     }
     let changed=sqlx::query("UPDATE post_only_repricing SET phase='cancel_pending',cancel_attempt_id=?,cancel_ack_ms=NULL,replacements=replacements+1,last_action_ms=? WHERE intent_id=? AND phase='resting' AND replacements<max_replacements AND EXISTS(SELECT 1 FROM order_attempts WHERE id=? AND status='accepted') AND NOT EXISTS(SELECT 1 FROM order_attempts WHERE intent_id=? AND id>?)")
@@ -331,7 +333,7 @@ async fn quote<F: EnvelopeFactory>(
     envelopes: &F,
     claimed: &ClaimedIntent,
     s: &State,
-) -> Result<Option<(Decimal, Decimal, GtdMarketSpec)>, OrchestrateError> {
+) -> Result<Option<(Decimal, Decimal, PrefetchedMakerBook)>, OrchestrateError> {
     let policy = super::super::execute::load_policy_snapshot(pool, claimed.intent_id).await?;
     if policy.execution_strategy.as_deref() != Some("post_only_gtd_v1") {
         return Ok(None);
@@ -391,7 +393,7 @@ async fn quote<F: EnvelopeFactory>(
     {
         return Ok(None);
     }
-    Ok(Some((price, remaining, market)))
+    Ok(Some((price, remaining, (policy, Ok(book)))))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -434,11 +436,14 @@ pub(super) async fn resume_ready<
             .bind(id).execute(pool).await.map_err(db)?;
         return Ok(None);
     }
-    if !admission(pool, claimed, marker).await? || !lifetime(&s, claimed, now)
-        || attempts_in_window(pool,id).await? >= crate::copytrading::reconcile::MAX_ATTEMPTS_PER_WINDOW {
+    if !admission(pool, claimed, marker).await?
+        || !lifetime(&s, claimed, now)
+        || attempts_in_window(pool, id).await?
+            >= crate::copytrading::reconcile::MAX_ATTEMPTS_PER_WINDOW
+    {
         return Ok(Some(stop_ready(pool, id).await?));
     }
-    let Some((price, qty, _)) = quote(pool, envelopes, claimed, &s).await? else {
+    let Some((price, qty, book)) = quote(pool, envelopes, claimed, &s).await? else {
         return Ok(Some(stop_ready(pool, id).await?));
     };
     let buy = claimed.side == super::super::execute::Side::Buy;
@@ -447,7 +452,13 @@ pub(super) async fn resume_ready<
             .token_id
             .parse()
             .map_err(|_| ExecuteError::InvalidTokenId)?;
-        let other = super::super::execute::sum_other_active_reservations(pool, claimed.account_id, &claimed.token_id, id).await?;
+        let other = super::super::execute::sum_other_active_reservations(
+            pool,
+            claimed.account_id,
+            &claimed.token_id,
+            id,
+        )
+        .await?;
         match balance.position_for_token_strict(&token).await {
             Ok(available) if available - other >= qty => {}
             Ok(_) => return Ok(Some(stop_ready(pool, id).await?)),
@@ -482,7 +493,9 @@ pub(super) async fn resume_ready<
         return Ok(Some(stop_ready(pool, id).await?));
     }
     let prepared =
-        match prepare_maker_only_envelope(envelopes, pool, claimed, &decision, now, None).await {
+        match prepare_maker_only_envelope(envelopes, pool, claimed, &decision, now, Some(book))
+            .await
+        {
             Ok(p) => p,
             Err(_) => return Ok(Some(stop_ready(pool, id).await?)),
         };
