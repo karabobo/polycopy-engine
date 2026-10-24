@@ -128,8 +128,14 @@ Run them only for a specific open case, with the exact command from the reviewer
 No account uses the shared-funding ledger until the owner explicitly enrolls it.
 The module is inert for an account without a `shared_funding_accounts` row, so
 the current engine behaves exactly as before. `funding_control` is the operator
-entry point. `status` opens read-only; the other commands take the engine lock,
-migrate the database first, and therefore require the engine to be stopped.
+entry point.
+
+`status` and the dry-run form of `rebase`/`health` open the database
+**read-only**: they take no engine lock, run no migration and write nothing, so
+they may run while the engine is running. They still perform read-only network
+evidence calls, so both need `POLYCOPY_FUNDING_RPC_URLS`. `enroll`,
+`maintenance` and the `--apply` form of `rebase`/`health` take the engine lock
+and migrate first: **stop the engine before running those**.
 
 ```bash
 export POLYCOPY_DB_PATH=/var/lib/polycopy-engine/polycopy.sqlite
@@ -137,21 +143,28 @@ export POLYCOPY_FUNDING_RPC_URLS=https://rpc-a.example,https://rpc-b.example
 funding_control status
 funding_control enroll <account-id> --collateral <0x…> --history-start-block <block>
 funding_control maintenance <account-id>
-funding_control rebase <account-id> --apply
-funding_control health <account-id> --apply
+funding_control rebase <account-id>          # read-only proof; prints the result
+funding_control rebase <account-id> --apply  # engine stopped; commits the baseline
+funding_control health <account-id>          # read-only proof
+funding_control health <account-id> --apply  # engine stopped; extends the lease
 ```
 
-- `enroll` closes admission and records the binding; it cannot establish a
-  spendable baseline.
-- `rebase` captures a quiescent request, proves it with two hash-pinned RPC
-  providers plus the authenticated venue snapshot, and (with `--apply`) commits
-  the finalized baseline and retires covered holds/debits. Run without `--apply`
-  first and inspect the printed proof.
-- `health` renews only the 30 s admission lease; it can never raise the baseline
-  or reopen a gate that is not `ready`.
-- The engine itself renews the lease when `POLYCOPY_FUNDING_RPC_URLS` is set
-  (interval `POLYCOPY_FUNDING_HEALTH_SECONDS`, default 10 s, clamped 1–20 s).
-  Without that variable the loop is inert.
+Activation order:
+
+1. Back up, then deploy the release (migrations 0027-0029 apply when the engine
+   starts).
+2. Stop the engine; `funding_control enroll …`; then `funding_control rebase …`
+   (dry run) and only then `--apply`.
+3. **Start the engine.** Startup re-closes admission by design (the offline
+   proof came from another process), and the engine itself then runs the same
+   verified reconciliation under its own process session and reopens admission.
+   An offline `--apply` alone never opens trading. If an enrolled account is
+   started without `POLYCOPY_FUNDING_RPC_URLS`, startup fails with a config
+   error and admission stays closed. An operator `maintenance` gate is never
+   auto-reopened.
+4. The engine renews the 30 s lease when the RPC endpoints are configured
+   (interval `POLYCOPY_FUNDING_HEALTH_SECONDS`, default 10 s, clamped 1-20 s).
+   Without that variable the loop is inert.
 
 Deployment, enrollment and any live use of local funding authority remain
 owner-only decisions.

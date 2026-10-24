@@ -17,14 +17,25 @@ transaction, before the envelope exists.
 
 The module provides account-wide cash reservations, idempotent receipt debits,
 evidence-bound baseline replacement, and fail-closed recovery. Both versioned
-strategies use these same transactions. The operator enrollment/rebase/health
-commands are still separate work; the only lifecycle wired so far is lease
-renewal. `copy_persistent` starts it only when `POLYCOPY_FUNDING_RPC_URLS`
-(two or more comma-separated HTTPS endpoints) is set; the interval defaults to
-10 s and is clamped to 1-20 s, well inside the 30 s lease. Renewal proves
-health with both providers and the authenticated venue snapshot, then only
-extends freshness: it never raises the baseline or reopens a gate that is not
-`ready`. Without that configuration, or before enrollment, the loop is inert.
+strategies use these same transactions. The operator commands and the startup
+bridge are wired: `funding_control` status/enroll/maintenance/rebase/health plus
+an in-engine startup activation bridge. On every start the restart safety check
+clears the process session, the health lease and the ready gate; the trading
+process then re-proves a fresh quiescent baseline with the same verifier and
+atomic apply and reopens admission under its own session. An enrolled account
+started without `POLYCOPY_FUNDING_RPC_URLS` fails startup instead of trading on
+an unverifiable lease, and an operator `maintenance` gate is never auto-reopened.
+The health loop (interval default 10 s, clamped 1-20 s inside the 30 s lease)
+only extends freshness: it never raises the baseline or reopens a non-ready gate.
+
+FAK evidence: real taker FAK fills on the deployed account emit `OrderFilled`
+with the taker order hash as the indexed order topic, the account as maker, and
+side/token/makerAmount/takerAmount/fee words matching the venue receipt; six
+existing fills (BUY and SELL) were checked. The exact-hash absence scan is
+therefore applicable to FAK. Remaining window question: the FAK no-fill window
+currently ends at the submission instant, so a later fill is only caught by the
+cash-flow scan (a hard reconcile refusal, not a silent release); extending that
+boundary is tracked as FUND-03.
 
 ## Cash responsibilities
 
