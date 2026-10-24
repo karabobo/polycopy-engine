@@ -77,6 +77,19 @@ async fn totals(pool: &SqlitePool, id: i64) -> Result<(Decimal, Decimal), Orches
 }
 async fn stop_ready(pool: &SqlitePool, id: i64) -> Result<OrchestrateOutcome, OrchestrateError> {
     let (filled, _) = totals(pool, id).await?;
+    let target: String =
+        sqlx::query_scalar("SELECT original_qty FROM post_only_repricing WHERE intent_id=?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .map_err(db)?;
+    let status = if filled == dec(&target)? {
+        "completed"
+    } else if filled > Decimal::ZERO {
+        "partially_filled"
+    } else {
+        "cancelled"
+    };
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
     sqlx::query(
         "UPDATE post_only_repricing SET phase='stopped' WHERE intent_id=? AND phase='ready'",
@@ -86,7 +99,7 @@ async fn stop_ready(pool: &SqlitePool, id: i64) -> Result<OrchestrateOutcome, Or
     .await
     .map_err(db)?;
     sqlx::query("UPDATE copy_intents SET status=?,reserved_qty='0' WHERE id=? AND status='in_progress' AND NOT EXISTS(SELECT 1 FROM order_attempts WHERE intent_id=? AND status NOT IN ('finalized','rejected'))")
-        .bind(if filled>Decimal::ZERO {"partially_filled"} else {"cancelled"}).bind(id).bind(id).execute(&mut *tx).await.map_err(db)?;
+        .bind(status).bind(id).bind(id).execute(&mut *tx).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
     Ok(if filled > Decimal::ZERO {
         OrchestrateOutcome::Filled { filled_qty: filled }
