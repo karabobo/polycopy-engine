@@ -162,6 +162,12 @@ Activation order:
    started without `POLYCOPY_FUNDING_RPC_URLS`, startup fails with a config
    error and admission stays closed. An operator `maintenance` gate is never
    auto-reopened.
+   If unfinished work remains after the restart (for example an accepted GTD,
+   an expired never-submitted attempt or an open case), **startup does not
+   fail**: new-order admission stays closed, the runner polls/recovers/sweeps
+   that work, and a background retry proves and opens admission only once the
+   ledger is quiescent. The pre-existing startup refusals (open recovery case,
+   `submitting`/`uncertain` attempt) and any fuse still apply.
 4. The engine renews the 30 s lease when the RPC endpoints are configured
    (interval `POLYCOPY_FUNDING_HEALTH_SECONDS`, default 10 s, clamped 1-20 s).
    Without that variable the loop is inert.

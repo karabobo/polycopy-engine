@@ -22,9 +22,13 @@ bridge are wired: `funding_control` status/enroll/maintenance/rebase/health plus
 an in-engine startup activation bridge. On every start the restart safety check
 clears the process session, the health lease and the ready gate; the trading
 process then re-proves a fresh quiescent baseline with the same verifier and
-atomic apply and reopens admission under its own session. An enrolled account
-started without `POLYCOPY_FUNDING_RPC_URLS` fails startup instead of trading on
-an unverifiable lease, and an operator `maintenance` gate is never auto-reopened.
+atomic apply and reopens admission under its own session. A restart with
+unfinished work (accepted GTD, expired prepared attempt, open case) does not
+fail startup: new-order admission stays closed while the runner recovers and
+sweeps, and the proof is retried until the ledger is quiescent. An enrolled
+account started without `POLYCOPY_FUNDING_RPC_URLS` fails startup instead of
+trading on an unverifiable lease, and an operator `maintenance` gate is never
+auto-reopened.
 The health loop (interval default 10 s, clamped 1-20 s inside the 30 s lease)
 only extends freshness: it never raises the baseline or reopens a non-ready gate.
 
