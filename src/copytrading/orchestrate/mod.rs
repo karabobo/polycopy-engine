@@ -1228,6 +1228,14 @@ async fn poll_resting_gtd(
             return Ok(OrchestrateOutcome::Uncertain);
         }
     };
+    // A terminal response is evidence only for the exact signed order.
+    // In particular, another order's cancellation must never release this
+    // reservation or authorize a replacement.
+    if state.order_id.0 != attempt.envelope.expected_taker_order_id {
+        mark_attempt_gtd_lookup_failed(pool, intent_id, attempt.id,
+            "GTD status order identity does not match the signed envelope").await?;
+        return Ok(OrchestrateOutcome::NeedsReconcile("GTD status order identity mismatch"));
+    }
     if !is_terminal_gtd_status(&state.status) {
         sqlx::query(
             "UPDATE order_attempts SET venue_status = ?, filled_qty = ?, \
