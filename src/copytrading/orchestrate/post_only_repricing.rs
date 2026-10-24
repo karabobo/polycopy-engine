@@ -176,7 +176,7 @@ pub async fn apply_with_repricing<
             );
             if canceled
                 && s.cancel_ack_ms
-                    .is_some_and(|ack| fetched.observed_at.timestamp_millis() >= ack)
+                    .is_some_and(|ack| fetched.observed_at.timestamp_millis() > ack)
             {
                 confirm_cancel(pool, &claimed, &attempt, &s, &observation).await?;
                 return Ok(resume_ready(
@@ -200,6 +200,7 @@ pub async fn apply_with_repricing<
     if result != OrchestrateOutcome::Resting
         || s.phase != "resting"
         || s.replacements >= s.max_replacements
+        || attempts_in_window(pool,id).await? >= crate::copytrading::reconcile::MAX_ATTEMPTS_PER_WINDOW
         || now.timestamp_millis() - s.last_action_ms < s.min_interval_ms
         || !lifetime(&s, &claimed, now)
         || !admission(pool, &claimed, marker).await?
@@ -433,7 +434,8 @@ pub(super) async fn resume_ready<
             .bind(id).execute(pool).await.map_err(db)?;
         return Ok(None);
     }
-    if !admission(pool, claimed, marker).await? || !lifetime(&s, claimed, now) {
+    if !admission(pool, claimed, marker).await? || !lifetime(&s, claimed, now)
+        || attempts_in_window(pool,id).await? >= crate::copytrading::reconcile::MAX_ATTEMPTS_PER_WINDOW {
         return Ok(Some(stop_ready(pool, id).await?));
     }
     let Some((price, qty, _)) = quote(pool, envelopes, claimed, &s).await? else {

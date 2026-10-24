@@ -14,6 +14,9 @@ async fn fixture() -> (TestDb, i64, FakeVenue) {
 }
 
 async fn step(db: &TestDb, id: i64, venue: &FakeVenue, now: DateTime<Utc>) -> OrchestrateOutcome {
+    // Model a subsequent poll at a distinct millisecond (production polls are
+    // seconds apart). Ordering in the cancellation protocol is strict.
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     execute_one_intent(db, &FixedBalance(Decimal::from(100)), venue, venue, &EmptyHistory, id, now).await.unwrap()
 }
 
@@ -57,6 +60,7 @@ async fn request_cancel(db:&TestDb,id:i64,venue:&FakeVenue,start:DateTime<Utc>) 
     *venue.best_ask_override.lock().unwrap()=Some(Ok(Decimal::new(52,2)));
     assert_eq!(step(db,id,venue,start+chrono::Duration::seconds(3)).await,OrchestrateOutcome::Resting);
     assert_eq!(venue.cancel_count.load(Ordering::SeqCst),1);
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
 }
 
 #[tokio::test]
