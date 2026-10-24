@@ -108,3 +108,54 @@ async fn stale_health_cannot_authorize_a_new_submission() {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
     assert!(mark_submitting_with_conn(&mut tx,1,1,2001).await.is_err());
 }
+
+#[tokio::test]
+async fn standard_submit_marker_obeys_the_same_funding_barrier() {
+    let pool = seed().await;
+    reserve(&pool,1,"40").await.unwrap();
+    begin_maintenance(&pool,1).await.unwrap();
+    assert!(crate::copytrading::reconcile::mark_attempt_submitting(&pool,1,1,chrono::Utc::now()).await.is_err());
+    let status: String = sqlx::query_scalar("SELECT status FROM order_attempts WHERE id=1").fetch_one(&pool).await.unwrap();
+    assert_eq!(status,"prepared");
+}
+
+#[tokio::test]
+async fn receipt_finalization_commits_cash_and_lots_together() {
+    let pool = seed().await;
+    reserve(&pool,1,"40").await.unwrap();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    mark_submitting_with_conn(&mut tx,1,1,1000).await.unwrap();
+    sqlx::query("UPDATE order_attempts SET status='accepted' WHERE id=1").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let receipt = OrderReceipt::from_fak_buy_budget(d("40"),d("28"),d("56")).unwrap().with_executed_principal(d("28")).unwrap();
+    for _ in 0..2 { crate::copytrading::execute::finalize_receipt(&pool,1,1,&receipt).await.unwrap(); }
+    assert_eq!(state(&pool).await.debit,d("28"));
+    let qty: String = sqlx::query_scalar("SELECT qty FROM position_lots WHERE token_id='900001'").fetch_one(&pool).await.unwrap();
+    assert_eq!(d(&qty),d("56"));
+}
+
+struct NoCollateralReads;
+#[async_trait::async_trait]
+impl crate::venue::intl_clob::StrictTokenBalanceReader for NoCollateralReads {
+    async fn position_for_token_strict(&self,_: &crate::venue::intl_clob::OutcomeTokenId)
+        -> Result<Decimal,crate::venue::intl_clob::StrictPositionError> { panic!("unexpected token read on BUY") }
+}
+#[async_trait::async_trait]
+impl crate::venue::intl_clob::StrictAccountBalanceReader for NoCollateralReads {
+    async fn collateral_balance_strict(&self)->Result<Decimal,crate::venue::intl_clob::StrictCollateralError> {panic!("local funding BUY must not read collateral")}
+    async fn collateral_allowance_strict(&self)->Result<Decimal,crate::venue::intl_clob::StrictCollateralError> {panic!("local funding BUY must not read allowance")}
+}
+
+#[tokio::test]
+async fn enabled_local_funding_removes_synchronous_collateral_reads() {
+    let pool=seed().await;
+    let policy=serde_json::json!({"max_signal_age_seconds":60,"decision_window_seconds":30,"price_tolerance_bps":0,
+        "tick_size":"0.01","min_price":"0.01","max_price":"0.99","max_order_notional":"40",
+        "min_leader_trade_size":"0","max_order_shares":"80","maker_only":true});
+    sqlx::query("UPDATE copy_intents SET config_snapshot_json=? WHERE id=1").bind(policy.to_string()).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE shared_funding_accounts SET health_until_ms=?").bind(chrono::Utc::now().timestamp_millis()+60_000).execute(&pool).await.unwrap();
+    let claimed=crate::copytrading::execute::claim_or_resume_intent(&pool,1).await.unwrap().unwrap();
+    let result=crate::copytrading::execute::size_and_reserve(&pool,&NoCollateralReads,&claimed).await.unwrap();
+    assert!(matches!(result,crate::copytrading::execute::SizingOutcome::Decision(_)));
+    assert_eq!(state(&pool).await.available,d("60"));
+}
