@@ -2593,7 +2593,10 @@ async fn funding_regression_runner_recovers_existing_orders_while_new_orders_sta
             sqlx::query("UPDATE order_attempts SET envelope_json=json_set(envelope_json,'$.order_type','FAK','$.post_only',json('false')) WHERE intent_id=?").bind(existing).execute(&pool).await.unwrap();
         }
         sqlx::query("INSERT INTO shared_funding_accounts(account_id,gate,reason,binding_json,baseline) VALUES(1,'reconcile','restart requires reconciliation','{}','100')").execute(&pool).await.unwrap();
-        let (venue,log)=FakeVenue::new(VenueScript::new("1000"));
+        let mut script=VenueScript::new("1000");
+        script.resting_status="matched".into();
+        *script.resting_matched.lock().unwrap()=dec("10");
+        let (venue,log)=FakeVenue::new(script);
         let runner=Runner::new_standard(pool.clone(),settings(),venue.clone(),venue.clone(),venue.clone(),venue.clone());
         let report=runner.run_round().await.unwrap();
         assert_eq!(log.submit_count(),0);

@@ -576,6 +576,8 @@ async fn funding_regression_expired_unsent_hold_is_released() {
     let view=state(&pool).await;
     eprintln!("REVIEW expired unsent: available={} held={}",view.available,view.held);
     assert_eq!(view.available,d("100"),"an unsent expired decision must release its hold");
+    crate::copytrading::execute::cancel_expired_intent(&pool,1).await.unwrap();
+    assert_eq!(state(&pool).await.available,d("100"));
 }
 #[tokio::test]
 async fn funding_regression_covered_principal_enrichment_does_not_debit_again() {
@@ -600,6 +602,14 @@ async fn funding_regression_covered_principal_enrichment_does_not_debit_again() 
     let row:(String,String,String,i64)=sqlx::query_as("SELECT f.gate,f.baseline,r.debit,r.retired FROM shared_funding_accounts f JOIN shared_funding_receipts r ON r.account_id=f.account_id WHERE r.attempt_id=1").fetch_one(&pool).await.unwrap();
     eprintln!("REVIEW covered enrichment: gate={} baseline={} debit={} retired={}",row.0,row.1,row.2,row.3);
     assert!(admission_open(&pool,1).await.unwrap(),"already covered principal enrichment must remain retired and must not close admission");
+    assert_eq!((row.1,row.2,row.3),("72".into(),"28".into(),1));
+    for _ in 0..2 {crate::copytrading::execute::finalize_receipt(&pool,1,1,&enriched).await.unwrap();}
+    assert_eq!(state(&pool).await.available,d("72"));
+    let lots:String=sqlx::query_scalar("SELECT qty FROM position_lots WHERE token_id='900001'").fetch_one(&pool).await.unwrap();
+    assert_eq!(d(&lots),d("56"));
+    let additional=OrderReceipt::new(d("58"),d("58"),d("58"),Decimal::ZERO).unwrap().with_executed_principal(d("29")).unwrap();
+    crate::copytrading::execute::finalize_receipt(&pool,1,1,&additional).await.unwrap();
+    assert!(!admission_open(&pool,1).await.unwrap(),"a genuinely new settlement fact must still close admission");
 }
 
 #[tokio::test]

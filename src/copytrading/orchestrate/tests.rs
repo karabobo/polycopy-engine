@@ -6208,3 +6208,22 @@ async fn funding_regression_closed_admission_still_allows_read_only_fak_recovery
     eprintln!("REVIEW recovery after restart: outcome={outcome:?}, submits={}",recovered.submit_count.load(Ordering::SeqCst));
     assert_eq!(outcome,OrchestrateOutcome::Filled{filled_qty:Decimal::from(5)},"closed admission must not block read-only recovery");
 }
+
+#[tokio::test]
+async fn funding_regression_closed_gate_never_prepares_or_resubmits() {
+    for status in ["pending","prepared","rejected"] {
+        let db=TestDb::new().await;seed_account_and_schedule(&db).await;seed_leader(&db,1).await;
+        let intent=seed_pending_buy(&db).await;
+        let venue=FakeVenue::succeeding(Decimal::from(5));
+        if status!="pending" {
+            execute_one_intent(&db,&FixedBalance(Decimal::from(100)),&venue,&venue,&EmptyHistory,intent,Utc::now()).await.unwrap();
+            sqlx::query("UPDATE order_attempts SET status=? WHERE intent_id=?").bind(status).bind(intent).execute(&db.pool).await.unwrap();
+            sqlx::query("UPDATE copy_intents SET status='in_progress' WHERE id=?").bind(intent).execute(&db.pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO shared_funding_accounts(account_id,gate,reason,binding_json) VALUES(1,'maintenance','test gate','{}')").execute(&db.pool).await.unwrap();
+        let fresh=FakeVenue::succeeding(Decimal::from(5));
+        let outcome=execute_one_intent(&db,&FixedBalance(Decimal::from(100)),&fresh,&fresh,&EmptyHistory,intent,Utc::now()).await.unwrap();
+        assert_eq!(outcome,OrchestrateOutcome::NotAdmitted,"{status}");
+        assert_eq!(fresh.prepare_count.load(Ordering::SeqCst),0);assert_eq!(fresh.submit_count.load(Ordering::SeqCst),0);
+    }
+}
