@@ -8,6 +8,9 @@ use alloy::primitives::{Address,U256};
 use super::{execution_contract::PreparedOrderEnvelope,gtd_chain_evidence::{Rpc,TOPIC,EXCHANGES}};
 #[path="funding_evidence_rpc.rs"]
 mod rpc;
+#[cfg(test)]
+#[path="funding_evidence_tests.rs"]
+mod protocol_tests;
 
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct FundingBinding {
