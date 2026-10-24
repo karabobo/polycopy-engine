@@ -445,15 +445,126 @@ async fn epoch_failure_before_commit_retains_the_complete_old_ledger() {
 
 #[tokio::test]
 async fn restart_preserves_manual_maintenance_and_health_survives_safe_reservations() {
-    let pool=seed().await;
+    let pool = seed().await;
     quiet(&pool).await;
-    apply_reconciliation_evidence(&pool,&proof(capture_reconciliation(&pool,1).await.unwrap(),"100")).await.unwrap();
-    sqlx::query("UPDATE copy_intents SET status='in_progress'").execute(&pool).await.unwrap();
-    let health=crate::venue::funding_evidence::VerifiedHealth::fixture(capture_health(&pool,1).await.unwrap().unwrap());
-    reserve(&pool,1,"40").await.unwrap();
-    assert!(apply_health(&pool,&health).await.unwrap(),"new reservations only lower the required cash floor");
-    begin_maintenance(&pool,1).await.unwrap();
+    apply_reconciliation_evidence(
+        &pool,
+        &proof(capture_reconciliation(&pool, 1).await.unwrap(), "100"),
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE copy_intents SET status='in_progress'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let health = crate::venue::funding_evidence::VerifiedHealth::fixture(
+        capture_health(&pool, 1).await.unwrap().unwrap(),
+    );
+    reserve(&pool, 1, "40").await.unwrap();
+    assert!(
+        apply_health(&pool, &health).await.unwrap(),
+        "new reservations only lower the required cash floor"
+    );
+    begin_maintenance(&pool, 1).await.unwrap();
     recover_after_restart(&pool).await.unwrap();
-    let gate:String=sqlx::query_scalar("SELECT gate FROM shared_funding_accounts WHERE account_id=1").fetch_one(&pool).await.unwrap();
-    assert_eq!(gate,"maintenance");
+    let gate: String =
+        sqlx::query_scalar("SELECT gate FROM shared_funding_accounts WHERE account_id=1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(gate, "maintenance");
+}
+
+// This same test binary is launched as a disposable subprocess below. With
+// no private test environment it does nothing; it never reads production env.
+#[tokio::test]
+async fn funding_crash_child() {
+    let Ok(path) = std::env::var("POLYCOPY_TEST_FUNDING_CRASH_DB") else {
+        return;
+    };
+    let phase = std::env::var("POLYCOPY_TEST_FUNDING_CRASH_PHASE").unwrap();
+    let pool = open_and_migrate(&path).await.unwrap();
+    sqlx::query("UPDATE shared_funding_accounts SET process_session=?")
+        .bind(process_session())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    reserve_decision_with_conn(&mut tx, 1, d("40"), 1000)
+        .await
+        .unwrap();
+    if phase == "submitted" {
+        mark_submitting_with_conn(&mut tx, 1, 1, 1000)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let receipt = OrderReceipt::from_fak_buy_budget(d("40"), d("28"), d("56"))
+            .unwrap()
+            .with_executed_principal(d("28"))
+            .unwrap();
+        apply_receipt_with_conn(&mut tx, 1, 1, &receipt)
+            .await
+            .unwrap();
+    }
+    std::fs::write(format!("{path}.ready"), "ready").unwrap();
+    std::future::pending::<()>().await;
+    drop(tx);
+}
+#[tokio::test]
+async fn killed_process_preserves_committed_holds_and_rolls_back_partial_accounting() {
+    for phase in ["reserved", "submitted"] {
+        let pool = seed().await;
+        let row = sqlx::query("PRAGMA database_list")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let path: String = row.get("file");
+        pool.close().await;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "copytrading::shared_funding::tests::funding_crash_child",
+                "--nocapture",
+            ])
+            .env("POLYCOPY_TEST_FUNDING_CRASH_DB", &path)
+            .env("POLYCOPY_TEST_FUNDING_CRASH_PHASE", phase)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let ready = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !std::path::Path::new(&format!("{path}.ready")).exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(ready.is_ok(), "crash fixture did not reach boundary");
+        let reopened = open_and_migrate(&path).await.unwrap();
+        recover_after_restart(&reopened).await.unwrap();
+        assert!(!admission_open(&reopened, 1).await.unwrap());
+        let holds: Vec<String> = sqlx::query_scalar("SELECT amount FROM shared_funding_holds")
+            .fetch_all(&reopened)
+            .await
+            .unwrap();
+        assert_eq!(
+            holds,
+            if phase == "submitted" {
+                vec!["40".to_owned()]
+            } else {
+                vec![]
+            }
+        );
+        let debits: Vec<String> = sqlx::query_scalar("SELECT debit FROM shared_funding_receipts")
+            .fetch_all(&reopened)
+            .await
+            .unwrap();
+        assert!(debits.iter().all(|v| d(v) == Decimal::ZERO));
+        reopened.close().await;
+        for suffix in ["", "-wal", "-shm", ".ready"] {
+            let _ = std::fs::remove_file(format!("{path}{suffix}"));
+        }
+    }
 }

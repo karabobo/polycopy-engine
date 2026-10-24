@@ -83,8 +83,10 @@ impl RpcTransport for FakeRpc {
                         format!("0x{}", "f".repeat(64))
                     })
                 } else if data.starts_with(&selector("balanceOf(address)")) {
-                    let cash = if (self.failure == "missing-transfer" && hash == format!("0x{:064x}", 102))
-                        || (self.failure == "after-anchor" && hash == format!("0x{:064x}", 103)) {
+                    let cash = if (self.failure == "missing-transfer"
+                        && hash == format!("0x{:064x}", 102))
+                        || (self.failure == "after-anchor" && hash == format!("0x{:064x}", 103))
+                    {
                         90_000_000
                     } else {
                         100_000_000
@@ -148,23 +150,191 @@ async fn an_endpoint_ignoring_block_hash_cannot_prove_a_baseline() {
         .is_err());
 }
 
-fn envelope(side:&str)->PreparedOrderEnvelope {
-    let raw=json!({"order":{"salt":42,"maker":binding().holder,"signer":binding().signer,"tokenId":"900001",
+fn envelope(side: &str) -> PreparedOrderEnvelope {
+    let raw = json!({"order":{"salt":42,"maker":binding().holder,"signer":binding().signer,"tokenId":"900001",
         "makerAmount":if side=="BUY" {"28000000"} else {"56000000"},"takerAmount":if side=="BUY" {"56000000"} else {"28000000"},"side":side,
         "signatureType":0,"signature":format!("0x{}{}1b","1".repeat(64),"2".repeat(64)),"expiration":"0","timestamp":"1700000000",
         "metadata":format!("0x{}","0".repeat(64)),"builder":format!("0x{}","0".repeat(64))},
         "orderType":"FAK","owner":"550e8400-e29b-41d4-a716-446655440000","postOnly":false});
-    let signed=crate::venue::signed_order::reconstruct_signed_order(&raw.to_string()).unwrap();
-    let config=polymarket_client_sdk_v2::contract_config(137,false).unwrap();
-    let hash=crate::venue::order_hash::expected_order_id(&signed.payload,&crate::venue::order_hash::ExchangeAddresses{v1:config.exchange,v2:config.exchange_v2},137).unwrap();
-    PreparedOrderEnvelope{token_id:"900001".into(),side:side.into(),price:"0.5".into(),size:"56".into(),buy_budget_usdc:(side=="BUY").then(||"28".into()),buy_shares_exact:true,salt:42,order_type:"FAK".into(),expires_at:None,post_only:false,expected_taker_order_id:format!("{hash:#x}"),signed_order_json:raw.to_string()}
+    let signed = crate::venue::signed_order::reconstruct_signed_order(&raw.to_string()).unwrap();
+    let config = polymarket_client_sdk_v2::contract_config(137, false).unwrap();
+    let hash = crate::venue::order_hash::expected_order_id(
+        &signed.payload,
+        &crate::venue::order_hash::ExchangeAddresses {
+            v1: config.exchange,
+            v2: config.exchange_v2,
+        },
+        137,
+    )
+    .unwrap();
+    PreparedOrderEnvelope {
+        token_id: "900001".into(),
+        side: side.into(),
+        price: "0.5".into(),
+        size: "56".into(),
+        buy_budget_usdc: (side == "BUY").then(|| "28".into()),
+        buy_shares_exact: true,
+        salt: 42,
+        order_type: "FAK".into(),
+        expires_at: None,
+        post_only: false,
+        expected_taker_order_id: format!("{hash:#x}"),
+        signed_order_json: raw.to_string(),
+    }
 }
 #[test]
 fn funding_proof_rejects_unsigned_tif_and_expiry_metadata() {
-    let original=envelope("BUY");
-    verify_envelope_binding(&original,&binding()).unwrap();
-    let mut changed=original.clone();changed.order_type="GTD".into();changed.post_only=true;changed.expires_at=Some(chrono::Utc::now().to_rfc3339());
-    assert!(verify_envelope_binding(&changed,&binding()).is_err());
-    let mut changed=original;changed.price="0.9".into();
-    assert!(verify_envelope_binding(&changed,&binding()).is_err());
+    let original = envelope("BUY");
+    verify_envelope_binding(&original, &binding()).unwrap();
+    let mut changed = original.clone();
+    changed.order_type = "GTD".into();
+    changed.post_only = true;
+    changed.expires_at = Some(chrono::Utc::now().to_rfc3339());
+    assert!(verify_envelope_binding(&changed, &binding()).is_err());
+    let mut changed = original;
+    changed.price = "0.9".into();
+    assert!(verify_envelope_binding(&changed, &binding()).is_err());
+}
+
+struct SettlementRpc {
+    base: FakeRpc,
+    env: PreparedOrderEnvelope,
+    bad_transfer: bool,
+    wrong_exchange: bool,
+}
+impl SettlementRpc {
+    fn logs(&self) -> Vec<Value> {
+        let buy = self.env.side == "BUY";
+        let exchange = if self.wrong_exchange {
+            EXCHANGES[1]
+        } else {
+            EXCHANGES[0]
+        };
+        let fill = |index: u64| {
+            json!({"address":exchange,"topics":[TOPIC,self.env.expected_taker_order_id,address_topic(&binding().holder).unwrap(),format!("0x{}","d".repeat(64))],
+            "data":format!("0x{:064x}{:064x}{:064x}{:064x}{:064x}{:064x}{:064x}",if buy{0}else{1},900001,if buy{14_000_000}else{28_000_000},if buy{28_000_000}else{14_000_000},250_000,0,0),
+            "transactionHash":format!("0x{:064x}",500),"blockHash":format!("0x{:064x}",101),"blockNumber":"0x65","logIndex":format!("0x{index:x}"),"removed":false})
+        };
+        let mut transfer = fill(3);
+        transfer["address"] = json!(binding().collateral);
+        let holder = address_topic(&binding().holder).unwrap();
+        let other = address_topic(&format!("0x{}", "c".repeat(40))).unwrap();
+        transfer["topics"] = if buy {
+            json!([transfer_topic(), holder, other])
+        } else {
+            json!([transfer_topic(), other, holder])
+        };
+        let cash = if self.bad_transfer {
+            28_000_000
+        } else if buy {
+            28_500_000
+        } else {
+            27_500_000
+        };
+        transfer["data"] = json!(format!("0x{cash:064x}"));
+        vec![fill(1), fill(2), transfer]
+    }
+}
+#[async_trait::async_trait]
+impl RpcTransport for SettlementRpc {
+    async fn call(&self, url: &str, method: &str, params: Value) -> Result<Value, String> {
+        let logs = self.logs();
+        let result = match method {
+            "eth_getLogs" => {
+                let filter = &params[0];
+                let found: Vec<_> = logs
+                    .iter()
+                    .filter(|log| {
+                        log["address"] == filter["address"]
+                            && log["topics"][0] == filter["topics"][0]
+                            && filter["topics"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .enumerate()
+                                .all(|(i, t)| t.is_null() || t == &log["topics"][i])
+                    })
+                    .cloned()
+                    .collect();
+                json!(found)
+            }
+            "eth_getTransactionReceipt" => {
+                json!({"status":"0x1","transactionHash":format!("0x{:064x}",500),"blockHash":format!("0x{:064x}",101),"blockNumber":"0x65","logs":logs})
+            }
+            "eth_call"
+                if params[0]["data"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&selector("balanceOf(address)"))
+                    && params[1]["blockHash"] != format!("0x{}", "0".repeat(64)) =>
+            {
+                let initial = params[1]["blockHash"] == format!("0x{:064x}", 100);
+                let balance = if initial {
+                    100_000_000
+                } else if self.env.side == "BUY" {
+                    71_500_000
+                } else {
+                    127_500_000
+                };
+                json!(format!("0x{balance:064x}"))
+            }
+            _ => return self.base.call(url, method, params).await,
+        };
+        Ok(json!({"jsonrpc":"2.0","id":1,"result":result}))
+    }
+}
+#[tokio::test]
+async fn same_block_partial_buy_and_sell_use_exact_net_cash_and_order_membership() {
+    for side in ["BUY", "SELL"] {
+        for failure in ["", "transfer", "exchange"] {
+            let env = envelope(side);
+            let now = chrono::Utc::now().timestamp();
+            let mut req = request();
+            req.obligations.push(CashObligation {
+                attempt_id: 1,
+                intent_id: 1,
+                envelope: env.clone(),
+                filled_qty: "56".into(),
+                debit: if side == "BUY" {
+                    "28".into()
+                } else {
+                    "0".into()
+                },
+                submitted_ms: (now - 8) * 1000,
+                mature_after_ms: (now - 8) * 1000,
+            });
+            let rpc = Rpc {
+                transport: Arc::new(SettlementRpc {
+                    base: FakeRpc { failure: "", now },
+                    env,
+                    bad_transfer: failure == "transfer",
+                    wrong_exchange: failure == "exchange",
+                }),
+                endpoints: vec!["https://synthetic-a".into(), "https://synthetic-b".into()],
+            };
+            let result = rpc.prove_funding(req, &QuietVenue).await;
+            if failure.is_empty() {
+                let proof = result.unwrap();
+                assert_eq!(proof.settlements().len(), 2);
+                assert_eq!(
+                    proof.balance().unwrap(),
+                    if side == "BUY" {
+                        Decimal::new(715, 1)
+                    } else {
+                        Decimal::new(1275, 1)
+                    }
+                );
+                assert_eq!(
+                    proof
+                        .settlements()
+                        .iter()
+                        .map(|s| s.fee.parse::<Decimal>().unwrap())
+                        .sum::<Decimal>(),
+                    Decimal::new(5, 1)
+                );
+            } else {
+                assert!(result.is_err(), "{side}: {failure}");
+            }
+        }
+    }
 }

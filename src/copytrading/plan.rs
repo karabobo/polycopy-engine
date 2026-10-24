@@ -1002,6 +1002,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn strategy_version_is_pinned_when_account_configuration_changes() {
+        let db=TestDb::new().await;seed_account_and_leader(&db).await;seed_policy(&db,3600,"1").await;
+        sqlx::query("UPDATE accounts SET execution_strategy='post_only_gtd_v1'").execute(&*db).await.unwrap();
+        insert_event(&db,"5",&chrono::Utc::now().to_rfc3339()).await;
+        plan_next_batch(&db,1).await.unwrap();
+        sqlx::query("UPDATE accounts SET execution_strategy='fak_first_v1'").execute(&*db).await.unwrap();
+        plan_next_batch(&db,1).await.unwrap();
+        let raw:String=sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents LIMIT 1").fetch_one(&*db).await.unwrap();
+        let snapshot:PolicySnapshot=serde_json::from_str(&raw).unwrap();
+        assert_eq!(snapshot.execution_strategy.as_deref(),Some("post_only_gtd_v1"));
+    }
+
+    #[tokio::test]
     async fn maker_floor_is_snapshotted_and_legacy_json_is_unchanged() {
         let db = TestDb::new().await;
         seed_account_and_leader(&db).await;

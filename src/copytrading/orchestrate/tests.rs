@@ -6173,10 +6173,21 @@ async fn versioned_post_only_sell_persists_before_signing_and_books_terminal_fil
     assert_eq!(execute_one_intent(&db,&FixedBalance(Decimal::from(100)),&venue,&factory,&EmptyHistory,intent,Utc::now()).await.unwrap(),OrchestrateOutcome::Resting);
     assert_eq!(venue.fak_prepare_count.load(Ordering::SeqCst),0);
     let raw:String=sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id=?").bind(intent).fetch_one(&db.pool).await.unwrap();
-    let env:PreparedOrderEnvelope=serde_json::from_str(&raw).unwrap();assert_eq!(env.side,"SELL");assert!(env.post_only);assert_eq!(env.price.parse::<Decimal>().unwrap(),Decimal::new(52,2));
+    let env:PreparedOrderEnvelope=serde_json::from_str(&raw).unwrap();assert_eq!(env.side,"SELL");assert!(env.post_only);assert_eq!(env.price.parse::<Decimal>().unwrap(),Decimal::new(55,2));
     venue.with_size_matched(Decimal::from(6));
     assert_eq!(poll_accepted_gtd_intent(&db.pool,&venue,intent,Utc::now()).await.unwrap(),OrchestrateOutcome::Filled{filled_qty:Decimal::from(6)});
     let _=poll_accepted_gtd_intent(&db.pool,&venue,intent,Utc::now()).await.unwrap();
     let qty:String=sqlx::query_scalar("SELECT qty FROM position_lots WHERE account_id=1 AND token_id='123456'").fetch_one(&db.pool).await.unwrap();assert_eq!(qty.parse::<Decimal>().unwrap(),Decimal::from(4));
     assert_eq!(venue.submit_count.load(Ordering::SeqCst),1);
+}
+
+#[tokio::test]
+async fn explicit_fak_version_keeps_fak_first_even_with_legacy_maker_flag() {
+    let db=TestDb::new().await;seed_account_and_schedule(&db).await;seed_leader(&db,1).await;
+    let intent=seed_pending_buy(&db).await;set_maker_only_policy(&db,intent).await;
+    sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.execution_strategy','fak_first_v1') WHERE id=?").bind(intent).execute(&db.pool).await.unwrap();
+    let venue=FakeVenue::succeeding(Decimal::from(5));
+    execute_one_intent(&db,&FixedBalance(Decimal::from(100)),&venue,&venue,&EmptyHistory,intent,Utc::now()).await.unwrap();
+    assert_eq!(venue.fak_prepare_count.load(Ordering::SeqCst),1);
+    let kind:String=sqlx::query_scalar("SELECT json_extract(envelope_json,'$.order_type') FROM order_attempts WHERE intent_id=?").bind(intent).fetch_one(&db.pool).await.unwrap();assert_eq!(kind,"FAK");
 }

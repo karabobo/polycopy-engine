@@ -1499,6 +1499,14 @@ async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>
             &format!("post-only GTD size {} is below market minimum {} shares", decision.qty, market.minimum_order_size)).await?;
         return Ok(OrchestrateOutcome::Rejected);
     }
+    // FAK fallback has the same pre-sign durable decision contract as the
+    // explicit post-only strategy. Do not hold this transaction across signing.
+    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(|e|ExecuteError::Database(e.to_string()))?;
+    let changed=sqlx::query("UPDATE copy_intents SET execution_tif='GTD',gtd_expires_at=?,execution_notional_usdc=?,tick_size=? WHERE id=? AND status='in_progress' AND decision_deadline_at>?")
+        .bind(market.expires_at.to_rfc3339()).bind((decision.qty*decision.limit_price).to_string()).bind(market.tick_size.to_string()).bind(claimed.intent_id)
+        .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)).execute(&mut *tx).await.map_err(|e|ExecuteError::Database(e.to_string()))?;
+    if changed.rows_affected()!=1 {return Ok(OrchestrateOutcome::Expired);}
+    tx.commit().await.map_err(|e|ExecuteError::Database(e.to_string()))?;
     let envelope = match envelopes.prepare_post_only_gtd_buy(&decision, market.expires_at).await {
         Ok(envelope) => envelope,
         Err(detail) => {

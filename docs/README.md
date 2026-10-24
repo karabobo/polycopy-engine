@@ -13,6 +13,7 @@ production state. Operations still require the authorization in AGENTS.
 | Vocabulary | [CONTEXT](../CONTEXT.md) | Shared domain terms |
 | Implementation intent | [Blueprint](COPY_ENGINE_BLUEPRINT.md) | Execution intent and financial correctness; phase labels organize the design |
 | Execution lanes | [Concurrency](CONCURRENT_EXECUTION.md) | Runner design and residual risks; old shadow-funding reviews are historical |
+| Shared funds and strategy versions | [Shared funding](SHARED_FUNDING.md) | Module contract, evidence requirements and deferred activation |
 | Signal ingestion | [Dual activity](DUAL_ACTIVITY_EXECUTION.md) | WS/REST canonical events and durable planning |
 | Operations | [Operations](OPERATIONS.md), [panel](OPS_PANEL.md) | Operator commands and configuration |
 | Deployment boundary | [Server deployment](SERVER_DEPLOYMENT.md), [progression runbook](LIVE_PROGRESSION_RUNBOOK.md) | Procedures within AGENTS authorization; no automatic startup approval |

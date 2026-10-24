@@ -112,7 +112,8 @@ impl LiveConfig {
 }
 
 pub async fn load_live_config(pool: &SqlitePool) -> Result<LiveConfig, sqlx::Error> {
-    let accounts: Vec<(i64, String, String, Option<String>, String,Option<String>)> = sqlx::query_as(
+    type AccountRow=(i64, String, String, Option<String>, String,Option<String>);
+    let accounts: Vec<AccountRow> = sqlx::query_as(
         "SELECT id, label, signing_address, funder_address, signature_type,execution_strategy \
          FROM accounts ORDER BY id",
     )
