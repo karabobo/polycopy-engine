@@ -1394,7 +1394,7 @@ where
     let no_match_count = no_fak_rejection_count(pool, claimed.intent_id).await?;
     // A definitive zero-fill on the initial FAK is the only trigger for the
     // maker fallback. A live book can lower the GTD price, never authorize
-    // another taker order or raise the price above the leader's fill.
+    // another taker order or raise the price above the original FAK limit.
     if no_match_count == 1 {
         return submit_post_only_gtd_after_initial_no_fak(
             pool,
@@ -1421,7 +1421,7 @@ where
 }
 
 /// Fallback and crossing retries share one GTD preparation path. The book
-/// can only lower the leader-price ceiling; the persisted quantity is retained.
+/// can only lower the original FAK ceiling; the fixed-share target is retained.
 #[allow(clippy::too_many_arguments)]
 async fn submit_post_only_gtd_after_initial_no_fak<B, E, F, M>(
     pool: &SqlitePool,
@@ -1487,13 +1487,26 @@ async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>
         ).await?;
         return Ok(OrchestrateOutcome::Rejected);
     }
-    let leader_cap = floor_to_valid_maker_price(retry_claimed.leader_price, market.tick_size, target_qty)?;
+    // The first prepared FAK preserves the original limit even after a
+    // crossing rejection reprices the mutable intent. Do not floor the leader
+    // price again: that would discard the already-authorized tolerance.
+    let original_limit: Option<String> = sqlx::query_scalar(
+        "SELECT json_extract(envelope_json, '$.price') FROM order_attempts WHERE intent_id=? AND json_extract(envelope_json, '$.order_type')='FAK' ORDER BY attempt_number LIMIT 1",
+    ).bind(claimed.intent_id).fetch_optional(pool).await
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    let Some(original_limit) = original_limit else {
+        open_execute_case(pool, claimed, "maker fallback lacks the original FAK limit").await?;
+        return Ok(OrchestrateOutcome::NeedsReconcile("maker fallback lacks the original FAK limit"));
+    };
+    let original_limit = original_limit.parse::<Decimal>()
+        .map_err(|_| ExecuteError::InvalidDecimal("original FAK price"))?;
+    let price_cap = floor_to_valid_maker_price(original_limit, market.tick_size, target_qty)?;
     let book = match book {
         Some(book) => book,
         None => envelopes.fetch_best_ask_for_maker_only(&claimed.token_id, claimed.leader_price).await,
     };
     let maker_price = book.ok().and_then(|book| book.best_ask)
-        .map_or(leader_cap, |ask| leader_cap.min(ask - market.tick_size));
+        .map_or(price_cap, |ask| price_cap.min(ask - market.tick_size));
     let maker_price = (maker_price / market.tick_size).floor() * market.tick_size;
     if maker_price <= Decimal::ZERO {
         reject_pre_submit_intent(pool, claimed.intent_id, "no positive tick-aligned maker price below the best ask").await?;
@@ -1560,12 +1573,12 @@ async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>
 }
 
 fn floor_to_valid_maker_price(
-    leader_price: Decimal,
+    price_cap: Decimal,
     tick_size: Decimal,
     _qty: Decimal,
 ) -> Result<Decimal, OrchestrateError> {
-    if leader_price <= Decimal::ZERO || leader_price >= Decimal::ONE || tick_size <= Decimal::ZERO {
-        return Err(OrchestrateError::Prepare("invalid leader price or market tick for GTD maker order".to_owned()));
+    if price_cap <= Decimal::ZERO || price_cap >= Decimal::ONE || tick_size <= Decimal::ZERO {
+        return Err(OrchestrateError::Prepare("invalid FAK price limit or market tick for GTD maker order".to_owned()));
     }
     // Floor only on the market tick. The CLOB accepts a maker USDC amount
     // with `tick_decimal_places + 2` decimals (e.g. 4 decimals for a 0.01
@@ -1576,9 +1589,9 @@ fn floor_to_valid_maker_price(
     // (e.g. 7.65 * 0.55 = 4.2075) and produced orders that rested far below
     // the leader's own fill price, taking up reservation budget without
     // realistic fill probability.
-    let price = (leader_price / tick_size).floor() * tick_size;
+    let price = (price_cap / tick_size).floor() * tick_size;
     if price <= Decimal::ZERO || price >= Decimal::ONE {
-        return Err(OrchestrateError::Prepare("no positive tick-aligned maker price at or below leader price".to_owned()));
+        return Err(OrchestrateError::Prepare("no positive tick-aligned maker price at or below the original FAK limit".to_owned()));
     }
     Ok(price.normalize())
 }

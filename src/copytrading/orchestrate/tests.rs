@@ -4591,7 +4591,7 @@ async fn a_definitive_rejection_prepares_one_fresh_retry_without_phantom_lot() {
 }
 
 #[tokio::test]
-async fn an_explicit_initial_fak_no_match_goes_directly_to_leader_price_gtd() {
+async fn an_explicit_initial_fak_no_match_goes_directly_to_post_only_gtd() {
     let db = TestDb::new().await;
     seed_account_and_schedule(&db).await;
     seed_leader(&db, 1).await;
@@ -4875,7 +4875,7 @@ async fn fak_fallback_crossing_retry_never_prepares_second_fak() {
 }
 
 #[tokio::test]
-async fn fak_fallback_book_error_uses_leader_cap_and_zero_price_rejects() {
+async fn fak_fallback_book_error_uses_original_cap_and_zero_price_rejects() {
     for ask in [Err("book unavailable".to_owned()), Ok(Decimal::new(1, 2))] {
         let (db, id, cfg) = ratio_fak_fixture_with_price("47.98", "0.5290").await;
         let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
@@ -4891,7 +4891,7 @@ async fn fak_fallback_book_error_uses_leader_cap_and_zero_price_rejects() {
         if !zero {
             let price: String = sqlx::query_scalar("SELECT json_extract(envelope_json, '$.price') FROM order_attempts WHERE intent_id = ? AND attempt_number = 2")
                 .bind(id).fetch_one(&db.pool).await.unwrap();
-            assert_eq!(price, "0.52");
+            assert_eq!(price, "0.53");
         }
     }
 }
@@ -5008,7 +5008,7 @@ async fn fak_fallback_book_overlaps_submit_and_empty_book_keeps_cap() {
         tokio::time::resume();
         let price: String = sqlx::query_scalar("SELECT json_extract(envelope_json, '$.price') FROM order_attempts WHERE intent_id = ? AND attempt_number = 2")
             .bind(id).fetch_one(&db.pool).await.unwrap();
-        assert_eq!(price, if empty { "0.52" } else { "0.51" });
+        assert_eq!(price, if empty { "0.53" } else { "0.51" });
     }
 }
 
@@ -5130,8 +5130,8 @@ async fn ratio_fak_even_cent_price_fallback_keeps_tick_aligned_price() {
 async fn ratio_fak_tolerance_fallback_preserves_exact_gtd_cost() {
     // Shrink only enough to fit the original cent-rounded FAK budget.
     for (leader, tolerance, fak_price, qty, fak_budget, gtd_qty, gtd_budget) in [
-        ("0.48", "0.02", "0.50", "7.64", "3.66", "7.62", "3.6576"),
-        ("0.15", "0.05", "0.20", "7.64", "1.14", "7.60", "1.14"),
+        ("0.48", "0.02", "0.50", "7.64", "3.66", "7.32", "3.66"),
+        ("0.15", "0.05", "0.20", "7.64", "1.14", "5.70", "1.14"),
     ] {
         for tick in ["0.01", "0.001"] {
             let (db, id, cfg) = ratio_fak_fixture_with_price("38.2", leader).await;
@@ -5162,10 +5162,10 @@ async fn ratio_fak_tolerance_fallback_preserves_exact_gtd_cost() {
             let original = decimal(fak.buy_budget_usdc.as_ref().unwrap());
             assert_eq!(original, decimal(fak_budget));
             assert_eq!(decimal(&gtd.size), decimal(gtd_qty));
-            assert_eq!(decimal(&gtd.price), decimal(leader));
+            assert_eq!(decimal(&gtd.price), decimal(fak_price));
             assert_eq!(decimal(gtd.buy_budget_usdc.as_ref().unwrap()), decimal(gtd_budget));
             assert!(decimal(gtd_budget) <= original);
-            assert!((decimal(gtd_qty) + Decimal::new(1, 2)) * decimal(leader) > original);
+            assert!((decimal(gtd_qty) + Decimal::new(1, 2)) * decimal(fak_price) > original);
             let persisted: String = sqlx::query_scalar("SELECT planned_notional_usdc FROM copy_intents WHERE id = ?")
                 .bind(id).fetch_one(&db.pool).await.unwrap();
             assert_eq!(decimal(&persisted), decimal(gtd_budget));
