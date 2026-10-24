@@ -151,7 +151,7 @@ funding_control health <account-id> --apply  # engine stopped; extends the lease
 
 Activation order:
 
-1. Back up, then deploy the release (migrations 0027-0029 apply when the engine
+1. Back up, then deploy the release (migrations 0027-0030 apply when the engine
    starts).
 2. Stop the engine; `funding_control enroll …`; then `funding_control rebase …`
    (dry run) and only then `--apply`.

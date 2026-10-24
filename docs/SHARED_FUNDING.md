@@ -2,7 +2,7 @@
 
 This is an opt-in module under implementation, not a deployment or account
 activation. Existing accounts have no shared-funding row and retain venue-based
-collateral admission. Migrations 0027 and 0028 are additive; applying them alone
+collateral admission. Migrations 0027-0030 are additive; applying them alone
 neither enrolls an account nor selects a new strategy.
 
 Migration 0029 adds `copy_intents.execution_price_usdc`. The maker-only GTD path
@@ -12,6 +12,14 @@ ceiling, so overwriting it made a post-only crossing retry price only at or
 below the previous maker price. The executed notional continues to live in
 `execution_notional_usdc`; both are audit columns written in the pre-sign
 transaction, before the envelope exists.
+
+Migration 0030 adds `shared_funding_accounts.operator_maintenance`. An operator
+maintenance request sets it even when the gate stays `reconcile` (the stricter
+gate is preserved), so a restart can never auto-reconcile into trading against
+that decision. Startup activation refuses while it is set; only a verified
+`rebase --apply` clears it in the transaction that installs the new baseline.
+Both the startup gate and this marker keep the independent safety gates (open
+cases, submitting/uncertain attempts, fuse) untouched.
 
 ## Scope
 
