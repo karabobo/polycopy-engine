@@ -24,6 +24,10 @@ impl Rpc {
         let mut height=u64::MAX;
         for url in &self.endpoints {
             if hex(&self.call(url,"eth_chainId",json!([])).await?)?!=request.binding.chain_id {return Err("funding chain mismatch".into());}
+            // Negative control: a provider ignoring blockHash would otherwise
+            // make two latest-state reads appear to prove an anchored balance.
+            let impossible=Anchor{number:0,hash:format!("0x{}","0".repeat(64)),timestamp_ms:0};
+            if self.funding_balance(url,&request.binding,&impossible).await.is_ok() {return Err("RPC ignores hash-pinned state requests".into());}
             height=height.min(self.funding_anchor(url,json!("finalized")).await?.number);
         }
         let mut consensus:Option<CashSnapshot>=None;
