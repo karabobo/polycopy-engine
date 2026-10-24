@@ -2,8 +2,9 @@
 
 Iteration: consolidate panel documentation and remove obsolete project-origin text.
 Migrated on 2026-10-23 from repository records; production was not queried.
-[Latest deployment record](RELEASES.md) records a paused installation. This plan
-neither authorizes a resume nor treats a merged change as deployed.
+[Latest deployment record](RELEASES.md) records the verified deployment and its
+observation limits. This plan neither authorizes a resume nor treats a merged
+change as deployed.
 
 The coordinator assigns tasks here. Update the corresponding row on assignment,
 substantive blocking/unblocking, merge completion or cancellation; keep ongoing
