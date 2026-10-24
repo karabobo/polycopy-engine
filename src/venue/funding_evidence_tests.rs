@@ -558,3 +558,115 @@ fn funding_boundary_exact_share_fak_and_gtd_keep_strict_amount_binding() {
         }
     }
 }
+
+// A fresh finalized cash anchor, with an older completed order lifetime.
+struct ZeroFundingRpc {
+    base: FakeRpc,
+    head: u64,
+    env: PreparedOrderEnvelope,
+    failure: &'static str,
+}
+impl ZeroFundingRpc {
+    fn timestamp(&self, number: u64) -> i64 {
+        self.base.now - 25 + (number as i64 - (self.head - 1) as i64) * 20
+    }
+}
+#[async_trait::async_trait]
+impl RpcTransport for ZeroFundingRpc {
+    async fn call(&self, url: &str, method: &str, params: Value) -> Result<Value, String> {
+        let result = match method {
+            "eth_blockNumber" => json!(format!("0x{:x}", self.head)),
+            "eth_getBlockByNumber" => {
+                let n = match params[0].as_str().unwrap() {
+                    "finalized" => self.head - 1,
+                    "latest" => self.head,
+                    _ => hex(&params[0])?,
+                };
+                let hash_number = if self.failure == "boundary-fork" && url.ends_with('b') && n == 201 {
+                    n + 1000
+                } else { n };
+                json!({"number":format!("0x{n:x}"),"hash":format!("0x{hash_number:064x}"),
+                    "timestamp":format!("0x{:x}",self.timestamp(n))})
+            }
+            "eth_getLogs" => {
+                let filter = &params[0];
+                let topics = filter["topics"].as_array().unwrap();
+                let exact = topics.len() == 2 && topics[0] == TOPIC;
+                let control = topics.len() == 1 && topics[0] == TOPIC;
+                if self.failure == "zero-rpc-error" && (exact || control) {
+                    return Err("injected zero scan failure".into());
+                }
+                let target = exact && self.failure == "hidden-target";
+                let first = hex(&filter["fromBlock"])?;
+                let last = hex(&filter["toBlock"])?;
+                if ((control && self.failure != "empty-control") || target)
+                    && first <= 180 && last >= 180 {
+                    json!([{"address":filter["address"],"topics":[TOPIC,
+                        if target {self.env.expected_taker_order_id.clone()} else {format!("0x{}","e".repeat(64))},
+                        address_topic(&binding().holder)?,format!("0x{}","d".repeat(64))],
+                        "data":format!("0x{:064x}{:064x}{:064x}{:064x}{:064x}{:064x}{:064x}",0,900001,1,2,0,0,0),
+                        "transactionHash":format!("0x{:064x}",500),"blockHash":format!("0x{:064x}",180),
+                        "blockNumber":"0xb4","logIndex":"0x1","removed":false}])
+                } else { json!([]) }
+            }
+            _ => return self.base.call(url, method, params).await,
+        };
+        Ok(json!({"jsonrpc":"2.0","id":1,"result":result}))
+    }
+}
+fn zero_funding_fixture(head: u64, side: &str, gtd: bool, failure: &'static str)
+    -> (Rpc, ReconciliationRequest)
+{
+    let now = chrono::Utc::now().timestamp();
+    let mut fake = ZeroFundingRpc {
+        base: FakeRpc { failure: "", now }, head, env: envelope(side), failure,
+    };
+    let submitted = fake.timestamp(100) + 1;
+    let settled = fake.timestamp(if failure == "immature-lifetime" { head - 2 } else { 201 });
+    if gtd {
+        let expiry = chrono::DateTime::from_timestamp(
+            settled - crate::copytrading::persistent::GTD_SETTLEMENT_MARGIN_MINUTES * 60, 0).unwrap();
+        assert!(expiry.timestamp() > submitted);
+        let mut raw: Value = serde_json::from_str(&fake.env.signed_order_json).unwrap();
+        raw["orderType"] = json!("GTD");
+        raw["postOnly"] = json!(true);
+        raw["order"]["expiration"] = json!(expiry.timestamp().to_string());
+        rehash_envelope(&mut fake.env, raw);
+        fake.env.order_type = "GTD".into();
+        fake.env.post_only = true;
+        fake.env.expires_at = Some(expiry.to_rfc3339());
+        fake.env.buy_shares_exact = false;
+    }
+    let mut req = request();
+    req.obligations.push(CashObligation {
+        attempt_id: 1, intent_id: 1, envelope: fake.env.clone(), filled_qty: "0".into(),
+        debit: "0".into(), submitted_ms: submitted * 1000, mature_after_ms: settled * 1000,
+    });
+    (Rpc { transport: Arc::new(fake),
+        endpoints: vec!["https://synthetic-a".into(), "https://synthetic-b".into()] }, req)
+}
+
+#[tokio::test]
+async fn zero_funding_proof_uses_mature_order_end_with_fresh_cash_anchor() {
+    for head in [329, 401] {
+        for (side, gtd) in [("BUY", true), ("SELL", true), ("BUY", false)] {
+            let (rpc, req) = zero_funding_fixture(head, side, gtd, "");
+            for _ in 0..2 {
+                let proof = rpc.prove_funding(req.clone(), &QuietVenue).await.unwrap();
+                assert_eq!(proof.anchor().number, head - 1, "cash stays at fresh finalized anchor");
+                assert_eq!(proof.balance().unwrap(), Decimal::from(100));
+                assert!(proof.proves_zero(1));
+                assert!(proof.settlements().is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn zero_funding_proof_keeps_finality_controls_and_error_barriers() {
+    for (head, failure) in [(328, ""), (401, "immature-lifetime"), (401, "boundary-fork"),
+        (401, "zero-rpc-error"), (401, "empty-control"), (401, "hidden-target")] {
+        let (rpc, req) = zero_funding_fixture(head, "BUY", true, failure);
+        assert!(rpc.prove_funding(req, &QuietVenue).await.is_err(), "{head}: {failure}");
+    }
+}
