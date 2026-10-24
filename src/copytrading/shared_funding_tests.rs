@@ -1,0 +1,109 @@
+use super::*;
+use crate::copytrading::open_and_migrate;
+
+fn d(value: &str) -> Decimal { value.parse().unwrap() }
+
+async fn seed() -> SqlitePool {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!("shared-funding-{}-{}-{}.sqlite", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)));
+    let pool = open_and_migrate(path).await.unwrap();
+    sqlx::raw_sql("INSERT INTO accounts(id,label,signing_address,signature_type) VALUES(1,'test','synthetic-signer','eoa');
+        INSERT INTO leader_config(id,label) VALUES(1,'test');
+        INSERT INTO shared_funding_accounts(account_id,epoch,gate,reason,binding_json,baseline,health_until_ms,process_session)
+        VALUES(1,1,'ready','test-only baseline','{}','100',2000,'test');")
+        .execute(&pool).await.unwrap();
+    for id in 1..=3 {
+        sqlx::query("INSERT INTO leader_events(id,leader_id,canonical_event_key,condition_id,token_id,outcome_index,side,size,price,occurred_at,observed_at)
+            VALUES(?,1,?,'synthetic-condition',?,0,'BUY','80','0.5','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')")
+            .bind(id).bind(format!("synthetic-event-{id}")).bind(format!("90000{id}")).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO copy_intents(id,event_id,account_id,leader_id,token_id,side,config_snapshot_json,config_snapshot_hash,shard_scheme_version,lane_count,shard_id,status,decision_deadline_at)
+            VALUES(?,?,1,1,?,'BUY','{}','test',1,3,?,'in_progress','2099-01-01T00:00:00Z')")
+            .bind(id).bind(id).bind(format!("90000{id}")).bind(id-1).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO order_attempts(id,intent_id,attempt_number,envelope_json,requested_qty) VALUES(?,?,1,'{}','80')")
+            .bind(id).bind(id).execute(&pool).await.unwrap();
+    }
+    pool
+}
+
+async fn reserve(pool: &SqlitePool, id: i64, amount: &str) -> Result<(), String> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    reserve_decision_with_conn(&mut tx, id, d(amount), 1000).await?;
+    tx.commit().await.unwrap();
+    Ok(())
+}
+
+async fn state(pool: &SqlitePool) -> Availability {
+    available_with_conn(&mut pool.acquire().await.unwrap(), 1, None, 1000).await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn three_lanes_cannot_reserve_the_same_cash() {
+    let pool = seed().await;
+    let (a,b,c) = tokio::join!(reserve(&pool,1,"40"),reserve(&pool,2,"40"),reserve(&pool,3,"40"));
+    assert_eq!([a,b,c].iter().filter(|r| r.is_ok()).count(),2);
+    assert_eq!(state(&pool).await.available,d("20"));
+}
+
+#[tokio::test]
+async fn rollback_never_leaves_a_hold_and_replay_never_doubles_it() {
+    let pool = seed().await;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    reserve_decision_with_conn(&mut tx,1,d("40"),1000).await.unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(state(&pool).await.available,d("100"));
+    reserve(&pool,1,"40").await.unwrap();
+    reserve(&pool,1,"40").await.unwrap();
+    assert_eq!(state(&pool).await.available,d("60"));
+}
+
+#[tokio::test]
+async fn receipt_debit_and_unresolved_fee_hold_preserve_cash_under_replay() {
+    let pool = seed().await;
+    reserve(&pool,1,"40").await.unwrap();
+    let receipt = OrderReceipt::from_fak_buy_budget(d("40"),d("28"),d("56")).unwrap()
+        .with_executed_principal(d("28")).unwrap();
+    for _ in 0..2 {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        mark_submitting_with_conn(&mut tx,1,1,1000).await.unwrap();
+        apply_receipt_with_conn(&mut tx,1,1,&receipt).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    let view = state(&pool).await;
+    assert_eq!(view.debit,d("28"));
+    assert_eq!(view.held,d("12"),"unsettled fees/cash cannot be guessed away");
+    assert_eq!(view.available,d("60"));
+}
+
+#[tokio::test]
+async fn maintenance_between_reserve_and_submit_closes_the_boundary() {
+    let pool = seed().await;
+    reserve(&pool,1,"40").await.unwrap();
+    begin_maintenance(&pool,1).await.unwrap();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    assert!(mark_submitting_with_conn(&mut tx,1,1,1000).await.is_err());
+    tx.rollback().await.unwrap();
+    assert!(reserve(&pool,2,"10").await.is_err());
+}
+
+#[tokio::test]
+async fn restart_never_reuses_a_ready_flag_and_keeps_unknown_holds() {
+    let pool = seed().await;
+    reserve(&pool,1,"40").await.unwrap();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    mark_submitting_with_conn(&mut tx,1,1,1000).await.unwrap();
+    tx.commit().await.unwrap();
+    recover_after_restart(&pool).await.unwrap();
+    assert!(reserve(&pool,2,"10").await.is_err());
+    let held: String = sqlx::query_scalar("SELECT amount FROM shared_funding_holds WHERE intent_id=1").fetch_one(&pool).await.unwrap();
+    assert_eq!(d(&held),d("40"));
+}
+
+#[tokio::test]
+async fn stale_health_cannot_authorize_a_new_submission() {
+    let pool = seed().await;
+    reserve(&pool,1,"40").await.unwrap();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    assert!(mark_submitting_with_conn(&mut tx,1,1,2001).await.is_err());
+}
