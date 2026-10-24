@@ -68,7 +68,12 @@ Replacement is a quiescent transaction, not a fresh CLOB balance assignment:
   flows must reconcile both the receipt and the anchored balance. An unbound
   fee event or a same-sized transfer is insufficient evidence.
 - Zero-filled obligations additionally require the independent exact-hash
-  no-fill scan with non-empty exchange control streams.
+  no-fill scan with non-empty exchange control streams. Its end is the first
+  block at or after the order settlement boundary, at least 128 blocks behind
+  both providers and no later than the fresh finalized cash anchor. The cash
+  flow scan still covers the full interval through that anchor. An order whose
+  settlement boundary is not yet mature must wait; retries do not move the
+  order boundary forward to the new cash tip.
 - The final transaction rechecks the epoch, revision and full responsibility
   snapshot. Baseline replacement and retirement of covered holds/debits commit
   together. Retirement also records the exact proven shares and principal on
