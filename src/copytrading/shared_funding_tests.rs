@@ -832,3 +832,102 @@ async fn funding_boundary_unexpired_health_allows_both_submit_markers() {
         }
     }
 }
+
+struct FeeTickReader(Decimal);
+#[async_trait::async_trait]
+impl crate::venue::intl_clob::StrictTokenBalanceReader for FeeTickReader {
+    async fn position_for_token_strict(
+        &self,
+        _: &crate::venue::intl_clob::OutcomeTokenId,
+    ) -> Result<Decimal, crate::venue::intl_clob::StrictPositionError> {
+        panic!("BUY must not query token position")
+    }
+}
+#[async_trait::async_trait]
+impl crate::venue::intl_clob::StrictAccountBalanceReader for FeeTickReader {
+    fn cached_market_tick(&self, _: &str) -> Option<Decimal> { Some(self.0) }
+    async fn taker_fees(&self, _: &str) -> Result<crate::venue::fees::TakerFees, String> {
+        Ok(crate::venue::fees::TakerFees { rate: d("0.07"), exponent: 1 })
+    }
+    async fn collateral_balance_strict(&self) -> Result<Decimal, crate::venue::intl_clob::StrictCollateralError> {
+        panic!("shared funding must not query collateral")
+    }
+    async fn collateral_allowance_strict(&self) -> Result<Decimal, crate::venue::intl_clob::StrictCollateralError> {
+        panic!("shared funding must not query allowance")
+    }
+}
+
+async fn fee_sizing_fixture(baseline: &str) -> SqlitePool {
+    let pool = seed().await;
+    let policy = serde_json::json!({"execution_strategy":"fak_first_v1",
+        "max_signal_age_seconds":60,"decision_window_seconds":30,"price_tolerance_bps":0,
+        "tick_size":"0.01","min_price":"0.01","max_price":"0.99","max_order_notional":"40",
+        "min_leader_trade_size":"0","size_ratio":"0.2","maker_only":false});
+    sqlx::query("UPDATE copy_intents SET config_snapshot_json=?")
+        .bind(policy.to_string()).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE leader_events SET size='31.3',price='0.5'")
+        .execute(&pool).await.unwrap();
+    sqlx::query("UPDATE shared_funding_accounts SET baseline=?,health_until_ms=?")
+        .bind(baseline).bind(chrono::Utc::now().timestamp_millis() + 60_000)
+        .execute(&pool).await.unwrap();
+    pool
+}
+
+async fn size_fee_order(pool: &SqlitePool, id: i64, tick: &str)
+    -> Result<crate::copytrading::execute::SizingOutcome, crate::copytrading::execute::ExecuteError>
+{
+    let claimed = crate::copytrading::execute::claim_or_resume_intent(pool, id).await.unwrap().unwrap();
+    crate::copytrading::execute::size_and_reserve(pool, &FeeTickReader(d(tick)), &claimed).await
+}
+
+#[tokio::test]
+async fn fee_precision_reserves_atomic_ceiling_and_replays_without_double_hold() {
+    use crate::copytrading::execute::SizingOutcome;
+    for (tick, expected) in [("0.01","3.346909"), ("0.005","3.348005"),
+        ("0.0025","3.348553"), ("0.001","3.348881"), ("0.0001","3.349079")] {
+        let pool = fee_sizing_fixture(expected).await;
+        for _ in 0..2 {
+            let result = size_fee_order(&pool, 1, tick).await.unwrap();
+            let SizingOutcome::Decision(decision) = result else { panic!("{result:?}") };
+            assert_eq!(decision.buy_budget, Some(d("3.13")));
+            assert_eq!(decision.qty, d("6.26"));
+            let (held, fee): (String, String) = sqlx::query_as(
+                "SELECT h.amount,i.planned_fee_usdc FROM shared_funding_holds h JOIN copy_intents i ON i.id=h.intent_id WHERE i.id=1")
+                .fetch_one(&pool).await.unwrap();
+            assert_eq!(d(&held), d(expected), "tick {tick}");
+            assert_eq!(d(&fee), d(expected)-d("3.13"));
+            assert_eq!(state(&pool).await.available, Decimal::ZERO);
+        }
+    }
+}
+
+#[tokio::test]
+async fn fee_precision_other_lane_cannot_spend_rounding_residue() {
+    use crate::copytrading::execute::SizingOutcome;
+    // Enough for two raw fee estimates, but one atomic unit short of two holds.
+    let pool = fee_sizing_fixture("6.698157").await;
+    let raw_fee = crate::venue::fees::TakerFees { rate: d("0.07"), exponent: 1 }
+        .maximum_for_budget(d("3.13"), d("0.0001")).unwrap();
+    assert!((d("3.13") + raw_fee) * d("2") <= d("6.698157"));
+    assert!(matches!(size_fee_order(&pool, 1, "0.0001").await.unwrap(), SizingOutcome::Decision(_)));
+    assert!(matches!(size_fee_order(&pool, 2, "0.0001").await.unwrap(), SizingOutcome::Rejected(_)));
+    assert_eq!(state(&pool).await.held, d("3.349079"));
+    assert_eq!(state(&pool).await.available, d("3.349078"));
+}
+
+#[tokio::test]
+async fn fee_precision_hold_failure_rolls_back_decision_before_retry() {
+    use crate::copytrading::execute::SizingOutcome;
+    let pool = fee_sizing_fixture("100").await;
+    sqlx::raw_sql("CREATE TRIGGER fail_fee_hold BEFORE INSERT ON shared_funding_holds BEGIN SELECT RAISE(ABORT,'injected hold failure'); END;")
+        .execute(&pool).await.unwrap();
+    let error = size_fee_order(&pool, 1, "0.001").await.unwrap_err();
+    assert!(error.to_string().contains("injected hold failure"), "{error}");
+    let decision: Option<String> = sqlx::query_scalar("SELECT planned_fee_usdc FROM copy_intents WHERE id=1")
+        .fetch_one(&pool).await.unwrap();
+    assert!(decision.is_none());
+    assert_eq!(state(&pool).await.available, d("100"));
+    sqlx::query("DROP TRIGGER fail_fee_hold").execute(&pool).await.unwrap();
+    assert!(matches!(size_fee_order(&pool, 1, "0.001").await.unwrap(), SizingOutcome::Decision(_)));
+    assert_eq!(state(&pool).await.held, d("3.348881"));
+}

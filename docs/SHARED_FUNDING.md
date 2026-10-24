@@ -18,7 +18,9 @@ any live account can use local funding authority.
 
 Spendable cash is `max(0, baseline - uncovered BUY debits - unresolved holds)`.
 All lanes share the same account ledger. A reservation is committed with the
-sized decision under `BEGIN IMMEDIATE`; the submission marker checks admission
+sized decision under `BEGIN IMMEDIATE`. The worst-case taker fee is rounded
+up to six collateral decimals before affordability checks and persistence;
+signed principal and order size are unchanged. The submission marker checks admission
 and commits the responsibility before the request can cross the network.
 Both submission entry points sample the health-check time after acquiring the
 write lock. A lease expiring during a pool or SQLite lock wait rejects the
@@ -66,7 +68,12 @@ Replacement is a quiescent transaction, not a fresh CLOB balance assignment:
   flows must reconcile both the receipt and the anchored balance. An unbound
   fee event or a same-sized transfer is insufficient evidence.
 - Zero-filled obligations additionally require the independent exact-hash
-  no-fill scan with non-empty exchange control streams.
+  no-fill scan with non-empty exchange control streams. Its end is the first
+  block at or after the order settlement boundary, at least 128 blocks behind
+  both providers and no later than the fresh finalized cash anchor. The cash
+  flow scan still covers the full interval through that anchor. An order whose
+  settlement boundary is not yet mature must wait; retries do not move the
+  order boundary forward to the new cash tip.
 - The final transaction rechecks the epoch, revision and full responsibility
   snapshot. Baseline replacement and retirement of covered holds/debits commit
   together. Retirement also records the exact proven shares and principal on

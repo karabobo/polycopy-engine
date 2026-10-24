@@ -198,6 +198,16 @@ impl Rpc {
                 .as_ref()
                 .map_or(request.binding.history_start_block, |a| a.number)
                 + 1;
+            // Cash needs a fresh finalized anchor; absence needs an older,
+            // fully mature order boundary. Reusing the fresh tip would keep
+            // moving the 128-block finality target on every retry.
+            let settled_seconds = u64::try_from(obligation.mature_after_ms)
+                .map_err(|_| "invalid settled time")?
+                .div_ceil(1000);
+            let end = self.first_block_at(settled_seconds).await?;
+            if end > anchor.number {
+                return Err("zero-fill boundary is after funding anchor".into());
+            }
             // Separate exact-hash absence proof with non-empty all-exchange
             // controls. Missing authenticated trade history is never enough.
             self.prove_zero(super::super::gtd_chain_evidence::ScanRequest {
@@ -205,7 +215,7 @@ impl Rpc {
                 maker: &request.binding.holder,
                 token: &obligation.envelope.token_id,
                 start,
-                end: anchor.number,
+                end,
                 submitted,
                 settled,
             })

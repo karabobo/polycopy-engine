@@ -742,7 +742,9 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     } else { None };
     let planned_fee = match fees {
         Some(fees) => match fees.maximum_for_budget(planned_notional, tick_size) {
-            Ok(fee) => fee,
+            // Collateral has six decimals. Persist the same conservative amount
+            // used by both admission checks and the durable funding hold.
+            Ok(fee) => fee.round_dp_with_strategy(6, RoundingStrategy::ToPositiveInfinity),
             Err(reason) => return Ok(SizingOutcome::Rejected(reason)),
         },
         None => Decimal::ZERO,
@@ -3227,7 +3229,8 @@ mod tests {
             let fee: String = sqlx::query_scalar("SELECT planned_fee_usdc FROM copy_intents WHERE id = ?")
                 .bind(intent).fetch_one(&*db).await.unwrap();
             let fees = crate::venue::fees::TakerFees { rate: reader.fee_rate, exponent: 1 };
-            assert_eq!(d(&fee), fees.maximum_for_budget(d(budget), d("0.001")).unwrap());
+            assert_eq!(d(&fee), fees.maximum_for_budget(d(budget), d("0.001")).unwrap()
+                .round_dp_with_strategy(6, RoundingStrategy::ToPositiveInfinity));
             assert_ne!(d(&fee), fees.maximum_for_budget(d(budget), d("0.01")).unwrap());
             assert_eq!(crate::copytrading::prepare::construction_amount(&decision).unwrap(),
                 crate::venue::execution_contract::ClobOrderAmount::BuyMakerUsdc(d(budget)));
