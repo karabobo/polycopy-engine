@@ -890,8 +890,8 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
 
 /// Reprices one already-sized fixed-share BUY after the venue explicitly
 /// reported that the original FAK had no match. This intentionally does not
-/// apply the leader-price tolerance or policy price band: the caller has
-/// opted into one fresh-book sweep attempt. Collateral, allowance,
+/// recompute the leader-price tolerance or policy band: the caller caps the
+/// maker price at the original persisted FAK limit. Collateral, allowance,
 /// deadline, fixed share target, and CLOB's open (0, 1) price domain remain
 /// mandatory.
 pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>(
@@ -947,19 +947,27 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
             "fresh-book sweep limit is outside the CLOB open price interval",
         ));
     }
-    if policy.size_ratio.is_some() {
-        // Crossing retries have already replaced the intent's decision with
-        // a GTD cost. Keep the original FAK envelope as the immutable ceiling.
-        let original: Option<(String, String)> = sqlx::query_as(
-            "SELECT json_extract(envelope_json, '$.size'), json_extract(envelope_json, '$.buy_budget_usdc') \
-             FROM order_attempts WHERE intent_id = ? AND json_extract(envelope_json, '$.order_type') = 'FAK' \
-             ORDER BY attempt_number LIMIT 1",
-        ).bind(claimed.intent_id).fetch_optional(pool).await
-            .map_err(|error| ExecuteError::Database(error.to_string()))?;
-        if let Some((shares, budget)) = original {
-            qty = shares.parse().map_err(|_| ExecuteError::InvalidDecimal("FAK envelope.size"))?;
-            original_fak_budget = budget.parse().map_err(|_| ExecuteError::InvalidDecimal("FAK envelope.buy_budget_usdc"))?;
+    // Every crossing retry is still bounded by the original FAK, not by
+    // the cheaper previous GTD reservation written back into the intent.
+    let original: Option<(String, String)> = sqlx::query_as(
+        "SELECT json_extract(envelope_json, '$.size'), json_extract(envelope_json, '$.buy_budget_usdc') \
+         FROM order_attempts WHERE intent_id = ? AND json_extract(envelope_json, '$.order_type') = 'FAK' \
+         ORDER BY attempt_number LIMIT 1",
+    ).bind(claimed.intent_id).fetch_optional(pool).await
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    if let Some((shares, budget)) = original {
+        let original_qty = shares.parse::<Decimal>()
+            .map_err(|_| ExecuteError::InvalidDecimal("FAK envelope.size"))?;
+        if policy.size_ratio.is_none() && original_qty != qty {
+            return Ok(SizingOutcome::NeedsReconcile("fixed-share target differs from original FAK"));
         }
+        qty = original_qty;
+        original_fak_budget = budget.parse()
+            .map_err(|_| ExecuteError::InvalidDecimal("FAK envelope.buy_budget_usdc"))?;
+    }
+    if policy.size_ratio.is_some() {
+        // Preserve the existing ratio-budget affordability rule. Fixed-share
+        // policies never shrink their target to obtain a higher maker price.
         qty = qty.min(round_order_qty_down(original_fak_budget / sweep_limit_price));
     }
     // This path prepares a GTD limit order, not an FAK market order.
