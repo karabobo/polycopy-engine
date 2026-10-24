@@ -596,17 +596,18 @@ impl RpcTransport for ZeroFundingRpc {
                 if self.failure == "zero-rpc-error" && (exact || control) {
                     return Err("injected zero scan failure".into());
                 }
-                let target = exact && self.failure == "hidden-target";
+                let target = exact && matches!(self.failure, "hidden-target" | "post-submission-target");
+                let event_block = if target && self.failure == "post-submission-target" { 250 } else { 180 };
                 let first = hex(&filter["fromBlock"])?;
                 let last = hex(&filter["toBlock"])?;
                 if ((control && self.failure != "empty-control") || target)
-                    && first <= 180 && last >= 180 {
+                    && first <= event_block && last >= event_block {
                     json!([{"address":filter["address"],"topics":[TOPIC,
                         if target {self.env.expected_taker_order_id.clone()} else {format!("0x{}","e".repeat(64))},
                         address_topic(&binding().holder)?,format!("0x{}","d".repeat(64))],
                         "data":format!("0x{:064x}{:064x}{:064x}{:064x}{:064x}{:064x}{:064x}",0,900001,1,2,0,0,0),
-                        "transactionHash":format!("0x{:064x}",500),"blockHash":format!("0x{:064x}",180),
-                        "blockNumber":"0xb4","logIndex":"0x1","removed":false}])
+                        "transactionHash":format!("0x{:064x}",500),"blockHash":format!("0x{event_block:064x}"),
+                        "blockNumber":format!("0x{event_block:x}"),"logIndex":"0x1","removed":false}])
                 } else { json!([]) }
             }
             _ => return self.base.call(url, method, params).await,
@@ -733,4 +734,94 @@ async fn health_proof_requires_the_invalid_hash_negative_control() {
         Err(error) => error,
     };
     assert!(error.contains("ignores hash-pinned"), "{error}");
+}
+
+
+// Exercise the production ledger-to-proof path, not a hand-written maturity
+// field: a zero FAK must cover post-submission settlement before retiring it.
+async fn captured_zero_fak_fixture(
+    head: u64,
+    side: &str,
+    failure: &'static str,
+) -> (Rpc, ReconciliationRequest) {
+    let (rpc, request) = zero_funding_fixture(head, side, false, failure);
+    let obligation = &request.obligations[0];
+    let path = std::env::temp_dir().join(format!(
+        "fund03-{}-{}-{}-{head}-{side}.sqlite",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap(),
+        failure,
+    ));
+    let pool = crate::copytrading::open_and_migrate(&path).await.unwrap();
+    sqlx::query("INSERT INTO accounts(id,label,signing_address,signature_type) VALUES(1,'synthetic',?,'eoa')")
+        .bind(&request.binding.signer).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO shared_funding_accounts(account_id,gate,reason,binding_json) VALUES(1,'reconcile','synthetic audit',?)")
+        .bind(serde_json::to_string(&request.binding).unwrap()).execute(&pool).await.unwrap();
+    sqlx::raw_sql("INSERT INTO leader_config(id,label) VALUES(1,'synthetic');
+        INSERT INTO leader_events(id,leader_id,canonical_event_key,condition_id,token_id,outcome_index,side,size,price,occurred_at,observed_at)
+        VALUES(1,1,'fund03-event','synthetic-condition','900001',0,'BUY','56','0.5','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+        INSERT INTO copy_intents(id,event_id,account_id,leader_id,token_id,side,config_snapshot_json,config_snapshot_hash,shard_scheme_version,lane_count,shard_id,status)
+        VALUES(1,1,1,1,'900001','BUY','{}','synthetic',1,3,0,'rejected');")
+        .execute(&pool).await.unwrap();
+    sqlx::query("UPDATE copy_intents SET side=? WHERE id=1")
+        .bind(side)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO order_attempts(id,intent_id,attempt_number,envelope_json,requested_qty,status,accounted_filled_qty,submission_started_at) VALUES(1,1,1,?,'56','finalized','0',?)")
+        .bind(serde_json::to_string(&obligation.envelope).unwrap())
+        .bind(chrono::DateTime::from_timestamp_millis(obligation.submitted_ms).unwrap().to_rfc3339())
+        .execute(&pool).await.unwrap();
+    let captured = crate::copytrading::shared_funding::capture_reconciliation(&pool, 1)
+        .await
+        .unwrap();
+    pool.close().await;
+    for suffix in ["", "-wal", "-shm", ".ready"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+    (rpc, captured)
+}
+
+#[tokio::test]
+async fn fund03_zero_fak_covers_post_submission_events() {
+    for side in ["BUY", "SELL"] {
+        let (rpc, request) = captured_zero_fak_fixture(419, side, "post-submission-target").await;
+        // The injected target is at block 250, after submission (block 200)
+        // but before submission + 30 minutes (block 291). The old window
+        // ended at block 201 and incorrectly proved absence in this scan.
+        let error = rpc
+            .prove_funding(request, &QuietVenue)
+            .await
+            .expect_err("a post-submission target must forbid the zero-fill proof");
+        assert!(error.contains("no-fill forbidden"), "{side}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn fund03_zero_fak_waits_for_the_extended_boundary_to_be_final() {
+    for side in ["BUY", "SELL"] {
+        for head in [250, 418] {
+            let (rpc, request) = captured_zero_fak_fixture(head, side, "").await;
+            assert!(
+                rpc.prove_funding(request, &QuietVenue).await.is_err(),
+                "{side}: head {head} cannot finalize the full settlement window"
+            );
+        }
+        let (rpc, request) = captured_zero_fak_fixture(419, side, "").await;
+        assert_eq!(
+            request.obligations[0].mature_after_ms - request.obligations[0].submitted_ms,
+            30 * 60_000
+        );
+        // Replaying a mature audit retains the older fixed absence endpoint
+        // while cash uses the fresh finalized anchor.
+        for _ in 0..2 {
+            let proof = rpc
+                .prove_funding(request.clone(), &QuietVenue)
+                .await
+                .unwrap();
+            assert!(proof.proves_zero(1));
+            assert_eq!(proof.anchor().number, 418);
+            assert!(proof.settlements().is_empty());
+        }
+    }
 }
