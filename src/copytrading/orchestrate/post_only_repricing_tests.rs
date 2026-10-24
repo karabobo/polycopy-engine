@@ -38,3 +38,16 @@ async fn direct_reprice_waits_for_cancel_ack_and_a_later_terminal_query() {
     assert_eq!(orders[1].expires_at, orders[0].expires_at, "replacement cannot extend exposure lifetime");
     assert!(orders[1].post_only);
 }
+
+#[tokio::test]
+async fn direct_reprice_preserves_old_cash_and_wont_cancel_without_replacement_funds() {
+    let (db,id,venue)=fixture().await;
+    let start=Utc::now(); step(&db,id,&venue,start).await;
+    sqlx::query("UPDATE shared_funding_accounts SET baseline='2.50' WHERE account_id=1")
+        .execute(&db.pool).await.unwrap();
+    *venue.best_ask_override.lock().unwrap()=Some(Ok(Decimal::new(52,2)));
+    assert_eq!(step(&db,id,&venue,start+chrono::Duration::seconds(3)).await,OrchestrateOutcome::Resting);
+    assert_eq!(venue.cancel_count.load(Ordering::SeqCst),0,"keep viable old order when extra cash cannot cover replacement");
+    let held:String=sqlx::query_scalar("SELECT amount FROM shared_funding_holds WHERE intent_id=?").bind(id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(held.parse::<Decimal>().unwrap(),Decimal::new(240,2));
+}
