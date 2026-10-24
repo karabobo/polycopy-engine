@@ -742,7 +742,9 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     } else { None };
     let planned_fee = match fees {
         Some(fees) => match fees.maximum_for_budget(planned_notional, tick_size) {
-            Ok(fee) => fee,
+            // Collateral has six decimals. Persist the same conservative amount
+            // used by both admission checks and the durable funding hold.
+            Ok(fee) => fee.round_dp_with_strategy(6, RoundingStrategy::ToPositiveInfinity),
             Err(reason) => return Ok(SizingOutcome::Rejected(reason)),
         },
         None => Decimal::ZERO,
