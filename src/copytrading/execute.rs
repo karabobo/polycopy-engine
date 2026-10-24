@@ -1792,24 +1792,98 @@ pub async fn cancel_overdue_pre_submit_intent(
     cancel_expired_intent(pool, intent_id).await
 }
 
-/// Cancels every intent of `account_id` whose decision deadline expired while
-/// no attempt could have crossed the submission boundary, atomically rejecting
-/// the never-submitted prepared attempts and releasing the shared-funding
-/// holds. This is what lets a closed admission gate become quiescent again:
-/// the recovery scheduler skips rejected attempts and planning while closed,
-/// so without a sweep an in_progress row keeps reconciliation -- and therefore
-/// the rebase that reopens the gate -- permanently blocked.
-///
-/// The eligibility recheck runs inside the same BEGIN IMMEDIATE transaction as
-/// the cancellation, so an attempt that started submitting after the candidate
-/// list was read is never cancelled.
+/// Cancels one intent whose decision deadline expired while no attempt could
+/// have crossed the submission boundary, atomically rejecting its never-
+/// submitted prepared attempts and releasing the shared-funding hold. Returns
+/// false when the intent is not eligible (terminal, still fresh, or any
+/// attempt may have been submitted).
+pub async fn cancel_expired_never_submitted_intent(
+    pool: &SqlitePool,
+    intent_id: i64,
+) -> Result<bool, ExecuteError> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    // The eligibility recheck is part of the write transaction: an attempt
+    // that started submitting after the candidate list was read must never be
+    // cancelled out from under its durable responsibility.
+    let eligible: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM copy_intents i WHERE i.id = ? AND i.status = 'in_progress' \
+         AND i.decision_deadline_at IS NOT NULL AND i.decision_deadline_at <= ? \
+         AND NOT EXISTS(SELECT 1 FROM order_attempts a WHERE a.intent_id = i.id \
+            AND (a.status IN ('submitting', 'uncertain', 'accepted', 'finalized') \
+                 OR a.submission_started_at IS NOT NULL)))",
+    )
+    .bind(intent_id)
+    .bind(&now)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    if eligible == 0 {
+        tx.rollback()
+            .await
+            .map_err(|error| ExecuteError::Database(error.to_string()))?;
+        return Ok(false);
+    }
+    sqlx::query(
+        "UPDATE order_attempts SET status = 'rejected', \
+         failure_detail = 'decision deadline expired before submission', \
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+         WHERE intent_id = ? AND status = 'prepared' AND submission_started_at IS NULL",
+    )
+    .bind(intent_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    sqlx::query(
+        "UPDATE copy_intents SET status = 'cancelled', rejection_reason = 'decision deadline expired', \
+         reserved_qty = '0', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+    )
+    .bind(intent_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    super::shared_funding::release_unsent_with_conn(&mut tx, intent_id)
+        .await
+        .map_err(ExecuteError::Database)?;
+    tx.commit()
+        .await
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    Ok(true)
+}
+
+/// Sweeps every intent of `account_id` whose decision deadline expired while no
+/// attempt could have crossed the submission boundary. This is what lets a
+/// closed admission gate become quiescent again: the recovery scheduler skips
+/// rejected attempts and planning while closed, so without a sweep an
+/// in_progress row keeps reconciliation -- and therefore the rebase that
+/// reopens the gate -- permanently blocked.
 pub async fn sweep_expired_never_submitted_intents(
-    _pool: &SqlitePool,
-    _account_id: i64,
+    pool: &SqlitePool,
+    account_id: i64,
 ) -> Result<usize, ExecuteError> {
-    // TEST-FIRST STUB: the regression test is committed before the
-    // implementation and must fail here.
-    Ok(0)
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let candidates: Vec<i64> = sqlx::query_scalar(
+        "SELECT i.id FROM copy_intents i WHERE i.account_id = ? AND i.status = 'in_progress' \
+         AND i.decision_deadline_at IS NOT NULL AND i.decision_deadline_at <= ? \
+         AND NOT EXISTS(SELECT 1 FROM order_attempts a WHERE a.intent_id = i.id \
+            AND (a.status IN ('submitting', 'uncertain', 'accepted', 'finalized') \
+                 OR a.submission_started_at IS NOT NULL))",
+    )
+    .bind(account_id)
+    .bind(&now)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    let mut cancelled = 0usize;
+    for intent_id in candidates {
+        if cancel_expired_never_submitted_intent(pool, intent_id).await? {
+            cancelled += 1;
+        }
+    }
+    Ok(cancelled)
 }
 
 pub async fn next_attempt_number(pool: &SqlitePool, intent_id: i64) -> Result<i64, ExecuteError> {

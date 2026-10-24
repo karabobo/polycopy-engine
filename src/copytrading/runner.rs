@@ -687,6 +687,37 @@ where
         )
         .await
         .map_err(RunnerError::Other)?;
+        // A closed admission only reopens after the ledger becomes quiescent,
+        // and quiescence refuses to proceed while any intent is in_progress.
+        // Sweep intents whose decision expired before any attempt could have
+        // crossed the boundary, releasing their holds in the same
+        // transaction. Without this the in_progress row left behind by a
+        // refused admission keeps reconciliation -- and the gate -- closed.
+        match retry_local_busy("sweep_expired_pre_submit", || {
+            super::execute::sweep_expired_never_submitted_intents(
+                &self.deps.pool,
+                self.deps.settings.account_id,
+            )
+        })
+        .await
+        {
+            Ok(0) => {}
+            Ok(cancelled) => {
+                eprintln!(
+                    "admission recovery: cancelled {cancelled} expired pre-submit intent(s)"
+                );
+            }
+            Err(error) => {
+                if is_sqlite_busy(&error.to_string()) {
+                    state.events.push(RunnerEvent::Busy {
+                        operation: "sweep_expired_pre_submit",
+                        detail: error.to_string(),
+                    });
+                    return Ok(false);
+                }
+                return Err(RunnerError::Other(error.to_string()));
+            }
+        }
         if !recovery_only {
             match retry_local_busy("plan_next_batch", || {
                 super::plan_next_batch(&self.deps.pool, self.deps.settings.account_id)
