@@ -159,3 +159,35 @@ async fn enabled_local_funding_removes_synchronous_collateral_reads() {
     assert!(matches!(result,crate::copytrading::execute::SizingOutcome::Decision(_)));
     assert_eq!(state(&pool).await.available,d("60"));
 }
+
+#[tokio::test]
+async fn definitive_no_match_allows_local_funding_to_reprice_the_same_hold() {
+    let pool=seed().await;
+    reserve(&pool,1,"40").await.unwrap();
+    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    mark_submitting_with_conn(&mut tx,1,1,1000).await.unwrap();
+    sqlx::query("UPDATE order_attempts SET status='submitting' WHERE id=1").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    crate::copytrading::reconcile::mark_attempt_rejected(&pool,1,1,"no orders found to match with FAK order").await.unwrap();
+    reserve(&pool,1,"35").await.unwrap();
+    assert_eq!(state(&pool).await.available,d("65"));
+}
+
+#[tokio::test]
+async fn receipt_failure_rolls_back_both_cash_and_lots() {
+    let pool=seed().await;
+    reserve(&pool,1,"40").await.unwrap();
+    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    mark_submitting_with_conn(&mut tx,1,1,1000).await.unwrap();
+    tx.commit().await.unwrap();
+    // A later SQL failure models a process dying before COMMIT. The complete
+    // application receipt transaction must leave neither cash nor lot deltas.
+    let receipt=OrderReceipt::from_fak_buy_budget(d("40"),d("28"),d("56")).unwrap().with_executed_principal(d("28")).unwrap();
+    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    crate::copytrading::execute::finalize_receipt_with_conn(&mut tx,1,1,&receipt).await.unwrap();
+    assert!(sqlx::query("INSERT INTO missing_failure_injection_table VALUES (1)").execute(&mut *tx).await.is_err());
+    tx.rollback().await.unwrap();
+    assert_eq!(state(&pool).await.debit,Decimal::ZERO);
+    let lots: i64=sqlx::query_scalar("SELECT count(*) FROM position_lots").fetch_one(&pool).await.unwrap();
+    assert_eq!(lots,0);
+}
