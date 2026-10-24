@@ -206,7 +206,7 @@ pub async fn apply_with_repricing<
     {
         return Ok(result);
     }
-    let Some((candidate, _, _)) = quote(pool, envelopes, &claimed, &s).await? else {
+    let Some((candidate, quantity, _)) = quote(pool, envelopes, &claimed, &s).await? else {
         return Ok(result);
     };
     let old = dec(&attempt.envelope.price)?;
@@ -231,7 +231,7 @@ pub async fn apply_with_repricing<
         Utc::now().timestamp_millis(),
     )
     .await;
-    if healthy.is_err() {
+    if !matches!(healthy, Ok(Some(ref view)) if claimed.side != super::super::execute::Side::Buy || view.available >= candidate * quantity) {
         return Ok(OrchestrateOutcome::Resting);
     }
     let changed=sqlx::query("UPDATE post_only_repricing SET phase='cancel_pending',cancel_attempt_id=?,cancel_ack_ms=NULL,replacements=replacements+1,last_action_ms=? WHERE intent_id=? AND phase='resting' AND replacements<max_replacements AND EXISTS(SELECT 1 FROM order_attempts WHERE id=? AND status='accepted') AND NOT EXISTS(SELECT 1 FROM order_attempts WHERE intent_id=? AND id>?)")
