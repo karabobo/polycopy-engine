@@ -1977,8 +1977,12 @@ async fn sweep_expired_unsent_maker_replacements(pool: &SqlitePool, account_id: 
             .bind(id).fetch_all(&mut *tx).await.map_err(err)?;
         let mut filled = Decimal::ZERO;
         for qty in quantities { filled += qty.parse::<Decimal>().map_err(|_|ExecuteError::InvalidDecimal("accounted maker fills"))?; }
-        sqlx::query("UPDATE copy_intents SET status=?,reserved_qty='0',rejection_reason='replacement expired before submission' WHERE id=?")
-            .bind(if filled>Decimal::ZERO {"partially_filled"} else {"cancelled"}).bind(id).execute(&mut *tx).await.map_err(err)?;
+        let target: String = sqlx::query_scalar("SELECT original_qty FROM post_only_repricing WHERE intent_id=?")
+            .bind(id).fetch_one(&mut *tx).await.map_err(err)?;
+        let target = target.parse::<Decimal>().map_err(|_|ExecuteError::InvalidDecimal("original maker target"))?;
+        let status = if filled == target { "completed" } else if filled > Decimal::ZERO { "partially_filled" } else { "cancelled" };
+        sqlx::query("UPDATE copy_intents SET status=?,reserved_qty='0',rejection_reason=CASE WHEN ?='completed' THEN NULL ELSE 'replacement expired before submission' END WHERE id=?")
+            .bind(status).bind(status).bind(id).execute(&mut *tx).await.map_err(err)?;
         sqlx::query("UPDATE post_only_repricing SET phase='stopped' WHERE intent_id=?").bind(id).execute(&mut *tx).await.map_err(err)?;
         sqlx::query("UPDATE shared_funding_holds SET amount='0',phase='released' WHERE intent_id=? AND phase='reserved'")
             .bind(id).execute(&mut *tx).await.map_err(err)?;
