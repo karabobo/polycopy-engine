@@ -41,6 +41,49 @@ above. A scanner's missing-parent-container result requires checking its source
 mapping before treating child components as missing implementation. Model labels
 and scores do not override the implementation specification or release record.
 
+
+### Archyl source mapping and interpretation
+
+The shared library is named `Src (PolycopyRustLibrary)` in Archyl to associate it
+with the actual `src/` tree while retaining its logical identity. Keep runtime
+services distinct: sharing this source tree does not make them one process.
+
+| Logical container | Source / runtime evidence |
+|---|---|
+| PersistentExecutionService | `src/bin/copy_persistent.rs`; persistent systemd unit |
+| CopyExecutionService | `src/bin/copy_run.rs`; bounded copy execution |
+| CanaryExecutionService | `src/bin/canary_probe.rs`, `src/canary_run.rs`, `src/canary.rs` |
+| GhostVerificationService | `src/bin/ghost_verify.rs`, `src/ghost_run.rs`, `src/ghost.rs`; separate log reporting tool |
+| BookSamplerService | `src/bin/book_sampler.rs`, `src/copytrading/book_sampler.rs`; separate observation database |
+| NotificationWorker | `tools/notify/notify.py`; notification systemd unit |
+| OperationsCli | `src/bin/ops_panel.rs`, `src/bin/persistent_control/` and other operator entry points |
+| Src (PolycopyRustLibrary) | `src/lib.rs`, `src/copytrading/`, `src/venue/`; shared in-process Rust modules |
+| SQLiteLedger | `src/copytrading/db.rs`, `migrations/`; runtime SQLite file, not a source-directory service |
+| SystemdDeployment | `deploy/systemd/`; process supervision and diagnostic units |
+
+Archyl's lightweight check matches directories to containers before validating
+child components and relationship endpoints. A controlled comparison showed that
+qualifying a second logical container with the same `src` directory transferred
+the match from the shared library to that container. Do not duplicate source
+directories, move code, or collapse runtime boundaries to satisfy this matcher.
+The supported container editor has no independent source-path field. Record
+unresolved shared-directory and external-endpoint findings separately from
+missing source or invalid relationship IDs. External systems must have both
+`type = external_system` and `isExternal = true`; their implementation is outside
+this repository.
+
+For each flagged relationship, resolve both endpoint IDs and C4 levels, check
+local source paths or external integration evidence, and then inspect the stated
+interaction. An existing endpoint alone does not prove a dependency. In
+particular, `setup.rs`, `plan.rs`, and `execute.rs` issue their own SQLx queries
+against SQLite; `db.rs` initializes pools and migrations rather than implementing
+those queries. Configuration editor dry-runs apply changes to a scratch database
+copy; this is not permission to write to the operational ledger.
+
+Re-evaluation evidence belongs in the PR: include the score record, the model
+revision and source revision checked, and remaining matcher limitations. A score
+against the connected repository is not proof that an unmerged branch is deployed.
+
 ## 1. Release Position and Non-Negotiable Invariants
 
 The engine may be built and operated when its explicit runtime safeguards are
