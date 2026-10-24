@@ -905,11 +905,14 @@ async fn fee_precision_reserves_atomic_ceiling_and_replays_without_double_hold()
 async fn fee_precision_other_lane_cannot_spend_rounding_residue() {
     use crate::copytrading::execute::SizingOutcome;
     // Enough for two raw fee estimates, but one atomic unit short of two holds.
-    let pool = fee_sizing_fixture("6.697761").await;
-    assert!(matches!(size_fee_order(&pool, 1, "0.001").await.unwrap(), SizingOutcome::Decision(_)));
-    assert!(matches!(size_fee_order(&pool, 2, "0.001").await.unwrap(), SizingOutcome::Rejected(_)));
-    assert_eq!(state(&pool).await.held, d("3.348881"));
-    assert_eq!(state(&pool).await.available, d("3.348880"));
+    let pool = fee_sizing_fixture("6.698157").await;
+    let raw_fee = crate::venue::fees::TakerFees { rate: d("0.07"), exponent: 1 }
+        .maximum_for_budget(d("3.13"), d("0.0001")).unwrap();
+    assert!((d("3.13") + raw_fee) * d("2") <= d("6.698157"));
+    assert!(matches!(size_fee_order(&pool, 1, "0.0001").await.unwrap(), SizingOutcome::Decision(_)));
+    assert!(matches!(size_fee_order(&pool, 2, "0.0001").await.unwrap(), SizingOutcome::Rejected(_)));
+    assert_eq!(state(&pool).await.held, d("3.349079"));
+    assert_eq!(state(&pool).await.available, d("3.349078"));
 }
 
 #[tokio::test]

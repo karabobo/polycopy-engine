@@ -621,8 +621,10 @@ fn zero_funding_fixture(head: u64, side: &str, gtd: bool, failure: &'static str)
     let mut fake = ZeroFundingRpc {
         base: FakeRpc { failure: "", now }, head, env: envelope(side), failure,
     };
-    let submitted = fake.timestamp(100) + 1;
-    let settled = fake.timestamp(if failure == "immature-lifetime" { head - 2 } else { 201 });
+    let submitted = fake.timestamp(if gtd { 100 } else { 200 }) + 1;
+    let settled = if gtd {
+        fake.timestamp(if failure == "immature-lifetime" { head - 2 } else { 201 })
+    } else { submitted };
     if gtd {
         let expiry = chrono::DateTime::from_timestamp(
             settled - crate::copytrading::persistent::GTD_SETTLEMENT_MARGIN_MINUTES * 60, 0).unwrap();
