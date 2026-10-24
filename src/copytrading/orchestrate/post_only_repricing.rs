@@ -270,14 +270,14 @@ async fn confirm_cancel(
 ) -> Result<(), OrchestrateError> {
     let id = claimed.intent_id;
     let size = dec(&attempt.envelope.size)?;
-    let price = dec(&attempt.envelope.price)?;
+    // A terminal matched quantity establishes shares, not exact settled
+    // collateral. Keep the full cash hold; chain evidence supplies principal.
     let receipt = OrderReceipt::new(
         size,
         size,
         observed.size_matched,
         size - observed.size_matched,
     )
-    .and_then(|r| r.with_executed_principal(observed.size_matched * price))
     .map_err(|e| OrchestrateError::Receipt(e.to_string()))?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
     let changed=sqlx::query("UPDATE post_only_repricing SET phase='ready' WHERE intent_id=? AND phase='cancel_pending' AND cancel_attempt_id=? AND cancel_ack_ms IS NOT NULL AND EXISTS(SELECT 1 FROM copy_intents WHERE id=? AND status='in_progress')")

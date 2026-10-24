@@ -151,8 +151,6 @@ async fn direct_reprice_partial_fill_and_old_receipt_replay_preserve_target_and_
         Decimal::from(2),
         Decimal::from(3),
     )
-    .unwrap()
-    .with_executed_principal(Decimal::new(96, 2))
     .unwrap();
     for _ in 0..2 {
         crate::copytrading::execute::finalize_receipt_replay(&db, id, old_id, &receipt)
@@ -174,7 +172,7 @@ async fn direct_reprice_partial_fill_and_old_receipt_replay_preserve_target_and_
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    assert_eq!(old_hold.parse::<Decimal>().unwrap(), Decimal::new(144, 2));
+    assert_eq!(old_hold.parse::<Decimal>().unwrap(), Decimal::new(240, 2));
     let view = crate::copytrading::shared_funding::available_with_conn(
         &mut db.pool.acquire().await.unwrap(),
         1,
@@ -184,8 +182,8 @@ async fn direct_reprice_partial_fill_and_old_receipt_replay_preserve_target_and_
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(view.debit, Decimal::new(96, 2));
-    assert_eq!(view.held, Decimal::new(297, 2)); // old 1.44 plus new 1.53
+    assert_eq!(view.debit, Decimal::ZERO);
+    assert_eq!(view.held, Decimal::new(393, 2)); // full old 2.40 plus new 1.53
     venue.set_order_status("MATCHED");
     venue.with_size_matched(Decimal::from(3));
     step(&db, id, &venue, start + chrono::Duration::seconds(4)).await;
@@ -208,6 +206,19 @@ async fn direct_reprice_partial_fill_and_old_receipt_replay_preserve_target_and_
         2,
         "both old and new signed orders still need chain settlement evidence"
     );
+    use crate::venue::funding_evidence::{Anchor,CashSettlement,VerifiedReconciliation};
+    let settlements=capture.obligations.iter().enumerate().map(|(index,obligation)| {
+        let cash=obligation.filled_qty.parse::<Decimal>().unwrap()*obligation.envelope.price.parse::<Decimal>().unwrap();
+        CashSettlement {attempt_id:obligation.attempt_id,transaction_hash:format!("0x{}","d".repeat(64)),
+            log_index:index as u64,block_hash:format!("0x{}","e".repeat(64)),shares:obligation.filled_qty.clone(),
+            principal:cash.to_string(),fee:"0".into(),cash_delta:(-cash).to_string()}
+    }).collect();
+    let proof=VerifiedReconciliation::fixture(capture,"97.51",Anchor{number:300,hash:format!("0x{}","e".repeat(64)),timestamp_ms:Utc::now().timestamp_millis()},settlements);
+    crate::copytrading::shared_funding::apply_reconciliation_evidence(&db.pool,&proof).await.unwrap();
+    let outstanding:i64=sqlx::query_scalar("SELECT COUNT(*) FROM post_only_cancel_holds WHERE account_id=1 AND retired=0").fetch_one(&db.pool).await.unwrap();
+    assert_eq!(outstanding,0,"only the fully covered chain rebase retires the old hold");
+    let available=crate::copytrading::shared_funding::available_with_conn(&mut db.pool.acquire().await.unwrap(),1,None,Utc::now().timestamp_millis()).await.unwrap().unwrap();
+    assert_eq!(available.available,Decimal::new(9751,2));
 }
 
 #[tokio::test]
