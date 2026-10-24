@@ -779,3 +779,28 @@ async fn direct_reprice_fill_wins_cancel_race_without_an_extra_order() {
     let status:String=sqlx::query_scalar("SELECT status FROM copy_intents WHERE id=?").bind(id).fetch_one(&db.pool).await.unwrap();
     assert_eq!(status,"completed");
 }
+
+#[tokio::test]
+async fn direct_reprice_full_fill_recovers_as_completed_after_confirmation_crash() {
+    let (db, id, venue) = fixture().await;
+    let start = Utc::now();
+    request_cancel(&db, id, &venue, start).await;
+    venue.set_order_status("CANCELED");
+    venue.with_size_matched(Decimal::from(5));
+    sqlx::query("CREATE TRIGGER simulate_stop_crash BEFORE UPDATE OF phase ON post_only_repricing WHEN NEW.phase='stopped' BEGIN SELECT RAISE(ABORT,'simulated crash after confirmation'); END")
+        .execute(&db.pool).await.unwrap();
+    let result = execute_one_intent(&db, &FixedBalance(Decimal::from(100)), &venue, &venue,
+        &EmptyHistory, id, start + chrono::Duration::seconds(3)).await;
+    assert!(result.is_err());
+    sqlx::query("DROP TRIGGER simulate_stop_crash").execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE copy_intents SET decision_deadline_at='2000-01-01T00:00:00.000Z' WHERE id=?")
+        .bind(id).execute(&db.pool).await.unwrap();
+    assert_eq!(crate::copytrading::execute::sweep_expired_never_submitted_intents(&db.pool, 1).await.unwrap(), 1);
+    let status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id=?")
+        .bind(id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(status, "completed");
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
+    let held: String = sqlx::query_scalar("SELECT amount FROM post_only_cancel_holds WHERE intent_id=?")
+        .bind(id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(held.parse::<Decimal>().unwrap(), Decimal::new(240, 2));
+}
