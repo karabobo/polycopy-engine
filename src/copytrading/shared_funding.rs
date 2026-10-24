@@ -30,6 +30,19 @@ fn process_session() -> &'static str {
 }
 pub const ADMISSION_CLOSED: &str =
     "shared funding admission closed: maintenance, reconciliation or stale health";
+/// True when the account has opted into the shared-funding ledger. An absent
+/// row keeps the venue-authoritative admission path unchanged.
+pub async fn is_enrolled(pool: &SqlitePool, account_id: i64) -> Result<bool, String> {
+    let enrolled: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM shared_funding_accounts WHERE account_id=?)",
+    )
+    .bind(account_id)
+    .fetch_one(pool)
+    .await
+    .map_err(db)?;
+    Ok(enrolled != 0)
+}
+
 pub async fn admission_open(pool: &SqlitePool, account_id: i64) -> Result<bool, String> {
     let row:Option<(String,i64,String)>=sqlx::query_as("SELECT gate,health_until_ms,process_session FROM shared_funding_accounts WHERE account_id=?")
         .bind(account_id).fetch_optional(pool).await.map_err(db)?;
@@ -62,7 +75,9 @@ pub struct Availability {
 /// it cannot establish a spendable baseline.
 #[path = "shared_funding_reconcile.rs"]
 mod reconciliation;
-pub use reconciliation::{apply_reconciliation_evidence, capture_reconciliation, enroll};
+pub use reconciliation::{
+    apply_reconciliation_evidence, capture_reconciliation, capture_reconciliation_read_only, enroll,
+};
 pub async fn capture_health(
     pool: &SqlitePool,
     account: i64,
@@ -71,6 +86,17 @@ pub async fn capture_health(
     let result = health_request(&mut tx, account).await?;
     tx.commit().await.map_err(db)?;
     Ok(result)
+}
+
+/// Read-only form of [`capture_health`] for the operator's dry run. It takes
+/// no write transaction and performs no mutation, so it works on a
+/// `open_read_only` connection and cannot trigger a migration.
+pub async fn capture_health_read_only(
+    pool: &SqlitePool,
+    account: i64,
+) -> Result<Option<crate::venue::funding_evidence::HealthRequest>, String> {
+    let mut conn = pool.acquire().await.map_err(db)?;
+    health_request(&mut conn, account).await
 }
 async fn health_request(
     conn: &mut SqliteConnection,

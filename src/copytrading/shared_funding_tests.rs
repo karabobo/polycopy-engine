@@ -1,5 +1,5 @@
 use super::*;
-use crate::copytrading::open_and_migrate;
+use crate::copytrading::{open_and_migrate, open_read_only};
 
 fn d(value: &str) -> Decimal {
     value.parse().unwrap()
@@ -1082,4 +1082,236 @@ async fn health_renewal_is_a_noop_without_a_ready_enrolled_account() {
         RenewalOutcome::NotEnrolled,
         "health cannot renew a gate that is not ready"
     );
+}
+
+/// A quiescent, enrolled ledger that a restart left closed: the state the
+/// engine finds at startup after `recover_after_restart`.
+async fn quiescent_enrolled_db() -> (SqlitePool, std::path::PathBuf) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "funding-activation-{}-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let pool = open_and_migrate(&path).await.unwrap();
+    let binding = binding();
+    sqlx::query("INSERT INTO accounts(id,label,signing_address,signature_type) VALUES(1,'test',?,?)")
+        .bind(&binding.signer)
+        .bind(&binding.signature_type)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO shared_funding_accounts(account_id,epoch,gate,reason,binding_json) VALUES(1,0,'reconcile','restart requires reconciliation',?)",
+    )
+    .bind(serde_json::to_string(&binding).unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+    (pool, path)
+}
+
+async fn quiescent_enrolled_pool() -> SqlitePool {
+    quiescent_enrolled_db().await.0
+}
+
+struct FixtureReconciliationProver;
+#[async_trait::async_trait]
+impl crate::copytrading::funding_activation::ReconciliationProver
+    for FixtureReconciliationProver
+{
+    async fn prove(
+        &self,
+        request: crate::venue::funding_evidence::ReconciliationRequest,
+    ) -> Result<crate::venue::funding_evidence::VerifiedReconciliation, String> {
+        use crate::venue::funding_evidence::{Anchor, VerifiedReconciliation};
+        Ok(VerifiedReconciliation::fixture(
+            request,
+            "100",
+            Anchor {
+                number: 1000,
+                hash: format!("0x{}", "c".repeat(64)),
+                timestamp_ms: chrono::Utc::now().timestamp_millis(),
+            },
+            vec![],
+        ))
+    }
+}
+
+struct NeverReconciliationProver;
+#[async_trait::async_trait]
+impl crate::copytrading::funding_activation::ReconciliationProver
+    for NeverReconciliationProver
+{
+    async fn prove(
+        &self,
+        _: crate::venue::funding_evidence::ReconciliationRequest,
+    ) -> Result<crate::venue::funding_evidence::VerifiedReconciliation, String> {
+        panic!("reconciliation proof must not run here")
+    }
+}
+
+/// The trading process must be able to reopen admission after the restart
+/// safety check closed it: the same verifier and atomic apply run under the
+/// engine's own process session, and a fresh health lease is installed.
+#[tokio::test]
+async fn startup_activation_reopens_admission_under_the_engine_session() {
+    use crate::copytrading::funding_activation::ActivationOutcome;
+    let pool = quiescent_enrolled_pool().await;
+    recover_after_restart(&pool).await.unwrap();
+    assert!(
+        !admission_open(&pool, 1).await.unwrap(),
+        "restart safety check must have closed admission"
+    );
+    let outcome = crate::copytrading::funding_activation::activate_after_restart_with(
+        &pool,
+        1,
+        &FixtureReconciliationProver,
+    )
+    .await
+    .unwrap();
+    match outcome {
+        ActivationOutcome::Activated {
+            epoch,
+            anchor_block,
+            baseline,
+        } => {
+            assert_eq!(epoch, 1);
+            assert_eq!(anchor_block, 1000);
+            assert_eq!(baseline, d("100"));
+        }
+        other => panic!("expected activation, got {other:?}"),
+    }
+    assert!(
+        admission_open(&pool, 1).await.unwrap(),
+        "the startup bridge must reopen admission under the engine session"
+    );
+    let (gate, session, health): (String, String, i64) = sqlx::query_as(
+        "SELECT gate,process_session,health_until_ms FROM shared_funding_accounts WHERE account_id=1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(gate, "ready");
+    assert_eq!(session, process_session());
+    assert!(health > chrono::Utc::now().timestamp_millis());
+}
+
+/// The bridge is not a bypass: it refuses a ledger that is not in the
+/// post-restart closed state, and a failure leaves admission exactly as it was.
+#[tokio::test]
+async fn startup_activation_refuses_a_ledger_that_is_not_closed() {
+    let pool = quiescent_enrolled_pool().await;
+    sqlx::query("UPDATE shared_funding_accounts SET gate='ready' WHERE account_id=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let error = crate::copytrading::funding_activation::activate_after_restart_with(
+        &pool,
+        1,
+        &NeverReconciliationProver,
+    )
+    .await
+    .expect_err("a ready gate must not be re-reconciled by the startup bridge");
+    assert!(error.contains("maintenance") || error.contains("quiescent"), "{error}");
+    let gate: String =
+        sqlx::query_scalar("SELECT gate FROM shared_funding_accounts WHERE account_id=1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(gate, "ready", "a failed activation must not change the gate");
+}
+
+#[tokio::test]
+async fn startup_activation_is_a_noop_without_a_funding_row() {
+    use crate::copytrading::funding_activation::ActivationOutcome;
+    let pool = quiescent_enrolled_pool().await;
+    let outcome = crate::copytrading::funding_activation::activate_after_restart_with(
+        &pool,
+        2,
+        &NeverReconciliationProver,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, ActivationOutcome::NotEnrolled);
+}
+
+/// The operator dry run must be a pure check: it opens the database read-only,
+/// takes no write transaction, and cannot install a migration just because
+/// evidence was requested. This pins the read-only capture path the CLI uses.
+#[tokio::test]
+async fn dry_run_captures_are_read_only_and_do_not_mutate_the_ledger() {
+    let (pool, path) = quiescent_enrolled_db().await;
+    recover_after_restart(&pool).await.unwrap();
+    let before: (String, i64, i64) = sqlx::query_as(
+        "SELECT gate, revision, health_until_ms FROM shared_funding_accounts WHERE account_id=1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let migrations_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let read_only = open_read_only(&path).await.unwrap();
+    let request = crate::copytrading::shared_funding::capture_reconciliation_read_only(
+        &read_only, 1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(request.account_id, 1);
+    assert_eq!(request.epoch, 0);
+    assert!(
+        crate::copytrading::shared_funding::capture_health_read_only(&read_only, 1)
+            .await
+            .unwrap()
+            .is_none(),
+        "a closed gate has no health request to renew"
+    );
+    let after: (String, i64, i64) = sqlx::query_as(
+        "SELECT gate, revision, health_until_ms FROM shared_funding_accounts WHERE account_id=1",
+    )
+    .fetch_one(&read_only)
+    .await
+    .unwrap();
+    let migrations_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+        .fetch_one(&read_only)
+        .await
+        .unwrap();
+    assert_eq!(after, before, "a dry-run capture must not mutate the ledger");
+    assert_eq!(
+        migrations_after, migrations_before,
+        "a dry-run open must not migrate"
+    );
+}
+
+/// `maintenance` is an explicit operator decision. The startup bridge must not
+/// silently reopen it; an operator rebase with the engine stopped is the only
+/// way back to `ready`.
+#[tokio::test]
+async fn startup_activation_refuses_operator_maintenance() {
+    let pool = quiescent_enrolled_pool().await;
+    sqlx::query("UPDATE shared_funding_accounts SET gate='maintenance' WHERE account_id=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let error = crate::copytrading::funding_activation::activate_after_restart_with(
+        &pool,
+        1,
+        &NeverReconciliationProver,
+    )
+    .await
+    .expect_err("operator maintenance must not be reopened by the startup bridge");
+    assert!(error.contains("maintenance"), "{error}");
+    let gate: String =
+        sqlx::query_scalar("SELECT gate FROM shared_funding_accounts WHERE account_id=1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(gate, "maintenance");
 }

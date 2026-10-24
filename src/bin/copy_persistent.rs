@@ -40,6 +40,23 @@ mod live {
         }
     }
 
+    /// Funding evidence endpoints. The same two hash-pinned providers serve
+    /// the startup activation bridge and the health-renewal loop.
+    fn funding_rpc_from_env() -> Result<Option<Arc<polycopy_engine::venue::gtd_chain_evidence::Rpc>>, RunnerError> {
+        let Ok(raw) = env::var("POLYCOPY_FUNDING_RPC_URLS") else {
+            return Ok(None);
+        };
+        let endpoints: Vec<String> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|endpoint| !endpoint.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let rpc = polycopy_engine::venue::gtd_chain_evidence::Rpc::new(endpoints)
+            .map_err(|error| RunnerError::Other(format!("funding RPC setup failed: {error}")))?;
+        Ok(Some(Arc::new(rpc)))
+    }
+
     /// Adapts the supervised ingest handle to the runner's wakeup seam.
     struct IngestWakeup(Arc<IngestSupervisor>);
 
@@ -116,6 +133,54 @@ mod live {
             .verify_account_identity(&pool, config.account_id)
             .await
             .map_err(RunnerError::Persistent)?;
+        let funding_rpc = funding_rpc_from_env()?;
+        // The restart check above deliberately cleared the process session,
+        // the health lease and the ready gate. The trading process must prove
+        // a fresh quiescent baseline itself before admission may reopen; this
+        // runs the same verifier and atomic apply as the operator rebase, but
+        // under the engine's own session. It is not a bypass: any failure
+        // leaves admission closed and fails startup with the reason.
+        if polycopy_engine::copytrading::shared_funding::is_enrolled(&pool, config.account_id)
+            .await
+            .map_err(RunnerError::Other)?
+        {
+            let Some(rpc) = funding_rpc.as_ref() else {
+                return Err(RunnerError::Persistent(PersistentError::Config(
+                    "shared funding is enrolled for this account but POLYCOPY_FUNDING_RPC_URLS                      is not configured; admission remains closed"
+                        .to_owned(),
+                )));
+            };
+            let prover =
+                polycopy_engine::copytrading::funding_activation::RpcReconciliationProver {
+                    rpc: rpc.as_ref(),
+                    venue: &adapter,
+                };
+            match polycopy_engine::copytrading::funding_activation::activate_after_restart_with(
+                &pool,
+                config.account_id,
+                &prover,
+            )
+            .await
+            {
+                Ok(
+                    polycopy_engine::copytrading::funding_activation::ActivationOutcome::Activated {
+                        epoch,
+                        anchor_block,
+                        baseline,
+                    },
+                ) => eprintln!(
+                    "shared funding startup activation: verified epoch {epoch} anchor block                      {anchor_block} baseline {baseline}"
+                ),
+                Ok(
+                    polycopy_engine::copytrading::funding_activation::ActivationOutcome::NotEnrolled,
+                ) => {}
+                Err(error) => {
+                    return Err(RunnerError::Other(format!(
+                        "shared funding startup activation failed; admission remains closed: {error}"
+                    )))
+                }
+            }
+        }
         let resolver = Arc::new(AddressResolver::new());
         resolver
             .reload_from_db(&pool)
@@ -129,25 +194,11 @@ mod live {
         // Shared-funding health renewal runs off the signal-to-submit path and
         // only when an operator configured the two evidence RPC providers. It
         // renews the 30 s admission lease; it can never raise the baseline or
-        // reopen a closed gate. A missing configuration leaves the module
-        // inactive and admission closed by the ordinary lease expiry.
-        let _health_renewal = match env::var("POLYCOPY_FUNDING_RPC_URLS") {
-            Ok(raw) => {
-                let endpoints: Vec<String> = raw
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|endpoint| !endpoint.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                let rpc = Arc::new(
-                    polycopy_engine::venue::gtd_chain_evidence::Rpc::new(endpoints).map_err(
-                        |error| {
-                            RunnerError::Other(format!(
-                                "funding health RPC setup failed: {error}"
-                            ))
-                        },
-                    )?,
-                );
+        // reopen a closed gate. Without the configuration the module is inert
+        // (and an enrolled account fails startup above rather than trading on
+        // an unverifiable lease).
+        let _health_renewal = match funding_rpc {
+            Some(rpc) => {
                 let seconds = env::var("POLYCOPY_FUNDING_HEALTH_SECONDS")
                     .ok()
                     .and_then(|raw| raw.parse::<u64>().ok())
@@ -184,7 +235,7 @@ mod live {
                     }
                 }))
             }
-            Err(_) => None,
+            None => None,
         };
         let ingest = Arc::new(
             spawn_supervised_ingest_with_prefetch(

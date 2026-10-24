@@ -67,6 +67,17 @@ pub async fn capture_reconciliation(
     Ok(request)
 }
 
+/// Read-only form of [`capture_reconciliation`] for the operator's dry run.
+/// No write transaction is taken, so this works on an `open_read_only`
+/// connection and cannot migrate or mutate the database.
+pub async fn capture_reconciliation_read_only(
+    pool: &SqlitePool,
+    account_id: i64,
+) -> Result<ReconciliationRequest, String> {
+    let mut conn = pool.acquire().await.map_err(db)?;
+    capture(&mut conn, account_id).await
+}
+
 async fn capture(
     conn: &mut SqliteConnection,
     account_id: i64,

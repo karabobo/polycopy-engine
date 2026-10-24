@@ -1,11 +1,12 @@
 //! Operator control for the opt-in shared-funding ledger.
 //!
-//! Every command is read-only except `enroll`, `maintenance`, and the
-//! `--apply` form of `rebase`/`health`; those take the single-engine lock
-//! (stop the engine first) and open with migrations. `rebase` and `health`
-//! need the authenticated venue adapter plus at least two distinct HTTPS RPC
-//! endpoints in `POLYCOPY_FUNDING_RPC_URLS`; the proof code is the same one
-//! the engine's health loop uses.
+//! `status` and the dry-run form of `rebase`/`health` open the database
+//! read-only: no engine lock, no migration, no write transaction, and no
+//! engine stop is required. `enroll`, `maintenance`, and the `--apply` form of
+//! `rebase`/`health` take the single-engine lock (stop the engine first) and
+//! open with migrations. `rebase` and `health` still perform read-only network
+//! evidence calls; they need the authenticated venue adapter plus at least two
+//! distinct HTTPS RPC endpoints in `POLYCOPY_FUNDING_RPC_URLS`.
 //!
 //! Usage:
 //!   funding_control status
@@ -14,8 +15,8 @@
 //!   funding_control rebase <account-id> [--apply]
 //!   funding_control health <account-id> [--apply]
 //!
-//! `POLYCOPY_DB_PATH` is required. `status` opens read-only; the writing
-//! commands require the engine to be stopped, because they take its lock.
+//! `POLYCOPY_DB_PATH` is required. The writing commands require the engine to
+//! be stopped, because they take its lock and migrate.
 
 use std::{process, sync::Arc};
 
@@ -24,7 +25,8 @@ use polycopy_engine::{
         open_and_migrate, open_read_only,
         shared_funding::{
             apply_health, apply_reconciliation_evidence, begin_maintenance, capture_health,
-            capture_reconciliation, enroll,
+            capture_health_read_only, capture_reconciliation, capture_reconciliation_read_only,
+            enroll,
         },
     },
     venue::{
@@ -238,15 +240,35 @@ async fn maintenance_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Opens the database for one command. A dry run is strictly read-only: no
+/// engine lock, no migrator, and only deferred reads, so it cannot change the
+/// ledger or install a migration merely because a check was requested.
+async fn open_for_command(apply: bool) -> Result<(SqlitePool, Option<EngineLock>), String> {
+    if apply {
+        let (pool, lock) = write_pool().await?;
+        return Ok((pool, Some(lock)));
+    }
+    let db_path = std::env::var("POLYCOPY_DB_PATH")
+        .map_err(|_| "missing POLYCOPY_DB_PATH".to_owned())?;
+    let pool = open_read_only(&db_path).await.map_err(|error| {
+        format!("read-only open failed (a dry run never migrates): {error}")
+    })?;
+    Ok((pool, None))
+}
+
 async fn rebase_command(args: &[String]) -> Result<(), String> {
     let account = account_arg(args)?;
     let apply = apply_requested(args);
-    let (pool, _lock) = write_pool().await?;
-    let request = capture_reconciliation(&pool, account)
-        .await
-        .map_err(|error| format!("capture rejected: {error}"))?;
+    let (pool, _lock) = open_for_command(apply).await?;
+    let request = if apply {
+        capture_reconciliation(&pool, account).await
+    } else {
+        capture_reconciliation_read_only(&pool, account).await
+    }
+    .map_err(|error| format!("capture rejected: {error}"))?;
     println!(
-        "capture: account={account} epoch={} revision={} obligations={} tracked_positions={} previous_anchor={}",
+        "capture ({}): account={account} epoch={} revision={} obligations={} tracked_positions={} previous_anchor={}",
+        if apply { "write path" } else { "read-only dry run" },
         request.epoch,
         request.revision,
         request.obligations.len(),
@@ -274,7 +296,9 @@ async fn rebase_command(args: &[String]) -> Result<(), String> {
         apply_reconciliation_evidence(&pool, &proof).await?;
         println!("applied: new baseline committed and covered obligations retired; gate is ready");
     } else {
-        println!("dry run: re-run with --apply to commit the verified baseline");
+        println!(
+            "dry run: database opened read-only (no lock, no migration, no writes); re-run with --apply to commit the verified baseline"
+        );
     }
     Ok(())
 }
@@ -282,8 +306,13 @@ async fn rebase_command(args: &[String]) -> Result<(), String> {
 async fn health_command(args: &[String]) -> Result<(), String> {
     let account = account_arg(args)?;
     let apply = apply_requested(args);
-    let (pool, _lock) = write_pool().await?;
-    let Some(request) = capture_health(&pool, account).await? else {
+    let (pool, _lock) = open_for_command(apply).await?;
+    let request = if apply {
+        capture_health(&pool, account).await?
+    } else {
+        capture_health_read_only(&pool, account).await?
+    };
+    let Some(request) = request else {
         println!("account {account}: no ready enrolled ledger; nothing to renew");
         return Ok(());
     };
@@ -310,7 +339,9 @@ async fn health_command(args: &[String]) -> Result<(), String> {
             }
         );
     } else {
-        println!("dry run: re-run with --apply to extend the admission lease");
+        println!(
+            "dry run: database opened read-only (no lock, no migration, no writes); re-run with --apply to extend the admission lease"
+        );
     }
     Ok(())
 }
