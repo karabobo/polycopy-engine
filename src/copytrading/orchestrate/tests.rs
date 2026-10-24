@@ -404,6 +404,7 @@ impl StrictTradeHistoryReader for RecoveredHistory {
 struct FakeVenue {
     // Maker-only best-ask injection point. `None` (the audit baseline)
     // means "the live book returned a top-of-book asked to FakeVenue ...
+    cancel_count: AtomicU64,
     fak_prepare_count: AtomicU64,
     prepare_count: AtomicU64,
     submit_count: AtomicU64,
@@ -444,6 +445,7 @@ impl FakeVenue {
     fn succeeding(filled: Decimal) -> Self {
         Self {
             prepare_count: AtomicU64::new(0),
+            cancel_count: AtomicU64::new(0),
             fak_prepare_count: AtomicU64::new(0),
             submit_count: AtomicU64::new(0),
             submit_result: Mutex::new(Ok(OrderReceipt::from_fak_buy_budget(
@@ -471,6 +473,7 @@ impl FakeVenue {
     fn transport_error() -> Self {
         Self {
             prepare_count: AtomicU64::new(0),
+            cancel_count: AtomicU64::new(0),
             fak_prepare_count: AtomicU64::new(0),
             submit_count: AtomicU64::new(0),
             submit_result: Mutex::new(Err(SubmitError::Transport("connection reset".into()))),
@@ -494,6 +497,7 @@ impl FakeVenue {
     fn local_submission_failure(detail: &str) -> Self {
         Self {
             prepare_count: AtomicU64::new(0),
+            cancel_count: AtomicU64::new(0),
             fak_prepare_count: AtomicU64::new(0),
             submit_count: AtomicU64::new(0),
             submit_result: Mutex::new(Err(SubmitError::Local(detail.to_owned()))),
@@ -517,6 +521,7 @@ impl FakeVenue {
     fn order_lookup_failure(detail: &str) -> Self {
         Self {
             prepare_count: AtomicU64::new(0),
+            cancel_count: AtomicU64::new(0),
             fak_prepare_count: AtomicU64::new(0),
             submit_count: AtomicU64::new(0),
             submit_result: Mutex::new(Ok(OrderReceipt::from_fak_buy_budget(
@@ -547,6 +552,7 @@ impl FakeVenue {
     fn pre_accepted_with_receipt(receipt: OrderReceipt) -> Self {
         Self {
             prepare_count: AtomicU64::new(0),
+            cancel_count: AtomicU64::new(0),
             fak_prepare_count: AtomicU64::new(0),
             submit_count: AtomicU64::new(0),
             // `submit_result` is unused on this path -- the attempt
@@ -580,6 +586,7 @@ impl FakeVenue {
     fn query_prepared_envelope_failure(detail: &str) -> Self {
         Self {
             prepare_count: AtomicU64::new(0),
+            cancel_count: AtomicU64::new(0),
             fak_prepare_count: AtomicU64::new(0),
             submit_count: AtomicU64::new(0),
             submit_result: Mutex::new(Err(SubmitError::Local(
@@ -6693,3 +6700,6 @@ async fn direct_post_only_initial_price_keeps_original_ceiling_shares_and_budget
         assert_eq!(hold.parse::<Decimal>().unwrap(), cost);
     }
 }
+
+#[path = "post_only_repricing_tests.rs"]
+mod post_only_repricing_tests;
