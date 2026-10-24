@@ -191,3 +191,49 @@ async fn receipt_failure_rolls_back_both_cash_and_lots() {
     let lots: i64=sqlx::query_scalar("SELECT count(*) FROM position_lots").fetch_one(&pool).await.unwrap();
     assert_eq!(lots,0);
 }
+
+fn binding()->FundingBinding {
+    FundingBinding {chain_id:137,signer:format!("0x{}","a".repeat(40)),holder:format!("0x{}","a".repeat(40)),
+        signature_type:"eoa".into(),collateral:format!("0x{}","b".repeat(40)),history_start_block:100}
+}
+async fn quiet(pool:&SqlitePool) {
+    sqlx::query("UPDATE shared_funding_accounts SET gate='maintenance',binding_json=?").bind(serde_json::to_string(&binding()).unwrap()).execute(pool).await.unwrap();
+    sqlx::query("UPDATE accounts SET signing_address=?").bind(binding().signer).execute(pool).await.unwrap();
+    sqlx::raw_sql("DELETE FROM order_attempts; UPDATE copy_intents SET status='rejected';").execute(pool).await.unwrap();
+}
+fn proof(request:ReconciliationRequest,balance:&str)->VerifiedReconciliation {
+    VerifiedReconciliation::fixture(request,balance,crate::venue::funding_evidence::Anchor{number:200,hash:format!("0x{}","c".repeat(64)),timestamp_ms:chrono::Utc::now().timestamp_millis()},vec![])
+}
+
+#[tokio::test]
+async fn new_baseline_is_atomic_and_a_stale_audit_cannot_overwrite_it() {
+    let pool=seed().await;
+    quiet(&pool).await;
+    let request=capture_reconciliation(&pool,1).await.unwrap();
+    let stale=proof(request.clone(),"100");
+    let good=proof(request,"92");
+    apply_reconciliation_evidence(&pool,&good).await.unwrap();
+    assert_eq!(state(&pool).await.available,d("92"));
+    assert!(apply_reconciliation_evidence(&pool,&stale).await.is_err());
+    assert_eq!(state(&pool).await.available,d("92"));
+}
+
+#[tokio::test]
+async fn open_signed_or_unknown_obligations_prevent_rebasing() {
+    let pool=seed().await;
+    sqlx::query("UPDATE shared_funding_accounts SET gate='maintenance',binding_json=?").bind(serde_json::to_string(&binding()).unwrap()).execute(&pool).await.unwrap();
+    assert!(capture_reconciliation(&pool,1).await.is_err());
+    sqlx::query("UPDATE order_attempts SET status='uncertain'").execute(&pool).await.unwrap();
+    assert!(capture_reconciliation(&pool,1).await.is_err());
+}
+
+#[tokio::test]
+async fn existing_financial_safety_case_cannot_be_cleared_by_rebase() {
+    let pool=seed().await;
+    quiet(&pool).await;
+    let candidate=proof(capture_reconciliation(&pool,1).await.unwrap(),"100");
+    sqlx::query("INSERT INTO reconciliation_cases(account_id,token_id,case_type,detail) VALUES(1,'900001','unknown_submission','synthetic')").execute(&pool).await.unwrap();
+    assert!(apply_reconciliation_evidence(&pool,&candidate).await.is_err());
+    let cases:i64=sqlx::query_scalar("SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL").fetch_one(&pool).await.unwrap();
+    assert_eq!(cases,1);
+}

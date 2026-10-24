@@ -8,7 +8,7 @@ pub const EXCHANGES: [&str; 2] = [
     "0xe111180000d2663c0091e4f400237545b87b996b",
     "0xe2222d279d744050d28e00520010520000310f59",
 ];
-const TOPIC: &str = "0xd543adfd945773f1a62f74f0ee55a5e3b9b1a28262980ba90b1a89f2ea84d8ee";
+pub(super) const TOPIC: &str = "0xd543adfd945773f1a62f74f0ee55a5e3b9b1a28262980ba90b1a89f2ea84d8ee";
 const FINALITY: u64 = 128;
 const MAX_BLOCKS: u64 = 5001;
 
@@ -134,7 +134,7 @@ pub struct FillScanRequest<'a> {
 type BoundarySnapshot = (Vec<(String, u64)>, Vec<Vec<String>>);
 
 #[async_trait::async_trait]
-trait RpcTransport: Send + Sync {
+pub(super) trait RpcTransport: Send + Sync {
     async fn call(&self, url: &str, method: &str, params: Value) -> Result<Value, String>;
 }
 struct HttpTransport(reqwest::Client);
@@ -149,8 +149,8 @@ impl RpcTransport for HttpTransport {
 }
 
 pub struct Rpc {
-    transport: Arc<dyn RpcTransport>,
-    endpoints: Vec<String>,
+    pub(super) transport: Arc<dyn RpcTransport>,
+    pub(super) endpoints: Vec<String>,
 }
 impl Rpc {
     pub fn new(endpoints: Vec<String>) -> Result<Self, String> {
@@ -164,7 +164,7 @@ impl Rpc {
             .map_err(|_| invalid("RPC client setup failed"))?;
         Ok(Self { transport: Arc::new(HttpTransport(client)), endpoints })
     }
-    async fn call(&self, url: &str, method: &str, params: Value) -> Result<Value, String> {
+    pub(super) async fn call(&self, url: &str, method: &str, params: Value) -> Result<Value, String> {
         let value = self.transport.call(url, method, params).await?;
         if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || value.get("id") != Some(&json!(1))
             || value.get("error").is_some_and(|v| !v.is_null()) || value.get("result").is_none_or(Value::is_null) {
