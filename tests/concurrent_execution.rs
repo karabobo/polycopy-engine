@@ -2579,3 +2579,27 @@ async fn fifth_lifecycle_a_parked_in_flight_submit_does_not_pin_the_runner_past_
     // without affecting the assertion above.
     park.notify_waiters();
 }
+
+#[tokio::test]
+async fn funding_regression_runner_recovers_existing_orders_while_new_orders_stay_blocked() {
+    for gtd in [false,true] {
+        let pool=common::open_temp_db("funding-closed-recovery").await;
+        seed_account_and_schedule(&pool,1).await;
+        // The earlier pending intent shares a lane with the recovery candidate.
+        let pending=seed_intent(&pool,"990001",Side::Buy,"10","0.5","pending-funding").await;
+        let existing=seed_intent(&pool,"990002",Side::Buy,"10","0.5","existing-funding").await;
+        common::make_maker_only_and_resting(&pool,existing).await;
+        if !gtd {
+            sqlx::query("UPDATE order_attempts SET envelope_json=json_set(envelope_json,'$.order_type','FAK','$.post_only',json('false')) WHERE intent_id=?").bind(existing).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO shared_funding_accounts(account_id,gate,reason,binding_json,baseline) VALUES(1,'reconcile','restart requires reconciliation','{}','100')").execute(&pool).await.unwrap();
+        let (venue,log)=FakeVenue::new(VenueScript::new("1000"));
+        let runner=Runner::new_standard(pool.clone(),settings(),venue.clone(),venue.clone(),venue.clone(),venue.clone());
+        let report=runner.run_round().await.unwrap();
+        assert_eq!(log.submit_count(),0);
+        assert_eq!(common::intent_row(&pool,pending).await.status,"pending");
+        let status:String=sqlx::query_scalar("SELECT status FROM order_attempts WHERE intent_id=?").bind(existing).fetch_one(&pool).await.unwrap();
+        assert_ne!(status,"accepted","gtd={gtd}; recovery must run despite funding gate, events={:?}",report.events);
+        assert!(!polycopy_engine::copytrading::shared_funding::admission_open(&pool,1).await.unwrap());
+    }
+}
