@@ -974,6 +974,7 @@ mod tests {
     fn live() -> LiveConfig {
         LiveConfig {
             accounts: vec![LiveAccount {
+                execution_strategy: None,
                 id: 1,
                 label: "acct".into(),
                 signing_address: "0x00000000000000000000000000000000000000aa".into(),

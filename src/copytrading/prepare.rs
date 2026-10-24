@@ -287,6 +287,15 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
         if decision.side != crate::copytrading::execute::Side::Buy || !decision.buy_shares_exact {
             return Err(PrepareError::PostOnlyGtdRequiresFixedShareBuy);
         }
+        self.prepare_post_only_gtd(decision,expires_at).await
+    }
+
+    pub async fn prepare_post_only_gtd(
+        &self,decision:&SizedDecision,expires_at:chrono::DateTime<chrono::Utc>,
+    )->Result<PreparedEnvelope,PrepareError> {
+        if decision.side==crate::copytrading::execute::Side::Buy && !decision.buy_shares_exact {
+            return Err(PrepareError::PostOnlyGtdRequiresFixedShareBuy);
+        }
         let token_id = U256::from_str(&decision.token_id)
             .map_err(|e| PrepareError::InvalidTokenId(e.to_string()))?;
         let build_span = super::timing::span(super::timing::Stage::Build);
@@ -294,7 +303,7 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
             .client
             .limit_order()
             .token_id(token_id)
-            .side(SdkSide::Buy)
+            .side(match decision.side {crate::copytrading::execute::Side::Buy=>SdkSide::Buy,crate::copytrading::execute::Side::Sell=>SdkSide::Sell})
             .price(decision.limit_price)
             .size(decision.qty)
             .expiration(expires_at)

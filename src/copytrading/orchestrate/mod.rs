@@ -226,6 +226,12 @@ pub trait EnvelopeFactory {
     ) -> Pin<Box<dyn Future<Output = Result<PreparedOrderEnvelope, String>> + Send + 'a>> {
         Box::pin(async { Err("post-only GTD maker retry is unavailable".to_owned()) })
     }
+
+    fn prepare_post_only_gtd<'a>(&'a self,decision:&'a SizedDecision,expires_at:DateTime<Utc>)
+        -> Pin<Box<dyn Future<Output=Result<PreparedOrderEnvelope,String>>+Send+'a>> {
+        if decision.side==super::execute::Side::Buy {self.prepare_post_only_gtd_buy(decision,expires_at)}
+        else {Box::pin(async {Err("post-only SELL construction unavailable".into())})}
+    }
 }
 
 pub trait SubmitAttemptMarker {
@@ -265,7 +271,11 @@ impl SubmitAttemptMarker for StandardSubmitAttemptMarker {
             }
             mark_attempt_submitting(pool, intent_id, attempt_id, now)
                 .await
-                .map_err(OrchestrateError::Reconcile)
+                .map_err(|error|match error {
+                    ReconcileError::Database(ref message) if message==super::shared_funding::ADMISSION_CLOSED =>
+                        OrchestrateError::Persistent(crate::copytrading::persistent::PersistentError::AdmissionClosed),
+                    _=>OrchestrateError::Reconcile(error),
+                })
         })
     }
 }
@@ -593,10 +603,9 @@ where
 type PrefetchedMakerBook = (super::plan::PolicySnapshot, Result<BookObservation, String>);
 
 async fn prefetch_maker_book<F: EnvelopeFactory>(pool: &SqlitePool, envelopes: &F, claimed: &ClaimedIntent) -> Option<PrefetchedMakerBook> {
-    if claimed.side != super::execute::Side::Buy { return None; }
     // Advisory read only: sizing remains authoritative for policy errors and gates.
     let policy = super::execute::load_policy_snapshot(pool, claimed.intent_id).await.ok()?;
-    if !policy.maker_only { return None; }
+    if !super::strategy::post_only(policy.execution_strategy.as_deref(),policy.maker_only,claimed.side).ok()? {return None;}
     let _span = super::timing::span(super::timing::Stage::Book);
     let book = envelopes.fetch_best_ask_for_maker_only(&claimed.token_id, claimed.leader_price).await;
     Some((policy, book))
@@ -645,7 +654,9 @@ where
         }
     };
     let book = book.map_err(MakerOnlyError::BestAsk)?;
-    let best_ask = book.best_ask.ok_or_else(|| MakerOnlyError::BestAsk("order book has no asks".to_owned()))?;
+    let is_buy=decision.side==super::execute::Side::Buy;
+    let opposite=if is_buy {book.best_ask} else {book.best_bid}
+        .ok_or_else(||MakerOnlyError::BestAsk("order book lacks the required opposite side".into()))?;
     // Per docs/maker-only-post-only-crosses-book-bug.md Fix section:
     // venue evidence (5/5 attempts for intent 721) confirms a post-only BUY
     // priced exactly at best_ask is rejected as "crosses book" unconditionally.
@@ -653,23 +664,30 @@ where
     // by at least one tick, in both the leader-price-better and market-better
     // cases. Deviation from the 2026-09-23 literal instruction ("用 best ask
     // 价格") is justified by direct venue evidence.
-    let ceiling = std::cmp::min(decision.limit_price, best_ask - market.tick_size);
+    let ceiling = std::cmp::min(decision.limit_price, opposite - market.tick_size);
     // The GTD limit builder accepts a two-decimal share size and a maker
     // amount with tick decimals + two places. Do not force the cost down to
     // whole cents by walking the price away from the leader's limit.
-    let maker_price = (ceiling / market.tick_size).floor() * market.tick_size;
+    let maker_price = if policy.execution_strategy.as_deref()==Some("post_only_gtd_v1") {
+        let age=Utc::now()-book.fetched_at;
+        if age<chrono::Duration::zero() || age>chrono::Duration::seconds(2) {return Err(MakerOnlyError::BestAsk("post-only book is stale".into()));}
+        super::strategy::MakerPrice {side:decision.side,limit:decision.limit_price,opposite,tick:market.tick_size,
+            min:policy.min_price.parse().map_err(|_|MakerOnlyError::Prepare("invalid policy floor".into()))?,
+            max:policy.max_price.parse().map_err(|_|MakerOnlyError::Prepare("invalid policy ceiling".into()))?}
+            .resolve().map_err(MakerOnlyError::Prepare)?
+    } else {(ceiling / market.tick_size).floor() * market.tick_size};
     if maker_price <= Decimal::ZERO || maker_price >= Decimal::ONE {
         return Err(MakerOnlyError::Prepare(
             "no positive tick-aligned maker price below the best ask".to_owned(),
         ));
     }
     let exact_cost = (decision.qty * maker_price).normalize();
-    if decision.buy_budget.is_none_or(|reserved| exact_cost > reserved) {
+    if is_buy && decision.buy_budget.is_none_or(|reserved| exact_cost > reserved) {
         return Err(MakerOnlyError::Prepare(
             "maker-only GTD cost exceeds persisted buy budget".to_owned(),
         ));
     }
-    let floor_max = policy.maker_floor_below_leader.as_deref()
+    let floor_max = policy.maker_floor_below_leader.as_deref().filter(|_|is_buy)
         .map(str::parse::<Decimal>).transpose()
         .map_err(|error| MakerOnlyError::Prepare(format!("invalid maker floor snapshot: {error}")))?;
     let gap = leader_price - maker_price;
@@ -687,9 +705,21 @@ where
     }
     let mut priced_decision = decision.clone();
     priced_decision.limit_price = maker_price;
-    priced_decision.buy_budget = Some(exact_cost);
+    priced_decision.buy_budget = is_buy.then_some(exact_cost);
+    // Persist the exact GTD decision before signing. The reserve and decision
+    // update share one transaction; no network call runs under this lock.
+    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(|e|MakerOnlyError::Prepare(e.to_string()))?;
+    let changed=sqlx::query("UPDATE copy_intents SET planned_price=?,execution_notional_usdc=?,planned_fee_usdc='0',tick_size=?,execution_tif='GTD',gtd_expires_at=?
+        WHERE id=? AND status='in_progress' AND decision_deadline_at>?")
+        .bind(maker_price.to_string()).bind(exact_cost.to_string()).bind(market.tick_size.to_string())
+        .bind(market.expires_at.to_rfc3339()).bind(claimed.intent_id)
+        .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)).execute(&mut *tx).await.map_err(|e|MakerOnlyError::Prepare(e.to_string()))?;
+    if changed.rows_affected()!=1 {return Err(MakerOnlyError::Expired);}
+    super::shared_funding::reserve_decision_with_conn(&mut tx,claimed.intent_id,if is_buy {exact_cost} else {Decimal::ZERO},Utc::now().timestamp_millis())
+        .await.map_err(MakerOnlyError::Prepare)?;
+    tx.commit().await.map_err(|e|MakerOnlyError::Prepare(e.to_string()))?;
     let envelope = envelopes
-        .prepare_post_only_gtd_buy(&priced_decision, market.expires_at)
+        .prepare_post_only_gtd(&priced_decision, market.expires_at)
         .await
         .map_err(MakerOnlyError::Prepare)?;
     Ok(MakerOnlyEnvelope {
@@ -828,6 +858,12 @@ where
         return Ok(OrchestrateOutcome::Blocked(
             "account/token needs reconciliation",
         ));
+    }
+
+    let account:i64=sqlx::query_scalar("SELECT account_id FROM copy_intents WHERE id=?").bind(intent_id)
+        .fetch_one(pool).await.map_err(|e|OrchestrateError::Execute(ExecuteError::Database(e.to_string())))?;
+    if !super::shared_funding::admission_open(pool,account).await.map_err(|e|OrchestrateError::Execute(ExecuteError::Database(e)))? {
+        return Ok(OrchestrateOutcome::NotAdmitted);
     }
 
     let Some(claimed) = claim_or_resume_intent(pool, intent_id).await? else {
@@ -2176,6 +2212,14 @@ async fn mark_attempt_accepted(
 
 #[allow(clippy::manual_async_fn)]
 impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
+    fn prepare_post_only_gtd<'a>(&'a self,decision:&'a SizedDecision,expires_at:DateTime<Utc>)
+        ->Pin<Box<dyn Future<Output=Result<PreparedOrderEnvelope,String>>+Send+'a>> {
+        Box::pin(async move {
+            let resolver=crate::copytrading::prepare::SdkNegRiskResolver {client:self.client()};
+            let preparer=crate::copytrading::prepare::EnvelopePreparer {client:self.client(),signer:self.signer(),neg_risk_resolver:&resolver};
+            preparer.prepare_post_only_gtd(decision,expires_at).await.map(|p|p.envelope).map_err(|e|e.to_string())
+        })
+    }
     fn warm_metadata<'a>(
         &'a self,
         token_id: &'a str,

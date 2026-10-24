@@ -66,6 +66,18 @@ pub struct VerifiedReconciliation {
     transfer_evidence:Vec<Value>,
     verified_at_ms:i64,
 }
+#[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
+pub struct HealthRequest {
+    pub account_id:i64,pub epoch:i64,pub revision:i64,pub binding:FundingBinding,
+    pub anchor:Anchor,pub minimum_balance:String,pub required_allowance:String,
+}
+pub struct VerifiedHealth {request:HealthRequest,verified_at_ms:i64}
+impl VerifiedHealth {
+    pub fn request(&self)->&HealthRequest {&self.request}
+    pub fn verified_at_ms(&self)->i64 {self.verified_at_ms}
+    #[cfg(test)]
+    pub(crate) fn fixture(request:HealthRequest)->Self {Self{request,verified_at_ms:chrono::Utc::now().timestamp_millis()}}
+}
 impl VerifiedReconciliation {
     pub fn request(&self)->&ReconciliationRequest {&self.request}
     pub fn anchor(&self)->&Anchor {&self.anchor}

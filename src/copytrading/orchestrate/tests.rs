@@ -914,6 +914,7 @@ async fn seed_pending_buy_with_event_key(db: &TestDb, event_key: &str) -> i64 {
     .await
     .expect("event");
     let snapshot = PolicySnapshot {
+        execution_strategy: None,
         max_signal_age_seconds: 3600,
         decision_window_seconds: 300,
         price_tolerance_bps: 0,
@@ -955,6 +956,7 @@ async fn set_fixed_share_policy_with_max_price(
     max_price: &str,
 ) {
     let snapshot = PolicySnapshot {
+        execution_strategy: None,
         max_signal_age_seconds: 3600,
         decision_window_seconds: 300,
         price_tolerance_bps: 0,
@@ -996,6 +998,7 @@ async fn seed_pending_sell_with_event_key(db: &TestDb, event_key: &str) -> i64 {
     .await
     .expect("event");
     let snapshot = PolicySnapshot {
+        execution_strategy: None,
         max_signal_age_seconds: 3600,
         decision_window_seconds: 300,
         price_tolerance_bps: 0,
@@ -1051,6 +1054,7 @@ fn live_execute_guard_requires_exact_yes() {
 /// field on the persisted row is what flips the orchestrate branch.
 async fn set_maker_only_policy(db: &TestDb, intent_id: i64) {
     let snapshot = PolicySnapshot {
+        execution_strategy: None,
         max_signal_age_seconds: 3600,
         decision_window_seconds: 300,
         price_tolerance_bps: 0,

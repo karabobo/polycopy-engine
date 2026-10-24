@@ -607,7 +607,8 @@ where
             .map_err(RunnerError::Persistent)?;
             return Ok(Some(StopReason::RealtimeStopped));
         }
-        if self.wakeup.execution_available() {
+        if self.wakeup.execution_available() && super::shared_funding::admission_open(&self.deps.pool,self.deps.settings.account_id)
+            .await.map_err(RunnerError::Other)? {
             self.deps.gate.open_admission();
         } else {
             // Neither feed currently has observed health. This is a pause,

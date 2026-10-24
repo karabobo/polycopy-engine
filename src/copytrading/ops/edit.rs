@@ -41,7 +41,7 @@ use crate::copytrading::{
     LeaderPolicyInput, TradingConfig,
 };
 
-const ACCOUNT_KEYS: [&str; 3] = ["label", "signature_type", "funder_address"];
+const ACCOUNT_KEYS: [&str; 4] = ["label", "signature_type", "funder_address", "execution_strategy"];
 const RUNTIME_KEYS: [&str; 5] = [
     "max_order_notional_usdc",
     "rolling_budget_usdc",

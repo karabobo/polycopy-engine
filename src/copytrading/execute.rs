@@ -289,9 +289,10 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             limit_price: price,
             buy_budget: (claimed.side == Side::Buy).then_some(notional),
             buy_shares_exact: claimed.side == Side::Buy
-                && (policy.max_order_shares.is_some() || policy.size_ratio.is_some())
-                && (policy.maker_only || policy.size_ratio.is_none()),
-            maker_only: claimed.side == Side::Buy && policy.maker_only,
+                && (policy.execution_strategy.as_deref()==Some("post_only_gtd_v1") ||
+                    ((policy.max_order_shares.is_some() || policy.size_ratio.is_some())
+                    && (policy.maker_only || policy.size_ratio.is_none()))),
+            maker_only: super::strategy::post_only(policy.execution_strategy.as_deref(),policy.maker_only,claimed.side).map_err(ExecuteError::Database)?,
         }));
     }
 
@@ -730,6 +731,8 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         }
     };
 
+    let qty=if policy.execution_strategy.as_deref()==Some("post_only_gtd_v1") {round_order_qty_down(qty)} else {qty};
+    if qty<=Decimal::ZERO {return Ok(SizingOutcome::Rejected("post-only quantity is below the share increment"));}
     let planned_notional = buy_budget.unwrap_or(qty * limit_price);
     let fees = if claimed.side == Side::Buy && !policy.maker_only {
         match balance_reader.taker_fees(&claimed.token_id).await {
@@ -797,7 +800,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     }
     let updated = sqlx::query(
         "UPDATE copy_intents SET planned_qty = ?, planned_price = ?, tick_size = ?, \
-         time_in_force = 'FAK', reserved_qty = ?, planned_notional_usdc = ?, \
+         time_in_force = 'FAK', execution_tif = 'FAK', reserved_qty = ?, planned_notional_usdc = ?, \
          taker_fee_rate = ?, taker_fee_exponent = ?, planned_fee_usdc = ?, \
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
          WHERE id = ? AND status = 'in_progress'",
@@ -843,9 +846,10 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         limit_price,
         buy_budget,
         buy_shares_exact: claimed.side == Side::Buy
-            && (policy.max_order_shares.is_some() || policy.size_ratio.is_some())
-            && (policy.maker_only || policy.size_ratio.is_none()),
-        maker_only: claimed.side == Side::Buy && policy.maker_only,
+            && (policy.execution_strategy.as_deref()==Some("post_only_gtd_v1") ||
+                ((policy.max_order_shares.is_some() || policy.size_ratio.is_some())
+                && (policy.maker_only || policy.size_ratio.is_none()))),
+        maker_only: super::strategy::post_only(policy.execution_strategy.as_deref(),policy.maker_only,claimed.side).map_err(ExecuteError::Database)?,
     }))
 }
 
@@ -1188,8 +1192,10 @@ pub(super) async fn load_policy_snapshot(
             .fetch_one(pool)
             .await
             .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    serde_json::from_str(&json)
-        .map_err(|_| ExecuteError::InvalidDecimal("copy_intents.config_snapshot_json"))
+    let mut policy:PolicySnapshot=serde_json::from_str(&json)
+        .map_err(|_| ExecuteError::InvalidDecimal("copy_intents.config_snapshot_json"))?;
+    policy.maker_only=super::strategy::post_only(policy.execution_strategy.as_deref(),policy.maker_only,Side::Buy).map_err(ExecuteError::Database)?;
+    Ok(policy)
 }
 
 /// A leader's virtual lot, with how long ago this account's own accounted
@@ -2416,6 +2422,7 @@ mod tests {
         .expect("event must insert");
 
         let snapshot = PolicySnapshot {
+            execution_strategy: None,
             max_signal_age_seconds: 3600,
             decision_window_seconds: 300,
             price_tolerance_bps: 0,
@@ -2885,6 +2892,7 @@ mod tests {
             // fixed-share policy is an absolute per-trade target, not a ratio.
             let intent = seed_pending_intent(&db, 1, "123456", "BUY", "3", price).await;
             let snapshot = PolicySnapshot {
+                execution_strategy: None,
                 max_signal_age_seconds: 3600,
                 decision_window_seconds: 300,
                 price_tolerance_bps: 0,
@@ -2939,6 +2947,7 @@ mod tests {
         // Leader traded 75 outcome tokens at 0.40 -> ratio=0.2 -> 15 shares.
         let intent = seed_pending_intent(&db, 1, "123456", "BUY", "75", "0.40").await;
         let snapshot = PolicySnapshot {
+            execution_strategy: None,
             max_signal_age_seconds: 3600,
             decision_window_seconds: 300,
             price_tolerance_bps: 0,
@@ -3358,6 +3367,7 @@ mod tests {
         seed_leader(&db, 1).await;
         let intent = seed_pending_intent(&db, 1, "123456", "BUY", "10", "0.50").await;
         let snapshot = PolicySnapshot {
+            execution_strategy: None,
             max_signal_age_seconds: 3600,
             decision_window_seconds: 300,
             price_tolerance_bps: 0,
@@ -3399,6 +3409,7 @@ mod tests {
         seed_leader(&db, 1).await;
         let intent = seed_pending_intent(&db, 1, "123456", "BUY", "3", "0.58").await;
         let snapshot = PolicySnapshot {
+            execution_strategy: None,
             max_signal_age_seconds: 3600,
             decision_window_seconds: 300,
             price_tolerance_bps: 0,
@@ -3457,6 +3468,7 @@ mod tests {
         assert_eq!(lot_qty(&db, 1, "up-token").await, Decimal::new(50, 0));
 
         let balanced_policy = PolicySnapshot {
+            execution_strategy: None,
             maker_floor_below_leader: None,
             maker_floor_mode: None,
             max_signal_age_seconds: 3600,
@@ -3802,6 +3814,7 @@ mod tests {
         seed_leader(&db, 1).await;
         let intent = seed_pending_intent(&db, 1, "123456", "BUY", "100", "0.58").await;
         let snapshot = PolicySnapshot {
+            execution_strategy: None,
             max_signal_age_seconds: 3600,
             decision_window_seconds: 300,
             price_tolerance_bps: 0,

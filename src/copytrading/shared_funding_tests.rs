@@ -237,3 +237,30 @@ async fn existing_financial_safety_case_cannot_be_cleared_by_rebase() {
     let cases:i64=sqlx::query_scalar("SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL").fetch_one(&pool).await.unwrap();
     assert_eq!(cases,1);
 }
+
+#[tokio::test]
+async fn health_can_extend_freshness_but_never_increase_cash_or_clear_maintenance() {
+    let pool=seed().await;
+    quiet(&pool).await;
+    apply_reconciliation_evidence(&pool,&proof(capture_reconciliation(&pool,1).await.unwrap(),"92")).await.unwrap();
+    let health=crate::venue::funding_evidence::VerifiedHealth::fixture(capture_health(&pool,1).await.unwrap().unwrap());
+    assert!(apply_health(&pool,&health).await.unwrap());
+    assert_eq!(state(&pool).await.available,d("92"));
+    begin_maintenance(&pool,1).await.unwrap();
+    assert!(!apply_health(&pool,&health).await.unwrap());
+    assert!(!admission_open(&pool,1).await.unwrap());
+}
+
+#[tokio::test]
+async fn epoch_failure_before_commit_retains_the_complete_old_ledger() {
+    let pool=seed().await;
+    quiet(&pool).await;
+    let candidate=proof(capture_reconciliation(&pool,1).await.unwrap(),"92");
+    assert!(reconciliation::apply_transaction(&pool,&candidate,true).await.is_err());
+    let baseline:String=sqlx::query_scalar("SELECT baseline FROM shared_funding_accounts WHERE account_id=1").fetch_one(&pool).await.unwrap();
+    assert_eq!(baseline,"100");
+    let epochs:i64=sqlx::query_scalar("SELECT count(*) FROM shared_funding_epochs").fetch_one(&pool).await.unwrap();
+    assert_eq!(epochs,0);
+    apply_reconciliation_evidence(&pool,&candidate).await.unwrap();
+    assert_eq!(state(&pool).await.available,d("92"));
+}

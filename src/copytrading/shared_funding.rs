@@ -16,6 +16,12 @@ fn process_session() -> &'static str {
     static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     SESSION.get_or_init(|| format!("{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()))
 }
+pub const ADMISSION_CLOSED:&str="shared funding admission closed: maintenance, reconciliation or stale health";
+pub async fn admission_open(pool:&SqlitePool,account_id:i64)->Result<bool,String> {
+    let row:Option<(String,i64,String)>=sqlx::query_as("SELECT gate,health_until_ms,process_session FROM shared_funding_accounts WHERE account_id=?")
+        .bind(account_id).fetch_optional(pool).await.map_err(db)?;
+    Ok(row.is_none_or(|(gate,until,session)|gate=="ready" && until>chrono::Utc::now().timestamp_millis() && session==process_session()))
+}
 async fn revise(conn: &mut SqliteConnection, account_id: i64) -> Result<(), String> {
     sqlx::query("UPDATE shared_funding_accounts SET revision=revision+1 WHERE account_id=?")
         .bind(account_id).execute(conn).await.map_err(db)?;
@@ -37,6 +43,8 @@ pub struct Availability {
 #[path="shared_funding_reconcile.rs"]
 mod reconciliation;
 pub use reconciliation::{enroll,capture_reconciliation,apply_reconciliation_evidence};
+pub async fn capture_health(_pool:&SqlitePool,_account:i64)->Result<Option<crate::venue::funding_evidence::HealthRequest>,String> {todo!("capture health")}
+pub async fn apply_health(_pool:&SqlitePool,_proof:&crate::venue::funding_evidence::VerifiedHealth)->Result<bool,String> {todo!("apply health")}
 
 pub async fn available_with_conn(
     conn: &mut SqliteConnection, account_id: i64, exclude_intent: Option<i64>, now_ms: i64,
@@ -46,7 +54,7 @@ pub async fn available_with_conn(
     if row.get::<String,_>("gate") != "ready"
         || row.get::<i64,_>("health_until_ms") <= now_ms
         || row.get::<String,_>("process_session") != process_session() {
-        return Err("shared funding admission closed: maintenance, reconciliation or stale health".into());
+        return Err(ADMISSION_CLOSED.into());
     }
     let baseline = decimal(&row.get::<String,_>("baseline"))?;
     let epoch = row.get("epoch");

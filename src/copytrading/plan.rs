@@ -352,10 +352,12 @@ async fn evaluate_event(
     let policy = sqlx::query_as::<_, PolicySnapshot>(
         "SELECT max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
                 tick_size, min_price, max_price, max_order_notional, max_order_shares, balance_within_market, min_leader_trade_size, \
-                price_tolerance_abs, allow_repeated_market_direction, size_ratio, maker_only, maker_floor_below_leader, maker_floor_mode \
-         FROM leader_policy WHERE leader_id = ?",
+                price_tolerance_abs, allow_repeated_market_direction, size_ratio, maker_only, maker_floor_below_leader, maker_floor_mode, \
+                (SELECT execution_strategy FROM accounts WHERE id=?2) AS execution_strategy \
+         FROM leader_policy WHERE leader_id = ?1",
     )
     .bind(event.leader_id)
+    .bind(account_id)
     .fetch_optional(pool)
     .await
     .map_err(|error| PlanError::Database(error.to_string()))?;
@@ -431,6 +433,10 @@ fn reject(shard_id: i64, reason: &'static str) -> Decision {
 /// reads that snapshot rather than re-querying live policy.
 #[derive(Debug, Clone, FromRow, serde::Serialize, serde::Deserialize)]
 pub struct PolicySnapshot {
+    /// Account strategy version captured when the intent was planned. None
+    /// retains the historical per-leader BUY-only maker setting.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub execution_strategy: Option<String>,
     pub max_signal_age_seconds: i64,
     pub decision_window_seconds: i64,
     pub price_tolerance_bps: i64,

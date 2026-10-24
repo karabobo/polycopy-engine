@@ -14,12 +14,25 @@ impl ExecutionStrategy {
     pub fn as_str(self)->&'static str {match self {Self::PostOnlyGtdV1=>"post_only_gtd_v1",Self::FakFirstV1=>"fak_first_v1"}}
     pub fn parse(value:&str)->Result<Self,String> {match value {"post_only_gtd_v1"=>Ok(Self::PostOnlyGtdV1),"fak_first_v1"=>Ok(Self::FakFirstV1),_=>Err("unknown execution strategy version".into())}}
 }
-pub fn post_only(_version:Option<&str>,_legacy_maker_only:bool,_side:Side)->Result<bool,String> {todo!("strategy resolution")}
+pub fn post_only(version:Option<&str>,legacy_maker_only:bool,side:Side)->Result<bool,String> {
+    match version {
+        Some(value)=>Ok(ExecutionStrategy::parse(value)?==ExecutionStrategy::PostOnlyGtdV1),
+        None=>Ok(legacy_maker_only && side==Side::Buy),
+    }
+}
 pub struct MakerPrice {
     pub side:Side,pub limit:Decimal,pub opposite:Decimal,pub tick:Decimal,pub min:Decimal,pub max:Decimal,
 }
 impl MakerPrice {
-    pub fn resolve(&self)->Result<Decimal,String> {todo!("post-only price")}
+    pub fn resolve(&self)->Result<Decimal,String> {
+        if self.tick<=Decimal::ZERO || self.tick>=Decimal::ONE || self.opposite<=Decimal::ZERO || self.opposite>=Decimal::ONE {return Err("invalid maker market tick/book".into());}
+        let price=match self.side {
+            Side::Buy=>(self.limit.min(self.opposite-self.tick)/self.tick).floor()*self.tick,
+            Side::Sell=>(self.limit.max(self.opposite+self.tick)/self.tick).ceil()*self.tick,
+        };
+        if price<=Decimal::ZERO || price>=Decimal::ONE || price<self.min || price>self.max {return Err("no post-only price inside policy band".into());}
+        Ok(price)
+    }
 }
 
 #[cfg(test)]
