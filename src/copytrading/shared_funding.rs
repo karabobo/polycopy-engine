@@ -172,6 +172,37 @@ pub async fn invalidate_with_conn(conn: &mut SqliteConnection,account_id: i64,re
     Ok(())
 }
 
+/// A definitive rejection returns the *same* hold to decision preparation.
+/// Unknown submissions never enter this transition, and no cash is minted.
+pub async fn rejected_with_conn(conn: &mut SqliteConnection, intent_id: i64, attempt_id: i64) -> Result<(),String> {
+    let row: Option<(i64,String,String)> = sqlx::query_as("SELECT r.account_id,r.filled_qty,r.debit FROM shared_funding_receipts r
+        JOIN order_attempts a ON a.id=r.attempt_id WHERE r.attempt_id=? AND r.intent_id=? AND a.status='rejected'")
+        .bind(attempt_id).bind(intent_id).fetch_optional(&mut *conn).await.map_err(db)?;
+    if let Some((account,qty,debit))=row {
+        if decimal(&qty)?!=Decimal::ZERO || decimal(&debit)?!=Decimal::ZERO {
+            return invalidate_with_conn(conn,account,"rejection conflicts with filled receipt").await;
+        }
+        sqlx::query("UPDATE shared_funding_holds SET phase='reserved' WHERE intent_id=? AND phase='submitting'")
+            .bind(intent_id).execute(&mut *conn).await.map_err(db)?;
+        revise(conn,account).await?;
+    }
+    Ok(())
+}
+
+/// Only local, never-submitted decisions with no remaining signed attempt
+/// are disposable without settlement evidence. Other holds survive for audit.
+pub async fn release_unsent_with_conn(conn: &mut SqliteConnection,intent_id: i64) -> Result<(),String> {
+    let account: Option<i64> = sqlx::query_scalar("SELECT account_id FROM shared_funding_holds WHERE intent_id=? AND phase='reserved'
+        AND NOT EXISTS(SELECT 1 FROM order_attempts WHERE intent_id=? AND status!='rejected')")
+        .bind(intent_id).bind(intent_id).fetch_optional(&mut *conn).await.map_err(db)?;
+    if let Some(account)=account {
+        sqlx::query("UPDATE shared_funding_holds SET phase='released',amount='0' WHERE intent_id=?")
+            .bind(intent_id).execute(&mut *conn).await.map_err(db)?;
+        revise(conn,account).await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "shared_funding_tests.rs"]
 mod tests;

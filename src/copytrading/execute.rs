@@ -935,6 +935,9 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
             "GTD maker cost exceeds original FAK reservation",
         ));
     }
+    let local_funds=super::shared_funding::available_with_conn(&mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?,
+        claimed.account_id,Some(claimed.intent_id),chrono::Utc::now().timestamp_millis()).await.map_err(ExecuteError::Database)?;
+    let available = if let Some(view)=local_funds {view.available} else {
     let balance_span = super::timing::span(super::timing::Stage::Balance);
     let collateral = match balance_reader.collateral_balance_strict().await {
         Ok(value) => value,
@@ -959,12 +962,17 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
         claimed.intent_id,
     )
     .await?;
-    if budget > (collateral.min(allowance) - other_reserved).max(Decimal::ZERO) {
+    (collateral.min(allowance) - other_reserved).max(Decimal::ZERO)
+    };
+    if budget > available {
         return Ok(SizingOutcome::Rejected(
             "fresh-book sweep fixed-share buy exceeds available collateral",
         ));
     }
 
+    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(|e|ExecuteError::Database(e.to_string()))?;
+    super::shared_funding::reserve_decision_with_conn(&mut tx,claimed.intent_id,budget,chrono::Utc::now().timestamp_millis())
+        .await.map_err(ExecuteError::Database)?;
     let updated = sqlx::query(
         "UPDATE copy_intents SET planned_qty = ?, planned_price = ?, reserved_qty = ?, \
          planned_notional_usdc = ?, planned_fee_usdc = '0', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
@@ -975,7 +983,7 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
     .bind(qty.to_string())
     .bind(budget.to_string())
     .bind(claimed.intent_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
     if updated.rows_affected() != 1 {
@@ -983,6 +991,7 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
             "intent state changed during no-FAK fresh-book sweep repricing",
         ));
     }
+    tx.commit().await.map_err(|e|ExecuteError::Database(e.to_string()))?;
     Ok(SizingOutcome::Decision(SizedDecision {
         intent_id: claimed.intent_id,
         token_id: claimed.token_id.clone(),
@@ -1702,6 +1711,7 @@ pub async fn reject_pre_submit_intent(
     intent_id: i64,
     reason: &str,
 ) -> Result<(), ExecuteError> {
+    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(|e|ExecuteError::Database(e.to_string()))?;
     sqlx::query(
         "UPDATE copy_intents SET status = 'rejected', rejection_reason = ?, reserved_qty = '0', \
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
@@ -1709,10 +1719,11 @@ pub async fn reject_pre_submit_intent(
     )
     .bind(reason)
     .bind(intent_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
-    .map(|_| ())
-    .map_err(|error| ExecuteError::Database(error.to_string()))
+    .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    super::shared_funding::release_unsent_with_conn(&mut tx,intent_id).await.map_err(ExecuteError::Database)?;
+    tx.commit().await.map_err(|e|ExecuteError::Database(e.to_string()))
 }
 
 /// Closes one already-overdue intent only when the database proves that no
