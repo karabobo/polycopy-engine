@@ -1456,3 +1456,65 @@ async fn startup_activation_refuses_operator_maintenance() {
             .unwrap();
     assert_eq!(gate, "maintenance");
 }
+
+/// Regression: requesting maintenance while the gate is already `reconcile`
+/// must persist. `begin_maintenance` keeps the stricter gate, so the previous
+/// startup bridge (which only refused gate='maintenance') would auto-reconcile
+/// after a restart and reopen admission against the operator's decision.
+#[tokio::test]
+async fn maintenance_requested_from_reconcile_blocks_startup_activation() {
+    use crate::copytrading::funding_activation::activate_after_restart_with;
+    let pool = quiescent_enrolled_pool().await;
+    begin_maintenance(&pool, 1).await.unwrap();
+    let (gate, marker): (String, i64) = sqlx::query_as(
+        "SELECT gate, operator_maintenance FROM shared_funding_accounts WHERE account_id=1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(gate, "reconcile", "a stricter reconciliation gate is preserved");
+    assert_eq!(marker, 1, "the maintenance request must be durable");
+    recover_after_restart(&pool).await.unwrap();
+    let error = activate_after_restart_with(&pool, 1, &FixtureReconciliationProver)
+        .await
+        .expect_err("operator maintenance must block startup activation");
+    assert!(error.contains("operator maintenance"), "{error}");
+    let (gate, marker, health): (String, i64, i64) = sqlx::query_as(
+        "SELECT gate, operator_maintenance, health_until_ms FROM shared_funding_accounts WHERE account_id=1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((gate.as_str(), marker), ("reconcile", 1));
+    assert_eq!(health, 0);
+    assert!(!admission_open(&pool, 1).await.unwrap());
+}
+
+/// The maintenance marker is cleared only by an explicit verified rebase, and
+/// that same transaction restores a ready gate.
+#[tokio::test]
+async fn verified_rebase_apply_clears_the_operator_maintenance_request() {
+    use crate::venue::funding_evidence::{Anchor, VerifiedReconciliation};
+    let pool = quiescent_enrolled_pool().await;
+    begin_maintenance(&pool, 1).await.unwrap();
+    let request = capture_reconciliation(&pool, 1).await.unwrap();
+    let proof = VerifiedReconciliation::fixture(
+        request,
+        "100",
+        Anchor {
+            number: 1000,
+            hash: format!("0x{}", "c".repeat(64)),
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+        },
+        vec![],
+    );
+    apply_reconciliation_evidence(&pool, &proof).await.unwrap();
+    let (gate, marker): (String, i64) = sqlx::query_as(
+        "SELECT gate, operator_maintenance FROM shared_funding_accounts WHERE account_id=1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(gate, "ready");
+    assert_eq!(marker, 0, "an explicit rebase releases the maintenance request");
+}

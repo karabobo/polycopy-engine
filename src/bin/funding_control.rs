@@ -103,7 +103,7 @@ async fn status() -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?;
     let rows = sqlx::query(
-        "SELECT account_id,gate,reason,epoch,revision,baseline,health_until_ms,process_session FROM shared_funding_accounts ORDER BY account_id",
+        "SELECT account_id,gate,reason,epoch,revision,baseline,health_until_ms,process_session,operator_maintenance FROM shared_funding_accounts ORDER BY account_id",
     )
     .fetch_all(&pool)
     .await
@@ -168,9 +168,10 @@ async fn status() -> Result<(), String> {
         };
         let health_remaining = row.get::<i64, _>("health_until_ms") - now;
         println!(
-            "account {account}: gate={} epoch={epoch} revision={} reason={}",
+            "account {account}: gate={} epoch={epoch} revision={} operator_maintenance={} reason={}",
             row.get::<String, _>("gate"),
             row.get::<i64, _>("revision"),
+            row.get::<i64, _>("operator_maintenance"),
             row.get::<String, _>("reason"),
         );
         println!(
@@ -235,7 +236,7 @@ async fn maintenance_command(args: &[String]) -> Result<(), String> {
     let (pool, _lock) = write_pool().await?;
     begin_maintenance(&pool, account).await?;
     println!(
-        "account {account} admission closed for maintenance; run `funding_control rebase {account} --apply` before resuming"
+        "account {account} admission closed for maintenance (persisted even on a reconcile gate); only a verified `funding_control rebase {account} --apply` with the engine stopped releases it"
     );
     Ok(())
 }

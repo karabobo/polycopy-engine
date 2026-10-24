@@ -403,7 +403,8 @@ pub async fn apply_receipt_with_conn(
 
 pub async fn begin_maintenance(pool: &SqlitePool, account_id: i64) -> Result<(), String> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
-    let changed=sqlx::query("UPDATE shared_funding_accounts SET gate=CASE WHEN gate='reconcile' THEN gate ELSE 'maintenance' END,
+    let changed=sqlx::query("UPDATE shared_funding_accounts SET operator_maintenance=1,
+        gate=CASE WHEN gate='reconcile' THEN gate ELSE 'maintenance' END,
         revision=revision+1,health_until_ms=0,reason='maintenance requested' WHERE account_id=?")
         .bind(account_id).execute(&mut *tx).await.map_err(db)?;
     if changed.rows_affected() != 1 {

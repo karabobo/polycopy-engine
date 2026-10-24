@@ -296,7 +296,7 @@ pub(super) async fn apply_transaction(
     sqlx::query("INSERT INTO shared_funding_epochs(account_id,epoch,block_number,block_hash,baseline,proof_json) VALUES(?,?,?,?,?,?)")
         .bind(fresh.account_id).bind(epoch).bind(proof.anchor().number as i64).bind(&proof.anchor().hash).bind(baseline.to_string())
         .bind(serde_json::to_string(proof).map_err(|_|"cannot encode funding proof")?).execute(&mut *tx).await.map_err(db)?;
-    sqlx::query("UPDATE shared_funding_accounts SET epoch=?,revision=revision+1,gate='ready',reason='verified quiescent rebase',baseline=?,health_until_ms=?,process_session=? WHERE account_id=?")
+    sqlx::query("UPDATE shared_funding_accounts SET epoch=?,revision=revision+1,gate='ready',operator_maintenance=0,reason='verified quiescent rebase',baseline=?,health_until_ms=?,process_session=? WHERE account_id=?")
         .bind(epoch).bind(baseline.to_string()).bind(proof.verified_at_ms()+30_000).bind(process_session()).bind(fresh.account_id).execute(&mut *tx).await.map_err(db)?;
     if fail_before_commit {
         return Err("injected funding rebase commit failure".into());

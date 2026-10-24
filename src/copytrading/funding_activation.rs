@@ -74,25 +74,30 @@ pub async fn activate_after_restart_with<P: ReconciliationProver>(
     account: i64,
     prover: &P,
 ) -> Result<ActivationOutcome, String> {
-    let gate: Option<String> = sqlx::query_scalar(
-        "SELECT gate FROM shared_funding_accounts WHERE account_id = ?",
+    let account_row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT gate, operator_maintenance FROM shared_funding_accounts WHERE account_id = ?",
     )
     .bind(account)
     .fetch_optional(pool)
     .await
     .map_err(|error| error.to_string())?;
-    let Some(gate) = gate else {
+    let Some((gate, operator_maintenance)) = account_row else {
         return Ok(ActivationOutcome::NotEnrolled);
     };
-    if gate == "ready" {
-        return Ok(ActivationOutcome::AlreadyOpen);
-    }
-    if gate == "maintenance" {
+    // A maintenance request is an explicit operator decision, and
+    // `begin_maintenance` deliberately keeps a stricter `reconcile` gate. The
+    // durable marker therefore has to block startup activation on its own;
+    // otherwise a restart from reconcile would silently reopen admission.
+    // Only a verified `rebase --apply` clears it.
+    if operator_maintenance != 0 || gate == "maintenance" {
         return Err(
             "shared funding is in operator maintenance; run `funding_control rebase --apply` \
              with the engine stopped before starting it"
                 .to_owned(),
         );
+    }
+    if gate == "ready" {
+        return Ok(ActivationOutcome::AlreadyOpen);
     }
     let request = match capture_reconciliation(pool, account).await {
         Ok(request) => request,
