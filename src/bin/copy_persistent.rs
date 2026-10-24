@@ -237,10 +237,21 @@ mod live {
                                     "shared funding activation still deferred: {reason}"
                                 ),
                                 Err(error) => {
+                                    // Only an explicit operator decision stops
+                                    // the retry. A transient capture error (for
+                                    // example SQLITE_BUSY while the runner
+                                    // recovers) must not leave admission closed
+                                    // forever without a retry.
+                                    if error.contains("operator maintenance") {
+                                        eprintln!(
+                                            "shared funding activation refused by operator \
+                                             maintenance; admission stays closed: {error}"
+                                        );
+                                        break;
+                                    }
                                     eprintln!(
-                                        "shared funding activation refused; admission stays closed: {error}"
+                                        "shared funding activation retry failed (will retry): {error}"
                                     );
-                                    break;
                                 }
                             }
                         }
