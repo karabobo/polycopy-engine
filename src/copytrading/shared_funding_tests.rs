@@ -14,6 +14,7 @@ async fn seed() -> SqlitePool {
         INSERT INTO shared_funding_accounts(account_id,epoch,gate,reason,binding_json,baseline,health_until_ms,process_session)
         VALUES(1,1,'ready','test-only baseline','{}','100',2000,'test');")
         .execute(&pool).await.unwrap();
+    sqlx::query("UPDATE shared_funding_accounts SET process_session=?").bind(process_session()).execute(&pool).await.unwrap();
     for id in 1..=3 {
         sqlx::query("INSERT INTO leader_events(id,leader_id,canonical_event_key,condition_id,token_id,outcome_index,side,size,price,occurred_at,observed_at)
             VALUES(?,1,?,'synthetic-condition',?,0,'BUY','80','0.5','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')")

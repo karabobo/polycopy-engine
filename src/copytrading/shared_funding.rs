@@ -2,8 +2,24 @@
 //! All `_with_conn` operations belong to their caller's write transaction.
 
 use rust_decimal::Decimal;
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::{Row, SqliteConnection, SqlitePool};
 use crate::venue::OrderReceipt;
+
+fn db(error: sqlx::Error) -> String { format!("shared funding database: {error}") }
+fn decimal(value: &str) -> Result<Decimal, String> {
+    let value: Decimal = value.parse().map_err(|_| "invalid funding decimal")?;
+    if value < Decimal::ZERO { return Err("negative funding amount".into()); }
+    Ok(value)
+}
+fn process_session() -> &'static str {
+    static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SESSION.get_or_init(|| format!("{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()))
+}
+async fn revise(conn: &mut SqliteConnection, account_id: i64) -> Result<(), String> {
+    sqlx::query("UPDATE shared_funding_accounts SET revision=revision+1 WHERE account_id=?")
+        .bind(account_id).execute(conn).await.map_err(db)?;
+    Ok(())
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Availability {
@@ -16,27 +32,144 @@ pub struct Availability {
 }
 
 pub async fn available_with_conn(
-    _conn: &mut SqliteConnection, _account_id: i64, _exclude_intent: Option<i64>, _now_ms: i64,
-) -> Result<Option<Availability>, String> { todo!("funding admission") }
-
-pub async fn reserve_decision_with_conn(
-    _conn: &mut SqliteConnection, _intent_id: i64, _amount: Decimal, _now_ms: i64,
-) -> Result<(), String> { todo!("funding reservation") }
-
-pub async fn mark_submitting_with_conn(
-    _conn: &mut SqliteConnection, _intent_id: i64, _attempt_id: i64, _now_ms: i64,
-) -> Result<(), String> { todo!("funding submit barrier") }
-
-pub async fn apply_receipt_with_conn(
-    _conn: &mut SqliteConnection, _intent_id: i64, _attempt_id: i64, _receipt: &OrderReceipt,
-) -> Result<(), String> { todo!("funding receipt") }
-
-pub async fn begin_maintenance(_pool: &SqlitePool, _account_id: i64) -> Result<(), String> {
-    todo!("funding maintenance")
+    conn: &mut SqliteConnection, account_id: i64, exclude_intent: Option<i64>, now_ms: i64,
+) -> Result<Option<Availability>, String> {
+    let Some(row) = sqlx::query("SELECT * FROM shared_funding_accounts WHERE account_id=?")
+        .bind(account_id).fetch_optional(&mut *conn).await.map_err(db)? else { return Ok(None); };
+    if row.get::<String,_>("gate") != "ready"
+        || row.get::<i64,_>("health_until_ms") <= now_ms
+        || row.get::<String,_>("process_session") != process_session() {
+        return Err("shared funding admission closed: maintenance, reconciliation or stale health".into());
+    }
+    let baseline = decimal(&row.get::<String,_>("baseline"))?;
+    let epoch = row.get("epoch");
+    let mut debit = Decimal::ZERO;
+    let mut held = Decimal::ZERO;
+    let debits: Vec<String> = sqlx::query_scalar("SELECT debit FROM shared_funding_receipts WHERE account_id=? AND retired=0")
+        .bind(account_id).fetch_all(&mut *conn).await.map_err(db)?;
+    for value in debits { debit = debit.checked_add(decimal(&value)?).ok_or("funding debit overflow")?; }
+    let holds: Vec<String> = sqlx::query_scalar("SELECT amount FROM shared_funding_holds WHERE account_id=? AND phase NOT IN ('released','retired') AND intent_id IS NOT ?")
+        .bind(account_id).bind(exclude_intent).fetch_all(&mut *conn).await.map_err(db)?;
+    for value in holds { held = held.checked_add(decimal(&value)?).ok_or("funding hold overflow")?; }
+    Ok(Some(Availability {epoch, revision: row.get("revision"), baseline, debit, held,
+        available: (baseline-debit-held).max(Decimal::ZERO)}))
 }
 
-pub async fn recover_after_restart(_pool: &SqlitePool) -> Result<(), String> {
-    todo!("funding restart barrier")
+pub async fn reserve_decision_with_conn(
+    conn: &mut SqliteConnection, intent_id: i64, amount: Decimal, now_ms: i64,
+) -> Result<(), String> {
+    let row = sqlx::query("SELECT account_id,side,status,decision_deadline_at FROM copy_intents WHERE id=?")
+        .bind(intent_id).fetch_one(&mut *conn).await.map_err(db)?;
+    let account_id = row.get("account_id");
+    let Some(view) = available_with_conn(conn,account_id,Some(intent_id),now_ms).await? else { return Ok(()); };
+    if amount < Decimal::ZERO || amount.normalize().scale()>6 || amount>Decimal::from(1_000_000_000_000u64) {
+        return Err("invalid funding reservation amount".into());
+    }
+    let deadline = row.get::<Option<String>,_>("decision_deadline_at")
+        .and_then(|v| chrono::DateTime::parse_from_rfc3339(&v).ok());
+    if row.get::<String,_>("status") != "in_progress" || deadline.is_none_or(|v|v.timestamp_millis()<=now_ms) {
+        return Err("funding decision is not active or has expired".into());
+    }
+    if row.get::<String,_>("side")=="SELL" && amount!=Decimal::ZERO { return Err("SELL cannot reserve collateral principal".into()); }
+    let old: Option<(String,i64)> = sqlx::query_as("SELECT phase,epoch FROM shared_funding_holds WHERE intent_id=?")
+        .bind(intent_id).fetch_optional(&mut *conn).await.map_err(db)?;
+    if old.is_some_and(|(phase,epoch)| phase!="reserved" || epoch!=view.epoch) {
+        return Err("cannot resize a submitted or old-epoch obligation".into());
+    }
+    if amount>view.available { return Err("shared funding insufficient available collateral".into()); }
+    sqlx::query("INSERT INTO shared_funding_holds(intent_id,account_id,epoch,amount,phase) VALUES(?,?,?,?,'reserved')
+        ON CONFLICT(intent_id) DO UPDATE SET amount=excluded.amount")
+        .bind(intent_id).bind(account_id).bind(view.epoch).bind(amount.to_string()).execute(&mut *conn).await.map_err(db)?;
+    revise(conn,account_id).await
+}
+
+pub async fn mark_submitting_with_conn(
+    conn: &mut SqliteConnection, intent_id: i64, attempt_id: i64, now_ms: i64,
+) -> Result<(), String> {
+    let account_id: i64 = sqlx::query_scalar("SELECT account_id FROM copy_intents WHERE id=?")
+        .bind(intent_id).fetch_one(&mut *conn).await.map_err(db)?;
+    let Some(view) = available_with_conn(conn,account_id,None,now_ms).await? else { return Ok(()); };
+    let attempt: (i64,String) = sqlx::query_as("SELECT intent_id,status FROM order_attempts WHERE id=?")
+        .bind(attempt_id).fetch_one(&mut *conn).await.map_err(db)?;
+    if attempt.0!=intent_id { return Err("funding attempt/intent mismatch".into()); }
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shared_funding_receipts WHERE attempt_id=?)")
+        .bind(attempt_id).fetch_one(&mut *conn).await.map_err(db)?;
+    // Replaying the marker never creates a second cash obligation. It is
+    // not permission to resubmit: the order-attempt state machine owns that.
+    if exists { return Ok(()); }
+    let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shared_funding_holds h JOIN copy_intents i ON i.id=h.intent_id
+        WHERE h.intent_id=? AND h.account_id=? AND h.epoch=? AND h.phase='reserved' AND i.status='in_progress')")
+        .bind(intent_id).bind(account_id).bind(view.epoch).fetch_one(&mut *conn).await.map_err(db)?;
+    if !valid || attempt.1!="prepared" { return Err("funding submit requires the reserved decision and prepared attempt".into()); }
+    sqlx::query("UPDATE shared_funding_holds SET phase='submitting' WHERE intent_id=?")
+        .bind(intent_id).execute(&mut *conn).await.map_err(db)?;
+    sqlx::query("INSERT INTO shared_funding_receipts(attempt_id,intent_id,account_id,epoch,filled_qty,debit,pending_credit)
+        VALUES(?,?,?,?,'0','0','0')")
+        .bind(attempt_id).bind(intent_id).bind(account_id).bind(view.epoch).execute(&mut *conn).await.map_err(db)?;
+    revise(conn,account_id).await
+}
+
+pub async fn apply_receipt_with_conn(
+    conn: &mut SqliteConnection, intent_id: i64, attempt_id: i64, receipt: &OrderReceipt,
+) -> Result<(), String> {
+    let identity: (i64,String) = sqlx::query_as("SELECT i.account_id,i.side FROM copy_intents i JOIN order_attempts a ON a.intent_id=i.id WHERE i.id=? AND a.id=?")
+        .bind(intent_id).bind(attempt_id).fetch_one(&mut *conn).await.map_err(db)?;
+    let account_id = identity.0;
+    let enabled: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shared_funding_accounts WHERE account_id=?)")
+        .bind(account_id).fetch_one(&mut *conn).await.map_err(db)?;
+    if !enabled { return Ok(()); }
+    let row = sqlx::query("SELECT * FROM shared_funding_receipts WHERE attempt_id=? AND intent_id=?")
+        .bind(attempt_id).bind(intent_id).fetch_optional(&mut *conn).await.map_err(db)?;
+    let Some(row) = row else {
+        // Historical receipts may arrive after enrollment. Preserve the lot
+        // accounting while latching admission; never silently ignore them.
+        return invalidate_with_conn(conn,account_id,"receipt without funding obligation").await;
+    };
+    let old_qty = decimal(&row.get::<String,_>("filled_qty"))?;
+    let old_debit = decimal(&row.get::<String,_>("debit"))?;
+    let old_credit = decimal(&row.get::<String,_>("pending_credit"))?;
+    let incoming = receipt.executed_principal().unwrap_or(Decimal::ZERO);
+    if receipt.filled_qty()<old_qty { return Ok(()); }
+    let debit = if identity.1=="BUY" {old_debit.max(incoming)} else {old_debit};
+    let credit = if identity.1=="SELL" {old_credit.max(incoming)} else {old_credit};
+    if receipt.filled_qty()==old_qty && debit==old_debit && credit==old_credit { return Ok(()); }
+    if row.get::<i64,_>("retired")!=0 {
+        invalidate_with_conn(conn,account_id,"new receipt fact after epoch retirement").await?;
+        // Keep the evidence globally associated with its original attempt;
+        // the next reconciliation must account for this newly uncovered sum.
+    }
+    let held: String = sqlx::query_scalar("SELECT amount FROM shared_funding_holds WHERE intent_id=?")
+        .bind(intent_id).fetch_one(&mut *conn).await.map_err(db)?;
+    let held = decimal(&held)?;
+    let delta = debit-old_debit;
+    if delta>held { invalidate_with_conn(conn,account_id,"receipt exceeds funding ceiling").await?; }
+    sqlx::query("UPDATE shared_funding_receipts SET filled_qty=?,debit=?,pending_credit=? WHERE attempt_id=?")
+        .bind(receipt.filled_qty().to_string()).bind(debit.to_string()).bind(credit.to_string()).bind(attempt_id)
+        .execute(&mut *conn).await.map_err(db)?;
+    sqlx::query("UPDATE shared_funding_holds SET amount=?,phase=CASE WHEN phase='retired' THEN phase ELSE 'settled' END WHERE intent_id=?")
+        .bind((held-delta).max(Decimal::ZERO).to_string()).bind(intent_id).execute(&mut *conn).await.map_err(db)?;
+    revise(conn,account_id).await
+}
+
+pub async fn begin_maintenance(pool: &SqlitePool, account_id: i64) -> Result<(), String> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
+    sqlx::query("UPDATE shared_funding_accounts SET gate=CASE WHEN gate='reconcile' THEN gate ELSE 'maintenance' END,
+        revision=revision+1,health_until_ms=0,reason='maintenance requested' WHERE account_id=?")
+        .bind(account_id).execute(&mut *tx).await.map_err(db)?;
+    tx.commit().await.map_err(db)
+}
+
+pub async fn recover_after_restart(pool: &SqlitePool) -> Result<(), String> {
+    sqlx::query("UPDATE shared_funding_accounts SET gate='reconcile',revision=revision+1,
+        health_until_ms=0,process_session='',reason='restart requires reconciliation'")
+        .execute(pool).await.map_err(db)?;
+    Ok(())
+}
+
+pub async fn invalidate_with_conn(conn: &mut SqliteConnection,account_id: i64,reason: &str) -> Result<(),String> {
+    sqlx::query("UPDATE shared_funding_accounts SET gate='reconcile',revision=revision+1,health_until_ms=0,reason=? WHERE account_id=?")
+        .bind(reason).bind(account_id).execute(conn).await.map_err(db)?;
+    Ok(())
 }
 
 #[cfg(test)]
