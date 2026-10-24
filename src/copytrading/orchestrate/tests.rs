@@ -6572,3 +6572,63 @@ async fn fallback_pricing_enroll(db: &TestDb, baseline: &str) {
     }, vec![]);
     apply_reconciliation_evidence(&db.pool, &proof).await.unwrap();
 }
+
+#[tokio::test]
+async fn fallback_pricing_never_reduces_fixed_shares_to_bypass_funds_or_closed_admission() {
+    for mode in ["venue-funds", "venue-allowance", "ledger-funds", "maintenance", "stale-health"] {
+        let (db, id) = fallback_pricing_fixture("0.50", "0.02", "0.99").await;
+        let enrolled = mode != "venue-funds" && mode != "venue-allowance";
+        if enrolled { fallback_pricing_enroll(&db, "100").await; }
+        let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
+        *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(49, 2)));
+        venue.submit_results.lock().unwrap()[1] = Err(SubmitError::Rejected(
+            "invalid post-only order: order crosses book".into()));
+        assert_eq!(execute_one_intent(&db, &FixedBalance(Decimal::from(100)),
+            &venue, &venue, &EmptyHistory, id, Utc::now()).await.unwrap(), OrchestrateOutcome::Rejected);
+        match mode {
+            "ledger-funds" => {
+                // A reduced authoritative baseline leaves less than the cost
+                // of all five shares at the new price. Never round down shares.
+                sqlx::query("UPDATE shared_funding_accounts SET baseline='2.59' WHERE account_id=1")
+                    .execute(&db.pool).await.unwrap();
+            }
+            "maintenance" => crate::copytrading::shared_funding::begin_maintenance(&db.pool, 1).await.unwrap(),
+            "stale-health" => {
+                sqlx::query("UPDATE shared_funding_accounts SET health_until_ms=0 WHERE account_id=1")
+                    .execute(&db.pool).await.unwrap();
+            }
+            _ => {}
+        }
+        let resumed = FakeVenue::succeeding(Decimal::ZERO);
+        *resumed.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(70, 2)));
+        let reader = FallbackCash {
+            balance: if mode == "venue-funds" { Decimal::new(259, 2) } else { Decimal::from(100) },
+            allowance: if mode == "venue-allowance" { Decimal::new(259, 2) } else { Decimal::from(100) },
+        };
+        let outcome = execute_one_intent(&db, &reader,
+            &resumed, &resumed, &EmptyHistory, id, Utc::now()).await.unwrap();
+        assert_eq!(outcome, if mode == "maintenance" || mode == "stale-health" {
+            OrchestrateOutcome::NotAdmitted
+        } else { OrchestrateOutcome::Rejected }, "{mode}");
+        assert_eq!(resumed.prepare_count.load(Ordering::SeqCst), 0, "{mode}");
+        assert_eq!(resumed.submit_count.load(Ordering::SeqCst), 0, "{mode}");
+        assert_eq!(fallback_pricing_orders(&db, id).await.len(), 2);
+        let qty: String = sqlx::query_scalar("SELECT planned_qty FROM copy_intents WHERE id=?")
+            .bind(id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(qty.parse::<Decimal>().unwrap(), Decimal::from(5));
+    }
+}
+
+
+struct FallbackCash { balance: Decimal, allowance: Decimal }
+#[async_trait]
+impl StrictTokenBalanceReader for FallbackCash {
+    async fn position_for_token_strict(&self, _: &OutcomeTokenId) -> Result<Decimal, StrictPositionError> {
+        panic!("BUY fallback must not query positions")
+    }
+}
+#[async_trait]
+impl StrictAccountBalanceReader for FallbackCash {
+    async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> { Ok(self.balance) }
+    async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError> { Ok(self.allowance) }
+}

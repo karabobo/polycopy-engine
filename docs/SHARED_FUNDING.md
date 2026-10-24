@@ -144,6 +144,23 @@ The optional account `execution_strategy` is captured in each new intent:
 - `fak_first_v1`: retains FAK first, with the existing eligible BUY no-match to
   post-only GTD fallback. It does not create a new SELL fallback.
 
+For eligible FAK-first BUY fallbacks, the maker price is the original persisted
+FAK limit capped by `best_ask - market_tick`, then rounded down to the market
+tick. The leader price is not floored a second time, so decimal noise in a
+leader price cannot discard already-authorized price tolerance. The existing
+advisory-book failure/empty-book behavior remains: use the original limit
+aligned down to the market tick, with post-only enforced by the venue.
+
+The first FAK envelope remains the immutable price, share and budget reference
+across deterministic crossing rejections and resume. A previous cheaper GTD
+reservation must not become the original budget. Fixed-share policies retain
+the exact target; insufficient collateral, allowance or shared funds prevent
+submission rather than shrinking it. Ratio-based policies retain their existing
+budget-affordability rounding. Admission health and atomic account-wide
+reservations still gate submission. Accepted/resting GTD orders are polled, not
+canceled or repriced; this change adds no chasing, new retries, network reads,
+strategy selection or schema migration.
+
 Omitting the version preserves legacy per-leader BUY maker-only behavior and
 SELL FAK. Changing account configuration does not change existing snapshots.
 Final GTD price, notional, tick and expiry are persisted before signing. Lane
