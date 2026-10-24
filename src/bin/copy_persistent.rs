@@ -155,6 +155,7 @@ mod live {
                     rpc: rpc.as_ref(),
                     venue: &adapter,
                 };
+            let mut activation_retry: Option<tokio::task::JoinHandle<()>> = None;
             match polycopy_engine::copytrading::funding_activation::activate_after_restart_with(
                 &pool,
                 config.account_id,
@@ -169,17 +170,89 @@ mod live {
                         baseline,
                     },
                 ) => eprintln!(
-                    "shared funding startup activation: verified epoch {epoch} anchor block                      {anchor_block} baseline {baseline}"
+                    "shared funding startup activation: verified epoch {epoch} anchor block \
+                     {anchor_block} baseline {baseline}"
                 ),
                 Ok(
                     polycopy_engine::copytrading::funding_activation::ActivationOutcome::NotEnrolled,
+                )
+                | Ok(
+                    polycopy_engine::copytrading::funding_activation::ActivationOutcome::AlreadyOpen,
                 ) => {}
+                // A restart often leaves an accepted GTD, an expired prepared
+                // attempt or an open case behind. Reconciliation needs
+                // quiescence, and only the runner can recover that work, so
+                // refusing startup here would deadlock recovery. Start with
+                // new-order admission closed (the restart check already
+                // closed it), let the runner poll/recover/sweep, and retry
+                // this proof until the ledger is quiescent.
+                Ok(
+                    polycopy_engine::copytrading::funding_activation::ActivationOutcome::Deferred {
+                        reason,
+                    },
+                ) => {
+                    eprintln!(
+                        "shared funding admission stays closed while existing work is \
+                         recovered: {reason}"
+                    );
+                    let rpc = Arc::clone(rpc);
+                    let retry_pool = pool.clone();
+                    let retry_adapter = Arc::new(adapter.clone());
+                    let account_id = config.account_id;
+                    activation_retry = Some(tokio::spawn(async move {
+                        let mut ticker = tokio::time::interval(Duration::from_secs(5));
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            ticker.tick().await;
+                            let prover =
+                                polycopy_engine::copytrading::funding_activation::RpcReconciliationProver {
+                                    rpc: rpc.as_ref(),
+                                    venue: retry_adapter.as_ref(),
+                                };
+                            match polycopy_engine::copytrading::funding_activation::activate_after_restart_with(
+                                &retry_pool, account_id, &prover,
+                            ).await {
+                                Ok(
+                                    polycopy_engine::copytrading::funding_activation::ActivationOutcome::Activated {
+                                        epoch, anchor_block, baseline,
+                                    },
+                                ) => {
+                                    eprintln!(
+                                        "shared funding admission opened after existing work \
+                                         recovered: epoch {epoch} anchor {anchor_block} baseline {baseline}"
+                                    );
+                                    break;
+                                }
+                                Ok(
+                                    polycopy_engine::copytrading::funding_activation::ActivationOutcome::AlreadyOpen,
+                                )
+                                | Ok(
+                                    polycopy_engine::copytrading::funding_activation::ActivationOutcome::NotEnrolled,
+                                ) => break,
+                                Ok(
+                                    polycopy_engine::copytrading::funding_activation::ActivationOutcome::Deferred {
+                                        reason,
+                                    },
+                                ) => eprintln!(
+                                    "shared funding activation still deferred: {reason}"
+                                ),
+                                Err(error) => {
+                                    eprintln!(
+                                        "shared funding activation refused; admission stays closed: {error}"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }));
+                }
                 Err(error) => {
                     return Err(RunnerError::Other(format!(
                         "shared funding startup activation failed; admission remains closed: {error}"
                     )))
                 }
             }
+            let _activation_retry = activation_retry;
         }
         let resolver = Arc::new(AddressResolver::new());
         resolver
