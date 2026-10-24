@@ -6518,3 +6518,57 @@ async fn fallback_pricing_uses_original_limit_without_reflooring_leader_price() 
         assert_eq!(venue.submit_count.load(Ordering::SeqCst), 2, "accepted GTD is never chased or resubmitted");
     }
 }
+
+#[tokio::test]
+async fn fallback_pricing_crossing_retry_keeps_original_budget_and_fixed_shares() {
+    for enrolled in [false, true] {
+        let (db, id) = fallback_pricing_fixture("0.50", "0.02", "0.99").await;
+        if enrolled { fallback_pricing_enroll(&db, "100").await; }
+        let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
+        *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(49, 2)));
+        venue.submit_results.lock().unwrap()[1] = Err(SubmitError::Rejected(
+            "invalid post-only order: order crosses book".into()));
+        assert_eq!(execute_one_intent(&db, &FixedBalance(Decimal::from(100)),
+            &venue, &venue, &EmptyHistory, id, Utc::now()).await.unwrap(), OrchestrateOutcome::Rejected);
+        let orders = fallback_pricing_orders(&db, id).await;
+        assert_eq!(orders[1].price.parse::<Decimal>().unwrap(), Decimal::new(48, 2));
+        // Resume from durable attempts with a fresh adapter and changed policy:
+        // neither the last maker cost nor a looser live policy is the authority.
+        sqlx::query("UPDATE leader_policy SET price_tolerance_abs='0.20' WHERE leader_id=1")
+            .execute(&db.pool).await.unwrap();
+        let resumed = FakeVenue::succeeding(Decimal::ZERO);
+        *resumed.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(70, 2)));
+        assert_eq!(execute_one_intent(&db, &FixedBalance(Decimal::from(100)),
+            &resumed, &resumed, &EmptyHistory, id, Utc::now()).await.unwrap(), OrchestrateOutcome::Resting);
+        let orders = fallback_pricing_orders(&db, id).await;
+        assert_eq!(orders.len(), 3);
+        assert_eq!(orders[2].price.parse::<Decimal>().unwrap(), Decimal::new(52, 2));
+        assert_eq!(orders[2].size.parse::<Decimal>().unwrap(), Decimal::from(5));
+        assert_eq!(orders[2].buy_budget_usdc.as_ref().unwrap().parse::<Decimal>().unwrap(), Decimal::new(260, 2));
+        assert_eq!(resumed.fak_prepare_count.load(Ordering::SeqCst), 0);
+        if enrolled {
+            let hold: String = sqlx::query_scalar("SELECT amount FROM shared_funding_holds WHERE intent_id=?")
+                .bind(id).fetch_one(&db.pool).await.unwrap();
+            assert_eq!(hold.parse::<Decimal>().unwrap(), Decimal::new(260, 2));
+        }
+    }
+}
+
+
+async fn fallback_pricing_enroll(db: &TestDb, baseline: &str) {
+    use crate::copytrading::shared_funding::{enroll, capture_reconciliation, apply_reconciliation_evidence};
+    use crate::venue::funding_evidence::{FundingBinding, Anchor, VerifiedReconciliation};
+    let binding = FundingBinding {
+        chain_id: 137, signer: format!("0x{}", "a".repeat(40)),
+        holder: format!("0x{}", "a".repeat(40)), signature_type: "eoa".into(),
+        collateral: format!("0x{}", "b".repeat(40)), history_start_block: 100,
+    };
+    sqlx::query("UPDATE accounts SET signing_address=?,funder_address=NULL,signature_type='eoa' WHERE id=1")
+        .bind(&binding.signer).execute(&db.pool).await.unwrap();
+    enroll(&db.pool, 1, &binding).await.unwrap();
+    let request = capture_reconciliation(&db.pool, 1).await.unwrap();
+    let proof = VerifiedReconciliation::fixture(request, baseline, Anchor {
+        number: 200, hash: format!("0x{}", "c".repeat(64)), timestamp_ms: Utc::now().timestamp_millis(),
+    }, vec![]);
+    apply_reconciliation_evidence(&db.pool, &proof).await.unwrap();
+}
