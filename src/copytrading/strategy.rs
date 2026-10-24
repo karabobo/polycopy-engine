@@ -1,0 +1,46 @@
+//! Versioned order policies; both use the same account funding authority.
+use serde::{Deserialize,Serialize};
+use crate::venue::execution_contract::Side;
+use rust_decimal::Decimal;
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+pub enum ExecutionStrategy {
+    #[serde(rename="post_only_gtd_v1")]
+    PostOnlyGtdV1,
+    #[serde(rename="fak_first_v1")]
+    FakFirstV1,
+}
+impl ExecutionStrategy {
+    pub fn as_str(self)->&'static str {match self {Self::PostOnlyGtdV1=>"post_only_gtd_v1",Self::FakFirstV1=>"fak_first_v1"}}
+    pub fn parse(value:&str)->Result<Self,String> {match value {"post_only_gtd_v1"=>Ok(Self::PostOnlyGtdV1),"fak_first_v1"=>Ok(Self::FakFirstV1),_=>Err("unknown execution strategy version".into())}}
+}
+pub fn post_only(_version:Option<&str>,_legacy_maker_only:bool,_side:Side)->Result<bool,String> {todo!("strategy resolution")}
+pub struct MakerPrice {
+    pub side:Side,pub limit:Decimal,pub opposite:Decimal,pub tick:Decimal,pub min:Decimal,pub max:Decimal,
+}
+impl MakerPrice {
+    pub fn resolve(&self)->Result<Decimal,String> {todo!("post-only price")}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn explicit_versions_override_legacy_policy_for_both_sides() {
+        for side in [Side::Buy,Side::Sell] {
+            assert!(post_only(Some("post_only_gtd_v1"),false,side).unwrap());
+            assert!(!post_only(Some("fak_first_v1"),true,side).unwrap());
+        }
+        assert!(post_only(None,true,Side::Buy).unwrap());
+        assert!(!post_only(None,true,Side::Sell).unwrap());
+        assert!(post_only(Some("post_only_gtd_v2"),false,Side::Buy).is_err());
+    }
+    #[test]
+    fn post_only_both_sides_respect_tick_and_policy_band() {
+        let buy=MakerPrice{side:Side::Buy,limit:Decimal::new(50,2),opposite:Decimal::new(49,2),tick:Decimal::new(1,2),min:Decimal::new(45,2),max:Decimal::new(55,2)};
+        assert_eq!(buy.resolve().unwrap(),Decimal::new(48,2));
+        let sell=MakerPrice{side:Side::Sell,opposite:Decimal::new(52,2),..buy};
+        assert_eq!(sell.resolve().unwrap(),Decimal::new(53,2));
+        assert!(MakerPrice{opposite:Decimal::new(55,2),..sell}.resolve().is_err());
+    }
+}
