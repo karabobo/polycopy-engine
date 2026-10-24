@@ -1518,3 +1518,37 @@ async fn verified_rebase_apply_clears_the_operator_maintenance_request() {
     assert_eq!(gate, "ready");
     assert_eq!(marker, 0, "an explicit rebase releases the maintenance request");
 }
+
+#[tokio::test]
+async fn fund03_capture_extends_only_zero_fak_and_keeps_millisecond_precision() {
+    for (tif, filled, expected_delay_ms) in [
+        ("FAK", "0.000000", 30 * 60_000),
+        ("FAK", "1", 0),
+        ("GTD", "0", 35 * 60_000),
+    ] {
+        let pool = seed().await;
+        quiet(&pool).await;
+        let submitted = "2026-01-01T00:00:00.123Z";
+        let env = serde_json::json!({
+            "token_id":"900001", "side":"BUY", "price":"0.5", "size":"56",
+            "buy_budget_usdc":"28", "buy_shares_exact":true, "salt":1,
+            "order_type":tif, "expires_at":"2026-01-01T00:05:00.123Z",
+            "post_only":tif == "GTD", "expected_taker_order_id":format!("0x{}", "d".repeat(64)),
+            "signed_order_json":"{}"
+        });
+        sqlx::query("INSERT INTO order_attempts(id,intent_id,attempt_number,envelope_json,requested_qty,status,accounted_filled_qty,submission_started_at) VALUES(1,1,1,?,'56','finalized',?,?)")
+            .bind(env.to_string()).bind(filled).bind(submitted).execute(&pool).await.unwrap();
+        let request = capture_reconciliation(&pool, 1).await.unwrap();
+        let obligation = &request.obligations[0];
+        assert_eq!(obligation.submitted_ms % 1000, 123);
+        assert_eq!(
+            obligation.mature_after_ms - obligation.submitted_ms,
+            expected_delay_ms,
+            "{tif} filled={filled}"
+        );
+        assert_eq!(
+            capture_reconciliation_read_only(&pool, 1).await.unwrap(),
+            request
+        );
+    }
+}

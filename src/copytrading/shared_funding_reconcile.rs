@@ -155,7 +155,16 @@ async fn capture(
             .checked_add(crate::copytrading::persistent::GTD_SETTLEMENT_MARGIN_MINUTES * 60_000)
             .ok_or("expiry overflow")?
         } else if envelope.order_type == "FAK" {
-            submitted_ms
+            if decimal(&row.get::<String, _>("accounted_filled_qty"))? == Decimal::ZERO {
+                // A zero receipt is not chain absence at submission time.
+                // Cover asynchronous settlement with the existing recovery
+                // margin before choosing the independently finalized endpoint.
+                submitted_ms
+                    .checked_add(crate::copytrading::persistent::GTD_SETTLEMENT_MARGIN_MINUTES * 60_000)
+                    .ok_or("FAK settlement boundary overflow")?
+            } else {
+                submitted_ms
+            }
         } else {
             return Err("unsupported funding TIF".into());
         };
