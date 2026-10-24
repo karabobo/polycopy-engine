@@ -206,19 +206,59 @@ async fn direct_reprice_partial_fill_and_old_receipt_replay_preserve_target_and_
         2,
         "both old and new signed orders still need chain settlement evidence"
     );
-    use crate::venue::funding_evidence::{Anchor,CashSettlement,VerifiedReconciliation};
-    let settlements=capture.obligations.iter().enumerate().map(|(index,obligation)| {
-        let cash=obligation.filled_qty.parse::<Decimal>().unwrap()*obligation.envelope.price.parse::<Decimal>().unwrap();
-        CashSettlement {attempt_id:obligation.attempt_id,transaction_hash:format!("0x{}","d".repeat(64)),
-            log_index:index as u64,block_hash:format!("0x{}","e".repeat(64)),shares:obligation.filled_qty.clone(),
-            principal:cash.to_string(),fee:"0".into(),cash_delta:(-cash).to_string()}
-    }).collect();
-    let proof=VerifiedReconciliation::fixture(capture,"97.51",Anchor{number:300,hash:format!("0x{}","e".repeat(64)),timestamp_ms:Utc::now().timestamp_millis()},settlements);
-    crate::copytrading::shared_funding::apply_reconciliation_evidence(&db.pool,&proof).await.unwrap();
-    let outstanding:i64=sqlx::query_scalar("SELECT COUNT(*) FROM post_only_cancel_holds WHERE account_id=1 AND retired=0").fetch_one(&db.pool).await.unwrap();
-    assert_eq!(outstanding,0,"only the fully covered chain rebase retires the old hold");
-    let available=crate::copytrading::shared_funding::available_with_conn(&mut db.pool.acquire().await.unwrap(),1,None,Utc::now().timestamp_millis()).await.unwrap().unwrap();
-    assert_eq!(available.available,Decimal::new(9751,2));
+    use crate::venue::funding_evidence::{Anchor, CashSettlement, VerifiedReconciliation};
+    let settlements = capture
+        .obligations
+        .iter()
+        .enumerate()
+        .map(|(index, obligation)| {
+            let cash = obligation.filled_qty.parse::<Decimal>().unwrap()
+                * obligation.envelope.price.parse::<Decimal>().unwrap();
+            CashSettlement {
+                attempt_id: obligation.attempt_id,
+                transaction_hash: format!("0x{}", "d".repeat(64)),
+                log_index: index as u64,
+                block_hash: format!("0x{}", "e".repeat(64)),
+                shares: obligation.filled_qty.clone(),
+                principal: cash.to_string(),
+                fee: "0".into(),
+                cash_delta: (-cash).to_string(),
+            }
+        })
+        .collect();
+    let proof = VerifiedReconciliation::fixture(
+        capture,
+        "97.51",
+        Anchor {
+            number: 300,
+            hash: format!("0x{}", "e".repeat(64)),
+            timestamp_ms: Utc::now().timestamp_millis(),
+        },
+        settlements,
+    );
+    crate::copytrading::shared_funding::apply_reconciliation_evidence(&db.pool, &proof)
+        .await
+        .unwrap();
+    let outstanding: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM post_only_cancel_holds WHERE account_id=1 AND retired=0",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        outstanding, 0,
+        "only the fully covered chain rebase retires the old hold"
+    );
+    let available = crate::copytrading::shared_funding::available_with_conn(
+        &mut db.pool.acquire().await.unwrap(),
+        1,
+        None,
+        Utc::now().timestamp_millis(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(available.available, Decimal::new(9751, 2));
 }
 
 #[tokio::test]
@@ -256,6 +296,13 @@ async fn direct_reprice_confirmation_is_atomic_and_recovers_after_prepare_crash(
                 lots, 0,
                 "failed atomic confirmation must not book any partial fill"
             );
+        }
+        if failure == "prepare" {
+            let old_id:i64=sqlx::query_scalar("SELECT MIN(id) FROM order_attempts WHERE intent_id=?").bind(id).fetch_one(&db.pool).await.unwrap();
+            let same=OrderReceipt::new(Decimal::from(5),Decimal::from(5),Decimal::from(2),Decimal::from(3)).unwrap();
+            crate::copytrading::execute::finalize_receipt_replay(&db,id,old_id,&same).await.unwrap();
+            let status:String=sqlx::query_scalar("SELECT status FROM copy_intents WHERE id=?").bind(id).fetch_one(&db.pool).await.unwrap();
+            assert_eq!(status,"in_progress","duplicate old receipt cannot end a ready replacement after a crash");
         }
         sqlx::query("DROP TRIGGER injected")
             .execute(&db.pool)
@@ -704,11 +751,21 @@ async fn direct_reprice_requires_observation_strictly_after_cancel_ack() {
 
 #[tokio::test]
 async fn direct_reprice_quantity_only_confirmation_does_not_invent_exact_cash_debit() {
-    let (db,id,venue)=fixture().await;let start=Utc::now();request_cancel(&db,id,&venue,start).await;
-    venue.set_order_status("CANCELED");venue.with_size_matched(Decimal::new(2000001,6));
-    step(&db,id,&venue,start+chrono::Duration::seconds(3)).await;
+    let (db, id, venue) = fixture().await;
+    let start = Utc::now();
+    request_cancel(&db, id, &venue, start).await;
+    venue.set_order_status("CANCELED");
+    venue.with_size_matched(Decimal::new(2000001, 6));
+    step(&db, id, &venue, start + chrono::Duration::seconds(3)).await;
     let (debit,held):(String,String)=sqlx::query_as("SELECT r.debit,h.amount FROM shared_funding_receipts r JOIN post_only_cancel_holds h ON h.attempt_id=r.attempt_id WHERE r.intent_id=?")
         .bind(id).fetch_one(&db.pool).await.unwrap();
-    assert_eq!(debit,"0","matched shares do not prove the exact six-decimal cash settlement");
-    assert_eq!(held.parse::<Decimal>().unwrap(),Decimal::new(240,2),"retain the full old cash obligation until chain proof supplies actual principal");
+    assert_eq!(
+        debit, "0",
+        "matched shares do not prove the exact six-decimal cash settlement"
+    );
+    assert_eq!(
+        held.parse::<Decimal>().unwrap(),
+        Decimal::new(240, 2),
+        "retain the full old cash obligation until chain proof supplies actual principal"
+    );
 }
