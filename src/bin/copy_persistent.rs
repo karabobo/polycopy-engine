@@ -76,6 +76,8 @@ mod live {
         let pool = polycopy_engine::copytrading::open_and_migrate(&db_path)
             .await
             .map_err(|error| RunnerError::Other(error.to_string()))?;
+        polycopy_engine::copytrading::shared_funding::recover_after_restart(&pool)
+            .await.map_err(RunnerError::Other)?;
 
         polycopy_engine::copytrading::persistent::verify_config(&pool, &config)
             .await

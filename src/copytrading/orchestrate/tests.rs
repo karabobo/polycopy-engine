@@ -914,6 +914,7 @@ async fn seed_pending_buy_with_event_key(db: &TestDb, event_key: &str) -> i64 {
     .await
     .expect("event");
     let snapshot = PolicySnapshot {
+        execution_strategy: None,
         max_signal_age_seconds: 3600,
         decision_window_seconds: 300,
         price_tolerance_bps: 0,
@@ -955,6 +956,7 @@ async fn set_fixed_share_policy_with_max_price(
     max_price: &str,
 ) {
     let snapshot = PolicySnapshot {
+        execution_strategy: None,
         max_signal_age_seconds: 3600,
         decision_window_seconds: 300,
         price_tolerance_bps: 0,
@@ -996,6 +998,7 @@ async fn seed_pending_sell_with_event_key(db: &TestDb, event_key: &str) -> i64 {
     .await
     .expect("event");
     let snapshot = PolicySnapshot {
+        execution_strategy: None,
         max_signal_age_seconds: 3600,
         decision_window_seconds: 300,
         price_tolerance_bps: 0,
@@ -1051,6 +1054,7 @@ fn live_execute_guard_requires_exact_yes() {
 /// field on the persisted row is what flips the orchestrate branch.
 async fn set_maker_only_policy(db: &TestDb, intent_id: i64) {
     let snapshot = PolicySnapshot {
+        execution_strategy: None,
         max_signal_age_seconds: 3600,
         decision_window_seconds: 300,
         price_tolerance_bps: 0,
@@ -6138,4 +6142,179 @@ fn gtd_maker_expiry_constant_is_above_the_venue_floor_and_short_relative_to_slot
          lifetime; a longer value regresses the bounded-exposure design \
          that the original bug fix introduced",
     );
+}
+
+struct VersionedFactory<'a> { venue: &'a FakeVenue, pool: &'a SqlitePool, intent: i64 }
+impl EnvelopeFactory for VersionedFactory<'_> {
+    async fn prepare(&self,d:&SizedDecision)->Result<PreparedOrderEnvelope,String> {self.venue.prepare(d).await}
+    fn market_spec_for_gtd<'a>(&'a self,c:&'a str)->Pin<Box<dyn Future<Output=Result<GtdMarketSpec,String>>+Send+'a>> {self.venue.market_spec_for_gtd(c)}
+    fn fetch_best_ask_for_maker_only<'a>(&'a self,_:&'a str,p:Decimal)->Pin<Box<dyn Future<Output=Result<BookObservation,String>>+Send+'a>> {
+        Box::pin(async move {observe_book([(Decimal::new(51,2),Decimal::ONE)],[(Decimal::new(55,2),Decimal::ONE)],p,Utc::now())})
+    }
+    fn prepare_post_only_gtd<'a>(&'a self,d:&'a SizedDecision,expiry:DateTime<Utc>)->Pin<Box<dyn Future<Output=Result<PreparedOrderEnvelope,String>>+Send+'a>> {
+        Box::pin(async move {
+            let (tif,price,expires):(String,String,String)=sqlx::query_as("SELECT execution_tif,planned_price,gtd_expires_at FROM copy_intents WHERE id=?")
+                .bind(self.intent).fetch_one(self.pool).await.unwrap();
+            assert_eq!(tif,"GTD");assert_eq!(price.parse::<Decimal>().unwrap(),d.limit_price);assert_eq!(expires,expiry.to_rfc3339());
+            self.venue.prepare_post_only_gtd_buy(d,expiry).await
+        })
+    }
+}
+#[tokio::test]
+async fn versioned_post_only_sell_persists_before_signing_and_books_terminal_fill_once() {
+    let db=TestDb::new().await; seed_account_and_schedule(&db).await;seed_leader(&db,1).await;
+    sqlx::query("INSERT INTO position_lots(account_id,leader_id,token_id,qty) VALUES(1,1,'123456','10')").execute(&db.pool).await.unwrap();
+    let intent=seed_pending_sell(&db).await;
+    sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.execution_strategy','post_only_gtd_v1','$.size_ratio','0.2') WHERE id=?")
+        .bind(intent).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE leader_events SET size='30' WHERE id=(SELECT event_id FROM copy_intents WHERE id=?)").bind(intent).execute(&db.pool).await.unwrap();
+    let venue=FakeVenue::succeeding(Decimal::ZERO);
+    let factory=VersionedFactory{venue:&venue,pool:&db.pool,intent};
+    assert_eq!(execute_one_intent(&db,&FixedBalance(Decimal::from(100)),&venue,&factory,&EmptyHistory,intent,Utc::now()).await.unwrap(),OrchestrateOutcome::Resting);
+    assert_eq!(venue.fak_prepare_count.load(Ordering::SeqCst),0);
+    let raw:String=sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id=?").bind(intent).fetch_one(&db.pool).await.unwrap();
+    let env:PreparedOrderEnvelope=serde_json::from_str(&raw).unwrap();assert_eq!(env.side,"SELL");assert!(env.post_only);assert_eq!(env.price.parse::<Decimal>().unwrap(),Decimal::new(55,2));
+    venue.with_size_matched(Decimal::from(6));
+    assert_eq!(poll_accepted_gtd_intent(&db.pool,&venue,intent,Utc::now()).await.unwrap(),OrchestrateOutcome::Filled{filled_qty:Decimal::from(6)});
+    let _=poll_accepted_gtd_intent(&db.pool,&venue,intent,Utc::now()).await.unwrap();
+    let qty:String=sqlx::query_scalar("SELECT qty FROM position_lots WHERE account_id=1 AND token_id='123456'").fetch_one(&db.pool).await.unwrap();assert_eq!(qty.parse::<Decimal>().unwrap(),Decimal::from(4));
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst),1);
+}
+
+#[tokio::test]
+async fn explicit_fak_version_keeps_fak_first_even_with_legacy_maker_flag() {
+    let db=TestDb::new().await;seed_account_and_schedule(&db).await;seed_leader(&db,1).await;
+    let intent=seed_pending_buy(&db).await;set_maker_only_policy(&db,intent).await;
+    sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.execution_strategy','fak_first_v1') WHERE id=?").bind(intent).execute(&db.pool).await.unwrap();
+    let venue=FakeVenue::succeeding(Decimal::from(5));
+    execute_one_intent(&db,&FixedBalance(Decimal::from(100)),&venue,&venue,&EmptyHistory,intent,Utc::now()).await.unwrap();
+    assert_eq!(venue.fak_prepare_count.load(Ordering::SeqCst),1);
+    let kind:String=sqlx::query_scalar("SELECT json_extract(envelope_json,'$.order_type') FROM order_attempts WHERE intent_id=?").bind(intent).fetch_one(&db.pool).await.unwrap();assert_eq!(kind,"FAK");
+}
+
+#[tokio::test]
+async fn funding_regression_closed_admission_still_allows_read_only_fak_recovery() {
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    let intent = seed_pending_buy(&db).await;
+    let venue = FakeVenue::succeeding(Decimal::from(5));
+    execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::from(100)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        intent,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM position_lots")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE order_attempts SET status='accepted',accounted_filled_qty='0' WHERE intent_id=?",
+    )
+    .bind(intent)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE copy_intents SET status='in_progress' WHERE id=?")
+        .bind(intent)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO shared_funding_accounts(account_id,gate,reason,binding_json,baseline) VALUES(1,'ready','synthetic fixture','{}','100')").execute(&db.pool).await.unwrap();
+    crate::copytrading::shared_funding::recover_after_restart(&db.pool)
+        .await
+        .unwrap();
+    let receipt =
+        OrderReceipt::from_fak_buy_budget(Decimal::from(5), Decimal::from(5), Decimal::from(5))
+            .unwrap();
+    let recovered = FakeVenue::pre_accepted_with_receipt(receipt);
+    let outcome = execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::from(100)),
+        &recovered,
+        &recovered,
+        &EmptyHistory,
+        intent,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.prepare_count.load(Ordering::SeqCst), 0);
+    assert_eq!(recovered.submit_count.load(Ordering::SeqCst), 0);
+    assert!(
+        !crate::copytrading::shared_funding::admission_open(&db.pool, 1)
+            .await
+            .unwrap()
+    );
+    let qty: String = sqlx::query_scalar(
+        "SELECT qty FROM position_lots WHERE account_id=1 AND token_id='123456'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(qty.parse::<Decimal>().unwrap(), Decimal::from(5));
+    assert_eq!(
+        outcome,
+        OrchestrateOutcome::Filled {
+            filled_qty: Decimal::from(5)
+        },
+        "closed admission must not block read-only recovery"
+    );
+}
+
+#[tokio::test]
+async fn funding_regression_closed_gate_never_prepares_or_resubmits() {
+    for status in ["pending", "prepared", "rejected"] {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let intent = seed_pending_buy(&db).await;
+        let venue = FakeVenue::succeeding(Decimal::from(5));
+        if status != "pending" {
+            execute_one_intent(
+                &db,
+                &FixedBalance(Decimal::from(100)),
+                &venue,
+                &venue,
+                &EmptyHistory,
+                intent,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+            sqlx::query("UPDATE order_attempts SET status=? WHERE intent_id=?")
+                .bind(status)
+                .bind(intent)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE copy_intents SET status='in_progress' WHERE id=?")
+                .bind(intent)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO shared_funding_accounts(account_id,gate,reason,binding_json) VALUES(1,'maintenance','test gate','{}')").execute(&db.pool).await.unwrap();
+        let fresh = FakeVenue::succeeding(Decimal::from(5));
+        let outcome = execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::from(100)),
+            &fresh,
+            &fresh,
+            &EmptyHistory,
+            intent,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, OrchestrateOutcome::NotAdmitted, "{status}");
+        assert_eq!(fresh.prepare_count.load(Ordering::SeqCst), 0);
+        assert_eq!(fresh.submit_count.load(Ordering::SeqCst), 0);
+    }
 }

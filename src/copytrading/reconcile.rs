@@ -190,6 +190,10 @@ pub async fn mark_attempt_submitting(
     attempt_id: i64,
     submission_started_at: DateTime<Utc>,
 ) -> Result<(), ReconcileError> {
+    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
+    // Admission freshness must be sampled after acquiring the write lock.
+    super::shared_funding::mark_submitting_with_conn(&mut tx,intent_id,attempt_id,Utc::now().timestamp_millis())
+        .await.map_err(ReconcileError::Database)?;
     let result = sqlx::query(
         "UPDATE order_attempts \
          SET status = 'submitting', submission_started_at = ?, \
@@ -199,14 +203,14 @@ pub async fn mark_attempt_submitting(
     .bind(submission_started_at.to_rfc3339())
     .bind(attempt_id)
     .bind(intent_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(db_err)?;
 
     if result.rows_affected() != 1 {
         return Err(ReconcileError::InvalidAttemptTransition);
     }
-
+    tx.commit().await.map_err(db_err)?;
     Ok(())
 }
 
@@ -247,6 +251,7 @@ pub async fn mark_attempt_rejected(
     attempt_id: i64,
     failure_detail: &str,
 ) -> Result<(), ReconcileError> {
+    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
     let result = sqlx::query(
         "UPDATE order_attempts \
          SET status = 'rejected', failure_detail = ?, \
@@ -256,14 +261,15 @@ pub async fn mark_attempt_rejected(
     .bind(failure_detail)
     .bind(attempt_id)
     .bind(intent_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(db_err)?;
 
     if result.rows_affected() != 1 {
         return Err(ReconcileError::InvalidAttemptTransition);
     }
-
+    super::shared_funding::rejected_with_conn(&mut tx,intent_id,attempt_id).await.map_err(ReconcileError::Database)?;
+    tx.commit().await.map_err(db_err)?;
     Ok(())
 }
 

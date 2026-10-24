@@ -14,6 +14,7 @@ pub mod book_observation;
 #[cfg(feature = "execute")]
 pub mod book_sampler;
 pub mod plan;
+pub mod strategy;
 pub mod setup;
 
 #[cfg(feature = "execute")]
@@ -51,6 +52,9 @@ pub mod runner;
 
 #[cfg(all(feature = "execute", feature = "intl_clob"))]
 pub mod funds;
+
+#[cfg(feature = "execute")]
+pub mod shared_funding;
 
 #[cfg(feature = "ingest")]
 pub mod ingest;

@@ -607,6 +607,9 @@ where
             .map_err(RunnerError::Persistent)?;
             return Ok(Some(StopReason::RealtimeStopped));
         }
+        // The supervisor gate controls feed/stop/breaker state. Funding has
+        // its own durable submit barrier; closing it must still allow reads
+        // that resolve orders which already crossed the submission boundary.
         if self.wakeup.execution_available() {
             self.deps.gate.open_admission();
         } else {
@@ -678,26 +681,33 @@ where
             return Ok(false);
         }
 
-        match retry_local_busy("plan_next_batch", || {
-            super::plan_next_batch(&self.deps.pool, self.deps.settings.account_id)
-        })
+        let recovery_only = !super::shared_funding::admission_open(
+            &self.deps.pool,
+            self.deps.settings.account_id,
+        )
         .await
-        {
-            Ok(_) => {}
-            Err(error) => {
-                if is_sqlite_busy(&error.to_string()) {
-                    state.events.push(RunnerEvent::Busy {
-                        operation: "plan_next_batch",
-                        detail: error.to_string(),
-                    });
-                    return Ok(false);
+        .map_err(RunnerError::Other)?;
+        if !recovery_only {
+            match retry_local_busy("plan_next_batch", || {
+                super::plan_next_batch(&self.deps.pool, self.deps.settings.account_id)
+            })
+            .await
+            {
+                Ok(_) => {}
+                Err(error) => {
+                    if is_sqlite_busy(&error.to_string()) {
+                        state.events.push(RunnerEvent::Busy {
+                            operation: "plan_next_batch",
+                            detail: error.to_string(),
+                        });
+                        return Ok(false);
+                    }
+                    return Err(RunnerError::Other(error.to_string()));
                 }
-                return Err(RunnerError::Other(error.to_string()));
             }
         }
-
         let selection = match retry_local_busy("list_runnable_intents", || {
-            select_work(&self.deps.pool, &self.deps.settings)
+            select_work(&self.deps.pool, &self.deps.settings, recovery_only)
         })
         .await
         {
@@ -1325,11 +1335,26 @@ struct WorkSelection {
 async fn select_work(
     pool: &SqlitePool,
     settings: &RunnerSettings,
+    recovery_only: bool,
 ) -> Result<WorkSelection, PersistentError> {
-    let (poll_ids, work_ids) = list_runnable_intents_by_phase(pool, settings.account_id)
+    let (poll_ids, mut work_ids) = list_runnable_intents_by_phase(pool, settings.account_id)
         .await
         .map_err(|error| PersistentError::Database(error.to_string()))?;
 
+    if recovery_only {
+        // Filter before choosing lane heads: an earlier pending signal must
+        // not starve read-only recovery on the same lane.
+        let recoverable: Vec<i64> = sqlx::query_scalar(
+            "SELECT a.intent_id FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id
+             WHERE i.account_id=? AND a.status IN ('submitting','uncertain','accepted','finalized')
+             AND a.attempt_number=(SELECT MAX(latest.attempt_number) FROM order_attempts latest WHERE latest.intent_id=i.id)",
+        )
+        .bind(settings.account_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|error| PersistentError::Database(error.to_string()))?;
+        work_ids.retain(|id| recoverable.contains(id));
+    }
     let polls = hydrate(pool, settings, &poll_ids).await?;
     let work = hydrate(pool, settings, &work_ids).await?;
     Ok(WorkSelection {

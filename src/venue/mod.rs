@@ -26,6 +26,9 @@ pub mod trade_history_recovery;
 pub mod gtd_chain_evidence;
 
 #[cfg(feature = "execute")]
+pub mod funding_evidence;
+
+#[cfg(feature = "execute")]
 pub mod gtd_signed_identity;
 
 #[cfg(feature = "intl_clob")]

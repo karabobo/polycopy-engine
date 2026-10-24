@@ -352,10 +352,12 @@ async fn evaluate_event(
     let policy = sqlx::query_as::<_, PolicySnapshot>(
         "SELECT max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
                 tick_size, min_price, max_price, max_order_notional, max_order_shares, balance_within_market, min_leader_trade_size, \
-                price_tolerance_abs, allow_repeated_market_direction, size_ratio, maker_only, maker_floor_below_leader, maker_floor_mode \
-         FROM leader_policy WHERE leader_id = ?",
+                price_tolerance_abs, allow_repeated_market_direction, size_ratio, maker_only, maker_floor_below_leader, maker_floor_mode, \
+                (SELECT execution_strategy FROM accounts WHERE id=?2) AS execution_strategy \
+         FROM leader_policy WHERE leader_id = ?1",
     )
     .bind(event.leader_id)
+    .bind(account_id)
     .fetch_optional(pool)
     .await
     .map_err(|error| PlanError::Database(error.to_string()))?;
@@ -431,6 +433,10 @@ fn reject(shard_id: i64, reason: &'static str) -> Decision {
 /// reads that snapshot rather than re-querying live policy.
 #[derive(Debug, Clone, FromRow, serde::Serialize, serde::Deserialize)]
 pub struct PolicySnapshot {
+    /// Account strategy version captured when the intent was planned. None
+    /// retains the historical per-leader BUY-only maker setting.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub execution_strategy: Option<String>,
     pub max_signal_age_seconds: i64,
     pub decision_window_seconds: i64,
     pub price_tolerance_bps: i64,
@@ -993,6 +999,19 @@ mod tests {
         assert_eq!(snapshot.price_tolerance_bps, 100);
         assert_eq!(snapshot.max_order_notional, "1000");
         assert_eq!(snapshot.max_order_shares.as_deref(), Some("10"));
+    }
+
+    #[tokio::test]
+    async fn strategy_version_is_pinned_when_account_configuration_changes() {
+        let db=TestDb::new().await;seed_account_and_leader(&db).await;seed_policy(&db,3600,"1").await;
+        sqlx::query("UPDATE accounts SET execution_strategy='post_only_gtd_v1'").execute(&*db).await.unwrap();
+        insert_event(&db,"5",&chrono::Utc::now().to_rfc3339()).await;
+        plan_next_batch(&db,1).await.unwrap();
+        sqlx::query("UPDATE accounts SET execution_strategy='fak_first_v1'").execute(&*db).await.unwrap();
+        plan_next_batch(&db,1).await.unwrap();
+        let raw:String=sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents LIMIT 1").fetch_one(&*db).await.unwrap();
+        let snapshot:PolicySnapshot=serde_json::from_str(&raw).unwrap();
+        assert_eq!(snapshot.execution_strategy.as_deref(),Some("post_only_gtd_v1"));
     }
 
     #[tokio::test]

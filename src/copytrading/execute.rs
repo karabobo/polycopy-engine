@@ -289,9 +289,10 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             limit_price: price,
             buy_budget: (claimed.side == Side::Buy).then_some(notional),
             buy_shares_exact: claimed.side == Side::Buy
-                && (policy.max_order_shares.is_some() || policy.size_ratio.is_some())
-                && (policy.maker_only || policy.size_ratio.is_none()),
-            maker_only: claimed.side == Side::Buy && policy.maker_only,
+                && (policy.execution_strategy.as_deref()==Some("post_only_gtd_v1") ||
+                    ((policy.max_order_shares.is_some() || policy.size_ratio.is_some())
+                    && (policy.maker_only || policy.size_ratio.is_none()))),
+            maker_only: super::strategy::post_only(policy.execution_strategy.as_deref(),policy.maker_only,claimed.side).map_err(ExecuteError::Database)?,
         }));
     }
 
@@ -525,6 +526,11 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             if ratio_fak_buy && limit_price % tick_size != Decimal::ZERO {
                 return Ok(SizingOutcome::Rejected("size_ratio FAK policy band is not aligned to market tick"));
             }
+            let local_funds = super::shared_funding::available_with_conn(
+                &mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?,
+                claimed.account_id,Some(claimed.intent_id),chrono::Utc::now().timestamp_millis(),
+            ).await.map_err(ExecuteError::Database)?;
+            let available_collateral = if let Some(view) = local_funds { view.available } else {
             let balance_span = super::timing::span(super::timing::Stage::Balance);
             let strict_collateral = match balance_reader.collateral_balance_strict().await {
                 Ok(balance) => balance,
@@ -560,7 +566,8 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                 collateral_read_sequence,
             )
             .await?;
-            let available_collateral = candidate_collateral.available;
+            candidate_collateral.available
+            };
             available_for_fees = available_collateral;
             // A marketable BUY is denominated by the CLOB maker-side USDC
             // amount. Round that budget down to cents *before* signing;
@@ -724,6 +731,8 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         }
     };
 
+    let qty=if policy.execution_strategy.as_deref()==Some("post_only_gtd_v1") {round_order_qty_down(qty)} else {qty};
+    if qty<=Decimal::ZERO {return Ok(SizingOutcome::Rejected("post-only quantity is below the share increment"));}
     let planned_notional = buy_budget.unwrap_or(qty * limit_price);
     let fees = if claimed.side == Side::Buy && !policy.maker_only {
         match balance_reader.taker_fees(&claimed.token_id).await {
@@ -733,7 +742,9 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     } else { None };
     let planned_fee = match fees {
         Some(fees) => match fees.maximum_for_budget(planned_notional, tick_size) {
-            Ok(fee) => fee,
+            // Collateral has six decimals. Persist the same conservative amount
+            // used by both admission checks and the durable funding hold.
+            Ok(fee) => fee.round_dp_with_strategy(6, RoundingStrategy::ToPositiveInfinity),
             Err(reason) => return Ok(SizingOutcome::Rejected(reason)),
         },
         None => Decimal::ZERO,
@@ -791,7 +802,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     }
     let updated = sqlx::query(
         "UPDATE copy_intents SET planned_qty = ?, planned_price = ?, tick_size = ?, \
-         time_in_force = 'FAK', reserved_qty = ?, planned_notional_usdc = ?, \
+         time_in_force = 'FAK', execution_tif = 'FAK', reserved_qty = ?, planned_notional_usdc = ?, \
          taker_fee_rate = ?, taker_fee_exponent = ?, planned_fee_usdc = ?, \
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
          WHERE id = ? AND status = 'in_progress'",
@@ -808,6 +819,13 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     .execute(&mut *tx)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    if updated.rows_affected() == 1 {
+        super::shared_funding::reserve_decision_with_conn(
+            &mut tx, claimed.intent_id,
+            if claimed.side==Side::Buy {planned_notional+planned_fee} else {Decimal::ZERO},
+            chrono::Utc::now().timestamp_millis(),
+        ).await.map_err(ExecuteError::Database)?;
+    }
     tx.commit()
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
@@ -830,9 +848,10 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         limit_price,
         buy_budget,
         buy_shares_exact: claimed.side == Side::Buy
-            && (policy.max_order_shares.is_some() || policy.size_ratio.is_some())
-            && (policy.maker_only || policy.size_ratio.is_none()),
-        maker_only: claimed.side == Side::Buy && policy.maker_only,
+            && (policy.execution_strategy.as_deref()==Some("post_only_gtd_v1") ||
+                ((policy.max_order_shares.is_some() || policy.size_ratio.is_some())
+                && (policy.maker_only || policy.size_ratio.is_none()))),
+        maker_only: super::strategy::post_only(policy.execution_strategy.as_deref(),policy.maker_only,claimed.side).map_err(ExecuteError::Database)?,
     }))
 }
 
@@ -922,6 +941,9 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
             "GTD maker cost exceeds original FAK reservation",
         ));
     }
+    let local_funds=super::shared_funding::available_with_conn(&mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?,
+        claimed.account_id,Some(claimed.intent_id),chrono::Utc::now().timestamp_millis()).await.map_err(ExecuteError::Database)?;
+    let available = if let Some(view)=local_funds {view.available} else {
     let balance_span = super::timing::span(super::timing::Stage::Balance);
     let collateral = match balance_reader.collateral_balance_strict().await {
         Ok(value) => value,
@@ -946,12 +968,17 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
         claimed.intent_id,
     )
     .await?;
-    if budget > (collateral.min(allowance) - other_reserved).max(Decimal::ZERO) {
+    (collateral.min(allowance) - other_reserved).max(Decimal::ZERO)
+    };
+    if budget > available {
         return Ok(SizingOutcome::Rejected(
             "fresh-book sweep fixed-share buy exceeds available collateral",
         ));
     }
 
+    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(|e|ExecuteError::Database(e.to_string()))?;
+    super::shared_funding::reserve_decision_with_conn(&mut tx,claimed.intent_id,budget,chrono::Utc::now().timestamp_millis())
+        .await.map_err(ExecuteError::Database)?;
     let updated = sqlx::query(
         "UPDATE copy_intents SET planned_qty = ?, planned_price = ?, reserved_qty = ?, \
          planned_notional_usdc = ?, planned_fee_usdc = '0', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
@@ -962,7 +989,7 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
     .bind(qty.to_string())
     .bind(budget.to_string())
     .bind(claimed.intent_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
     if updated.rows_affected() != 1 {
@@ -970,6 +997,7 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
             "intent state changed during no-FAK fresh-book sweep repricing",
         ));
     }
+    tx.commit().await.map_err(|e|ExecuteError::Database(e.to_string()))?;
     Ok(SizingOutcome::Decision(SizedDecision {
         intent_id: claimed.intent_id,
         token_id: claimed.token_id.clone(),
@@ -1166,8 +1194,10 @@ pub(super) async fn load_policy_snapshot(
             .fetch_one(pool)
             .await
             .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    serde_json::from_str(&json)
-        .map_err(|_| ExecuteError::InvalidDecimal("copy_intents.config_snapshot_json"))
+    let mut policy:PolicySnapshot=serde_json::from_str(&json)
+        .map_err(|_| ExecuteError::InvalidDecimal("copy_intents.config_snapshot_json"))?;
+    policy.maker_only=super::strategy::post_only(policy.execution_strategy.as_deref(),policy.maker_only,Side::Buy).map_err(ExecuteError::Database)?;
+    Ok(policy)
 }
 
 /// A leader's virtual lot, with how long ago this account's own accounted
@@ -1309,12 +1339,17 @@ async fn reverify_admission(
 ) -> Result<Option<&'static str>, ExecuteError> {
     match claimed.side {
         Side::Buy => {
+            let local = super::shared_funding::available_with_conn(conn,claimed.account_id,Some(claimed.intent_id),chrono::Utc::now().timestamp_millis())
+                .await.map_err(ExecuteError::Database)?;
+            let state = if let Some(view) = local {
+                super::funds::CollateralState {snapshot_min:view.baseline-view.debit,reserved_by_others:view.held,available:view.available}
+            } else {
             let Some((balance, allowance, read_sequence)) = collateral_read else {
                 return Err(ExecuteError::Database(
                     "a BUY admission must carry its venue collateral read".to_owned(),
                 ));
             };
-            let state = super::funds::record_snapshot_and_read_collateral(
+            super::funds::record_snapshot_and_read_collateral(
                 conn,
                 claimed.account_id,
                 balance,
@@ -1322,7 +1357,8 @@ async fn reverify_admission(
                 Some(claimed.intent_id),
                 read_sequence,
             )
-            .await?;
+            .await?
+            };
             let required = planned_principal + planned_fee;
             if required > state.available {
                 eprintln!(
@@ -1673,6 +1709,12 @@ pub async fn cancel_expired_intent(pool: &SqlitePool, intent_id: i64) -> Result<
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
 
+    // Only prepared-and-never-submitted attempts were rejected above. The
+    // funding helper retains any responsibility that could have crossed the
+    // boundary. Release and cancellation must roll back together.
+    super::shared_funding::release_unsent_with_conn(&mut tx, intent_id)
+        .await
+        .map_err(ExecuteError::Database)?;
     tx.commit()
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))
@@ -1683,6 +1725,7 @@ pub async fn reject_pre_submit_intent(
     intent_id: i64,
     reason: &str,
 ) -> Result<(), ExecuteError> {
+    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(|e|ExecuteError::Database(e.to_string()))?;
     sqlx::query(
         "UPDATE copy_intents SET status = 'rejected', rejection_reason = ?, reserved_qty = '0', \
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
@@ -1690,10 +1733,11 @@ pub async fn reject_pre_submit_intent(
     )
     .bind(reason)
     .bind(intent_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
-    .map(|_| ())
-    .map_err(|error| ExecuteError::Database(error.to_string()))
+    .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    super::shared_funding::release_unsent_with_conn(&mut tx,intent_id).await.map_err(ExecuteError::Database)?;
+    tx.commit().await.map_err(|e|ExecuteError::Database(e.to_string()))
 }
 
 /// Closes one already-overdue intent only when the database proves that no
@@ -1867,7 +1911,7 @@ pub(crate) async fn finalize_receipt_with_conn(
 ) -> Result<(), ExecuteError> {
 
     let row: (i64, i64, String, String, String) = sqlx::query_as(
-        "SELECT ci.account_id, ci.leader_id, ci.token_id, ci.side, oa.accounted_filled_qty FROM copy_intents ci JOIN order_attempts oa ON oa.id = ? WHERE ci.id = ?",
+        "SELECT ci.account_id, ci.leader_id, ci.token_id, ci.side, oa.accounted_filled_qty FROM copy_intents ci JOIN order_attempts oa ON oa.id = ? AND oa.intent_id=ci.id WHERE ci.id = ?",
     )
     .bind(attempt_id)
     .bind(intent_id)
@@ -1875,6 +1919,8 @@ pub(crate) async fn finalize_receipt_with_conn(
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
     let (account_id, leader_id, token_id, side, accounted_so_far) = row;
+    super::shared_funding::apply_receipt_with_conn(conn,intent_id,attempt_id,receipt)
+        .await.map_err(ExecuteError::Database)?;
     let side = Side::from_str(&side).ok_or(ExecuteError::InvalidSide)?;
     let accounted_so_far: Decimal = accounted_so_far
         .parse()
@@ -2384,6 +2430,7 @@ mod tests {
         .expect("event must insert");
 
         let snapshot = PolicySnapshot {
+            execution_strategy: None,
             max_signal_age_seconds: 3600,
             decision_window_seconds: 300,
             price_tolerance_bps: 0,
@@ -2853,6 +2900,7 @@ mod tests {
             // fixed-share policy is an absolute per-trade target, not a ratio.
             let intent = seed_pending_intent(&db, 1, "123456", "BUY", "3", price).await;
             let snapshot = PolicySnapshot {
+                execution_strategy: None,
                 max_signal_age_seconds: 3600,
                 decision_window_seconds: 300,
                 price_tolerance_bps: 0,
@@ -2907,6 +2955,7 @@ mod tests {
         // Leader traded 75 outcome tokens at 0.40 -> ratio=0.2 -> 15 shares.
         let intent = seed_pending_intent(&db, 1, "123456", "BUY", "75", "0.40").await;
         let snapshot = PolicySnapshot {
+            execution_strategy: None,
             max_signal_age_seconds: 3600,
             decision_window_seconds: 300,
             price_tolerance_bps: 0,
@@ -3180,7 +3229,8 @@ mod tests {
             let fee: String = sqlx::query_scalar("SELECT planned_fee_usdc FROM copy_intents WHERE id = ?")
                 .bind(intent).fetch_one(&*db).await.unwrap();
             let fees = crate::venue::fees::TakerFees { rate: reader.fee_rate, exponent: 1 };
-            assert_eq!(d(&fee), fees.maximum_for_budget(d(budget), d("0.001")).unwrap());
+            assert_eq!(d(&fee), fees.maximum_for_budget(d(budget), d("0.001")).unwrap()
+                .round_dp_with_strategy(6, RoundingStrategy::ToPositiveInfinity));
             assert_ne!(d(&fee), fees.maximum_for_budget(d(budget), d("0.01")).unwrap());
             assert_eq!(crate::copytrading::prepare::construction_amount(&decision).unwrap(),
                 crate::venue::execution_contract::ClobOrderAmount::BuyMakerUsdc(d(budget)));
@@ -3326,6 +3376,7 @@ mod tests {
         seed_leader(&db, 1).await;
         let intent = seed_pending_intent(&db, 1, "123456", "BUY", "10", "0.50").await;
         let snapshot = PolicySnapshot {
+            execution_strategy: None,
             max_signal_age_seconds: 3600,
             decision_window_seconds: 300,
             price_tolerance_bps: 0,
@@ -3367,6 +3418,7 @@ mod tests {
         seed_leader(&db, 1).await;
         let intent = seed_pending_intent(&db, 1, "123456", "BUY", "3", "0.58").await;
         let snapshot = PolicySnapshot {
+            execution_strategy: None,
             max_signal_age_seconds: 3600,
             decision_window_seconds: 300,
             price_tolerance_bps: 0,
@@ -3425,6 +3477,7 @@ mod tests {
         assert_eq!(lot_qty(&db, 1, "up-token").await, Decimal::new(50, 0));
 
         let balanced_policy = PolicySnapshot {
+            execution_strategy: None,
             maker_floor_below_leader: None,
             maker_floor_mode: None,
             max_signal_age_seconds: 3600,
@@ -3770,6 +3823,7 @@ mod tests {
         seed_leader(&db, 1).await;
         let intent = seed_pending_intent(&db, 1, "123456", "BUY", "100", "0.58").await;
         let snapshot = PolicySnapshot {
+            execution_strategy: None,
             max_signal_age_seconds: 3600,
             decision_window_seconds: 300,
             price_tolerance_bps: 0,

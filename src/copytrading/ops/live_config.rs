@@ -18,6 +18,7 @@ use sqlx::SqlitePool;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveAccount {
+    pub execution_strategy: Option<String>,
     pub id: i64,
     pub label: String,
     pub signing_address: String,
@@ -111,8 +112,9 @@ impl LiveConfig {
 }
 
 pub async fn load_live_config(pool: &SqlitePool) -> Result<LiveConfig, sqlx::Error> {
-    let accounts: Vec<(i64, String, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT id, label, signing_address, funder_address, signature_type \
+    type AccountRow=(i64, String, String, Option<String>, String,Option<String>);
+    let accounts: Vec<AccountRow> = sqlx::query_as(
+        "SELECT id, label, signing_address, funder_address, signature_type,execution_strategy \
          FROM accounts ORDER BY id",
     )
     .fetch_all(pool)
@@ -120,7 +122,8 @@ pub async fn load_live_config(pool: &SqlitePool) -> Result<LiveConfig, sqlx::Err
     let accounts = accounts
         .into_iter()
         .map(
-            |(id, label, signing_address, funder_address, signature_type)| LiveAccount {
+            |(id, label, signing_address, funder_address, signature_type,execution_strategy)| LiveAccount {
+                execution_strategy,
                 id,
                 label,
                 signing_address,
@@ -193,6 +196,8 @@ struct UnifiedConfig<'a> {
 
 #[derive(Debug, Serialize)]
 struct AccountOut<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_strategy: Option<&'a str>,
     label: &'a str,
     signature_type: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -298,6 +303,7 @@ pub fn export_unified_json(
     }
     let unified = UnifiedConfig {
         account: AccountOut {
+            execution_strategy: account.execution_strategy.as_deref(),
             label: &account.label,
             signature_type: &account.signature_type,
             funder_address: account.funder_address.as_deref(),
@@ -390,6 +396,7 @@ mod tests {
         plain.price_tolerance_bps = 300;
         TradingConfig {
             account: AccountConfigInput {
+                execution_strategy: None,
                 label: "test-account".to_owned(),
                 signature_type: "proxy".to_owned(),
                 funder_address: Some("0x00000000000000000000000000000000000000bb".to_owned()),

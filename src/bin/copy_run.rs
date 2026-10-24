@@ -95,6 +95,7 @@ mod live {
 
         let _lock = EngineLock::acquire_for_database(&db_path)?;
         let pool = polycopy_engine::copytrading::open_and_migrate(&db_path).await?;
+        polycopy_engine::copytrading::shared_funding::recover_after_restart(&pool).await?;
         verify_schedule_compatible_with_pending_work(&pool).await?;
         verify_single_allowed_leader_scope(&pool, &limits.allowed_leader_ids).await?;
         let adapter = IntlClobCopyAdapter::from_env().await?;

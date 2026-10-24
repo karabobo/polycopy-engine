@@ -69,6 +69,8 @@ pub struct TradingConfig {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct AccountConfigInput {
+    #[serde(default)]
+    pub execution_strategy: Option<super::strategy::ExecutionStrategy>,
     pub label: String,
     pub signature_type: String,
     #[serde(default)]
@@ -263,7 +265,7 @@ pub async fn apply_trading_config(
     .await
     .map_err(ConfigError::Database)?;
 
-    let (account_id, account_change) = match existing_account {
+    let (account_id, mut account_change) = match existing_account {
         None => {
             let inserted = sqlx::query(
                 "INSERT INTO accounts (label, signing_address, funder_address, signature_type) \
@@ -288,8 +290,10 @@ pub async fn apply_trading_config(
                 let work_count: i64 = sqlx::query_scalar(
                     "SELECT (SELECT COUNT(*) FROM copy_intents WHERE account_id = ?) \
                      + (SELECT COUNT(*) FROM reconciliation_cases WHERE account_id = ?) \
-                     + (SELECT COUNT(*) FROM position_lots WHERE account_id = ?)",
+                     + (SELECT COUNT(*) FROM position_lots WHERE account_id = ?)
+                     + (SELECT COUNT(*) FROM shared_funding_accounts WHERE account_id = ?)",
                 )
+                .bind(id)
                 .bind(id)
                 .bind(id)
                 .bind(id)
@@ -314,6 +318,11 @@ pub async fn apply_trading_config(
             }
         }
     };
+
+    let strategy=config.account.execution_strategy.map(|v|v.as_str());
+    let changed=sqlx::query("UPDATE accounts SET execution_strategy=? WHERE id=? AND execution_strategy IS NOT ?")
+        .bind(strategy).bind(account_id).bind(strategy).execute(&mut *tx).await.map_err(ConfigError::Database)?.rows_affected();
+    if changed>0 && account_change==ChangeKind::Unchanged {account_change=ChangeKind::Updated;}
 
     sqlx::query(
         "INSERT OR IGNORE INTO execution_schedule \
@@ -1039,6 +1048,7 @@ mod tests {
     fn config_with_one_leader(max_order_notional: &str) -> TradingConfig {
         TradingConfig {
             account: AccountConfigInput {
+                execution_strategy: None,
                 label: "test-account".to_owned(),
                 signature_type: "gnosis_safe".to_owned(),
                 funder_address: Some("0x2222222222222222222222222222222222222222".to_owned()),
