@@ -690,3 +690,14 @@ async fn direct_reprice_requires_observation_strictly_after_cancel_ack() {
         "same timestamp cannot prove ordering across cancellation"
     );
 }
+
+#[tokio::test]
+async fn direct_reprice_quantity_only_confirmation_does_not_invent_exact_cash_debit() {
+    let (db,id,venue)=fixture().await;let start=Utc::now();request_cancel(&db,id,&venue,start).await;
+    venue.set_order_status("CANCELED");venue.with_size_matched(Decimal::new(2000001,6));
+    step(&db,id,&venue,start+chrono::Duration::seconds(3)).await;
+    let (debit,held):(String,String)=sqlx::query_as("SELECT r.debit,h.amount FROM shared_funding_receipts r JOIN post_only_cancel_holds h ON h.attempt_id=r.attempt_id WHERE r.intent_id=?")
+        .bind(id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(debit,"0","matched shares do not prove the exact six-decimal cash settlement");
+    assert_eq!(held.parse::<Decimal>().unwrap(),Decimal::new(240,2),"retain the full old cash obligation until chain proof supplies actual principal");
+}
