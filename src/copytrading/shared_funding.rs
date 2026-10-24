@@ -212,6 +212,9 @@ pub async fn available_with_conn(
             .checked_add(decimal(&value)?)
             .ok_or("funding hold overflow")?;
     }
+    let cancelled: Vec<String> = sqlx::query_scalar("SELECT amount FROM post_only_cancel_holds WHERE account_id=? AND retired=0")
+        .bind(account_id).fetch_all(&mut *conn).await.map_err(db)?;
+    for amount in cancelled { held = held.checked_add(decimal(&amount)?).ok_or("cancel hold overflow")?; }
     Ok(Some(Availability {
         epoch,
         revision: row.get("revision"),
@@ -382,12 +385,17 @@ pub async fn apply_receipt_with_conn(
         // Keep the evidence globally associated with its original attempt;
         // the next reconciliation must account for this newly uncovered sum.
     }
-    let held: String =
+    let cancelled: Option<String> = sqlx::query_scalar("SELECT amount FROM post_only_cancel_holds WHERE attempt_id=?")
+        .bind(attempt_id).fetch_optional(&mut *conn).await.map_err(db)?;
+    if cancelled.is_some() {
+        invalidate_with_conn(conn, account_id, "new receipt fact after cancellation confirmation").await?;
+    }
+    let held: String = if let Some(amount) = &cancelled { amount.clone() } else {
         sqlx::query_scalar("SELECT amount FROM shared_funding_holds WHERE intent_id=?")
             .bind(intent_id)
             .fetch_one(&mut *conn)
             .await
-            .map_err(db)?;
+            .map_err(db)? };
     let held = decimal(&held)?;
     let delta = debit - old_debit;
     if delta > held {
@@ -396,8 +404,13 @@ pub async fn apply_receipt_with_conn(
     sqlx::query("UPDATE shared_funding_receipts SET filled_qty=?,debit=?,pending_credit=?,retired=0 WHERE attempt_id=?")
         .bind(receipt.filled_qty().to_string()).bind(debit.to_string()).bind(credit.to_string()).bind(attempt_id)
         .execute(&mut *conn).await.map_err(db)?;
+    if cancelled.is_some() {
+        sqlx::query("UPDATE post_only_cancel_holds SET amount=?,retired=0 WHERE attempt_id=?")
+            .bind((held-delta).max(Decimal::ZERO).to_string()).bind(attempt_id).execute(&mut *conn).await.map_err(db)?;
+    } else {
     sqlx::query("UPDATE shared_funding_holds SET amount=?,phase=CASE WHEN phase='retired' THEN phase ELSE 'settled' END WHERE intent_id=?")
         .bind((held-delta).max(Decimal::ZERO).to_string()).bind(intent_id).execute(&mut *conn).await.map_err(db)?;
+    }
     revise(conn, account_id).await
 }
 

@@ -204,6 +204,8 @@ fn admission_is_closed(gate: Option<&Arc<SupervisorGate>>) -> bool {
 }
 
 impl SubmitAttemptMarker for OwnedPersistentSubmitMarker {
+    fn allows_repricing(&self) -> bool { !admission_is_closed(self.gate.as_ref()) }
+
     fn mark_submitting<'a>(
         &'a self,
         pool: &'a SqlitePool,
@@ -235,6 +237,8 @@ impl SubmitAttemptMarker for OwnedPersistentSubmitMarker {
 }
 
 impl SubmitAttemptMarker for PersistentSubmitMarker<'_> {
+    fn allows_repricing(&self) -> bool { !admission_is_closed(self.gate.as_ref()) }
+
     fn mark_submitting<'a>(
         &'a self,
         pool: &'a SqlitePool,

@@ -776,6 +776,11 @@ impl EnvelopeFactory for FailingEnvelopeFactory {
 }
 
 impl CopyExecution for FakeVenue {
+    async fn cancel_order(&self, id: &OrderId) -> Result<OrderId, String> {
+        self.cancel_count.fetch_add(1, Ordering::SeqCst);
+        Ok(id.clone())
+    }
+
     #[allow(clippy::manual_async_fn)]
     fn position_for_token_strict(
         &self,

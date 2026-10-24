@@ -160,6 +160,13 @@ fn default_fak_order_type() -> String {
 /// code**. A real implementation would sign and POST a live order -- see
 /// `copytrading::reconcile`'s module doc comment.
 pub trait CopyExecution {
+    /// Authenticated exact-order acknowledgement only. This is not evidence
+    /// of final matched quantity; callers must subsequently query the order.
+    fn cancel_order(&self, _order_id: &OrderId)
+        -> impl std::future::Future<Output = Result<OrderId, String>> + Send {
+        async { Err("authenticated cancellation unavailable".into()) }
+    }
+
     fn position_for_token_strict(
         &self,
         token_id: &str,

@@ -2,6 +2,8 @@
 //! claim/size/prepare/submit primitives. Tests use fakes; they never contact
 //! the venue.
 
+pub(crate) mod post_only_repricing;
+
 use chrono::{DateTime, Utc};
 use crate::copytrading::book_observation::{observe_book, BookObservation};
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -235,6 +237,9 @@ pub trait EnvelopeFactory {
 }
 
 pub trait SubmitAttemptMarker {
+    /// Unknown marker implementations do not authorize cancellation writes.
+    fn allows_repricing(&self) -> bool { false }
+
     fn mark_submitting<'a>(
         &'a self,
         pool: &'a SqlitePool,
@@ -256,6 +261,10 @@ pub struct StandardSubmitAttemptMarker {
 }
 
 impl SubmitAttemptMarker for StandardSubmitAttemptMarker {
+    fn allows_repricing(&self) -> bool {
+        self.gate.as_ref().is_none_or(|gate| gate.admission_is_open())
+    }
+
     fn mark_submitting<'a>(
         &'a self,
         pool: &'a SqlitePool,
@@ -630,7 +639,7 @@ where
         ));
     }
     let market_span = super::timing::span(super::timing::Stage::Market);
-    let market = envelopes
+    let mut market = envelopes
         .market_spec_for_gtd(condition_id)
         .await
         .map_err(MakerOnlyError::MarketSpec)?;
@@ -653,6 +662,12 @@ where
             (policy, envelopes.fetch_best_ask_for_maker_only(&decision.token_id, leader_price).await)
         }
     };
+    if policy.execution_strategy.as_deref() == Some("post_only_gtd_v1") {
+        if let Some(expiry) = sqlx::query_scalar::<_, String>("SELECT original_expiry FROM post_only_repricing WHERE intent_id=?")
+            .bind(claimed.intent_id).fetch_optional(pool).await.map_err(|e|MakerOnlyError::Prepare(e.to_string()))? {
+            market.expires_at = expiry.parse().map_err(|_|MakerOnlyError::Prepare("invalid original GTD expiry".into()))?;
+        }
+    }
     let book = book.map_err(MakerOnlyError::BestAsk)?;
     let is_buy=decision.side==super::execute::Side::Buy;
     let opposite=if is_buy {book.best_ask} else {book.best_bid}
@@ -726,6 +741,12 @@ where
         } else {
             MakerOnlyError::Prepare(message)
         })?;
+    if policy.execution_strategy.as_deref() == Some("post_only_gtd_v1") {
+        sqlx::query("INSERT OR IGNORE INTO post_only_repricing(intent_id,original_qty,original_limit,original_budget,original_expiry,last_action_ms) VALUES(?,?,?,?,?,?)")
+            .bind(claimed.intent_id).bind(decision.qty.to_string()).bind(decision.limit_price.to_string())
+            .bind(decision.buy_budget.unwrap_or(Decimal::ZERO).to_string()).bind(market.expires_at.to_rfc3339())
+            .bind(now.timestamp_millis()).execute(&mut *tx).await.map_err(|e|MakerOnlyError::Prepare(e.to_string()))?;
+    }
     tx.commit().await.map_err(|e|MakerOnlyError::Prepare(e.to_string()))?;
     let envelope = envelopes
         .prepare_post_only_gtd(&priced_decision, market.expires_at)
@@ -1080,8 +1101,8 @@ where
         let observation = execution
             .order_for_receipt(&crate::venue::types::OrderId(order_id.clone()))
             .await;
-        return poll_resting_gtd(
-            pool,
+        return post_only_repricing::apply_with_repricing(
+            pool, balance_reader, execution, envelopes, marker,
             GtdStatusFetch {
                 intent_id: claimed.intent_id,
                 attempt_id: attempt.id,
@@ -1089,10 +1110,13 @@ where
                 observed_at: Utc::now(),
                 observation,
             },
-            attempt,
             now,
         )
         .await;
+    }
+    if let Some(outcome) = post_only_repricing::resume_ready(
+        pool, balance_reader, execution, envelopes, marker, claimed, now).await? {
+        return Ok(outcome);
     }
     let window_count = attempts_in_window(pool, claimed.intent_id).await?;
     match permitted_recovery_action(&attempt.status, true, window_count) {

@@ -302,6 +302,8 @@ pub(super) async fn apply_transaction(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+    sqlx::query("UPDATE post_only_cancel_holds SET amount='0',retired=1 WHERE account_id=?")
+        .bind(fresh.account_id).execute(&mut *tx).await.map_err(db)?;
     sqlx::query("INSERT INTO shared_funding_epochs(account_id,epoch,block_number,block_hash,baseline,proof_json) VALUES(?,?,?,?,?,?)")
         .bind(fresh.account_id).bind(epoch).bind(proof.anchor().number as i64).bind(&proof.anchor().hash).bind(baseline.to_string())
         .bind(serde_json::to_string(proof).map_err(|_|"cannot encode funding proof")?).execute(&mut *tx).await.map_err(db)?;
