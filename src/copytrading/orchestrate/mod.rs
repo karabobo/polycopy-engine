@@ -1759,12 +1759,18 @@ where
         .mark_submitting(pool, intent_id, attempt.id, now)
         .await
     {
-        // The supervisor closed admission while this intent was in flight --
-        // most often because the realtime link dropped or the circuit breaker
-        // opened while the order was waiting on a lock or a balance read. It
-        // is a refusal to act *now*: the attempt closes out, the intent stays
-        // runnable, and nothing is rejected, retried or fused. Treating it as
-        // a fault would be the opposite of what the gate is for.
+        // The supervisor or the funding ledger closed admission while this
+        // intent was in flight -- most often because the realtime link dropped,
+        // the circuit breaker opened, the health lease expired, or another
+        // lane's reconciliation closed the gate while this order was waiting
+        // on a lock or a balance read. It is a refusal to act *now*, not a
+        // failed attempt: keep the prepared attempt and its durable decision
+        // so a later round can submit it, and release only the non-funding
+        // pre-boundary reservation. Rejecting the attempt here stranded the
+        // in_progress intent: the recovery scheduler drops rejected attempts,
+        // planning is skipped while admission is closed, no expiry sweeper
+        // existed, and the in_progress row kept the ledger non-quiescent, so
+        // reconciliation could never reopen the gate.
         if matches!(
             error,
             OrchestrateError::Persistent(
@@ -1777,7 +1783,6 @@ where
                 "submission admission is closed",
             )
             .await?;
-            mark_attempt_rejected(pool, intent_id, attempt.id, &error.to_string()).await?;
             return Ok(OrchestrateOutcome::NotAdmitted);
         }
         if matches!(error, OrchestrateError::Persistent(
