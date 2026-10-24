@@ -254,7 +254,8 @@ pub(super) async fn apply_transaction(
             return Err("funding proof does not exactly cover each accounted obligation".into());
         }
         sqlx::query("INSERT INTO shared_funding_receipts(attempt_id,intent_id,account_id,epoch,filled_qty,debit,pending_credit,retired) VALUES(?,?,?,?,?,?,?,1)
-            ON CONFLICT(attempt_id) DO UPDATE SET retired=1")
+            ON CONFLICT(attempt_id) DO UPDATE SET filled_qty=excluded.filled_qty,
+                debit=excluded.debit,pending_credit=excluded.pending_credit,retired=1")
             .bind(obligation.attempt_id).bind(obligation.intent_id).bind(fresh.account_id).bind(fresh.epoch).bind(&obligation.filled_qty)
             .bind(if obligation.envelope.side=="BUY" {principal.to_string()} else {"0".into()})
             .bind(if obligation.envelope.side=="SELL" {principal.to_string()} else {"0".into()}).execute(&mut *tx).await.map_err(db)?;

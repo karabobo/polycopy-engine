@@ -6191,3 +6191,130 @@ async fn explicit_fak_version_keeps_fak_first_even_with_legacy_maker_flag() {
     assert_eq!(venue.fak_prepare_count.load(Ordering::SeqCst),1);
     let kind:String=sqlx::query_scalar("SELECT json_extract(envelope_json,'$.order_type') FROM order_attempts WHERE intent_id=?").bind(intent).fetch_one(&db.pool).await.unwrap();assert_eq!(kind,"FAK");
 }
+
+#[tokio::test]
+async fn funding_regression_closed_admission_still_allows_read_only_fak_recovery() {
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    let intent = seed_pending_buy(&db).await;
+    let venue = FakeVenue::succeeding(Decimal::from(5));
+    execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::from(100)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        intent,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM position_lots")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE order_attempts SET status='accepted',accounted_filled_qty='0' WHERE intent_id=?",
+    )
+    .bind(intent)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE copy_intents SET status='in_progress' WHERE id=?")
+        .bind(intent)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO shared_funding_accounts(account_id,gate,reason,binding_json,baseline) VALUES(1,'ready','synthetic fixture','{}','100')").execute(&db.pool).await.unwrap();
+    crate::copytrading::shared_funding::recover_after_restart(&db.pool)
+        .await
+        .unwrap();
+    let receipt =
+        OrderReceipt::from_fak_buy_budget(Decimal::from(5), Decimal::from(5), Decimal::from(5))
+            .unwrap();
+    let recovered = FakeVenue::pre_accepted_with_receipt(receipt);
+    let outcome = execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::from(100)),
+        &recovered,
+        &recovered,
+        &EmptyHistory,
+        intent,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.prepare_count.load(Ordering::SeqCst), 0);
+    assert_eq!(recovered.submit_count.load(Ordering::SeqCst), 0);
+    assert!(
+        !crate::copytrading::shared_funding::admission_open(&db.pool, 1)
+            .await
+            .unwrap()
+    );
+    let qty: String = sqlx::query_scalar(
+        "SELECT qty FROM position_lots WHERE account_id=1 AND token_id='123456'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(qty.parse::<Decimal>().unwrap(), Decimal::from(5));
+    assert_eq!(
+        outcome,
+        OrchestrateOutcome::Filled {
+            filled_qty: Decimal::from(5)
+        },
+        "closed admission must not block read-only recovery"
+    );
+}
+
+#[tokio::test]
+async fn funding_regression_closed_gate_never_prepares_or_resubmits() {
+    for status in ["pending", "prepared", "rejected"] {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let intent = seed_pending_buy(&db).await;
+        let venue = FakeVenue::succeeding(Decimal::from(5));
+        if status != "pending" {
+            execute_one_intent(
+                &db,
+                &FixedBalance(Decimal::from(100)),
+                &venue,
+                &venue,
+                &EmptyHistory,
+                intent,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+            sqlx::query("UPDATE order_attempts SET status=? WHERE intent_id=?")
+                .bind(status)
+                .bind(intent)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE copy_intents SET status='in_progress' WHERE id=?")
+                .bind(intent)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO shared_funding_accounts(account_id,gate,reason,binding_json) VALUES(1,'maintenance','test gate','{}')").execute(&db.pool).await.unwrap();
+        let fresh = FakeVenue::succeeding(Decimal::from(5));
+        let outcome = execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::from(100)),
+            &fresh,
+            &fresh,
+            &EmptyHistory,
+            intent,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, OrchestrateOutcome::NotAdmitted, "{status}");
+        assert_eq!(fresh.prepare_count.load(Ordering::SeqCst), 0);
+        assert_eq!(fresh.submit_count.load(Ordering::SeqCst), 0);
+    }
+}

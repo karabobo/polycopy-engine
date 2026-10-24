@@ -1707,6 +1707,12 @@ pub async fn cancel_expired_intent(pool: &SqlitePool, intent_id: i64) -> Result<
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
 
+    // Only prepared-and-never-submitted attempts were rejected above. The
+    // funding helper retains any responsibility that could have crossed the
+    // boundary. Release and cancellation must roll back together.
+    super::shared_funding::release_unsent_with_conn(&mut tx, intent_id)
+        .await
+        .map_err(ExecuteError::Database)?;
     tx.commit()
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))

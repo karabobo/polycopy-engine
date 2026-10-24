@@ -568,3 +568,139 @@ async fn killed_process_preserves_committed_holds_and_rolls_back_partial_account
         }
     }
 }
+
+#[tokio::test]
+async fn funding_regression_expired_unsent_hold_is_released() {
+    let pool = seed().await;
+    reserve(&pool, 1, "40").await.unwrap();
+    crate::copytrading::execute::cancel_expired_intent(&pool, 1)
+        .await
+        .unwrap();
+    let view = state(&pool).await;
+    assert_eq!(
+        view.available,
+        d("100"),
+        "an unsent expired decision must release its hold"
+    );
+    crate::copytrading::execute::cancel_expired_intent(&pool, 1)
+        .await
+        .unwrap();
+    assert_eq!(state(&pool).await.available, d("100"));
+}
+#[tokio::test]
+async fn funding_regression_covered_principal_enrichment_does_not_debit_again() {
+    use crate::venue::funding_evidence::{Anchor, CashSettlement};
+    let pool = seed().await;
+    reserve(&pool, 1, "40").await.unwrap();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    mark_submitting_with_conn(&mut tx, 1, 1, 1000)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE order_attempts SET status='accepted',submission_started_at='2026-01-01T00:00:00Z' WHERE id=1").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let receipt = OrderReceipt::new(d("56"), d("56"), d("56"), Decimal::ZERO).unwrap();
+    crate::copytrading::execute::finalize_receipt(&pool, 1, 1, &receipt)
+        .await
+        .unwrap();
+    let env = serde_json::json!({"token_id":"900001","side":"BUY","price":"0.5","size":"56","buy_budget_usdc":"28","buy_shares_exact":true,"salt":1,"order_type":"GTD","expires_at":"2026-01-01T00:05:00Z","post_only":true,"expected_taker_order_id":format!("0x{}","d".repeat(64)),"signed_order_json":"{}"});
+    sqlx::query("UPDATE order_attempts SET envelope_json=? WHERE id=1")
+        .bind(env.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE accounts SET signing_address=?")
+        .bind(binding().signer)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shared_funding_accounts SET epoch=0,gate='maintenance',binding_json=?")
+        .bind(serde_json::to_string(&binding()).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql("DELETE FROM order_attempts WHERE id!=1; UPDATE copy_intents SET status='rejected' WHERE id!=1;").execute(&pool).await.unwrap();
+    let request = capture_reconciliation(&pool, 1).await.unwrap();
+    let proof = VerifiedReconciliation::fixture(
+        request,
+        "72",
+        Anchor {
+            number: 200,
+            hash: format!("0x{}", "c".repeat(64)),
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+        },
+        vec![CashSettlement {
+            attempt_id: 1,
+            transaction_hash: format!("0x{}", "e".repeat(64)),
+            log_index: 1,
+            block_hash: format!("0x{}", "c".repeat(64)),
+            shares: "56".into(),
+            principal: "28".into(),
+            fee: "0".into(),
+            cash_delta: "-28".into(),
+        }],
+    );
+    apply_reconciliation_evidence(&pool, &proof).await.unwrap();
+    let enriched = receipt.with_executed_principal(d("28")).unwrap();
+    crate::copytrading::execute::finalize_receipt(&pool, 1, 1, &enriched)
+        .await
+        .unwrap();
+    let row:(String,String,String,i64)=sqlx::query_as("SELECT f.gate,f.baseline,r.debit,r.retired FROM shared_funding_accounts f JOIN shared_funding_receipts r ON r.account_id=f.account_id WHERE r.attempt_id=1").fetch_one(&pool).await.unwrap();
+    assert!(
+        admission_open(&pool, 1).await.unwrap(),
+        "already covered principal enrichment must remain retired and must not close admission"
+    );
+    assert_eq!((row.1, row.2, row.3), ("72".into(), "28".into(), 1));
+    for _ in 0..2 {
+        crate::copytrading::execute::finalize_receipt(&pool, 1, 1, &enriched)
+            .await
+            .unwrap();
+    }
+    assert_eq!(state(&pool).await.available, d("72"));
+    let lots: String = sqlx::query_scalar("SELECT qty FROM position_lots WHERE token_id='900001'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(d(&lots), d("56"));
+    let additional = OrderReceipt::new(d("58"), d("58"), d("58"), Decimal::ZERO)
+        .unwrap()
+        .with_executed_principal(d("29"))
+        .unwrap();
+    crate::copytrading::execute::finalize_receipt(&pool, 1, 1, &additional)
+        .await
+        .unwrap();
+    assert!(
+        !admission_open(&pool, 1).await.unwrap(),
+        "a genuinely new settlement fact must still close admission"
+    );
+}
+
+#[tokio::test]
+async fn funding_regression_expiry_preserves_possible_submissions_and_rolls_back_on_failure() {
+    for status in ["submitting", "accepted", "uncertain"] {
+        let pool = seed().await;
+        reserve(&pool, 1, "40").await.unwrap();
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        mark_submitting_with_conn(&mut tx, 1, 1, 1000)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE order_attempts SET status=?,submission_started_at='2026-01-01T00:00:00Z' WHERE id=1").bind(status).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        crate::copytrading::execute::cancel_expired_intent(&pool, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            state(&pool).await.held,
+            d("40"),
+            "{status} must retain responsibility"
+        );
+    }
+    let pool = seed().await;
+    reserve(&pool, 1, "40").await.unwrap();
+    sqlx::raw_sql("CREATE TRIGGER fail_funding_release BEFORE UPDATE OF amount ON shared_funding_holds BEGIN SELECT RAISE(ABORT,'injected release failure'); END;").execute(&pool).await.unwrap();
+    assert!(crate::copytrading::execute::cancel_expired_intent(&pool, 1)
+        .await
+        .is_err());
+    let status:(String,String)=sqlx::query_as("SELECT i.status,a.status FROM copy_intents i JOIN order_attempts a ON a.intent_id=i.id WHERE i.id=1").fetch_one(&pool).await.unwrap();
+    assert_eq!(status, ("in_progress".into(), "prepared".into()));
+    assert_eq!(state(&pool).await.held, d("40"));
+}

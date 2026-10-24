@@ -860,11 +860,23 @@ where
         ));
     }
 
-    let account:i64=sqlx::query_scalar("SELECT account_id FROM copy_intents WHERE id=?").bind(intent_id)
-        .fetch_one(pool).await.map_err(|e|OrchestrateError::Execute(ExecuteError::Database(e.to_string())))?;
-    if !super::shared_funding::admission_open(pool,account).await.map_err(|e|OrchestrateError::Execute(ExecuteError::Database(e)))? {
+    let account: i64 = sqlx::query_scalar("SELECT account_id FROM copy_intents WHERE id=?")
+        .bind(intent_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+    let attempt = load_latest_attempt(pool, intent_id).await?;
+    if !super::shared_funding::admission_open(pool, account)
+        .await
+        .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error)))?
+        && !attempt.as_ref().is_some_and(|attempt| {
+            matches!(attempt.status.as_str(), "submitting" | "uncertain" | "accepted" | "finalized")
+        })
+    {
         return Ok(OrchestrateOutcome::NotAdmitted);
     }
+    // Closed funding admission permits only the query/finalize arms of the
+    // recovery matrix. Prepared and rejected attempts cannot reach a writer.
 
     let Some(claimed) = claim_or_resume_intent(pool, intent_id).await? else {
         return Ok(OrchestrateOutcome::NotClaimed);
@@ -874,7 +886,7 @@ where
         super::execute::Side::Sell => super::timing::mark_sell(),
     }
 
-    if let Some(attempt) = load_latest_attempt(pool, intent_id).await? {
+    if let Some(attempt) = attempt {
         return walk_existing_attempt(
             pool,
             balance_reader,
