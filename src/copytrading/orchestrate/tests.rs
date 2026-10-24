@@ -6402,3 +6402,67 @@ async fn maker_only_crossing_retry_reprices_up_after_book_moves_above_previous_m
         "the sizing ceiling must survive the maker attempt"
     );
 }
+
+/// A marker that refuses at the venue boundary exactly like a closed
+/// shared-funding admission (the durable submit marker maps ADMISSION_CLOSED
+/// to `PersistentError::AdmissionClosed`).
+struct AdmissionClosedMarker;
+
+impl SubmitAttemptMarker for AdmissionClosedMarker {
+    fn mark_submitting<'a>(
+        &'a self,
+        _pool: &'a SqlitePool,
+        _intent_id: i64,
+        _attempt_id: i64,
+        _now: DateTime<Utc>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), OrchestrateError>> + Send + 'a>> {
+        Box::pin(async {
+            Err(OrchestrateError::Persistent(
+                crate::copytrading::persistent::PersistentError::AdmissionClosed,
+            ))
+        })
+    }
+}
+
+/// A closed admission is a refusal to act now, not a failed attempt. Rejecting
+/// the prepared attempt here stranded the intent: the recovery scheduler drops
+/// rejected attempts while admission is closed, planning is skipped, and the
+/// still-in_progress intent keeps the ledger non-quiescent so reconciliation
+/// can never reopen the gate. The attempt must stay `prepared` for a later
+/// round, with no submit request issued.
+#[tokio::test]
+async fn closed_admission_at_submit_boundary_keeps_the_prepared_attempt_for_retry() {
+    let (db, id, _cfg) = ratio_fak_fixture("38.46").await;
+    let venue = FakeVenue::succeeding(Decimal::new(5, 0));
+    let outcome = execute_one_intent_with_marker(
+        &db,
+        &FixedBalance(Decimal::new(100, 0)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        &AdmissionClosedMarker,
+        id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, OrchestrateOutcome::NotAdmitted);
+    assert_eq!(
+        venue.submit_count.load(Ordering::SeqCst),
+        0,
+        "a closed admission must not reach the venue"
+    );
+    let (attempt_status, intent_status): (String, String) = sqlx::query_as(
+        "SELECT a.status, i.status FROM order_attempts a JOIN copy_intents i ON i.id = a.intent_id \
+         WHERE a.intent_id = ? ORDER BY a.attempt_number DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (attempt_status.as_str(), intent_status.as_str()),
+        ("prepared", "in_progress"),
+        "the durable decision must survive a transient admission refusal"
+    );
+}
