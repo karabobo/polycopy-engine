@@ -1050,3 +1050,36 @@ async fn closed_admission_during_sizing_is_a_refusal_not_a_database_error() {
         .unwrap();
     assert_eq!(holds, 0, "a refused admission must not take a hold");
 }
+
+/// The renewal loop is inert until an account is enrolled and its gate is
+/// `ready`; health evidence can never reopen a closed gate. This keeps the
+/// production hook harmless for the current, non-enrolled account.
+#[tokio::test]
+async fn health_renewal_is_a_noop_without_a_ready_enrolled_account() {
+    use crate::copytrading::funding_health::{renew_once_with, RenewalOutcome};
+    struct NeverProver;
+    #[async_trait::async_trait]
+    impl crate::copytrading::funding_health::HealthProver for NeverProver {
+        async fn prove(
+            &self,
+            _: crate::venue::funding_evidence::HealthRequest,
+        ) -> Result<crate::venue::funding_evidence::VerifiedHealth, String> {
+            panic!("health proof must not run without a ready enrolled account")
+        }
+    }
+    let pool = seed().await;
+    assert_eq!(
+        renew_once_with(&pool, 999, &NeverProver).await.unwrap(),
+        RenewalOutcome::NotEnrolled,
+        "an account without a funding row has nothing to renew"
+    );
+    sqlx::query("UPDATE shared_funding_accounts SET gate='maintenance' WHERE account_id=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        renew_once_with(&pool, 1, &NeverProver).await.unwrap(),
+        RenewalOutcome::NotEnrolled,
+        "health cannot renew a gate that is not ready"
+    );
+}

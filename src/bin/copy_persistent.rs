@@ -126,6 +126,66 @@ mod live {
         let window_warmer =
             polycopy_engine::copytrading::metadata_warmer::spawn_window_warmer(pool.clone(), adapter.clone());
         let _warmer_guard = WarmerGuard(ingest_warmer, window_warmer);
+        // Shared-funding health renewal runs off the signal-to-submit path and
+        // only when an operator configured the two evidence RPC providers. It
+        // renews the 30 s admission lease; it can never raise the baseline or
+        // reopen a closed gate. A missing configuration leaves the module
+        // inactive and admission closed by the ordinary lease expiry.
+        let _health_renewal = match env::var("POLYCOPY_FUNDING_RPC_URLS") {
+            Ok(raw) => {
+                let endpoints: Vec<String> = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|endpoint| !endpoint.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                let rpc = Arc::new(
+                    polycopy_engine::venue::gtd_chain_evidence::Rpc::new(endpoints).map_err(
+                        |error| {
+                            RunnerError::Other(format!(
+                                "funding health RPC setup failed: {error}"
+                            ))
+                        },
+                    )?,
+                );
+                let seconds = env::var("POLYCOPY_FUNDING_HEALTH_SECONDS")
+                    .ok()
+                    .and_then(|raw| raw.parse::<u64>().ok())
+                    .unwrap_or(
+                        polycopy_engine::copytrading::funding_health::DEFAULT_HEALTH_RENEWAL_SECONDS,
+                    );
+                // The lease is 30 s; renewing at or beyond it would flap
+                // admission, so the effective interval stays well inside it.
+                let interval = Duration::from_secs(seconds.clamp(1, 20));
+                let pool = pool.clone();
+                let account_id = config.account_id;
+                let adapter = Arc::new(adapter.clone());
+                Some(tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(interval);
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        ticker.tick().await;
+                        let prover =
+                            polycopy_engine::copytrading::funding_health::RpcHealthProver {
+                                rpc: rpc.as_ref(),
+                                reader: adapter.read_adapter(),
+                            };
+                        if let Err(error) =
+                            polycopy_engine::copytrading::funding_health::renew_once_with(
+                                &pool, account_id, &prover,
+                            )
+                            .await
+                        {
+                            eprintln!(
+                                "shared funding health renewal failed for account \
+                                 {account_id}: {error}"
+                            );
+                        }
+                    }
+                }))
+            }
+            Err(_) => None,
+        };
         let ingest = Arc::new(
             spawn_supervised_ingest_with_prefetch(
                 pool.clone(),

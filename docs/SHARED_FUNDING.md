@@ -17,10 +17,14 @@ transaction, before the envelope exists.
 
 The module provides account-wide cash reservations, idempotent receipt debits,
 evidence-bound baseline replacement, and fail-closed recovery. Both versioned
-strategies use these same transactions. This delivery deliberately excludes new
-operator commands, automatic startup rebasing and a background lifecycle that
-would enable an account. Those integrations require a separate review before
-any live account can use local funding authority.
+strategies use these same transactions. The operator enrollment/rebase/health
+commands are still separate work; the only lifecycle wired so far is lease
+renewal. `copy_persistent` starts it only when `POLYCOPY_FUNDING_RPC_URLS`
+(two or more comma-separated HTTPS endpoints) is set; the interval defaults to
+10 s and is clamped to 1-20 s, well inside the 30 s lease. Renewal proves
+health with both providers and the authenticated venue snapshot, then only
+extends freshness: it never raises the baseline or reopens a gate that is not
+`ready`. Without that configuration, or before enrollment, the loop is inert.
 
 ## Cash responsibilities
 

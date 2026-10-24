@@ -56,6 +56,9 @@ pub mod funds;
 #[cfg(feature = "execute")]
 pub mod shared_funding;
 
+#[cfg(all(feature = "execute", feature = "intl_clob"))]
+pub mod funding_health;
+
 #[cfg(feature = "ingest")]
 pub mod ingest;
 
