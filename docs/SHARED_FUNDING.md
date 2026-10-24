@@ -163,6 +163,10 @@ strategy selection or schema migration.
 
 Omitting the version preserves legacy per-leader BUY maker-only behavior and
 SELL FAK. Changing account configuration does not change existing snapshots.
+GTD status observations must identify the exact signed order before they can
+change lots or release reservations; a mismatched order opens reconciliation
+and retains the reservation.
+
 Final GTD price, notional, tick and expiry are persisted before signing. Lane
 assignment and durable scheduling are unchanged. New order forms, particularly
 post-only SELL, still require owner-approved venue canary evidence before use.
