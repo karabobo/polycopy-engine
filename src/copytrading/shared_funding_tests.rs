@@ -197,7 +197,7 @@ fn binding()->FundingBinding {
         signature_type:"eoa".into(),collateral:format!("0x{}","b".repeat(40)),history_start_block:100}
 }
 async fn quiet(pool:&SqlitePool) {
-    sqlx::query("UPDATE shared_funding_accounts SET gate='maintenance',binding_json=?").bind(serde_json::to_string(&binding()).unwrap()).execute(pool).await.unwrap();
+    sqlx::query("UPDATE shared_funding_accounts SET epoch=0,gate='maintenance',binding_json=?").bind(serde_json::to_string(&binding()).unwrap()).execute(pool).await.unwrap();
     sqlx::query("UPDATE accounts SET signing_address=?").bind(binding().signer).execute(pool).await.unwrap();
     sqlx::raw_sql("DELETE FROM order_attempts; UPDATE copy_intents SET status='rejected';").execute(pool).await.unwrap();
 }

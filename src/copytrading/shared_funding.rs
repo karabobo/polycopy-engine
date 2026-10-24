@@ -34,9 +34,9 @@ pub struct Availability {
 
 /// Enroll only while the engine lock is held. Enrollment closes admission;
 /// it cannot establish a spendable baseline.
-pub async fn enroll(_pool:&SqlitePool,_account_id:i64,_binding:&FundingBinding)->Result<(),String> {todo!("enroll for evidence audit")}
-pub async fn capture_reconciliation(_pool:&SqlitePool,_account_id:i64)->Result<ReconciliationRequest,String> {todo!("capture obligations")}
-pub async fn apply_reconciliation_evidence(_pool:&SqlitePool,_proof:&VerifiedReconciliation)->Result<(),String> {todo!("atomic rebase")}
+#[path="shared_funding_reconcile.rs"]
+mod reconciliation;
+pub use reconciliation::{enroll,capture_reconciliation,apply_reconciliation_evidence};
 
 pub async fn available_with_conn(
     conn: &mut SqliteConnection, account_id: i64, exclude_intent: Option<i64>, now_ms: i64,
@@ -150,7 +150,7 @@ pub async fn apply_receipt_with_conn(
     let held = decimal(&held)?;
     let delta = debit-old_debit;
     if delta>held { invalidate_with_conn(conn,account_id,"receipt exceeds funding ceiling").await?; }
-    sqlx::query("UPDATE shared_funding_receipts SET filled_qty=?,debit=?,pending_credit=? WHERE attempt_id=?")
+    sqlx::query("UPDATE shared_funding_receipts SET filled_qty=?,debit=?,pending_credit=?,retired=0 WHERE attempt_id=?")
         .bind(receipt.filled_qty().to_string()).bind(debit.to_string()).bind(credit.to_string()).bind(attempt_id)
         .execute(&mut *conn).await.map_err(db)?;
     sqlx::query("UPDATE shared_funding_holds SET amount=?,phase=CASE WHEN phase='retired' THEN phase ELSE 'settled' END WHERE intent_id=?")
