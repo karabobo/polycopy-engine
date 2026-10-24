@@ -1006,3 +1006,47 @@ async fn expired_never_submitted_intents_are_swept_while_closed_admission_recove
         "the sweep is idempotent"
     );
 }
+
+/// A shared-funding health lease that expires between the runner's pre-check
+/// and the admission transaction (or another lane's reconciliation closing the
+/// gate mid-round) is a refusal to act now, not a database fault. Classifying
+/// it as `ExecuteError::Database` made the runner latch the account fuse and
+/// stop the engine on a routine gate closure. The signal must be skipped with
+/// nothing persisted.
+#[tokio::test]
+async fn closed_admission_during_sizing_is_a_refusal_not_a_database_error() {
+    use crate::copytrading::execute::SizingOutcome;
+    let pool = fee_sizing_fixture("100").await;
+    sqlx::query("UPDATE shared_funding_accounts SET health_until_ms = 0 WHERE account_id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let claimed = crate::copytrading::execute::claim_or_resume_intent(&pool, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let outcome = crate::copytrading::execute::size_and_reserve(
+        &pool,
+        &FeeTickReader(d("0.01")),
+        &claimed,
+    )
+    .await;
+    match outcome {
+        Ok(SizingOutcome::AdmissionClosed) => {}
+        other => panic!("expected AdmissionClosed, got {other:?}"),
+    }
+    let planned: Option<String> =
+        sqlx::query_scalar("SELECT planned_qty FROM copy_intents WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        planned.is_none(),
+        "a refused admission must not persist a decision"
+    );
+    let holds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shared_funding_holds")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(holds, 0, "a refused admission must not take a hold");
+}

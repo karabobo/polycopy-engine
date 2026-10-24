@@ -721,7 +721,11 @@ where
         .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)).execute(&mut *tx).await.map_err(|e|MakerOnlyError::Prepare(e.to_string()))?;
     if changed.rows_affected()!=1 {return Err(MakerOnlyError::Expired);}
     super::shared_funding::reserve_decision_with_conn(&mut tx,claimed.intent_id,if is_buy {exact_cost} else {Decimal::ZERO},Utc::now().timestamp_millis())
-        .await.map_err(MakerOnlyError::Prepare)?;
+        .await.map_err(|message| if message == super::shared_funding::ADMISSION_CLOSED {
+            MakerOnlyError::AdmissionClosed
+        } else {
+            MakerOnlyError::Prepare(message)
+        })?;
     tx.commit().await.map_err(|e|MakerOnlyError::Prepare(e.to_string()))?;
     let envelope = envelopes
         .prepare_post_only_gtd(&priced_decision, market.expires_at)
@@ -816,6 +820,9 @@ enum MakerOnlyError {
     BestAsk(String),
     Prepare(String),
     Expired,
+    /// Shared-funding admission closed before the pre-sign decision was
+    /// persisted. A refusal to act now, never a durable rejection.
+    AdmissionClosed,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -930,6 +937,7 @@ where
             cancel_expired_intent(pool, claimed.intent_id).await?;
             return Ok(OrchestrateOutcome::Expired);
         }
+        SizingOutcome::AdmissionClosed => return Ok(OrchestrateOutcome::NotAdmitted),
         SizingOutcome::Rejected(reason) => {
             reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
             return Ok(OrchestrateOutcome::Rejected);
@@ -971,6 +979,9 @@ where
             Err(MakerOnlyError::Expired) => {
                 cancel_expired_intent(pool, claimed.intent_id).await?;
                 return Ok(OrchestrateOutcome::Expired);
+            }
+            Err(MakerOnlyError::AdmissionClosed) => {
+                return Ok(OrchestrateOutcome::NotAdmitted)
             }
             Err(MakerOnlyError::MarketSpec(detail)) => {
                 reject_pre_submit_intent(
@@ -1137,6 +1148,7 @@ where
                 RetryPreparation::Prepared => {}
                 RetryPreparation::Expired => return Ok(OrchestrateOutcome::Expired),
                 RetryPreparation::Rejected => return Ok(OrchestrateOutcome::Rejected),
+                RetryPreparation::NotAdmitted => return Ok(OrchestrateOutcome::NotAdmitted),
             }
             let attempt = load_latest_attempt(pool, claimed.intent_id)
                 .await?
@@ -1306,6 +1318,9 @@ enum RetryPreparation {
     Prepared,
     Expired,
     Rejected,
+    /// Admission closed before anything was persisted. Nothing is rejected;
+    /// the prepared attempt stays for a later round.
+    NotAdmitted,
 }
 
 /// Only an explicitly rejected post-only crossing can request an early round.
@@ -1501,6 +1516,7 @@ async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>
             cancel_expired_intent(pool, claimed.intent_id).await?;
             return Ok(OrchestrateOutcome::Expired);
         }
+        SizingOutcome::AdmissionClosed => return Ok(OrchestrateOutcome::NotAdmitted),
         SizingOutcome::Rejected(reason) => {
             reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
             return Ok(OrchestrateOutcome::Rejected);
@@ -1583,6 +1599,7 @@ where
             None => Ok(RetryPreparation::Prepared),
             Some(OrchestrateOutcome::Expired) => Ok(RetryPreparation::Expired),
             Some(OrchestrateOutcome::NeedsReconcile(reason)) => Err(OrchestrateError::Prepare(reason.into())),
+            Some(OrchestrateOutcome::NotAdmitted) => Ok(RetryPreparation::NotAdmitted),
             Some(_) => Ok(RetryPreparation::Rejected),
         };
     }
@@ -1602,6 +1619,7 @@ where
             cancel_expired_intent(pool, claimed.intent_id).await?;
             return Ok(RetryPreparation::Expired);
         }
+        SizingOutcome::AdmissionClosed => return Ok(RetryPreparation::NotAdmitted),
         SizingOutcome::Rejected(reason) => {
             reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
             return Ok(RetryPreparation::Rejected);
@@ -1641,6 +1659,9 @@ where
             Err(MakerOnlyError::Expired) => {
                 cancel_expired_intent(pool, claimed.intent_id).await?;
                 return Ok(RetryPreparation::Expired);
+            }
+            Err(MakerOnlyError::AdmissionClosed) => {
+                return Ok(RetryPreparation::NotAdmitted)
             }
             Err(MakerOnlyError::MarketSpec(detail)) => {
                 reject_pre_submit_intent(
