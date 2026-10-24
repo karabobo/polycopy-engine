@@ -6632,3 +6632,27 @@ impl StrictAccountBalanceReader for FallbackCash {
     async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> { Ok(self.balance) }
     async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError> { Ok(self.allowance) }
 }
+
+#[tokio::test]
+async fn direct_post_only_terminal_observation_must_match_the_requested_order() {
+    let (db, id) = fallback_pricing_fixture("0.50", "0.02", "0.99").await;
+    sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.execution_strategy','post_only_gtd_v1') WHERE id=?")
+        .bind(id).execute(&db.pool).await.unwrap();
+    let venue = FakeVenue::succeeding(Decimal::ZERO);
+    *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(50, 2)));
+    assert_eq!(execute_one_intent(&db, &FixedBalance(Decimal::from(100)),
+        &venue, &venue, &EmptyHistory, id, Utc::now()).await.unwrap(), OrchestrateOutcome::Resting);
+    *venue.order_lookup_result.lock().unwrap() = Some(Ok(VenueOrderState {
+        order_id: OrderId("different-synthetic-order".into()),
+        status: "CANCELED".into(), size_matched: Decimal::from(2),
+    }));
+    let outcome = poll_accepted_gtd_intent(&db, &venue, id, Utc::now()).await.unwrap();
+    assert!(matches!(outcome, OrchestrateOutcome::NeedsReconcile(_)), "{outcome:?}");
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM position_lots WHERE account_id=1")
+        .fetch_one(&db.pool).await.unwrap();
+    assert_eq!(count, 0, "a different order cannot authorize accounting or replacement");
+    let reserved: String = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id=?")
+        .bind(id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(reserved.parse::<Decimal>().unwrap(), Decimal::from(5));
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
+}
