@@ -27,10 +27,19 @@ principal moves from the hold into the debit; unproven fees and unfilled portion
 remain held until independently covered by settlement evidence. SELL proceeds
 are pending information, not spendable credit. Definitive no-match can return a
 hold to the reserved state for the existing retry; uncertain submission cannot.
+Expiry releases an unsent reservation in the same transaction as cancellation
+and rejection of any never-submitted prepared attempt. A release failure rolls
+back all three changes; any possibly submitted responsibility remains held.
 
 Restart invalidates the process-bound admission lease. It does not release a
 hold, reuse an old ready flag, or clear independent reconciliation cases/fuses.
 Maintenance closes new admission while retaining existing responsibilities.
+Funding closure permits existing-order queries and receipt accounting, including
+FAK recovery and GTD polling. The scheduler skips new planning and filters pending
+work before choosing lane heads so it cannot starve recovery. Prepared/rejected
+attempts cannot prepare or submit again while closed; the durable submission
+check remains mandatory. Independent token locks, account fuses, feed health
+and stop controls retain their existing behavior.
 Health evidence can renew freshness but cannot increase the baseline or reopen
 a closed gate. A later integration must provide these observations off the
 signal-to-submit path; this module adds no hot-path collateral network call.
@@ -53,7 +62,10 @@ Replacement is a quiescent transaction, not a fresh CLOB balance assignment:
   no-fill scan with non-empty exchange control streams.
 - The final transaction rechecks the epoch, revision and full responsibility
   snapshot. Baseline replacement and retirement of covered holds/debits commit
-  together. Global settlement identities remain across epochs.
+  together. Retirement also records the exact proven shares and principal on
+  existing receipt rows, so later enrichment with those same facts remains a
+  replay. New facts beyond the retired evidence still close admission. Global
+  settlement identities remain across epochs.
 
 The current verifier intentionally refuses incomplete history, ambiguous cash
 netting, unsupported signed payloads or scans exceeding 20,000 blocks. It does
