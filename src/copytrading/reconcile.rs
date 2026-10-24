@@ -190,6 +190,9 @@ pub async fn mark_attempt_submitting(
     attempt_id: i64,
     submission_started_at: DateTime<Utc>,
 ) -> Result<(), ReconcileError> {
+    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
+    super::shared_funding::mark_submitting_with_conn(&mut tx,intent_id,attempt_id,submission_started_at.timestamp_millis())
+        .await.map_err(ReconcileError::Database)?;
     let result = sqlx::query(
         "UPDATE order_attempts \
          SET status = 'submitting', submission_started_at = ?, \
@@ -199,14 +202,14 @@ pub async fn mark_attempt_submitting(
     .bind(submission_started_at.to_rfc3339())
     .bind(attempt_id)
     .bind(intent_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(db_err)?;
 
     if result.rows_affected() != 1 {
         return Err(ReconcileError::InvalidAttemptTransition);
     }
-
+    tx.commit().await.map_err(db_err)?;
     Ok(())
 }
 

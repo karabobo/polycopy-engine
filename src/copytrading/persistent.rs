@@ -750,6 +750,8 @@ pub async fn reserve_budget_and_mark_submitting(
             });
         }
 
+        super::shared_funding::mark_submitting_with_conn(&mut conn,intent_id,attempt_id,now.timestamp_millis())
+            .await.map_err(PersistentError::Database)?;
         let update = sqlx::query(
             "UPDATE order_attempts SET status = 'submitting', submission_started_at = ?, \
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \

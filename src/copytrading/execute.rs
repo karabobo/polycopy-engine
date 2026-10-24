@@ -525,6 +525,11 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             if ratio_fak_buy && limit_price % tick_size != Decimal::ZERO {
                 return Ok(SizingOutcome::Rejected("size_ratio FAK policy band is not aligned to market tick"));
             }
+            let local_funds = super::shared_funding::available_with_conn(
+                &mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?,
+                claimed.account_id,Some(claimed.intent_id),chrono::Utc::now().timestamp_millis(),
+            ).await.map_err(ExecuteError::Database)?;
+            let available_collateral = if let Some(view) = local_funds { view.available } else {
             let balance_span = super::timing::span(super::timing::Stage::Balance);
             let strict_collateral = match balance_reader.collateral_balance_strict().await {
                 Ok(balance) => balance,
@@ -560,7 +565,8 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                 collateral_read_sequence,
             )
             .await?;
-            let available_collateral = candidate_collateral.available;
+            candidate_collateral.available
+            };
             available_for_fees = available_collateral;
             // A marketable BUY is denominated by the CLOB maker-side USDC
             // amount. Round that budget down to cents *before* signing;
@@ -808,6 +814,13 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     .execute(&mut *tx)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    if updated.rows_affected() == 1 {
+        super::shared_funding::reserve_decision_with_conn(
+            &mut tx, claimed.intent_id,
+            if claimed.side==Side::Buy {planned_notional+planned_fee} else {Decimal::ZERO},
+            chrono::Utc::now().timestamp_millis(),
+        ).await.map_err(ExecuteError::Database)?;
+    }
     tx.commit()
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
@@ -1309,12 +1322,17 @@ async fn reverify_admission(
 ) -> Result<Option<&'static str>, ExecuteError> {
     match claimed.side {
         Side::Buy => {
+            let local = super::shared_funding::available_with_conn(conn,claimed.account_id,Some(claimed.intent_id),chrono::Utc::now().timestamp_millis())
+                .await.map_err(ExecuteError::Database)?;
+            let state = if let Some(view) = local {
+                super::funds::CollateralState {snapshot_min:view.baseline-view.debit,reserved_by_others:view.held,available:view.available}
+            } else {
             let Some((balance, allowance, read_sequence)) = collateral_read else {
                 return Err(ExecuteError::Database(
                     "a BUY admission must carry its venue collateral read".to_owned(),
                 ));
             };
-            let state = super::funds::record_snapshot_and_read_collateral(
+            super::funds::record_snapshot_and_read_collateral(
                 conn,
                 claimed.account_id,
                 balance,
@@ -1322,7 +1340,8 @@ async fn reverify_admission(
                 Some(claimed.intent_id),
                 read_sequence,
             )
-            .await?;
+            .await?
+            };
             let required = planned_principal + planned_fee;
             if required > state.available {
                 eprintln!(
@@ -1867,7 +1886,7 @@ pub(crate) async fn finalize_receipt_with_conn(
 ) -> Result<(), ExecuteError> {
 
     let row: (i64, i64, String, String, String) = sqlx::query_as(
-        "SELECT ci.account_id, ci.leader_id, ci.token_id, ci.side, oa.accounted_filled_qty FROM copy_intents ci JOIN order_attempts oa ON oa.id = ? WHERE ci.id = ?",
+        "SELECT ci.account_id, ci.leader_id, ci.token_id, ci.side, oa.accounted_filled_qty FROM copy_intents ci JOIN order_attempts oa ON oa.id = ? AND oa.intent_id=ci.id WHERE ci.id = ?",
     )
     .bind(attempt_id)
     .bind(intent_id)
@@ -1875,6 +1894,8 @@ pub(crate) async fn finalize_receipt_with_conn(
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
     let (account_id, leader_id, token_id, side, accounted_so_far) = row;
+    super::shared_funding::apply_receipt_with_conn(conn,intent_id,attempt_id,receipt)
+        .await.map_err(ExecuteError::Database)?;
     let side = Side::from_str(&side).ok_or(ExecuteError::InvalidSide)?;
     let accounted_so_far: Decimal = accounted_so_far
         .parse()
