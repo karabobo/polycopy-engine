@@ -20,6 +20,9 @@ Spendable cash is `max(0, baseline - uncovered BUY debits - unresolved holds)`.
 All lanes share the same account ledger. A reservation is committed with the
 sized decision under `BEGIN IMMEDIATE`; the submission marker checks admission
 and commits the responsibility before the request can cross the network.
+Both submission entry points sample the health-check time after acquiring the
+write lock. A lease expiring during a pool or SQLite lock wait rejects the
+submission without moving its hold, recording a receipt, or reserving budget.
 
 A confirmed receipt updates cash responsibilities in the same transaction as
 virtual lots and attempt accounting. Replays do not debit twice. Confirmed BUY
@@ -55,6 +58,10 @@ Replacement is a quiescent transaction, not a fresh CLOB balance assignment:
   allowance use the block hash, including an invalid-hash negative control.
 - Order hash, signed amounts, TIF/expiry, exchange domain, token, side, receipt
   membership and exact accounted shares bind settlement to the old obligation.
+- Budget-denominated FAK BUYs bind principal to the persisted USDC budget and
+  shares to exact SDK tick-based truncation. Their target size may differ from
+  signed shares; settlement uses the verified signed amount ratio. Exact-share
+  FAK and GTD retain strict size/price binding.
 - BUY cash includes its fee; SELL cash is net of fee. Actual collateral Transfer
   flows must reconcile both the receipt and the anchored balance. An unbound
   fee event or a same-sized transfer is insufficient evidence.
