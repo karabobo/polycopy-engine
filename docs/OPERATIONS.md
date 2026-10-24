@@ -123,6 +123,39 @@ The `reconcile-*`, `resolve-*`, `cancel-overdue-pre-submit`, `release-definitive
 
 Run them only for a specific open case, with the exact command from the reviewer. A crash-left `submitting` attempt is recovered with `reconcile-uncertain <attempt-id>`. That command queries the venue first and never resubmits.
 
+## Shared funding (opt-in, not yet activated)
+
+No account uses the shared-funding ledger until the owner explicitly enrolls it.
+The module is inert for an account without a `shared_funding_accounts` row, so
+the current engine behaves exactly as before. `funding_control` is the operator
+entry point. `status` opens read-only; the other commands take the engine lock,
+migrate the database first, and therefore require the engine to be stopped.
+
+```bash
+export POLYCOPY_DB_PATH=/var/lib/polycopy-engine/polycopy.sqlite
+export POLYCOPY_FUNDING_RPC_URLS=https://rpc-a.example,https://rpc-b.example
+funding_control status
+funding_control enroll <account-id> --collateral <0x…> --history-start-block <block>
+funding_control maintenance <account-id>
+funding_control rebase <account-id> --apply
+funding_control health <account-id> --apply
+```
+
+- `enroll` closes admission and records the binding; it cannot establish a
+  spendable baseline.
+- `rebase` captures a quiescent request, proves it with two hash-pinned RPC
+  providers plus the authenticated venue snapshot, and (with `--apply`) commits
+  the finalized baseline and retires covered holds/debits. Run without `--apply`
+  first and inspect the printed proof.
+- `health` renews only the 30 s admission lease; it can never raise the baseline
+  or reopen a gate that is not `ready`.
+- The engine itself renews the lease when `POLYCOPY_FUNDING_RPC_URLS` is set
+  (interval `POLYCOPY_FUNDING_HEALTH_SECONDS`, default 10 s, clamped 1–20 s).
+  Without that variable the loop is inert.
+
+Deployment, enrollment and any live use of local funding authority remain
+owner-only decisions.
+
 ## Deploy a release
 
 1. **Releases with a migration:** take a backup first (see Backups below).
