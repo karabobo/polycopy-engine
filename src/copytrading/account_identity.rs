@@ -2,6 +2,24 @@
 use crate::copytrading::persistent::PersistentError;
 use sqlx::SqlitePool;
 
+// Keep the existing startup/operator call sites and their ordering. The method
+// belongs to the application layer because it reads the account ledger.
+impl crate::venue::intl_clob_exec::IntlClobCopyAdapter {
+    /// Bind the actual authenticated client to the ledger before venue work.
+    pub async fn verify_account_identity(
+        &self,
+        pool: &SqlitePool,
+        account_id: i64,
+    ) -> Result<(), PersistentError> {
+        let identity = self.authenticated_identity()
+            .map_err(|message| PersistentError::Config(message.into()))?;
+        verify_account_identity(
+            pool, account_id, &identity.signer,
+            identity.funder.as_deref(), identity.signature_type,
+        ).await
+    }
+}
+
 pub async fn verify_account_identity(
     pool: &SqlitePool, account_id: i64, signer: &str,
     funder: Option<&str>, signature_type: &str,

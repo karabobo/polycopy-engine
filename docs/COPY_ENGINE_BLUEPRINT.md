@@ -10,11 +10,87 @@ This document describes execution intent and financial correctness. See
 for current work and [RELEASES](../RELEASES.md) for recorded deployments.
 Phase labels organize the design; they are not a current task backlog.
 
+## Runtime and dependency map
+
+- `src/bin/copy_persistent.rs` / `polycopy-engine-persistent.service`: production
+  execution entry point, one engine process with persisted execution lanes.
+- `src/bin/copy_run.rs`: bounded execution entry point; not a second production
+  worker to run alongside the persistent service against the same database.
+- `src/copytrading/ingest/`: Activity WS and REST normalize into the shared
+  canonical event ledger. `plan.rs`, `runner.rs`, and `orchestrate/` turn durable
+  work into prepared attempts, submissions, polling and reconciliation.
+- `src/venue/`: execution contracts, receipts, strict readers and venue adapters.
+  Production modules must not depend on `copytrading` or SQLx. Account-to-ledger
+  binding belongs in `src/copytrading/account_identity.rs`; venue adapters expose
+  their authenticated identity without querying the application database.
+- `src/copytrading/db.rs` and `migrations/`: SQLx **SQLite**, with WAL and versioned
+  migrations. There is no PostgreSQL service in this implementation.
+- `src/copytrading/ops/`, `control_tower.rs`, and `tools/notify/`: operational
+  interfaces and reporting. Operator-authorized configuration/recovery actions
+  are distinct from read-only reporting.
+- Canary, ghost verification and book sampling are separate diagnostic tools;
+  their presence in a C4 diagram does not establish that they are live services.
+
+The venue dependency boundary is checked by `tests/architecture_boundaries.rs`
+using parsed Rust production modules, including feature-gated modules. Test-only
+modules may use application fixtures. This structural check supplements the
+financial behavior/replay suite; it does not prove safe live trading.
+
+C4 logical components must map to the actual paths and deployed entry points
+above. A scanner's missing-parent-container result requires checking its source
+mapping before treating child components as missing implementation. Model labels
+and scores do not override the implementation specification or release record.
+
+
+### Archyl source mapping and interpretation
+
+The shared library is named `Src (PolycopyRustLibrary)` in Archyl to associate it
+with the actual `src/` tree while retaining its logical identity. Keep runtime
+services distinct: sharing this source tree does not make them one process.
+
+| Logical container | Source / runtime evidence |
+|---|---|
+| PersistentExecutionService | `src/bin/copy_persistent.rs`; persistent systemd unit |
+| CopyExecutionService | `src/bin/copy_run.rs`; bounded copy execution |
+| CanaryExecutionService | `src/bin/canary_probe.rs`, `src/canary_run.rs`, `src/canary.rs` |
+| GhostVerificationService | `src/bin/ghost_verify.rs`, `src/ghost_run.rs`, `src/ghost.rs`; separate log reporting tool |
+| BookSamplerService | `src/bin/book_sampler.rs`, `src/copytrading/book_sampler.rs`; separate observation database |
+| NotificationWorker | `tools/notify/notify.py`; notification systemd unit |
+| OperationsCli | `src/bin/ops_panel.rs`, `src/bin/persistent_control/` and other operator entry points |
+| Src (PolycopyRustLibrary) | `src/lib.rs`, `src/copytrading/`, `src/venue/`; shared in-process Rust modules |
+| SQLiteLedger | `src/copytrading/db.rs`, `migrations/`; runtime SQLite file, not a source-directory service |
+| SystemdDeployment | `deploy/systemd/`; process supervision and diagnostic units |
+
+Archyl's lightweight check matches directories to containers before validating
+child components and relationship endpoints. A controlled comparison showed that
+qualifying a second logical container with the same `src` directory transferred
+the match from the shared library to that container. Do not duplicate source
+directories, move code, or collapse runtime boundaries to satisfy this matcher.
+The supported container editor has no independent source-path field. Record
+unresolved shared-directory and external-endpoint findings separately from
+missing source or invalid relationship IDs. External systems must have both
+`type = external_system` and `isExternal = true`; their implementation is outside
+this repository.
+
+For each flagged relationship, resolve both endpoint IDs and C4 levels, check
+local source paths or external integration evidence, and then inspect the stated
+interaction. An existing endpoint alone does not prove a dependency. In
+particular, `setup.rs`, `plan.rs`, and `execute.rs` issue their own SQLx queries
+against SQLite; `db.rs` initializes pools and migrations rather than implementing
+those queries. Configuration editor dry-runs apply changes to a scratch database
+copy; this is not permission to write to the operational ledger.
+
+Re-evaluation evidence belongs in the PR: include the score record, the model
+revision and source revision checked, and remaining matcher limitations. A score
+against the connected repository is not proof that an unmerged branch is deployed.
+
 ## 1. Release Position and Non-Negotiable Invariants
 
 The engine may be built and operated when its explicit runtime safeguards are
 satisfied. Phase 0.5 canary and Phase 7 GHOST evidence are optional diagnostics,
-not prerequisites for starting persistent execution.
+not prerequisites to repeat before every persistent startup. A new order form
+still requires its own owner-approved canary before live use, as required by
+`AGENTS.md`.
 
 1. **Leader events are durable facts.** A WebSocket, `broadcast`, or `mpsc`
    message is only a notification. The durable event ledger is the only input to
