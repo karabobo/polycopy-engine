@@ -11,6 +11,36 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## a877a79 — 2026-10-24 11:55 (`main`, PR #13)
+
+- **Authorization and baseline:** owner authorized deployment after PR #13
+  merged. Live checks found the previous `a2e908b` engine already running with
+  admission allowed; the earlier paused-installation record was historical.
+- **Change:** application-layer account identity verification now consumes the
+  authenticated venue identity; the venue no longer depends on the application
+  ledger. Signed-envelope imports use the venue contract. Call order, signature
+  mapping, order forms, financial accounting and runtime configuration are
+  unchanged. No added hot-path network call or vendor semantic change.
+- **Build/install:** native Linux all-features locked release build completed
+  in 9m 45s. Required ELF binaries and the embedded release commit were verified.
+  `current` and the running engine executable both resolve to `a877a79`.
+  Local release tag: `prod-20261024-a877a79`.
+- **Cutover:** no nonterminal intents, unfinished attempts, open cases or fuse
+  existed before stopping the old engine or during the stopped-state recheck.
+  The new engine started at 11:55:48 CST. No fuse was cleared or manually created,
+  no recovery record was rewritten, and no test/canary order was submitted.
+- **Verification:** 672 local Rust tests, all-target Clippy, independent dual
+  review and pre/post-merge CI passed before deployment. The new process passed
+  startup identity binding, connected WS and advanced both REST cursors. One
+  engine process, no automatic restart, no open cases or queue backlog were
+  observed. This validates startup and feed progress, not new live-fill behavior.
+- **Preserved state:** trading-config and public-environment checksums match;
+  lane count remains 3 and schema remains 26. Notifier script checksum and
+  notifier/sampler processes are unchanged. Previous release is retained.
+- **Migration/backup:** no migration. Two consistent, integrity-checked mode-0600
+  backups labeled `pre-architecture-a877a79` and `pre-architecture-cutover` remain
+  in the private backup directory on the host.
+
 ## a2e908b — 2026-10-20 15:52 (trading remains paused)
 
 - **Source:** PR #8 merged the reviewed unresolved-outcome guard and previously
