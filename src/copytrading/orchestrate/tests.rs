@@ -6466,3 +6466,55 @@ async fn closed_admission_at_submit_boundary_keeps_the_prepared_attempt_for_retr
         "the durable decision must survive a transient admission refusal"
     );
 }
+
+async fn fallback_pricing_fixture(leader: &str, tolerance: &str, max_price: &str) -> (TestDb, i64) {
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    let id = seed_pending_buy(&db).await;
+    set_fixed_share_policy_with_max_price(&db, id, max_price).await;
+    sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.price_tolerance_abs',?,'$.execution_strategy','fak_first_v1') WHERE id=?")
+        .bind(tolerance).bind(id).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE leader_events SET price=? WHERE id=(SELECT event_id FROM copy_intents WHERE id=?)")
+        .bind(leader).bind(id).execute(&db.pool).await.unwrap();
+    (db, id)
+}
+
+async fn fallback_pricing_orders(db: &TestDb, id: i64) -> Vec<PreparedOrderEnvelope> {
+    let rows: Vec<String> = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id=? ORDER BY attempt_number")
+        .bind(id).fetch_all(&db.pool).await.unwrap();
+    rows.iter().map(|raw| serde_json::from_str(raw).unwrap()).collect()
+}
+
+#[tokio::test]
+async fn fallback_pricing_uses_original_limit_without_reflooring_leader_price() {
+    for (leader, tolerance, max, ask, tick, expected) in [
+        ("0.50", "0.02", "0.99", "0.60", "0.01", "0.52"),
+        ("0.659999999", "0.02", "0.99", "0.70", "0.01", "0.68"),
+        ("0.50", "0.02", "0.51", "0.60", "0.01", "0.51"),
+        ("0.50", "0.02", "0.99", "0.515", "0.001", "0.514"),
+    ] {
+        let (db, id) = fallback_pricing_fixture(leader, tolerance, max).await;
+        let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
+        *venue.best_ask_override.lock().unwrap() = Some(Ok(ask.parse().unwrap()));
+        venue.with_minimum_tick_size(tick.parse().unwrap());
+        let outcome = execute_one_intent(&db, &FixedBalance(Decimal::from(100)),
+            &venue, &venue, &EmptyHistory, id, Utc::now()).await.unwrap();
+        assert_eq!(outcome, OrchestrateOutcome::Resting);
+        let orders = fallback_pricing_orders(&db, id).await;
+        assert_eq!(orders.len(), 2);
+        let (fak, gtd) = (&orders[0], &orders[1]);
+        assert_eq!(gtd.price.parse::<Decimal>().unwrap(), expected.parse::<Decimal>().unwrap(), "leader={leader}");
+        assert_eq!(gtd.size.parse::<Decimal>().unwrap(), Decimal::from(5));
+        assert_eq!(gtd.size, fak.size, "fixed shares cannot be sacrificed for a higher price");
+        assert!(gtd.post_only);
+        assert!(gtd.price.parse::<Decimal>().unwrap() <= fak.price.parse::<Decimal>().unwrap());
+        assert!(gtd.buy_budget_usdc.as_ref().unwrap().parse::<Decimal>().unwrap()
+            <= fak.buy_budget_usdc.as_ref().unwrap().parse::<Decimal>().unwrap());
+        venue.set_order_status("LIVE");
+        *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(90, 2)));
+        assert_eq!(execute_one_intent(&db, &FixedBalance(Decimal::from(100)),
+            &venue, &venue, &EmptyHistory, id, Utc::now()).await.unwrap(), OrchestrateOutcome::Resting);
+        assert_eq!(venue.submit_count.load(Ordering::SeqCst), 2, "accepted GTD is never chased or resubmitted");
+    }
+}
