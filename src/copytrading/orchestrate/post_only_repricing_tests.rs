@@ -246,3 +246,27 @@ async fn direct_reprice_expired_prepared_replacement_does_not_deadlock_closed_re
     assert_eq!(capture.obligations.len(),1);
     assert_eq!(venue.submit_count.load(Ordering::SeqCst),1);
 }
+
+#[tokio::test]
+async fn direct_reprice_respects_existing_total_attempt_budget() {
+    let (db,id,venue)=fixture().await;let start=Utc::now();step(&db,id,&venue,start).await;
+    sqlx::query("UPDATE order_attempts SET attempt_number=5 WHERE intent_id=?").bind(id).execute(&db.pool).await.unwrap();
+    for number in 1..5 {
+        sqlx::query("INSERT INTO order_attempts(intent_id,attempt_number,envelope_json,status) SELECT intent_id,?,envelope_json,'rejected' FROM order_attempts WHERE intent_id=? AND attempt_number=5")
+            .bind(number).bind(id).execute(&db.pool).await.unwrap();
+    }
+    *venue.best_ask_override.lock().unwrap()=Some(Ok(Decimal::new(52,2)));
+    step(&db,id,&venue,start+chrono::Duration::seconds(3)).await;
+    assert_eq!(venue.cancel_count.load(Ordering::SeqCst),0,"chasing must not bypass the existing five-attempt budget");
+}
+
+#[tokio::test]
+async fn direct_reprice_requires_observation_strictly_after_cancel_ack() {
+    let (db,id,venue)=fixture().await;let start=Utc::now();request_cancel(&db,id,&venue,start).await;
+    venue.set_order_status("CANCELED");
+    let mut fetched=fetch_accepted_gtd_status(&db,&venue,id).await.unwrap().unwrap();
+    let ack:i64=sqlx::query_scalar("SELECT cancel_ack_ms FROM post_only_repricing WHERE intent_id=?").bind(id).fetch_one(&db.pool).await.unwrap();
+    fetched.observed_at=DateTime::from_timestamp_millis(ack).unwrap();
+    crate::copytrading::orchestrate::post_only_repricing::apply_with_repricing(&db,&FixedBalance(Decimal::from(100)),&venue,&venue,&StandardSubmitAttemptMarker::default(),fetched,start+chrono::Duration::seconds(3)).await.unwrap();
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst),1,"same timestamp cannot prove ordering across cancellation");
+}
