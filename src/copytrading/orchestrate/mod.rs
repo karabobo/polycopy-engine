@@ -708,8 +708,13 @@ where
     priced_decision.buy_budget = is_buy.then_some(exact_cost);
     // Persist the exact GTD decision before signing. The reserve and decision
     // update share one transaction; no network call runs under this lock.
+    // The executed price is audit data: `planned_price` stays the sizing
+    // decision because `claim_or_resume_intent` reads it back as the retry
+    // ceiling. Overwriting it with the last maker price made every crossing
+    // retry price at or below the previous attempt, so a book that moved up
+    // could never be re-priced toward up to the signed ceiling.
     let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(|e|MakerOnlyError::Prepare(e.to_string()))?;
-    let changed=sqlx::query("UPDATE copy_intents SET planned_price=?,execution_notional_usdc=?,planned_fee_usdc='0',tick_size=?,execution_tif='GTD',gtd_expires_at=?
+    let changed=sqlx::query("UPDATE copy_intents SET execution_price_usdc=?,execution_notional_usdc=?,planned_fee_usdc='0',tick_size=?,execution_tif='GTD',gtd_expires_at=?
         WHERE id=? AND status='in_progress' AND decision_deadline_at>?")
         .bind(maker_price.to_string()).bind(exact_cost.to_string()).bind(market.tick_size.to_string())
         .bind(market.expires_at.to_rfc3339()).bind(claimed.intent_id)

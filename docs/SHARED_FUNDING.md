@@ -5,6 +5,14 @@ activation. Existing accounts have no shared-funding row and retain venue-based
 collateral admission. Migrations 0027 and 0028 are additive; applying them alone
 neither enrolls an account nor selects a new strategy.
 
+Migration 0029 adds `copy_intents.execution_price_usdc`. The maker-only GTD path
+persists its executed price there instead of overwriting `planned_price`:
+`planned_price` is the sizing decision and is read back as the retry price
+ceiling, so overwriting it made a post-only crossing retry price only at or
+below the previous maker price. The executed notional continues to live in
+`execution_notional_usdc`; both are audit columns written in the pre-sign
+transaction, before the envelope exists.
+
 ## Scope
 
 The module provides account-wide cash reservations, idempotent receipt debits,
