@@ -221,3 +221,28 @@ async fn direct_reprice_sell_retains_other_intents_share_reservations() {
     execute_one_intent(&db,&FixedBalance(Decimal::from(7)),&venue,&book,&EmptyHistory,id,start+chrono::Duration::seconds(4)).await.unwrap();
     assert_eq!(venue.submit_count.load(Ordering::SeqCst),1,"7 live shares minus 5 reserved cannot cover a 3-share replacement");
 }
+
+struct CloseReplacementSubmit;
+impl SubmitAttemptMarker for CloseReplacementSubmit {
+    fn allows_repricing(&self)->bool{true}
+    fn mark_submitting<'a>(&'a self,_:&'a SqlitePool,_:i64,_:i64,_:DateTime<Utc>)->Pin<Box<dyn Future<Output=Result<(),OrchestrateError>>+Send+'a>>{
+        Box::pin(async{Err(OrchestrateError::Persistent(crate::copytrading::persistent::PersistentError::AdmissionClosed))})
+    }
+}
+#[tokio::test]
+async fn direct_reprice_expired_prepared_replacement_does_not_deadlock_closed_recovery() {
+    let (db,id,venue)=fixture().await;let start=Utc::now();request_cancel(&db,id,&venue,start).await;
+    venue.set_order_status("CANCELED");
+    let result=execute_one_intent_with_marker(&db,&FixedBalance(Decimal::from(100)),&venue,&venue,&EmptyHistory,&CloseReplacementSubmit,id,start+chrono::Duration::seconds(3)).await.unwrap();
+    assert_eq!(result,OrchestrateOutcome::NotAdmitted);
+    sqlx::query("UPDATE copy_intents SET decision_deadline_at='2000-01-01T00:00:00Z' WHERE id=?").bind(id).execute(&db.pool).await.unwrap();
+    crate::copytrading::shared_funding::begin_maintenance(&db.pool,1).await.unwrap();
+    assert_eq!(crate::copytrading::execute::sweep_expired_never_submitted_intents(&db.pool,1).await.unwrap(),1);
+    let old_hold:String=sqlx::query_scalar("SELECT amount FROM post_only_cancel_holds WHERE intent_id=? AND retired=0").bind(id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(old_hold.parse::<Decimal>().unwrap(),Decimal::new(240,2));
+    let current:String=sqlx::query_scalar("SELECT amount FROM shared_funding_holds WHERE intent_id=?").bind(id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(current,"0");
+    let capture=crate::copytrading::shared_funding::capture_reconciliation(&db.pool,1).await.unwrap();
+    assert_eq!(capture.obligations.len(),1);
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst),1);
+}
