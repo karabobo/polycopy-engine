@@ -769,3 +769,13 @@ async fn direct_reprice_quantity_only_confirmation_does_not_invent_exact_cash_de
         "retain the full old cash obligation until chain proof supplies actual principal"
     );
 }
+
+#[tokio::test]
+async fn direct_reprice_fill_wins_cancel_race_without_an_extra_order() {
+    let (db,id,venue)=fixture().await;let start=Utc::now();request_cancel(&db,id,&venue,start).await;
+    venue.set_order_status("CANCELED");venue.with_size_matched(Decimal::from(5));
+    assert_eq!(step(&db,id,&venue,start+chrono::Duration::seconds(3)).await,OrchestrateOutcome::Filled{filled_qty:Decimal::from(5)});
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst),1);
+    let status:String=sqlx::query_scalar("SELECT status FROM copy_intents WHERE id=?").bind(id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(status,"completed");
+}
