@@ -252,7 +252,7 @@ async fn direct_reprice_respects_existing_total_attempt_budget() {
     let (db,id,venue)=fixture().await;let start=Utc::now();step(&db,id,&venue,start).await;
     sqlx::query("UPDATE order_attempts SET attempt_number=5 WHERE intent_id=?").bind(id).execute(&db.pool).await.unwrap();
     for number in 1..5 {
-        sqlx::query("INSERT INTO order_attempts(id,intent_id,attempt_number,envelope_json,status) SELECT ?,intent_id,?,envelope_json,'rejected' FROM order_attempts WHERE intent_id=? AND attempt_number=5")
+        sqlx::query("INSERT INTO order_attempts(id,intent_id,attempt_number,envelope_json,status,requested_qty) SELECT ?,intent_id,?,envelope_json,'rejected',requested_qty FROM order_attempts WHERE intent_id=? AND attempt_number=5")
             .bind(-100+number).bind(number).bind(id).execute(&db.pool).await.unwrap();
     }
     *venue.best_ask_override.lock().unwrap()=Some(Ok(Decimal::new(52,2)));
