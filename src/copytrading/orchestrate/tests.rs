@@ -6656,3 +6656,40 @@ async fn direct_post_only_terminal_observation_must_match_the_requested_order() 
     assert_eq!(reserved.parse::<Decimal>().unwrap(), Decimal::from(5));
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn direct_post_only_initial_price_keeps_original_ceiling_shares_and_budget() {
+    for (leader, tolerance, max, ask, tick, expected) in [
+        ("0.50", "0.02", "0.99", "0.60", "0.01", "0.52"),
+        ("0.659999999", "0.02", "0.99", "0.70", "0.01", "0.68"),
+        ("0.50", "0.02", "0.51", "0.60", "0.01", "0.51"),
+        ("0.50", "0.02", "0.99", "0.515", "0.001", "0.514"),
+    ] {
+        let (db, id) = fallback_pricing_fixture(leader, tolerance, max).await;
+        sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.execution_strategy','post_only_gtd_v1') WHERE id=?")
+            .bind(id).execute(&db.pool).await.unwrap();
+        fallback_pricing_enroll(&db, "100").await;
+        let venue = FakeVenue::succeeding(Decimal::ZERO);
+        *venue.best_ask_override.lock().unwrap() = Some(Ok(ask.parse().unwrap()));
+        venue.with_minimum_tick_size(tick.parse().unwrap());
+        assert_eq!(execute_one_intent(&db, &FixedBalance(Decimal::from(100)),
+            &venue, &venue, &EmptyHistory, id, Utc::now()).await.unwrap(), OrchestrateOutcome::Resting);
+        let orders = fallback_pricing_orders(&db, id).await;
+        assert_eq!(orders.len(), 1);
+        let order = &orders[0];
+        let price = order.price.parse::<Decimal>().unwrap();
+        let cost = order.buy_budget_usdc.as_ref().unwrap().parse::<Decimal>().unwrap();
+        assert_eq!(price, expected.parse::<Decimal>().unwrap());
+        assert_eq!(order.size.parse::<Decimal>().unwrap(), Decimal::from(5));
+        assert!(order.post_only);
+        assert_eq!(venue.fak_prepare_count.load(Ordering::SeqCst), 0);
+        let (ceiling, budget): (String, String) = sqlx::query_as("SELECT planned_price,planned_notional_usdc FROM copy_intents WHERE id=?")
+            .bind(id).fetch_one(&db.pool).await.unwrap();
+        assert!(price <= ceiling.parse::<Decimal>().unwrap());
+        assert!(price < ask.parse::<Decimal>().unwrap());
+        assert!(cost <= budget.parse::<Decimal>().unwrap());
+        let hold: String = sqlx::query_scalar("SELECT amount FROM shared_funding_holds WHERE intent_id=?")
+            .bind(id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(hold.parse::<Decimal>().unwrap(), cost);
+    }
+}
