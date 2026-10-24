@@ -931,3 +931,78 @@ async fn fee_precision_hold_failure_rolls_back_decision_before_retry() {
     assert!(matches!(size_fee_order(&pool, 1, "0.001").await.unwrap(), SizingOutcome::Decision(_)));
     assert_eq!(state(&pool).await.held, d("3.348881"));
 }
+
+/// A closed admission gate must be able to become quiescent again. The runner
+/// skips new planning while a funding gate is closed and filters recovery to
+/// attempts that already crossed the boundary, so an expired intent whose
+/// attempt was never submitted would otherwise stay `in_progress` forever and
+/// block the reconciliation that reopens the gate. The sweep cancels exactly
+/// those intents and releases their holds, never one that may have been
+/// submitted.
+#[tokio::test]
+async fn expired_never_submitted_intents_are_swept_while_closed_admission_recovers() {
+    let pool = seed().await;
+    // Intent 1: expired, prepared and never submitted, with a live hold.
+    sqlx::query(
+        "UPDATE copy_intents SET decision_deadline_at = '2020-01-01T00:00:00.000Z' WHERE id = 1",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE order_attempts SET status='prepared', submission_started_at=NULL WHERE intent_id=1",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    reserve(&pool, 1, "40").await.unwrap();
+    assert_eq!(state(&pool).await.available, d("60"));
+    // Intent 2: expired, but its attempt may already have crossed the boundary.
+    sqlx::query(
+        "UPDATE copy_intents SET decision_deadline_at = '2020-01-01T00:00:00.000Z' WHERE id = 2",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE order_attempts SET status='submitting', submission_started_at='2020-01-01T00:00:00.000Z' WHERE intent_id=2",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let swept = crate::copytrading::execute::sweep_expired_never_submitted_intents(&pool, 1)
+        .await
+        .unwrap();
+    assert_eq!(swept, 1, "only the never-submitted expired intent may be swept");
+    let swept_row: (String, String) = sqlx::query_as(
+        "SELECT i.status, a.status FROM copy_intents i JOIN order_attempts a ON a.intent_id=i.id WHERE i.id=1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(swept_row, ("cancelled".into(), "rejected".into()));
+    let submitted_row: (String, String) = sqlx::query_as(
+        "SELECT i.status, a.status FROM copy_intents i JOIN order_attempts a ON a.intent_id=i.id WHERE i.id=2",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        submitted_row,
+        ("in_progress".into(), "submitting".into()),
+        "an attempt that may have crossed the network boundary is never swept"
+    );
+    assert_eq!(
+        state(&pool).await.available,
+        d("100"),
+        "the swept intent's reservation must be released"
+    );
+    assert_eq!(
+        crate::copytrading::execute::sweep_expired_never_submitted_intents(&pool, 1)
+            .await
+            .unwrap(),
+        0,
+        "the sweep is idempotent"
+    );
+}

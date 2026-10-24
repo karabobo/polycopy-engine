@@ -1792,6 +1792,26 @@ pub async fn cancel_overdue_pre_submit_intent(
     cancel_expired_intent(pool, intent_id).await
 }
 
+/// Cancels every intent of `account_id` whose decision deadline expired while
+/// no attempt could have crossed the submission boundary, atomically rejecting
+/// the never-submitted prepared attempts and releasing the shared-funding
+/// holds. This is what lets a closed admission gate become quiescent again:
+/// the recovery scheduler skips rejected attempts and planning while closed,
+/// so without a sweep an in_progress row keeps reconciliation -- and therefore
+/// the rebase that reopens the gate -- permanently blocked.
+///
+/// The eligibility recheck runs inside the same BEGIN IMMEDIATE transaction as
+/// the cancellation, so an attempt that started submitting after the candidate
+/// list was read is never cancelled.
+pub async fn sweep_expired_never_submitted_intents(
+    _pool: &SqlitePool,
+    _account_id: i64,
+) -> Result<usize, ExecuteError> {
+    // TEST-FIRST STUB: the regression test is committed before the
+    // implementation and must fail here.
+    Ok(0)
+}
+
 pub async fn next_attempt_number(pool: &SqlitePool, intent_id: i64) -> Result<i64, ExecuteError> {
     let max: Option<i64> =
         sqlx::query_scalar("SELECT MAX(attempt_number) FROM order_attempts WHERE intent_id = ?")
