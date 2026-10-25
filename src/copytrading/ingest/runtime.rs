@@ -61,6 +61,8 @@ impl RestHealth {
 
 /// Dropping the guard aborts both supervisors and all child REST workers.
 pub struct IngestSupervisor {
+    #[cfg(feature = "execute")]
+    groups: Option<tokio::task::JoinHandle<()>>,
     realtime: tokio::task::JoinHandle<()>,
     rest: tokio::task::JoinHandle<()>,
     execution_gate: WsExecutionGate,
@@ -91,6 +93,8 @@ async fn wait_for_notification(wakeup: &tokio::sync::Notify, tick: Duration) {
 mod wakeup_tests;
 impl Drop for IngestSupervisor {
     fn drop(&mut self) {
+        #[cfg(feature = "execute")]
+        if let Some(worker) = &self.groups { worker.abort(); }
         self.realtime.abort();
         self.rest.abort();
     }
@@ -116,6 +120,8 @@ pub fn spawn_supervised_ingest_with_prefetch(
     let execution_gate = WsExecutionGate::default();
     let rest_health = RestHealth::default();
     let wakeup = Arc::new(tokio::sync::Notify::new());
+    #[cfg(feature = "execute")]
+    let groups = super::group_worker::spawn(pool.clone(), wakeup.clone())?;
     let (ws_pool, ws_resolver, ws_gate, ws_wakeup, ws_prefetch) = (
         pool.clone(),
         resolver.clone(),
@@ -147,6 +153,8 @@ pub fn spawn_supervised_ingest_with_prefetch(
         .await;
     });
     Ok(IngestSupervisor {
+        #[cfg(feature = "execute")]
+        groups,
         realtime,
         rest,
         execution_gate,

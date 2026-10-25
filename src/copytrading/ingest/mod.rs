@@ -12,6 +12,8 @@ pub mod address_resolver;
 pub mod apply;
 pub mod backfill;
 pub mod groups;
+#[cfg(feature = "execute")]
+mod group_worker;
 pub mod latency_report;
 pub mod normalize;
 pub mod runtime;

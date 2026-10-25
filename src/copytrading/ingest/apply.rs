@@ -200,12 +200,8 @@ async fn apply_trade_once(
     // decimal as "0.5"; textual identity would turn one fill into two
     // executable events. Decimal::to_string gives the shared canonical form.
     //
-    // The sources also disagree on precision for one fill: the WS carries the
-    // venue's full ratio (0.4455297954234464) where REST renders ten places
-    // (0.4455297954), which was splitting single fills across two rows.
-    // Quantizing to REST's precision is what makes them converge. Distinct
-    // fills in one transaction differ by far more than 1e-10 -- they are
-    // separate rungs of an order book -- so this collapses nothing real.
+    // Preserve the old observation-key spelling for compatibility. Group
+    // identity below does not depend on display price precision.
     const IDENTITY_PRICE_DP: u32 = 10;
     let canonical_price = match Decimal::from_str(&trade.price) {
         Ok(value) => value.round_dp(IDENTITY_PRICE_DP).normalize().to_string(),
@@ -470,13 +466,10 @@ mod tests {
         }
     }
 
-    // Confirmed live against real Data API results on 2026-08-31: a single
-    // settlement transaction genuinely contained two of the same leader's
-    // trades (different sizes, same token/side/price/timestamp). Using
-    // transaction_hash alone as the canonical key silently dropped the
-    // second one. This pins that both are now recorded as distinct events.
+    // Different sizes may be separate fills or overlapping aggregate views.
+    // Preserve both observations; complete-group evidence owns multiplicity.
     #[tokio::test]
-    async fn two_fills_in_one_transaction_with_different_sizes_are_both_recorded() {
+    async fn different_sizes_in_one_transaction_are_retained_without_guessing_multiplicity() {
         let db = TestDb::new().await;
         sqlx::query("INSERT INTO leader_config (id, label, activation_at) VALUES (1, 'leader-one', '2020-01-01T00:00:00.000Z')")
             .execute(&*db)
@@ -506,10 +499,7 @@ mod tests {
 
         assert!(matches!(first, ProcessOutcome::Ingested { .. }));
         assert!(matches!(second, ProcessOutcome::Ingested { .. }));
-        assert_ne!(
-            first, second,
-            "two distinct fills must not collapse onto one canonical event"
-        );
+        assert_eq!(first, second, "observations share the provisional group credit");
 
         let event_count: i64 =
             sqlx::query("SELECT COUNT(*) FROM leader_events WHERE tx_hash = '0xshared'")
@@ -518,9 +508,11 @@ mod tests {
                 .expect("event count must be queryable")
                 .get(0);
         assert_eq!(
-            event_count, 2,
-            "both fills sharing one transaction hash must be recorded"
+            event_count, 1,
+            "complete group evidence is required for additional rights"
         );
+        let observations:i64=sqlx::query_scalar("SELECT count(*) FROM signal_group_observations").fetch_one(&*db).await.unwrap();
+        assert_eq!(observations,2,"neither distinct-size observation is discarded");
     }
 
     #[tokio::test]
@@ -813,12 +805,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_fills_in_one_transaction_at_different_prices_stay_distinct() {
-        // The other side of the trade-off. Collapsing is the safer error, but
-        // it must not reach genuinely separate rungs of an order book: a taker
-        // sweeping two price levels really did execute twice. Dropping price
-        // from the identity would merge these, which is why only the timestamp
-        // was removed.
+    async fn different_prices_remain_observations_until_members_are_confirmed() {
+        // A changed display price alone is not evidence of a second fill.
         let db = TestDb::new().await;
         sqlx::query("INSERT INTO leader_config (id, label, activation_at) VALUES (1, 'leader-one', '2020-01-01T00:00:00.000Z')")
             .execute(&*db).await.unwrap();
@@ -838,7 +826,9 @@ mod tests {
                 .fetch_one(&*db)
                 .await
                 .unwrap();
-        assert_eq!(events, 2, "distinct price levels are distinct fills");
+        assert_eq!(events, 1, "price alone cannot grant another execution right");
+        let prices:Vec<String>=sqlx::query_scalar("SELECT price FROM signal_group_observations ORDER BY id").fetch_all(&*db).await.unwrap();
+        assert_eq!(prices,vec!["0.51","0.52"]);
     }
 
     #[tokio::test]
