@@ -39,6 +39,17 @@ def calldata(taker, makers, ceiling, fills, taker_fee=13, fees=None):
 
 
 class DecodeTests(unittest.TestCase):
+    def test_signature_shapes_follow_contract_including_compact_and_empty(self):
+        order,digest=signed_order(3,0,100,200)
+        sig=order[-1]
+        compact=sig[:32]+(int.from_bytes(sig[32:64],'big')|((sig[64]-27)<<255)).to_bytes(32,'big')
+        self.assertEqual(decoder.signature_status(order[:-1]+(compact,),digest),'eoa_valid')
+        invalid_v=sig[:64]+bytes([sig[64]-27])
+        self.assertEqual(decoder.signature_status(order[:-1]+(invalid_v,),digest),'invalid')
+        self.assertEqual(decoder.signature_status(order[:-1]+(b'',),digest),'preapproval_state_required')
+        other=decoder.order_hash(order,'0x'+'34'*20)
+        self.assertEqual(decoder.signature_status(order,other),'invalid')
+
     def test_partial_complementary_uses_executed_amount_not_taker_ceiling(self):
         taker, th = signed_order(1,0,2000000,4000000)
         maker, mh = signed_order(2,1,4000000,2000000)
