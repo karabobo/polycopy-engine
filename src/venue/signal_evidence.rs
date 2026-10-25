@@ -19,3 +19,12 @@ pub struct SignalGroupProof {
     pub(crate) block_hash: String,
     pub(crate) members: Vec<SignalMember>,
 }
+
+impl super::gtd_chain_evidence::Rpc {
+    pub async fn prove_signal_group(&self,_tx:&str,_wallet:&str,_token:&str,_side:&str)->Result<SignalGroupProof,String> {
+        Err("successful receipt verifier not implemented".into())
+    }
+}
+#[cfg(test)]
+#[path="signal_evidence_tests.rs"]
+mod tests;
