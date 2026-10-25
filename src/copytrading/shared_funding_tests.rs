@@ -1648,3 +1648,20 @@ async fn historical_checkpoints_survive_reopen_without_releasing_any_cash() {
     let store = SqliteFundingProgress::new(pool.clone(),true);
     assert!(store.save(&request,&checkpoint).await.is_err(),"stale inventory cannot checkpoint over new obligations");
 }
+
+#[tokio::test]
+async fn complete_history_adoption_rechecks_proof_age_after_waiting_for_the_writer() {
+    let pool = seed().await;
+    quiet(&pool).await;
+    let candidate = proof(capture_reconciliation(&pool,1).await.unwrap(),"92")
+        .fixture_at(chrono::Utc::now().timestamp_millis()-9_500);
+    let lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let other = pool.clone();
+    let pending = tokio::spawn(async move { apply_reconciliation_evidence(&other,&candidate).await });
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    lock.rollback().await.unwrap();
+    assert!(pending.await.unwrap().is_err(),"waiting for the writer cannot extend proof freshness");
+    let state:(String,i64,String) = sqlx::query_as("SELECT gate,epoch,baseline FROM shared_funding_accounts WHERE account_id=1")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(state,("maintenance".into(),0,"100".into()));
+}

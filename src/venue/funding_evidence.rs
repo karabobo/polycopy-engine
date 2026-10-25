@@ -134,6 +134,11 @@ impl VerifiedReconciliation {
         self.verified_at_ms
     }
     #[cfg(test)]
+    pub(crate) fn fixture_at(mut self, verified_at_ms: i64) -> Self {
+        self.verified_at_ms = verified_at_ms;
+        self
+    }
+    #[cfg(test)]
     pub(crate) fn fixture(
         request: ReconciliationRequest,
         balance: &str,
