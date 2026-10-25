@@ -139,11 +139,12 @@ def match_activity(payload, candidate, transaction_hash):
     return {'status':'unique','legs':found[0]}if found else {'status':'unmatched'}
 
 
-def associate_buy_snapshot(rows, candidate, transaction_hash, receipt_fills):
-    """Offline BUY association from ONE source snapshot, retaining multiplicity.
+def associate_snapshot(rows, candidate, transaction_hash, receipt_fills):
+    """Offline association from ONE source snapshot, retaining multiplicity.
 
-    Caller must first verify successful canonical receipt provenance. Exact
-    receipt/candidate equality is checked again here. Cash = principal + fee
+    Caller must first verify successful canonical receipt provenance, including
+    the exact chain, exchange and transaction. Exact
+    receipt/candidate equality is checked again here. Cash = principal + fee for BUY or principal - fee for SELL
     is an observed row constraint, not a general API or wallet-settlement rule.
     Unique union of disjoint legs is enough to identify a group; row-to-order
     correspondence is not invented. Price conflicts remain explicit. Nothing
@@ -168,16 +169,17 @@ def associate_buy_snapshot(rows, candidate, transaction_hash, receipt_fills):
             if int(token)<0 or min(qty,cash,displayed_principal)<=0:raise ValueError()
             if p.get('transactionHash','').lower()!=transaction_hash.lower():raise ValueError()
             if p.get('conditionId','').lower()!=candidate['condition'].lower():raise ValueError()
-            if p.get('side')!='BUY':return {'status':'unsupported_side'}
+            side={'BUY':0,'SELL':1}.get(p.get('side'))
+            if side is None:return {'status':'unsupported_side'}
         except Exception:return {'status':'invalid_row'}
         owners.add(owner)
-        eligible=[i for i,l in enumerate(candidate['legs'])if l['maker']==owner and l['token']==token and l['side']==0]
+        eligible=[i for i,l in enumerate(candidate['legs'])if l['maker']==owner and l['token']==token and l['side']==side]
         if len(eligible)>16:return {'status':'search_limit'}
         masks=[];principals=set()
         for n in range(1,len(eligible)+1):
             for subset in combinations(eligible,n):
                 legs=[candidate['legs'][i]for i in subset]
-                if sum(l['shares']for l in legs)==qty and sum(l['principal']+l['fee']for l in legs)==cash:
+                if sum(l['shares']for l in legs)==qty and sum(l['principal']+(l['fee']if side==0 else -l['fee'])for l in legs)==cash:
                     masks.append(sum(1<<i for i in subset));principals.add(sum(l['principal']for l in legs))
         if not masks:return {'status':'conflict'}
         if principals!={displayed_principal}:price_discrepancies.append(row_index)

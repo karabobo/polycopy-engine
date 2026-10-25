@@ -46,11 +46,11 @@ class DecodeTests(unittest.TestCase):
         tx='0x'+'a'*64
         p={'transactionHash':tx,'proxyWallet':maker[1],'conditionId':c['condition'],
            'asset':'123','side':'SELL','size':'4','price':'0.5','usdcSize':'1.999993'}
-        association=decoder.associate_buy_snapshot([p],c,tx,c['legs'])
+        association=decoder.associate_snapshot([p],c,tx,c['legs'])
         self.assertEqual(association['status'],'unique_group')
         self.assertEqual(association['legs'],[0])
         p['usdcSize']='2.000007'
-        self.assertEqual(decoder.associate_buy_snapshot([p],c,tx,c['legs'])['status'],'conflict')
+        self.assertEqual(decoder.associate_snapshot([p],c,tx,c['legs'])['status'],'conflict')
 
     def test_receipt_bound_snapshot_resolves_identical_rows_as_one_full_group(self):
         taker,_=signed_order(1,0,6000000,10000000)
@@ -61,17 +61,17 @@ class DecodeTests(unittest.TestCase):
         p={'transactionHash':tx,'proxyWallet':first[1],'conditionId':c['condition'],
            'asset':'456','side':'BUY','size':'5','price':'0.4','usdcSize':'2.000007'}
         self.assertEqual(decoder.match_activity(p,c,tx)['status'],'ambiguous')
-        full=decoder.associate_buy_snapshot([p,p],c,tx,c['legs'])
+        full=decoder.associate_snapshot([p,p],c,tx,c['legs'])
         self.assertEqual(full['status'],'unique_group')
         self.assertEqual(full['legs'],[0,1])
         self.assertEqual(full['unallocated_legs'],[])
         self.assertFalse(full['execution_authority'])
         aggregate={**p,'size':'10','usdcSize':'4.000014'}
-        self.assertEqual(decoder.associate_buy_snapshot([aggregate],c,tx,c['legs'])['legs'],[0,1])
-        self.assertEqual(decoder.associate_buy_snapshot([aggregate,p],c,tx,c['legs'])['status'],'conflict')
-        self.assertEqual(decoder.associate_buy_snapshot([p],c,tx,c['legs'])['status'],'ambiguous')
-        self.assertEqual(decoder.associate_buy_snapshot([p,p,p],c,tx,c['legs'])['status'],'conflict')
-        self.assertEqual(decoder.associate_buy_snapshot([p,p],c,tx,c['legs'][:-1])['status'],'receipt_mismatch')
+        self.assertEqual(decoder.associate_snapshot([aggregate],c,tx,c['legs'])['legs'],[0,1])
+        self.assertEqual(decoder.associate_snapshot([aggregate,p],c,tx,c['legs'])['status'],'conflict')
+        self.assertEqual(decoder.associate_snapshot([p],c,tx,c['legs'])['status'],'ambiguous')
+        self.assertEqual(decoder.associate_snapshot([p,p,p],c,tx,c['legs'])['status'],'conflict')
+        self.assertEqual(decoder.associate_snapshot([p,p],c,tx,c['legs'][:-1])['status'],'receipt_mismatch')
 
     def test_receipt_group_keeps_price_disagreement_and_requires_exact_cash(self):
         taker,_=signed_order(1,0,3000000,5000000)
@@ -81,15 +81,15 @@ class DecodeTests(unittest.TestCase):
         p={'transactionHash':tx,'proxyWallet':maker[1],'conditionId':c['condition'],
            'asset':'456','side':'BUY','size':'5','price':'0.400000001','usdcSize':'2.000007'}
         self.assertEqual(decoder.match_activity(p,c,tx)['status'],'unmatched')
-        association=decoder.associate_buy_snapshot([p],c,tx,c['legs'])
+        association=decoder.associate_snapshot([p],c,tx,c['legs'])
         self.assertEqual(association['status'],'unique_group')
         self.assertEqual(association['price_discrepancy_rows'],[0])
         self.assertFalse(association['execution_authority'])
-        self.assertEqual(decoder.associate_buy_snapshot([p],c,'0x'+'b'*64,c['legs'])['status'],'invalid_row')
+        self.assertEqual(decoder.associate_snapshot([p],c,'0x'+'b'*64,c['legs'])['status'],'invalid_row')
         p['usdcSize']='2.000007000000000000000000001'
-        self.assertEqual(decoder.associate_buy_snapshot([p],c,tx,c['legs'])['status'],'conflict')
+        self.assertEqual(decoder.associate_snapshot([p],c,tx,c['legs'])['status'],'conflict')
         del p['usdcSize']
-        self.assertEqual(decoder.associate_buy_snapshot([p],c,tx,c['legs'])['status'],'insufficient_cash_evidence')
+        self.assertEqual(decoder.associate_snapshot([p],c,tx,c['legs'])['status'],'insufficient_cash_evidence')
 
     def test_activity_bridge_preserves_multiplicity_and_exact_transaction(self):
         taker,_=signed_order(1,0,2000000,4000000)
