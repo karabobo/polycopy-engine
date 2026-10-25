@@ -345,7 +345,7 @@ async fn health_command(args: &[String]) -> Result<(), String> {
         );
     } else {
         println!(
-            "dry run: database opened read-only (no lock, no migration, no writes); re-run with --apply to extend the admission lease"
+            "dry run: diagnostic evidence only (no lock, no migration, no writes); trading session, admission and lease are unchanged"
         );
     }
     Ok(())

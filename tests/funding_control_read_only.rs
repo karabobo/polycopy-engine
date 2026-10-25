@@ -8,7 +8,10 @@ async fn fixture() -> (SqlitePool, PathBuf) {
     let path = std::env::temp_dir().join(format!(
         "funding-diagnostics-{}-{}.sqlite",
         std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     ));
     let pool = open_and_migrate(&path).await.unwrap();
     sqlx::raw_sql("INSERT INTO accounts(id,label,signing_address,signature_type) VALUES
@@ -39,21 +42,33 @@ fn command(path: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_funding_control"))
         .env("POLYCOPY_DB_PATH", path)
         .env_remove("POLYCOPY_FUNDING_RPC_URLS")
-        .args(args).output().unwrap()
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 #[tokio::test]
 async fn status_includes_only_unretired_cancel_holds_for_each_account() {
     let (pool, path) = fixture().await;
     // A diagnostic must work while the engine owns the lock, without migration.
-    sqlx::query("UPDATE _sqlx_migrations SET checksum=X'00'").execute(&pool).await.unwrap();
+    sqlx::query("UPDATE _sqlx_migrations SET checksum=X'00'")
+        .execute(&pool)
+        .await
+        .unwrap();
     let before: Vec<u8> = std::fs::read(&path).unwrap();
     let lock = EngineLock::acquire_for_database(&path).unwrap();
     let output = command(&path, &["status"]);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stdout = String::from_utf8(output.stdout).unwrap();
     let account = stdout.split("account 2:").next().unwrap();
-    assert!(account.contains("held=50.000001 available=49.999999"), "{stdout}");
+    assert!(
+        account.contains("held=50.000001 available=49.999999"),
+        "{stdout}"
+    );
     assert!(account.contains("active_holds=2"), "{stdout}");
     assert!(stdout.contains("held=90 available=10"), "{stdout}");
     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -73,7 +88,10 @@ async fn health_dry_run_crosses_process_boundary_without_taking_authority() {
         .bind(binding.to_string()).bind(chrono::Utc::now().timestamp_millis()+60_000).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO shared_funding_epochs(account_id,epoch,block_number,block_hash,baseline,proof_json) VALUES(1,1,10,?,'100',?)")
         .bind(format!("0x{}", "a".repeat(64))).bind(proof.to_string()).execute(&pool).await.unwrap();
-    sqlx::query("UPDATE _sqlx_migrations SET checksum=X'00'").execute(&pool).await.unwrap();
+    sqlx::query("UPDATE _sqlx_migrations SET checksum=X'00'")
+        .execute(&pool)
+        .await
+        .unwrap();
     let before: String = sqlx::query_scalar("SELECT json_object('gate',gate,'revision',revision,'session',process_session,'until',health_until_ms,'baseline',baseline,'epoch',epoch,'maintenance',operator_maintenance) FROM shared_funding_accounts WHERE account_id=1")
         .fetch_one(&pool).await.unwrap();
     let lock = EngineLock::acquire_for_database(&path).unwrap();
@@ -82,13 +100,16 @@ async fn health_dry_run_crosses_process_boundary_without_taking_authority() {
     let error = String::from_utf8(output.stderr).unwrap();
     // Stop at missing network configuration: reaching this boundary proves
     // capture worked in an actual foreign process, without sending any request.
-    assert!(error.contains("missing POLYCOPY_FUNDING_RPC_URLS"), "{error}");
+    assert!(
+        error.contains("missing POLYCOPY_FUNDING_RPC_URLS"),
+        "{error}"
+    );
     let write = command(&path, &["health", "1", "--apply"]);
     assert!(!write.status.success());
     assert!(String::from_utf8_lossy(&write.stderr).contains("lock"));
     let after: String = sqlx::query_scalar("SELECT json_object('gate',gate,'revision',revision,'session',process_session,'until',health_until_ms,'baseline',baseline,'epoch',epoch,'maintenance',operator_maintenance) FROM shared_funding_accounts WHERE account_id=1")
         .fetch_one(&pool).await.unwrap();
-    assert_eq!(after,before);
+    assert_eq!(after, before);
     drop(lock);
     pool.close().await;
     std::fs::remove_file(path).unwrap();

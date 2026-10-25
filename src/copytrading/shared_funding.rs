@@ -83,27 +83,37 @@ pub async fn capture_health(
     account: i64,
 ) -> Result<Option<crate::venue::funding_evidence::HealthRequest>, String> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
-    let result = health_request(&mut tx, account).await?;
+    let result = health_request(&mut tx, account, HealthAccess::Trading).await?;
     tx.commit().await.map_err(db)?;
     Ok(result)
 }
 
 /// Read-only form of [`capture_health`] for the operator's dry run. It takes
-/// no write transaction and performs no mutation, so it works on a
-/// `open_read_only` connection and cannot trigger a migration.
+/// a consistent read transaction and performs no mutation. Unlike trading
+/// renewal, diagnostics may inspect another process's ledger or an expired
+/// lease; this never transfers session ownership or authorizes renewal.
 pub async fn capture_health_read_only(
     pool: &SqlitePool,
     account: i64,
 ) -> Result<Option<crate::venue::funding_evidence::HealthRequest>, String> {
-    let mut conn = pool.acquire().await.map_err(db)?;
-    health_request(&mut conn, account).await
+    let mut tx = pool.begin().await.map_err(db)?;
+    let request = health_request(&mut tx, account, HealthAccess::Diagnostic).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(request)
 }
+
+enum HealthAccess {
+    Trading,
+    Diagnostic,
+}
+
 async fn health_request(
     conn: &mut SqliteConnection,
     account: i64,
+    access: HealthAccess,
 ) -> Result<Option<crate::venue::funding_evidence::HealthRequest>, String> {
     let row =
-        sqlx::query("SELECT gate,binding_json FROM shared_funding_accounts WHERE account_id=?")
+        sqlx::query("SELECT * FROM shared_funding_accounts WHERE account_id=?")
             .bind(account)
             .fetch_optional(&mut *conn)
             .await
@@ -114,9 +124,12 @@ async fn health_request(
     if row.get::<String, _>("gate") != "ready" {
         return Ok(None);
     }
-    let view = available_with_conn(conn, account, None, chrono::Utc::now().timestamp_millis())
-        .await?
-        .ok_or("missing funding account")?;
+    let view = match access {
+        HealthAccess::Trading => available_with_conn(
+            conn, account, None, chrono::Utc::now().timestamp_millis(),
+        ).await?.ok_or("missing funding account")?,
+        HealthAccess::Diagnostic => availability_snapshot(conn, account, None, &row).await?,
+    };
     let binding = serde_json::from_str(&row.get::<String, _>("binding_json"))
         .map_err(|_| "invalid health binding")?;
     let raw: String = sqlx::query_scalar(
@@ -149,7 +162,7 @@ pub async fn apply_health(
         return Ok(false);
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
-    let Some(fresh) = health_request(&mut tx, proof.request().account_id).await? else {
+    let Some(fresh) = health_request(&mut tx, proof.request().account_id, HealthAccess::Trading).await? else {
         return Ok(false);
     };
     let observed = proof.request();
@@ -189,6 +202,17 @@ pub async fn available_with_conn(
     {
         return Err(ADMISSION_CLOSED.into());
     }
+    Ok(Some(availability_snapshot(conn, account_id, exclude_intent, &row).await?))
+}
+
+// Ledger arithmetic only. Callers granting authority must separately enforce
+// the trading process, gate and health lease; diagnostics do not grant it.
+async fn availability_snapshot(
+    conn: &mut SqliteConnection,
+    account_id: i64,
+    exclude_intent: Option<i64>,
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<Availability, String> {
     let baseline = decimal(&row.get::<String, _>("baseline"))?;
     let epoch = row.get("epoch");
     let mut debit = Decimal::ZERO;
@@ -215,14 +239,14 @@ pub async fn available_with_conn(
     let cancelled: Vec<String> = sqlx::query_scalar("SELECT amount FROM post_only_cancel_holds WHERE account_id=? AND retired=0")
         .bind(account_id).fetch_all(&mut *conn).await.map_err(db)?;
     for amount in cancelled { held = held.checked_add(decimal(&amount)?).ok_or("cancel hold overflow")?; }
-    Ok(Some(Availability {
+    Ok(Availability {
         epoch,
         revision: row.get("revision"),
         baseline,
         debit,
         held,
         available: (baseline - debit - held).max(Decimal::ZERO),
-    }))
+    })
 }
 
 pub async fn reserve_decision_with_conn(
