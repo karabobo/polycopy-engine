@@ -1065,6 +1065,30 @@ mod tests {
     const SIGNING_ADDRESS: &str = "0x1111111111111111111111111111111111111111";
 
     #[tokio::test]
+    async fn budget_window_validation_is_available_without_execution() {
+        let db = TestDb::new().await;
+        let mut config = config_with_one_leader("1");
+        config.leaders[0].policy.rolling_budget_usdc = Some("10".into());
+        let options = ConfigApplyOptions::default();
+        for seconds in [60, 86_400] {
+            config.leaders[0].policy.budget_window_seconds = Some(seconds);
+            apply_trading_config(&db, &config, SIGNING_ADDRESS, &options)
+                .await.expect("inclusive budget window bounds remain valid");
+        }
+        for seconds in [-1, 0, 59, 86_401] {
+            config.leaders[0].policy.budget_window_seconds = Some(seconds);
+            assert!(matches!(
+                apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await,
+                Err(ConfigError::InvalidPolicyField("budget_window_seconds"))
+            ), "unexpected validation for {seconds}");
+        }
+        config.leaders[0].policy.budget_window_seconds = Some(86_400);
+        let summary = apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
+        assert_eq!(summary.leaders[0].change, ChangeKind::Unchanged,
+            "invalid windows must not change the previous valid configuration");
+    }
+
+    #[tokio::test]
     async fn a_fresh_database_creates_the_account_and_leader() {
         let db = TestDb::new().await;
         let config = config_with_one_leader("1");
