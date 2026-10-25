@@ -89,3 +89,40 @@ async fn live_pool_duplicates_disconnect_reconnect_and_restart_keep_one_intent()
     db.close().await;
     let _=std::fs::remove_file(path);
 }
+
+#[tokio::test]
+async fn stalled_database_does_not_hide_socket_close_or_extend_received_time() {
+    let path=std::env::temp_dir().join(format!("ws-delay-{}-{}.sqlite",std::process::id(),Utc::now().timestamp_nanos_opt().unwrap()));
+    let db=db::open_and_migrate(&path).await.unwrap();
+    sqlx::query("INSERT INTO leader_config(id,label,enabled,activation_at) VALUES(1,'synthetic',1,'2020-01-01T00:00:00Z')").execute(&db).await.unwrap();
+    let resolver=Arc::new(AddressResolver::new()); resolver.reload([("0xsynthetic-leader".into(),1)]);
+    let (url,mut sockets,server)=venue().await;
+    let gate=WsExecutionGate::default();
+    let (p,r,g)=(db.clone(),resolver.clone(),gate.clone());
+    let runner=tokio::spawn(async move {pool::run_at(p,&r,g,WsPoolConfig::new(2).unwrap(),&url,None,None).await});
+    let mut first=next(&mut sockets).await;
+    let _second=next(&mut sockets).await;
+    until(||gate.connected_count()==2).await;
+    let mut lock=db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query("UPDATE leader_config SET label='synthetic-locked' WHERE id=1").execute(&mut *lock).await.unwrap();
+    let frame=serde_json::json!({"topic":"activity","type":"trades","payload":{
+        "asset":"980001","conditionId":"0xsynthetic-condition","outcomeIndex":0,"side":"BUY","price":"0.5","size":"20",
+        "timestamp":Utc::now().timestamp(),"transactionHash":"0xsynthetic-delay","trader":{"address":"0xsynthetic-leader"}}}).to_string();
+    first.send(Message::Text(frame)).await.unwrap();
+    first.close(None).await.unwrap();
+    // The close is behind the frame on the same socket. Seeing it while the
+    // writer lock is held proves the receiver progressed independently of SQL.
+    until(||gate.connected_count()==1).await;
+    let before_release=now_utc();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    lock.commit().await.unwrap();
+    wait_observations(&db,1).await;
+    let (decision,observation,metadata):(String,String,String)=sqlx::query_as(
+        "SELECT e.observed_at,o.observed_at,o.source_identifier FROM leader_events e JOIN signal_group_observations o ON o.group_id=(SELECT id FROM signal_groups LIMIT 1)")
+        .fetch_one(&db).await.unwrap();
+    assert!(decision<=before_release,"database waiting must not create a new signal deadline");
+    assert_eq!(decision,observation);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&metadata).unwrap()["received_at"],observation);
+    runner.abort();let _=runner.await;server.abort();let _=server.await;
+    db.close().await;let _=std::fs::remove_file(path);
+}

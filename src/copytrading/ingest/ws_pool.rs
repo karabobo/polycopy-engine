@@ -265,3 +265,34 @@ async fn consume(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn connection_count_is_bounded_and_invalid_values_are_rejected() {
+        assert!(WsPoolConfig::new(0).is_err());
+        assert!(WsPoolConfig::new(4).is_err());
+        assert!(WsPoolConfig::new(1).is_ok());
+        assert!(WsPoolConfig::new(3).is_ok());
+    }
+    #[tokio::test]
+    async fn a_full_queue_reports_loss_without_overwriting_accepted_work() {
+        let (tx,mut rx)=mpsc::channel(1);
+        let make=|sequence|ReceivedTrade {
+            observation:Observation {session_id:"synthetic-session".into(),connection_id:0,generation:1,
+                sequence,received_at:"2026-01-01T00:00:00.000Z".into(),received_mono_us:sequence},
+            received:Instant::now(),raw:"{}".into(),
+            trade:super::super::super::NormalizedTrade {trader_address:"synthetic".into(),token_id:"980001".into(),
+                condition_id:"synthetic".into(),outcome_index:0,side:super::super::super::TradeSide::Buy,
+                size:"20".into(),price:"0.5".into(),occurred_at_utc:"2026-01-01T00:00:00Z".into(),transaction_hash:"synthetic".into()},
+        };
+        let mut stats=Stats::default();
+        enqueue(&tx,make(1),&mut stats).unwrap();
+        assert!(matches!(enqueue(&tx,make(2),&mut stats),Err(ActivityWsError::QueueFull)));
+        assert_eq!((stats.enqueued,stats.queue_dropped),(1,1));
+        assert_eq!(rx.recv().await.unwrap().observation.sequence,1);
+        drop(rx);
+        assert!(matches!(enqueue(&tx,make(3),&mut stats),Err(ActivityWsError::ConsumerStopped)));
+    }
+}
