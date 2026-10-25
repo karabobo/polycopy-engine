@@ -31,6 +31,10 @@ def signature_status(order, digest):
     if not sig: return 'preapproval_state_required'
     if kind==3: return 'erc1271_state_required' if maker==signer else 'invalid'
     if kind not in (0,1,2):return 'unsupported'
+    if len(sig)==64:
+        vs=int.from_bytes(sig[32:],'big')
+        sig=sig[:32]+(vs&((1<<255)-1)).to_bytes(32,'big')+bytes([27+(vs>>255)])
+    elif len(sig)!=65 or sig[64]not in (27,28):return 'invalid'
     try: recovered=Account._recover_hash(digest,signature=sig).lower()
     except Exception:return 'invalid'
     if recovered!=signer:return 'invalid'
