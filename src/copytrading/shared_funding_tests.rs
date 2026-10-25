@@ -1587,3 +1587,22 @@ async fn diagnostic_health_does_not_grant_a_foreign_or_expired_session_authority
     pool.close().await;
     std::fs::remove_file(path).unwrap();
 }
+
+#[tokio::test]
+async fn historical_inventory_change_cannot_retire_a_new_or_changed_hold() {
+    let pool = seed().await;
+    reserve(&pool,1,"40").await.unwrap();
+    quiet(&pool).await;
+    let candidate = proof(capture_reconciliation(&pool,1).await.unwrap(),"100");
+    // Simulates a concurrent ledger update without relying solely on revision.
+    sqlx::query("UPDATE shared_funding_holds SET amount='41' WHERE intent_id=1")
+        .execute(&pool).await.unwrap();
+    assert!(apply_reconciliation_evidence(&pool,&candidate).await.is_err(),
+        "a complete-history proof must bind the full hold inventory");
+    let held:String = sqlx::query_scalar("SELECT amount FROM shared_funding_holds WHERE intent_id=1")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(held,"41");
+    let epoch:i64 = sqlx::query_scalar("SELECT epoch FROM shared_funding_accounts WHERE account_id=1")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(epoch,0);
+}
