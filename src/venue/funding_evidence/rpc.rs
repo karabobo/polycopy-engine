@@ -191,8 +191,17 @@ impl Rpc {
         }
         let target = self.agreed_funding_anchor(height).await?;
         let mut history = self.start_cash_history(&request, &target).await?;
-        let cached = progress.load(&request).await?;
-        history.validate_checkpoints(&cached, target.number)?;
+        let cached = match progress.load(&request).await {
+            Ok(cached) => cached,
+            Err(error) => {
+                progress.invalidate(&request,history.cursor.number).await?;
+                return Err(error);
+            }
+        };
+        if let Err(error) = history.validate_checkpoints(&cached,target.number) {
+            progress.invalidate(&request,history.cursor.number).await?;
+            return Err(error);
+        }
         self.collect_cash_through(&request, &mut history, &target, &cached, progress).await?;
         let anchor = history.cursor.clone();
         let mut zero_fill_attempts = Vec::new();
