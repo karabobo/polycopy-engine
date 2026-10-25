@@ -16,10 +16,10 @@ FIELDS = [('salt','uint256'),('maker','address'),('signer','address'),('tokenId'
           ('signatureType','uint8'),('timestamp','uint256'),('metadata','bytes32'),('builder','bytes32')]
 
 
-def signed_order(seed, side, making, taking, token=123, signature_type=0):
+def signed_order(seed, side, making, taking, token=123, signature_type=0, salt=None):
     # Deliberately synthetic test signing material, never a production key.
     account = Account.from_key(bytes([seed]) * 32)
-    values = [seed, account.address, account.address, token, making, taking, side,
+    values = [seed if salt is None else salt, account.address, account.address, token, making, taking, side,
               signature_type, 1234567890000, bytes(32), bytes(32)]
     message = encode_typed_data(full_message={
         'types': {'EIP712Domain': [{'name':n,'type':t} for n,t in
@@ -39,6 +39,42 @@ def calldata(taker, makers, ceiling, fills, taker_fee=13, fees=None):
 
 
 class DecodeTests(unittest.TestCase):
+    def test_receipt_bound_snapshot_resolves_identical_rows_as_one_full_group(self):
+        taker,_=signed_order(1,0,6000000,10000000)
+        first,_=signed_order(2,0,4000000,10000000,token=456)
+        second,_=signed_order(2,0,4000000,10000000,token=456,salt=22)
+        c=decoder.decode_call(calldata(taker,[first,second],6000000,[2000000,2000000]),EXCHANGE)
+        tx='0x'+'a'*64
+        p={'transactionHash':tx,'proxyWallet':first[1],'conditionId':c['condition'],
+           'asset':'456','side':'BUY','size':'5','price':'0.4','usdcSize':'2.000007'}
+        self.assertEqual(decoder.match_activity(p,c,tx)['status'],'ambiguous')
+        full=decoder.associate_buy_snapshot([p,p],c,tx,c['legs'])
+        self.assertEqual(full['status'],'unique_group')
+        self.assertEqual(full['legs'],[0,1])
+        self.assertEqual(full['unallocated_legs'],[])
+        self.assertFalse(full['execution_authority'])
+        self.assertEqual(decoder.associate_buy_snapshot([p],c,tx,c['legs'])['status'],'ambiguous')
+        self.assertEqual(decoder.associate_buy_snapshot([p,p,p],c,tx,c['legs'])['status'],'conflict')
+        self.assertEqual(decoder.associate_buy_snapshot([p,p],c,tx,c['legs'][:-1])['status'],'receipt_mismatch')
+
+    def test_receipt_group_keeps_price_disagreement_and_requires_exact_cash(self):
+        taker,_=signed_order(1,0,3000000,5000000)
+        maker,_=signed_order(2,0,4000000,10000000,token=456)
+        c=decoder.decode_call(calldata(taker,[maker],3000000,[2000000]),EXCHANGE)
+        tx='0x'+'a'*64
+        p={'transactionHash':tx,'proxyWallet':maker[1],'conditionId':c['condition'],
+           'asset':'456','side':'BUY','size':'5','price':'0.400000001','usdcSize':'2.000007'}
+        self.assertEqual(decoder.match_activity(p,c,tx)['status'],'unmatched')
+        association=decoder.associate_buy_snapshot([p],c,tx,c['legs'])
+        self.assertEqual(association['status'],'unique_group')
+        self.assertEqual(association['price_discrepancy_rows'],[0])
+        self.assertFalse(association['execution_authority'])
+        self.assertEqual(decoder.associate_buy_snapshot([p],c,'0x'+'b'*64,c['legs'])['status'],'invalid_row')
+        p['usdcSize']='2.000007000000000000000000001'
+        self.assertEqual(decoder.associate_buy_snapshot([p],c,tx,c['legs'])['status'],'conflict')
+        del p['usdcSize']
+        self.assertEqual(decoder.associate_buy_snapshot([p],c,tx,c['legs'])['status'],'insufficient_cash_evidence')
+
     def test_activity_bridge_preserves_multiplicity_and_exact_transaction(self):
         taker,_=signed_order(1,0,2000000,4000000)
         maker,_=signed_order(2,1,4000000,2000000)
