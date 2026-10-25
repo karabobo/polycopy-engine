@@ -180,7 +180,11 @@ disagreement or missing receipts block collection; never advance the start to
 hide them. Reserve a no-manual-trading/transfer window for final proof/adoption.
 The actual account and configured providers still need a full dry run before
 activation. Migration 0032 is additive audit storage; back up before installing,
-and restore the pre-migration backup when rolling back to an older binary.
+and an older binary may require the pre-migration schema. Restoring that backup
+is safe only if no financial activity or ledger changes occurred after it;
+otherwise keep the current database and use a reviewed recovery that preserves
+all subsequent orders, fills and obligations. Never overwrite later financial
+history merely to make an old binary start.
 
 Activation order:
 

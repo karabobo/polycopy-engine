@@ -1635,6 +1635,10 @@ async fn historical_checkpoints_survive_reopen_without_releasing_any_cash() {
     store.save(&request,&checkpoint).await.unwrap();
     store.save(&request,&checkpoint).await.unwrap();
     drop(store);
+    let path:String = sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name='main'")
+        .fetch_one(&pool).await.unwrap();
+    pool.close().await;
+    let pool = open_and_migrate(&path).await.unwrap();
     let reopened = SqliteFundingProgress::new(pool.clone(),false);
     assert_eq!(reopened.load(&request).await.unwrap(),vec![checkpoint.clone()]);
     // A read-only diagnostic cannot persist new progress.

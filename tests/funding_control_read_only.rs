@@ -5,13 +5,15 @@ use sqlx::SqlitePool;
 use std::{path::PathBuf, process::Command};
 
 async fn fixture() -> (SqlitePool, PathBuf) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
-        "funding-diagnostics-{}-{}.sqlite",
+        "funding-diagnostics-{}-{}-{}.sqlite",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let pool = open_and_migrate(&path).await.unwrap();
     sqlx::raw_sql("INSERT INTO accounts(id,label,signing_address,signature_type) VALUES
