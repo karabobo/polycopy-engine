@@ -102,3 +102,17 @@ pub(super) async fn record(
         .bind(group).bind(source).bind(identifier).bind(payload).bind(&t.price).bind(&t.size).bind(at).execute(&mut *c).await?;
     Ok(())
 }
+
+#[cfg(all(test, feature = "execute"))]
+#[path = "groups_tests.rs"]
+mod tests;
+
+/// Persist one completed REST window; partial pages must never call this.
+pub(super) async fn save_completed_snapshot(
+    _pool: &sqlx::SqlitePool, _leader_id: i64, _rows: &[(NormalizedTrade,String)],
+) -> Result<(),String> { Err("complete Activity snapshot installation not implemented".into()) }
+
+#[cfg(feature = "execute")]
+pub async fn confirm(_pool:&sqlx::SqlitePool, _proof:&crate::venue::signal_evidence::SignalGroupProof) -> Result<usize,String> {
+    Err("group member installation not implemented".into())
+}

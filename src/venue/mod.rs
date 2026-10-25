@@ -45,3 +45,6 @@ pub mod signed_order;
 pub mod intl_clob_exec;
 
 pub use receipt::{OrderReceipt, ReceiptError};
+
+#[cfg(feature = "execute")]
+pub mod signal_evidence;
