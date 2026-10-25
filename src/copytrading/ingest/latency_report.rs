@@ -685,3 +685,26 @@ mod tests {
         assert_eq!(report.ws_only_count, 1);
     }
 }
+
+#[cfg(test)]
+mod multiconnection_regressions {
+    use super::*;
+    #[test]
+    fn overlapping_connections_measure_union_availability_not_last_writer() {
+        let log = [
+            (0, 0, "connected"), (5, 1, "connected"),
+            (10, 0, "disconnected"), (20, 1, "disconnected"),
+        ].map(|(second, connection, kind)| format!(
+            "WS_EVENT: {}", serde_json::json!({
+                "at_utc": format!("2026-01-01T00:00:{second:02}.000Z"),
+                "session_id":"synthetic-session", "connection_id":connection,
+                "generation":1,"kind":kind,"detail":"","next_reconnect_delay_ms":null
+            })
+        )).join("\n");
+        let report = build_connection_health_report(&log, None);
+        assert_eq!(report.total_connected_ms, 20_000,
+            "connection zero closing must not end connection one's healthy interval");
+        assert_eq!(report.longest_downtime_ms, None,
+            "there is no outage between overlapping healthy connections");
+    }
+}
