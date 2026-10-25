@@ -878,3 +878,7 @@ mod pool_health_regressions {
         assert!(!financial.admission_is_open());
     }
 }
+
+#[cfg(all(test, feature = "execute"))]
+#[path = "ws_pool_tests.rs"]
+mod pool_tests;
