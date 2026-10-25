@@ -18,7 +18,8 @@
 //! across every leader active in the window.
 //!
 //! Exit code 0: a complete, in-window report with no backfill failures and
-//! no unparseable log lines. Exit code 3: otherwise -- including simply
+//! no unparseable log lines, reported WS gaps or queued-but-unprocessed
+//! observations. Exit code 3: otherwise -- including simply
 //! running without a usable window, which this binary still does (for
 //! debugging) but always flags as untrustworthy.
 
@@ -190,7 +191,7 @@ async fn main() {
 
     match result {
         Ok(true) => {
-            println!("report is complete: one window, no backfill failures, no parse errors")
+            println!("report telemetry is complete: one window, no backfill failures, no reported gaps or parse errors")
         }
         Ok(false) => {
             eprintln!("report is NOT complete -- see WARNINGs above before trusting it");

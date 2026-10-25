@@ -194,8 +194,8 @@ pub fn build_report(rows: &[ObservationRow]) -> LatencyReport {
 pub struct ConnectionHealthReport {
     pub connected_events: usize,
     pub disconnected_events: usize,
-    /// Sum of time between a `Connected` event and the next `Disconnected`
-    /// event. If the connection was still open at `as_of` (the window's
+    /// Union of intervals with at least one connected reader (not the sum
+    /// of overlapping reader uptime). If the connection was still open at `as_of` (the window's
     /// end, not just wherever the log happens to stop), that final open
     /// span is included too -- see `still_connected_at_end`.
     pub total_connected_ms: i64,

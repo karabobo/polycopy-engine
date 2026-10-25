@@ -180,3 +180,82 @@ observation tools remain research inputs, not executable evidence.
 0033 is additive. Back up before a separately authorized deployment; panel and
 notifier do not migrate. Follow the schema-compatible backup/rollback procedure
 in [Operations](OPERATIONS.md), not a blind old-binary symlink rollback.
+
+
+## Official Activity WS connection pool
+
+The supervised runtime uses **three** official Activity connections by default.
+`POLYCOPY_ACTIVITY_WS_CONNECTIONS` accepts 1–3; invalid values fail startup.
+This is a non-secret transport setting, not a risk-limit setting. A separately
+authorized rollout must review this default; this change does not install the
+binary, modify server configuration or resume trading. All connections use the
+same existing official endpoint and subscriptions; no pending source is added.
+Multiple sockets do not establish that different ingress pods were selected.
+
+Each reader owns its subscription, heartbeat, silence watchdog and reconnect
+backoff. Initial connects are staggered by 250 ms; retries retain the existing
+3–60 second exponential backoff with an additional 0–250 ms per-session jitter.
+Connect and write operations have a 10-second deadline. WS availability is the
+union of live reader leases; closing/reconnecting one reader only removes its
+own lease. Cancelling the pool drops all leases/readers. REST availability stays
+independent. Neither a WS connection nor REST success can clear a financial
+breaker, stop request, account fuse or funding gate.
+
+Readers timestamp frames before parsing/queueing. Only parsed watched trades
+enter a shared 128-item persistence queue (each WebSocket message/frame is bounded
+at 256 KiB); unrelated global traffic contributes counters rather than database
+rows. The consumer uses the existing `apply_observed_trade` transaction, group
+slots and per-account claims. It rechecks the resolver and activation rules.
+Connection ID, generation and sequence never enter a business identity. Every
+accepted copy remains an observation, including other connections and reconnects;
+none can independently grant another execution credit. The first signal time is
+its receive time, not a later database-unlock time. No synchronous network call
+is added between an accepted signal and submission.
+
+Database waits do not suspend the socket readers' heartbeats. A full queue does
+not overwrite prior queued work or block every reader: it records `WS_GAP`,
+withdraws that reader and reconnects it with backoff. An exhausted database write
+also records a gap. Existing REST overlap is still the recovery path, not a
+promise that every missing signal will remain timely. Pool shutdown can leave
+queued observations unprocessed; those are not execution rights. The report
+compares queued and processed counts and refuses a complete-telemetry result
+when work is missing. No queue item bypasses durable planning.
+
+### Connection-level evidence
+
+- `WS_EVENT`: process/pool session, connection ID, reconnect generation, lifecycle
+  time, disconnect reason and retry delay. Older logs without identity fields
+  remain readable as the legacy single connection.
+- `WS_STATS`: per-generation cumulative text/watched/enqueued/dropped/rejected
+  counts, last data time and last Pong time, emitted every heartbeat tick and
+  when the attempt ends. Transport health and message delivery remain distinct.
+- `WS_MESSAGE`: each processed watched observation, wall-clock receive time,
+  session-relative monotonic receive time, sequence, queue/persistence duration,
+  outcome and canonical event label (when accepted). It does not claim a new fill.
+- `WS_GAP`: queue loss or database failure. Counts must not be interpreted as
+  complete signal coverage when such gaps exist.
+
+Successful observations retain the same metadata as JSON in
+`signal_group_observations.source_identifier`; `observed_at` is the receiver's
+wall time and the original payload is retained. This reuses migration 0033;
+there is **no new migration**. The existing `leader_event_observations` view stays
+one earliest observation per source for compatibility. Use the group observation
+records or new logs for per-connection comparisons, not that older view.
+
+`ingest_latency_report <db-path> <log-file> [leader-id]` additionally prints each
+session/connection's observed group count, earliest-arrival group count, maximum
+queue/persistence delay and connected duration. Aggregate WS uptime counts the
+union of overlapping connection intervals, not their sum. Connection telemetry
+is for all watched leaders in the captured log; the optional leader filter only
+filters the existing database latency section. These are Activity observation
+groups, **not a chain-verified fill coverage denominator**. Monotonic clocks are
+compared only within one session. Counters are bounded by captured logs: loss of
+journal output itself is not repaired by this report. Raw logs/database evidence
+can contain real trade identifiers and must remain private.
+
+Synthetic loopback regressions cover concurrent duplicate sockets, disconnect
+isolation, reconnect and database reopen/replay, abort cleanup, financial-breaker
+preservation, bounded queue loss and receiver progress while SQLite is locked.
+They do not prove live multi-connection coverage, sustained throughput or latency
+improvements. A later authorized read-only observation is still needed for those
+claims; pending candidates continue to have no execution authority.

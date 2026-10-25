@@ -289,3 +289,21 @@ unconfirmed and only the first provisional Activity credit is available.
 Neither this documentation nor successful local tests authorizes deployment or
 resuming the stopped trading service. An old binary requires a compatible schema;
 use the recorded backup/rollback procedure for this migration.
+
+
+## Activity WS connection count and telemetry
+
+The new supervised ingest runtime defaults to three official WS connections.
+Set `POLYCOPY_ACTIVITY_WS_CONNECTIONS=1`, `2` or `3` in the existing non-secret
+service environment when an owner-authorized rollout/configuration change is
+performed. Invalid values fail startup; this setting never changes trading risk
+limits. Deployment and trading restart still require their own authorization.
+There is no new migration for the connection pool. Do not clear safety gates to
+obtain a healthy-source status.
+
+Preserve `WS_EVENT`, `WS_STATS`, `WS_MESSAGE` and `WS_GAP` output for a bounded
+observation window. The read-only `ingest_latency_report` includes per-connection
+coverage/timing and refuses a complete-telemetry result on reported gaps or
+unprocessed observations. See [connection-pool behavior and evidence limits](
+DUAL_ACTIVITY_EXECUTION.md#official-activity-ws-connection-pool). No live coverage
+or latency improvement is implied by local regression results.

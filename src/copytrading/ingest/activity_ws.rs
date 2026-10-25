@@ -41,8 +41,8 @@ const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(3);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
 
 /// Shared execution gate for the live Activity WS. It is deliberately
-/// transport-only: a disconnected feed withdraws WS availability, without
-/// opening an account fuse. The ingest supervisor combines this with the
+/// transport-only: each reader withdraws only its own availability, without
+/// opening or clearing an account fuse. The ingest supervisor combines this with the
 /// independent REST feed health before admitting execution.
 #[derive(Clone, Debug, Default)]
 pub struct WsExecutionGate {
@@ -265,9 +265,9 @@ pub async fn run(pool: SqlitePool, resolver: &AddressResolver) -> ! {
     run_with_execution_gate(pool, resolver, WsExecutionGate::default()).await
 }
 
-/// Like [`run`], but exposes whether the socket is subscribed and receiving
-/// a live session to the execution loop. A false gate means "do not plan or
-/// submit"; the connection manager continues its own bounded reconnect loop.
+/// Like [`run`], but exposes whether any reader has a live subscribed session.
+/// The ingest supervisor combines this with REST health; financial admission
+/// remains independent. Each reader keeps its own bounded reconnect loop.
 pub async fn run_with_execution_gate(
     pool: SqlitePool,
     resolver: &AddressResolver,

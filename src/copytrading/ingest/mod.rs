@@ -2,10 +2,9 @@
 //! section 7.
 //!
 //! `address_resolver` and `normalize` are pure and fully unit-tested.
-//! `activity_ws` is the network-facing connection manager built on top of
-//! them; its live-connection behavior is not unit-testable the way the pure
-//! modules are, matching this project's existing precedent for
-//! network-touching code (see `ghost_run.rs`, `canary_run.rs`).
+//! `activity_ws` owns the official connection pool. Loopback WebSocket tests
+//! exercise reconnect, cancellation, persistence delay and duplicate delivery
+//! through the same reader/consumer loop used by the runtime.
 
 pub mod activity_ws;
 pub mod address_resolver;
