@@ -21,6 +21,7 @@ fn request() -> ReconciliationRequest {
         previous_anchor: None,
         obligations: vec![],
         tracked_positions: BTreeMap::new(),
+        inventory_digest: String::new(),
     }
 }
 struct QuietVenue;

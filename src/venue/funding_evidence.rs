@@ -52,6 +52,9 @@ pub struct ReconciliationRequest {
     pub previous_anchor: Option<Anchor>,
     pub obligations: Vec<CashObligation>,
     pub tracked_positions: BTreeMap<String, String>,
+    /// Digest of the complete ledger inventory, including retained cash holds.
+    #[serde(default)]
+    pub inventory_digest: String,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CashSettlement {
