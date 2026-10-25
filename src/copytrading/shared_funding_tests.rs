@@ -1684,6 +1684,10 @@ async fn corrupt_history_manifest_can_be_recollected_without_touching_funds() {
     assert!(store.load(&request).await.unwrap().is_empty(),"invalidated manifest must not poison every retry");
     store.save(&request,&checkpoint).await.unwrap();
     assert_eq!(store.load(&request).await.unwrap(),vec![checkpoint]);
+    sqlx::query("UPDATE funding_history_segments SET start_block=50").execute(&pool).await.unwrap();
+    assert!(store.load(&request).await.is_err());
+    store.invalidate(&request,100).await.unwrap();
+    assert!(store.load(&request).await.unwrap().is_empty());
     assert_eq!(capture_reconciliation(&pool,1).await.unwrap(),request);
 }
 
