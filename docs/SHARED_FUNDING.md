@@ -96,6 +96,20 @@ Health evidence can renew freshness but cannot increase the baseline or reopen
 a closed gate. A later integration must provide these observations off the
 signal-to-submit path; this module adds no hot-path collateral network call.
 
+## Operator diagnostics
+
+`funding_control status` totals current holds plus every unretired
+`post_only_cancel_holds` obligation for that account. Both classes count in
+`active_holds`; decimal amounts remain exact and retired holds do not count.
+
+`funding_control health` without `--apply` reads a consistent snapshot for a
+ready account even if a different engine process owns it or the lease has
+expired. Its evidence remains diagnostic: it changes no session, lease, gate,
+baseline or migration. Trading capture, `apply_health`, and submission retain
+their existing session/lease checks. In particular, this change does not make
+expired leases auto-recover or let an independent `health --apply` take over
+the engine. Maintenance/reconcile gates still require reconciliation.
+
 ## Safe baseline replacement
 
 Replacement is a quiescent transaction, not a fresh CLOB balance assignment:
@@ -228,3 +242,145 @@ and retains the reservation.
 Final GTD price, notional, tick and expiry are persisted before signing. Lane
 assignment and durable scheduling are unchanged. New order forms, particularly
 post-only SELL, still require owner-approved venue canary evidence before use.
+
+## Proposed complete-history bootstrap and segmented reconciliation
+
+**Design only (FUND-05); not implemented, migrated, or authorized for production
+execution.** The diagnostics fixes do not remove the activation blocker.
+The current complete cash scan is capped at 20,000 blocks, and an individual
+zero-fill scan at 5,001 blocks. First enrollment includes every unretired
+finalized attempt, including legacy attempts without shared-funding receipts.
+An old baseline can also outlive these bounds before a later restart. Raising
+the caps, choosing a recent start that skips orders, importing a venue balance,
+or deleting old obligations is not the proposed solution.
+
+### Authority and evidence boundaries
+
+Use two phases: a resumable evidence collection followed by one verified
+baseline commit. A completed segment is **not** a funding epoch. It cannot
+retire a hold/receipt, credit a SELL, reduce a debit, clear maintenance/fuses,
+modify virtual lots, or renew/open admission. Until the whole proof completes,
+the previous baseline and all unresolved obligations stay authoritative.
+
+Keep existing identity and signed-envelope checks, two independent RPCs,
+hash-pinned state and invalid-hash controls, canonical block agreement,
+confirmed receipts/fees/Transfers, zero-fill settlement maturity and finality,
+venue audits and exact quantities. Unsupported historical payloads or missing
+receipts are explicit blockers requiring evidence or a reviewed decoder; they
+are never treated as zero or silently filtered out.
+
+### Complete inventory and first boundary
+
+Capture the account binding, epoch/revision, all unretired attempts and receipts,
+current and canceled holds, and tracked lots. Freeze an inventory digest that
+includes signed envelopes, submission times, accounted quantities and retirement
+state. Pending, submitting, uncertain or accepted work must finish or follow the
+existing query-first/operator recovery rules before the final capture. An open
+case or independent fuse still blocks application.
+
+For first enrollment, choose and verify an opening block strictly before the
+earliest uncovered order's possible settlement. Pin the opening collateral
+balance at that block; a nonzero historical opening balance is acceptable only
+with the existing hash-pinned balance evidence. It is not an assumption that
+historical cash was zero. Every uncovered order must fit inside the inventory's
+complete lifetime coverage. For later epochs, start at the last verified anchor.
+A late fact belonging to an older epoch invalidates reuse from the affected
+boundary; preserve global settlement identity checks when rebuilding history.
+
+### Bounded, contiguous collection
+
+Partition cash history into adjacent intervals `(B0, B1]`, `(B1, B2]`, and so
+on, each within the existing 20,000-block bound. Retain the smaller RPC log
+request batches. Each segment must prove both boundary balances and all holder
+Transfers, with `opening balance + exact net transfers = closing balance`,
+using agreeing providers and canonical block hashes. A gap, overlapping event
+with conflicting contents, incomplete page, removed log, provider disagreement
+or unverified receipt rejects that segment. Boundary overlap used for checking
+must not double-count any `(chain, transaction, log index)`.
+
+Maintain a separate accumulator for each order's signed identity, exact shares,
+principal and fee. Orders may settle across segment boundaries; no per-order
+proof is complete until its full required lifetime and every fragment are
+covered. Validate receipt cash against actual holder Transfers, including
+multi-order transactions. Global settlement identities prevent one event from
+being assigned to two obligations or counted again across epochs.
+
+Zero-fill evidence has its own exact-order interval: establish the first block
+that could contain a submission-time fill and the mature endpoint (including
+the existing FAK/GTD settlement margin and confirmation depth). Do not start
+all absence scans at an arbitrarily old account epoch. If that exact interval
+itself exceeds 5,001 blocks, collect contiguous bounded absence segments, then
+verify the **union** covers the complete lifetime. Every requested exchange is
+scanned over every segment. Nonempty exchange control streams must hold over
+the complete proof, with existing negative controls retained; a target event
+anywhere forbids zero-fill. An empty subrange alone proves nothing. This needs
+a typed aggregate verifier; concatenating independently accepted partial proofs
+must never manufacture a complete absence proof. Cash-flow vetoes continue
+through the final cash anchor, including beyond the absence endpoint.
+
+### Restartable progress without financial authority
+
+A future additive schema may persist an audit manifest and segment checkpoints:
+account/inventory digest, protocol version, exact bounds and hashes, provider
+agreement, evidence digest and per-order coverage. Write progress idempotently;
+a crash resumes the first incomplete segment. These tables are audit progress,
+not funding authority, and must not be accepted by the existing apply function
+as a complete proof.
+
+On resume, validate the manifest, ledger inventory and canonical continuity.
+Recheck referenced anchors with both providers; a changed anchor invalidates
+that segment and its descendants. Corrupt or unverifiable evidence is recollected.
+A cache is reusable only for the same immutable obligations and proven blocks.
+An append-only new tail requires a new full inventory and coverage check; a
+changed old obligation invalidates its affected proof. Never label a saved JSON
+manifest as verified merely because an earlier process wrote it.
+
+### Final cutover and sustained operation
+
+Historical collection may prepare evidence without changing live authority.
+For adoption, close admission using existing maintenance controls, drain work,
+verify no external open orders, and exclude manual transactions during the final
+proof/cutover. Offline apply still takes the engine lock. Re-capture all current
+obligations and extend the proof through a **fresh** agreed finalized cash
+anchor; an old collection target cannot become today's balance. Recheck venue
+identity, strict holdings, balance/allowance, complete Transfers and current
+chain state as required by the existing verifier. Finish the final evidence
+checks within current freshness bounds; re-prove on timeout rather than extending
+the permitted age. A complete aggregate is constructed by the verifier, not by
+an operator-provided flag or balance.
+
+In one final transaction, recheck epoch/revision, inventory, independent safety
+gates and proof freshness, then install the baseline and retire exactly the
+covered old obligations together. Failure leaves all financial state unchanged.
+Startup still invalidates the offline process session and requires the engine's
+own verified startup activation. Reusable historical evidence can reduce repeated
+collection, but does not replace fresh tail evidence or process authorization.
+
+Subsequent reconciliation uses the same segmented mechanism, so time since the
+previous epoch is not a permanent recovery barrier. Define an explicit drain/
+rebase cadence before rollout: unreconciled cancel holds and uncredited SELL
+proceeds can exhaust spendable capacity even with plenty of venue cash. Health
+renewal remains freshness-only; automatic baseline updates during live trading
+are outside this design. A short RPC outage still closes admission when the
+lease expires; any automatic recovery policy would be a separate change.
+
+Manual BUYs/transfers must be explained by complete cash evidence and the
+existing venue/holdings checks, not attributed as copied fills. A manual SELL
+or transfer that reduces actual holdings below tracked lots still blocks apply;
+no automatic lot rewrite is proposed. The current second-exchange, fee/SELL
+and provider verification boundaries must be checked against actual evidence
+before activation, without inventing missing history.
+
+### Required acceptance evidence before implementation is activated
+
+Use synthetic fixtures for multiple cash/absence segments and orders spanning
+boundaries; cover earliest submission in the first boundary block, duplicate
+logs, gaps, truncated responses, reorgs, provider disagreements, changed old
+receipts, delayed fills, fees/SELL cash, unsupported envelopes and manual flows.
+Inject crashes before/after checkpoint writes and before the final transaction;
+replay must neither retire partial history nor duplicate debits. A ledger change
+during collection or lock wait must reject stale adoption. Demonstrate that
+all intermediate progress leaves the old baseline, holds and gates unchanged.
+Then validate a complete dry-run against the actual account's entire inventory
+and configured providers, followed by a separately authorized limited activation.
+This proposal does not authorize any such production write or canary.

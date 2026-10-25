@@ -146,8 +146,22 @@ funding_control maintenance <account-id>
 funding_control rebase <account-id>          # read-only proof; prints the result
 funding_control rebase <account-id> --apply  # engine stopped; commits the baseline
 funding_control health <account-id>          # read-only proof
-funding_control health <account-id> --apply  # engine stopped; extends the lease
+# Engine health renewal owns its process-bound lease. An independent CLI
+# health --apply cannot take over that session or revive an expired lease.
 ```
+
+`status` includes both current holds and unretired canceled-order holds in
+`held`, `available` and `active_holds`; retired obligations and other accounts
+are excluded. These figures are ledger diagnostics, not permission to trade.
+
+A read-only `health` check can inspect a ready account owned by another process,
+even after its lease expires. It captures a consistent read snapshot and then
+runs the normal RPC/venue proof. It cannot transfer the session, renew a lease,
+change the baseline or open admission. A non-ready account still has no health
+request; use reconciliation diagnostics for that state. `health --apply`, the
+engine renewal loop and submission continue to require the existing session
+and unexpired lease. For a stopped/expired engine, recovery remains verified
+rebase/startup reconciliation; a successful dry run is not recovery approval.
 
 Activation order:
 

@@ -125,16 +125,20 @@ async fn status() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
         let debit = sum_decimal(debit_rows)?;
         let held_rows: Vec<String> = sqlx::query_scalar(
-            "SELECT amount FROM shared_funding_holds WHERE account_id=? AND phase NOT IN ('released','retired')",
+            "SELECT amount FROM shared_funding_holds WHERE account_id=? AND phase NOT IN ('released','retired')
+             UNION ALL SELECT amount FROM post_only_cancel_holds WHERE account_id=? AND retired=0",
         )
+        .bind(account)
         .bind(account)
         .fetch_all(&pool)
         .await
         .map_err(|error| error.to_string())?;
         let held = sum_decimal(held_rows)?;
         let active_holds: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM shared_funding_holds WHERE account_id=? AND phase NOT IN ('released','retired')",
+            "SELECT (SELECT COUNT(*) FROM shared_funding_holds WHERE account_id=? AND phase NOT IN ('released','retired'))
+              + (SELECT COUNT(*) FROM post_only_cancel_holds WHERE account_id=? AND retired=0)",
         )
+        .bind(account)
         .bind(account)
         .fetch_one(&pool)
         .await
@@ -341,7 +345,7 @@ async fn health_command(args: &[String]) -> Result<(), String> {
         );
     } else {
         println!(
-            "dry run: database opened read-only (no lock, no migration, no writes); re-run with --apply to extend the admission lease"
+            "dry run: diagnostic evidence only (no lock, no migration, no writes); trading session, admission and lease are unchanged"
         );
     }
     Ok(())
