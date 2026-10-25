@@ -39,6 +39,30 @@ def calldata(taker, makers, ceiling, fills, taker_fee=13, fees=None):
 
 
 class DecodeTests(unittest.TestCase):
+    def test_activity_bridge_preserves_multiplicity_and_exact_transaction(self):
+        taker,_=signed_order(1,0,2000000,4000000)
+        maker,_=signed_order(2,1,4000000,2000000)
+        c=decoder.decode_call(calldata(taker,[maker,maker],2000000,[2000000,2000000]),EXCHANGE)
+        tx='0x'+'a'*64
+        p={'transactionHash':tx,'proxyWallet':maker[1],'conditionId':c['condition'],
+           'asset':'123','side':'SELL','size':'2','price':'0.5'}
+        self.assertEqual(decoder.match_activity(p,c,tx)['status'],'ambiguous')
+        p['size']='4'
+        match=decoder.match_activity(p,c,tx)
+        self.assertEqual(match,{'status':'unique','legs':[0,1]})
+        self.assertEqual(decoder.match_activity(p,c,'0x'+'b'*64)['status'],'transaction_mismatch')
+        p['price']='0.5000001'
+        self.assertEqual(decoder.match_activity(p,c,tx)['status'],'unmatched')
+
+    def test_receipt_hash_and_log_multiplicity_are_required(self):
+        taker,_=signed_order(1,0,2000000,4000000)
+        maker,_=signed_order(2,1,4000000,2000000)
+        c=decoder.decode_call(calldata(taker,[maker],1000000,[2000000]),EXCHANGE)
+        self.assertTrue(decoder.receipt_matches(c,c['legs']))
+        self.assertFalse(decoder.receipt_matches(c,[c['legs'][0],c['legs'][0],c['legs'][1]]))
+        altered=[dict(x)for x in c['legs']];altered[0]['order_hash']='0x'+'c'*64
+        self.assertFalse(decoder.receipt_matches(c,altered))
+
     def test_integer_floor_and_same_side_token_rules(self):
         taker,_=signed_order(1,0,3,2)
         maker,_=signed_order(2,1,1,2)
