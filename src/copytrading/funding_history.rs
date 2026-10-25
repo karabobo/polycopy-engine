@@ -74,9 +74,15 @@ impl FundingProgress for SqliteFundingProgress {
     async fn invalidate(&self, request: &ReconciliationRequest, from: u64) -> Result<(),String> {
         if !self.writable { return Ok(()); }
         let (key,_) = key(request)?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
         sqlx::query("DELETE FROM funding_history_segments WHERE account_id=? AND inventory_key=? AND start_block>=?")
-            .bind(request.account_id).bind(key).bind(i64::try_from(from).map_err(|_|"checkpoint height overflow")?)
-            .execute(&self.pool).await.map_err(db)?;
-        Ok(())
+            .bind(request.account_id).bind(&key).bind(i64::try_from(from).map_err(|_|"checkpoint height overflow")?)
+            .execute(&mut *tx).await.map_err(db)?;
+        let start = request.previous_anchor.as_ref().map_or(request.binding.history_start_block,|a|a.number);
+        if from <= start {
+            sqlx::query("DELETE FROM funding_history_runs WHERE account_id=? AND inventory_key=?")
+                .bind(request.account_id).bind(key).execute(&mut *tx).await.map_err(db)?;
+        }
+        tx.commit().await.map_err(db)
     }
 }

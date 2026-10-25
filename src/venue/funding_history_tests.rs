@@ -142,6 +142,14 @@ async fn verified_history_adopts_legacy_receipts_and_cancel_holds_only_in_one_tr
         .fetch_one(&pool).await.unwrap();
     assert_eq!(cancel,("0".into(),1));
     assert!(ledger::apply_reconciliation_evidence(&pool,&proof).await.is_err(),"replay cannot adopt twice");
+    ledger::recover_after_restart(&pool).await.unwrap();
+    assert!(!ledger::admission_open(&pool,1).await.unwrap());
+    let prover = crate::copytrading::funding_activation::RpcReconciliationProver {
+        rpc:&rpc,venue:&QuietVenue,pool:&pool,
+    };
+    let activated = crate::copytrading::funding_activation::activate_after_restart_with(&pool,1,&prover).await.unwrap();
+    assert!(matches!(activated,crate::copytrading::funding_activation::ActivationOutcome::Activated {epoch:2,..}));
+    assert!(ledger::admission_open(&pool,1).await.unwrap(),"engine must prove its own post-restart session");
     pool.close().await;
     std::fs::remove_file(path).unwrap();
 }
