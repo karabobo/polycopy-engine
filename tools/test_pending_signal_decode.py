@@ -39,6 +39,19 @@ def calldata(taker, makers, ceiling, fills, taker_fee=13, fees=None):
 
 
 class DecodeTests(unittest.TestCase):
+    def test_sell_group_uses_proceeds_minus_fee_without_accepting_buy_cash_rule(self):
+        taker,_=signed_order(1,0,2000000,4000000)
+        maker,_=signed_order(2,1,4000000,2000000)
+        c=decoder.decode_call(calldata(taker,[maker],2000000,[4000000]),EXCHANGE)
+        tx='0x'+'a'*64
+        p={'transactionHash':tx,'proxyWallet':maker[1],'conditionId':c['condition'],
+           'asset':'123','side':'SELL','size':'4','price':'0.5','usdcSize':'1.999993'}
+        association=decoder.associate_buy_snapshot([p],c,tx,c['legs'])
+        self.assertEqual(association['status'],'unique_group')
+        self.assertEqual(association['legs'],[0])
+        p['usdcSize']='2.000007'
+        self.assertEqual(decoder.associate_buy_snapshot([p],c,tx,c['legs'])['status'],'conflict')
+
     def test_receipt_bound_snapshot_resolves_identical_rows_as_one_full_group(self):
         taker,_=signed_order(1,0,6000000,10000000)
         first,_=signed_order(2,0,4000000,10000000,token=456)
