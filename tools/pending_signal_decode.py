@@ -5,6 +5,7 @@ No RPC, database, signing, submission or production imports are used here.
 """
 from collections import Counter
 from decimal import Decimal
+from fractions import Fraction
 from itertools import combinations
 
 from eth_abi import decode, encode
@@ -116,9 +117,9 @@ def match_activity(payload, candidate, transaction_hash):
     side={'BUY':0,'SELL':1}.get(payload.get('side'))
     try:
         token=str(int(payload.get('asset',payload.get('token_id'))))
-        quantity=Decimal(str(payload['size']))*1000000
-        principal=quantity*Decimal(str(payload['price']))
-        if not quantity.is_finite() or not principal.is_finite() or quantity<=0 or principal<=0:
+        quantity=Fraction(Decimal(str(payload['size'])))*1000000
+        principal=quantity*Fraction(Decimal(str(payload['price'])))
+        if quantity<=0 or principal<=0:
             return {'status':'invalid_amount'}
     except Exception:return {'status':'invalid_amount'}
     indices=[i for i,x in enumerate(candidate['legs'])if x['maker']==owner and x['side']==side and x['token']==token]
