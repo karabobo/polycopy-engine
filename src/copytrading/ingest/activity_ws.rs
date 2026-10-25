@@ -8,10 +8,8 @@
 use std::{
     error::Error as StdError,
     fmt,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -48,21 +46,39 @@ const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
 /// independent REST feed health before admitting execution.
 #[derive(Clone, Debug, Default)]
 pub struct WsExecutionGate {
-    connected: Arc<AtomicBool>,
+    connected: Arc<Mutex<BTreeSet<u32>>>,
 }
 
 impl WsExecutionGate {
     pub fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Acquire)
+        !self.connected.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     pub(super) fn mark_connected(&self) {
-        self.connected.store(true, Ordering::Release);
+        self.set(0, true);
     }
 
     fn mark_disconnected(&self) {
-        self.connected.store(false, Ordering::Release);
+        self.set(0, false);
     }
+    fn set(&self, connection: u32, connected: bool) {
+        let mut states = self.connected.lock().unwrap_or_else(|e| e.into_inner());
+        if connected { states.insert(connection); } else { states.remove(&connection); }
+    }
+    fn connection(&self, id: u32) -> ConnectionGuard {
+        ConnectionGuard { gate: self.clone(), id }
+    }
+
+}
+
+// Owned by one reader attempt. Cancellation/unwind cannot leave stale health.
+struct ConnectionGuard { gate: WsExecutionGate, id: u32 }
+impl ConnectionGuard {
+    fn mark_connected(&self) { self.gate.set(self.id, true); }
+    fn mark_disconnected(&self) { self.gate.set(self.id, false); }
+}
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) { self.mark_disconnected(); }
 }
 
 /// Reset the backoff delay to its initial value. Exposed for testing so the
