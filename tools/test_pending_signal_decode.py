@@ -53,6 +53,8 @@ class DecodeTests(unittest.TestCase):
         self.assertEqual(decoder.match_activity(p,c,'0x'+'b'*64)['status'],'transaction_mismatch')
         p['price']='0.5000001'
         self.assertEqual(decoder.match_activity(p,c,tx)['status'],'unmatched')
+        p['price']='0.5';p['size']='4.00000000000000000000000000000000001'
+        self.assertEqual(decoder.match_activity(p,c,tx)['status'],'unmatched')
 
     def test_receipt_hash_and_log_multiplicity_are_required(self):
         taker,_=signed_order(1,0,2000000,4000000)
