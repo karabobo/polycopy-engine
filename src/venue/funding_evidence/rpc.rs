@@ -267,29 +267,13 @@ impl Rpc {
     }
 
     async fn funding_snapshot(
-        &self,
-        url: &str,
-        request: &ReconciliationRequest,
-        anchor: &Anchor,
+        &self, url: &str, request: &ReconciliationRequest, anchor: &Anchor,
     ) -> Result<CashSnapshot, String> {
-        let binding = &request.binding;
-        let start = request
-            .previous_anchor
-            .as_ref()
-            .map(|a| a.number)
-            .unwrap_or(binding.history_start_block);
-        if anchor.number < start || anchor.number - start > 20_000 {
-            return Err("funding audit exceeds bounded complete scan window".into());
-        }
-        let before = self
-            .funding_anchor(url, json!(format!("0x{start:x}")))
-            .await?;
-        if before.number != start
-            || request
-                .previous_anchor
-                .as_ref()
-                .is_some_and(|old| old != &before)
-        {
+        let start = request.previous_anchor.as_ref()
+            .map_or(request.binding.history_start_block, |a| a.number);
+        if anchor.number < start { return Err("funding anchor regressed".into()); }
+        let before = self.funding_anchor(url, json!(format!("0x{start:x}"))).await?;
+        if request.previous_anchor.as_ref().is_some_and(|old| old != &before) {
             return Err("previous funding anchor is no longer canonical".into());
         }
         for obligation in &request.obligations {
@@ -298,7 +282,50 @@ impl Rpc {
             {
                 return Err("funding scan does not cover complete mature order lifetime".into());
             }
-            verify_envelope_binding(&obligation.envelope, binding)?;
+            verify_envelope_binding(&obligation.envelope, &request.binding)?;
+        }
+        let mut cursor = before;
+        let mut settlements = Vec::new();
+        let mut transfers = Vec::new();
+        let mut balance;
+        loop {
+            let height = cursor.number.saturating_add(20_000).min(anchor.number);
+            let end = self.funding_anchor(url, json!(format!("0x{height:x}"))).await?;
+            let (_, cash, fills, logs) = self.funding_segment(url, request, &cursor, &end).await?;
+            settlements.extend(fills);
+            transfers.extend(logs);
+            balance = cash;
+            cursor = end;
+            if cursor.number == anchor.number { break; }
+        }
+        for obligation in &request.obligations {
+            let expected = amount(&obligation.filled_qty)?;
+            let actual = settlements
+                .iter()
+                .filter(|s| s.attempt_id == obligation.attempt_id)
+                .try_fold(Decimal::ZERO, |total, s| {
+                    total
+                        .checked_add(amount(&s.shares)?)
+                        .ok_or_else(|| "share total overflow".to_owned())
+                })?;
+            if actual != expected {
+                return Err("settlement shares do not cover the accounted receipt exactly".into());
+            }
+        }
+        settlements.sort_by(|a,b| (&a.transaction_hash,a.log_index).cmp(&(&b.transaction_hash,b.log_index)));
+        Ok((anchor.clone(), balance, settlements, transfers))
+    }
+
+    async fn funding_segment(
+        &self, url: &str, request: &ReconciliationRequest, before: &Anchor, anchor: &Anchor,
+    ) -> Result<CashSnapshot, String> {
+        let binding = &request.binding;
+        let start = before.number;
+        if anchor.number < start || anchor.number - start > 20_000 {
+            return Err("funding audit exceeds bounded complete scan window".into());
+        }
+        if self.funding_anchor(url, json!(format!("0x{start:x}"))).await? != *before {
+            return Err("previous funding anchor is no longer canonical".into());
         }
         let decimals = self
             .funding_call(url, &binding.collateral, &selector("decimals()"), anchor)
@@ -447,20 +474,6 @@ impl Rpc {
                 fee: fee.to_string(),
                 cash_delta: cash_delta.to_string(),
             });
-        }
-        for obligation in &request.obligations {
-            let expected = amount(&obligation.filled_qty)?;
-            let actual = settlements
-                .iter()
-                .filter(|s| s.attempt_id == obligation.attempt_id)
-                .try_fold(Decimal::ZERO, |total, s| {
-                    total
-                        .checked_add(amount(&s.shares)?)
-                        .ok_or_else(|| "share total overflow".to_owned())
-                })?;
-            if actual != expected {
-                return Err("settlement shares do not cover the accounted receipt exactly".into());
-            }
         }
         settlements.sort_by(|a, b| {
             (&a.transaction_hash, a.log_index).cmp(&(&b.transaction_hash, b.log_index))
