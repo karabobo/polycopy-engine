@@ -39,6 +39,28 @@ def calldata(taker, makers, ceiling, fills, taker_fee=13, fees=None):
 
 
 class DecodeTests(unittest.TestCase):
+    def test_integer_floor_and_same_side_token_rules(self):
+        taker,_=signed_order(1,0,3,2)
+        maker,_=signed_order(2,1,1,2)
+        c=calldata(taker,[maker],2,[1],taker_fee=0,fees=[0])
+        self.assertEqual(decoder.decode_call(c,EXCHANGE)['legs'][-1]['taking'],1)
+        buy,_=signed_order(2,0,2,5,token=123)
+        with self.assertRaisesRegex(ValueError,'token'):
+            decoder.decode_call(calldata(taker,[buy],2,[1],taker_fee=0,fees=[0]),EXCHANGE)
+
+    def test_mint_merge_amounts_and_canonical_abi(self):
+        taker,_=signed_order(1,0,60,100)
+        maker,_=signed_order(2,0,40,100,token=456)
+        c=calldata(taker,[maker],30,[20],taker_fee=0,fees=[0])
+        result=decoder.decode_call(c,EXCHANGE)
+        self.assertEqual([(x['making'],x['taking'])for x in result['legs']],[(20,50),(30,50)])
+        taker,_=signed_order(1,1,100,60)
+        maker,_=signed_order(2,1,100,40,token=456)
+        c=calldata(taker,[maker],50,[50],taker_fee=0,fees=[0])
+        self.assertEqual([(x['making'],x['taking'])for x in decoder.decode_call(c,EXCHANGE)['legs']],[(50,20),(50,30)])
+        for bad in [c+'00'*32,c[:-64],'0x'+('00'*4)+c[10:]]:
+            with self.assertRaises(ValueError):decoder.decode_call(bad,EXCHANGE)
+
     def test_signature_shapes_follow_contract_including_compact_and_empty(self):
         order,digest=signed_order(3,0,100,200)
         sig=order[-1]
