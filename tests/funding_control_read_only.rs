@@ -61,3 +61,35 @@ async fn status_includes_only_unretired_cancel_holds_for_each_account() {
     pool.close().await;
     std::fs::remove_file(path).unwrap();
 }
+
+#[tokio::test]
+async fn health_dry_run_crosses_process_boundary_without_taking_authority() {
+    let (pool, path) = fixture().await;
+    let binding = serde_json::json!({"chain_id":137,"signer":format!("0x{}", "1".repeat(40)),
+        "holder":format!("0x{}", "1".repeat(40)),"signature_type":"eoa",
+        "collateral":format!("0x{}", "2".repeat(40)),"history_start_block":1});
+    let proof = serde_json::json!({"anchor":{"number":10,"hash":format!("0x{}", "a".repeat(64)),"timestamp_ms":1000}});
+    sqlx::query("UPDATE shared_funding_accounts SET binding_json=?,epoch=1,health_until_ms=? WHERE account_id=1")
+        .bind(binding.to_string()).bind(chrono::Utc::now().timestamp_millis()+60_000).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO shared_funding_epochs(account_id,epoch,block_number,block_hash,baseline,proof_json) VALUES(1,1,10,?,'100',?)")
+        .bind(format!("0x{}", "a".repeat(64))).bind(proof.to_string()).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE _sqlx_migrations SET checksum=X'00'").execute(&pool).await.unwrap();
+    let before: String = sqlx::query_scalar("SELECT json_object('gate',gate,'revision',revision,'session',process_session,'until',health_until_ms,'baseline',baseline,'epoch',epoch,'maintenance',operator_maintenance) FROM shared_funding_accounts WHERE account_id=1")
+        .fetch_one(&pool).await.unwrap();
+    let lock = EngineLock::acquire_for_database(&path).unwrap();
+    let output = command(&path, &["health", "1"]);
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    // Stop at missing network configuration: reaching this boundary proves
+    // capture worked in an actual foreign process, without sending any request.
+    assert!(error.contains("missing POLYCOPY_FUNDING_RPC_URLS"), "{error}");
+    let write = command(&path, &["health", "1", "--apply"]);
+    assert!(!write.status.success());
+    assert!(String::from_utf8_lossy(&write.stderr).contains("lock"));
+    let after: String = sqlx::query_scalar("SELECT json_object('gate',gate,'revision',revision,'session',process_session,'until',health_until_ms,'baseline',baseline,'epoch',epoch,'maintenance',operator_maintenance) FROM shared_funding_accounts WHERE account_id=1")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(after,before);
+    drop(lock);
+    pool.close().await;
+    std::fs::remove_file(path).unwrap();
+}

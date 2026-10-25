@@ -1552,3 +1552,38 @@ async fn fund03_capture_extends_only_zero_fak_and_keeps_millisecond_precision() 
         );
     }
 }
+
+#[tokio::test]
+async fn diagnostic_health_does_not_grant_a_foreign_or_expired_session_authority() {
+    let (pool, path) = quiescent_enrolled_db().await;
+    crate::copytrading::funding_activation::activate_after_restart_with(
+        &pool, 1, &FixtureReconciliationProver,
+    ).await.unwrap();
+    let expected = capture_health(&pool, 1).await.unwrap().unwrap();
+    let read_only = open_read_only(&path).await.unwrap();
+    for (session, until) in [
+        ("synthetic-foreign-session", chrono::Utc::now().timestamp_millis() + 60_000),
+        ("synthetic-foreign-session", 0),
+        (process_session(), 0),
+    ] {
+        sqlx::query("UPDATE shared_funding_accounts SET process_session=?,health_until_ms=? WHERE account_id=1")
+            .bind(session).bind(until).execute(&pool).await.unwrap();
+        let before: (String,i64,i64,String,i64) = sqlx::query_as("SELECT gate,revision,health_until_ms,process_session,operator_maintenance FROM shared_funding_accounts WHERE account_id=1")
+            .fetch_one(&pool).await.unwrap();
+        let observed = capture_health_read_only(&read_only,1).await.unwrap().unwrap();
+        assert_eq!(observed,expected);
+        assert!(capture_health(&pool,1).await.is_err());
+        assert!(!admission_open(&pool,1).await.unwrap());
+        assert!(available_with_conn(&mut pool.acquire().await.unwrap(),1,None,chrono::Utc::now().timestamp_millis()).await.is_err());
+        let proof = crate::venue::funding_evidence::VerifiedHealth::fixture(observed);
+        assert!(apply_health(&pool,&proof).await.is_err(),"diagnosis cannot renew a foreign/expired trading lease");
+        let after: (String,i64,i64,String,i64) = sqlx::query_as("SELECT gate,revision,health_until_ms,process_session,operator_maintenance FROM shared_funding_accounts WHERE account_id=1")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(before,after);
+    }
+    begin_maintenance(&pool,1).await.unwrap();
+    assert!(capture_health_read_only(&read_only,1).await.unwrap().is_none());
+    read_only.close().await;
+    pool.close().await;
+    std::fs::remove_file(path).unwrap();
+}
