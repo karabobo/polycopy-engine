@@ -31,6 +31,14 @@ Phase labels organize the design; they are not a current task backlog.
 - Canary, ghost verification and book sampling are separate diagnostic tools;
   their presence in a C4 diagram does not establish that they are live services.
 
+Configuration validation in `setup` is available with `db`, including through
+standalone `ingest`; it must not import execution-gated modules. Shared budget
+window validation bounds live there, while `persistent` re-exports the same
+public names for compatibility. The allowed range and configured risk limits
+are unchanged. CI checks the independent feature boundary with
+`cargo check --no-default-features --features ingest --all-targets --locked`,
+separately from the all-features test and Clippy gates.
+
 The venue dependency boundary is checked by `tests/architecture_boundaries.rs`
 using parsed Rust production modules, including feature-gated modules. Test-only
 modules may use application fixtures. This structural check supplements the

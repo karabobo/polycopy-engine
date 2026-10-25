@@ -37,6 +37,9 @@ jobs:
       - name: Cargo cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
 
+      - name: Check standalone ingest (without execute)
+        run: cargo check --no-default-features --features ingest --all-targets --locked
+
       - name: Build (all features)
         run: cargo build --all-features --tests --locked
 

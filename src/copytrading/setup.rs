@@ -57,7 +57,14 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
-use crate::copytrading::persistent::{MAX_BUDGET_WINDOW_SECONDS, MIN_BUDGET_WINDOW_SECONDS};
+/// Shortest budget window an operator may set. Below a minute the window
+/// stops bounding anything useful: a burst inside one tick would clear it.
+pub const MIN_BUDGET_WINDOW_SECONDS: u64 = 60;
+
+/// Longest budget window. A day is the coarsest ceiling that still resets
+/// often enough for an operator to reason about, and was the only value this
+/// field previously accepted.
+pub const MAX_BUDGET_WINDOW_SECONDS: u64 = 86_400;
 
 pub const CONFIG_APPLIED_PREFIX: &str = "CONFIG_APPLIED: ";
 
@@ -1063,6 +1070,30 @@ mod tests {
     }
 
     const SIGNING_ADDRESS: &str = "0x1111111111111111111111111111111111111111";
+
+    #[tokio::test]
+    async fn budget_window_validation_is_available_without_execution() {
+        let db = TestDb::new().await;
+        let mut config = config_with_one_leader("1");
+        config.leaders[0].policy.rolling_budget_usdc = Some("10".into());
+        let options = ConfigApplyOptions::default();
+        for seconds in [60, 86_400] {
+            config.leaders[0].policy.budget_window_seconds = Some(seconds);
+            apply_trading_config(&db, &config, SIGNING_ADDRESS, &options)
+                .await.expect("inclusive budget window bounds remain valid");
+        }
+        for seconds in [-1, 0, 59, 86_401] {
+            config.leaders[0].policy.budget_window_seconds = Some(seconds);
+            assert!(matches!(
+                apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await,
+                Err(ConfigError::InvalidPolicyField("budget_window_seconds"))
+            ), "unexpected validation for {seconds}");
+        }
+        config.leaders[0].policy.budget_window_seconds = Some(86_400);
+        let summary = apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
+        assert_eq!(summary.leaders[0].change, ChangeKind::Unchanged,
+            "invalid windows must not change the previous valid configuration");
+    }
 
     #[tokio::test]
     async fn a_fresh_database_creates_the_account_and_leader() {
