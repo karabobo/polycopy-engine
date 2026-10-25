@@ -17,16 +17,13 @@ async fn fixture() -> (
 ) {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
-        "signal-groups-{}.sqlite",
-        format!(
-            "{}-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )
+        "signal-groups-{}-{}-{}.sqlite",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     ));
     let pool = db::open_and_migrate(path).await.unwrap();
     sqlx::raw_sql("INSERT INTO accounts(id,label,signing_address,signature_type) VALUES(1,'synthetic','0xaccount','eoa');
@@ -46,13 +43,13 @@ async fn fixture() -> (
         occurred_at_utc: chrono::Utc::now().to_rfc3339(),
         transaction_hash: "0xsynthetic-tx-a".into(),
     };
-    let p = SignalGroupProof {
-        tx_hash: t.transaction_hash.clone(),
-        wallet: t.trader_address.clone(),
-        token: t.token_id.clone(),
-        side: "BUY".into(),
-        block_hash: "0xsynthetic-block".into(),
-        members: (0..2)
+    let p = SignalGroupProof::fixture(
+        t.transaction_hash.clone(),
+        t.trader_address.clone(),
+        t.token_id.clone(),
+        "BUY".into(),
+        "0xsynthetic-block".into(),
+        (0..2)
             .map(|i| SignalMember {
                 exchange: "0xsynthetic-exchange".into(),
                 log_index: i,
@@ -62,7 +59,7 @@ async fn fixture() -> (
                 fee: "0.1".into(),
             })
             .collect(),
-    };
+    );
     (pool, resolver, t, p)
 }
 async fn observe(pool: &SqlitePool, r: &AddressResolver, t: &NormalizedTrade) {
@@ -111,10 +108,10 @@ async fn identical_members_cross_source_and_restarts_have_one_right_each() {
 #[tokio::test]
 async fn same_order_partial_fills_in_separate_transactions_are_distinct() {
     let (pool, r, mut t, mut p) = fixture().await;
-    p.members.truncate(1);
+    p.members_mut().truncate(1);
     for tx in ["0xsynthetic-tx-a", "0xsynthetic-tx-b"] {
         t.transaction_hash = tx.into();
-        p.tx_hash = tx.into();
+        p.set_tx_hash(tx.into());
         observe(&pool, &r, &t).await;
         snapshot(&pool, &t, 1).await;
         confirm(&pool, &p).await.unwrap();
@@ -185,8 +182,8 @@ async fn distinct_sizes_are_retained_and_receive_separate_rights_after_confirmat
     observe(&pool, &r, &small).await;
     assert_eq!(count(&pool, "signal_group_observations").await, 2);
     assert_eq!(count(&pool, "leader_events").await, 1);
-    p.members[1].shares = "10".into();
-    p.members[1].principal = "5.1".into();
+    p.members_mut()[1].shares = "10".into();
+    p.members_mut()[1].principal = "5.1".into();
     save_completed_snapshot(&pool, 1, &[(t, "10.1".into()), (small, "5.2".into())])
         .await
         .unwrap();
@@ -273,21 +270,33 @@ async fn member_rights_keep_fixed_share_policy_without_rewriting_sizes() {
 
 #[tokio::test]
 async fn legacy_credits_keep_every_price_bound_and_promote_unplanned_audit_rows() {
-    let(pool,r,mut t,mut p)=fixture().await;
-    observe(&pool,&r,&t).await;plan_next_batch(&pool,1).await.unwrap();
+    let (pool, r, mut t, mut p) = fixture().await;
+    observe(&pool, &r, &t).await;
+    plan_next_batch(&pool, 1).await.unwrap();
     // Reconstruct a pre-migration ledger: one already consumed credit and one
     // historical Activity row behind the cursor, at a stricter original price.
     sqlx::raw_sql("DELETE FROM signal_group_claims; DELETE FROM signal_group_observations; DELETE FROM signal_group_slots; DELETE FROM signal_groups;
         INSERT INTO leader_events(canonical_event_key,leader_id,condition_id,token_id,outcome_index,side,size,price,tx_hash,occurred_at,observed_at)
         SELECT canonical_event_key||':legacy',leader_id,condition_id,token_id,outcome_index,side,size,'0.45',tx_hash,occurred_at,observed_at FROM leader_events LIMIT 1;
         UPDATE planner_cursor SET last_event_id=1000;").execute(&pool).await.unwrap();
-    observe(&pool,&r,&t).await;
-    let mut third=p.members[0].clone();third.log_index=2;third.order_hash="0xsynthetic-third".into();p.members.push(third);
-    t.price="0.55".into();snapshot(&pool,&t,3).await;
-    assert_eq!(confirm(&pool,&p).await.unwrap(),1);
-    let price:String=sqlx::query_scalar("SELECT price FROM leader_events ORDER BY id DESC LIMIT 1").fetch_one(&pool).await.unwrap();
-    assert_eq!(price,"0.45","all previously admitted bounds must be retained");
-    plan_next_batch(&pool,1).await.unwrap();
+    observe(&pool, &r, &t).await;
+    let mut third = p.members_mut()[0].clone();
+    third.log_index = 2;
+    third.order_hash = "0xsynthetic-third".into();
+    p.members_mut().push(third);
+    t.price = "0.55".into();
+    snapshot(&pool, &t, 3).await;
+    assert_eq!(confirm(&pool, &p).await.unwrap(), 1);
+    let price: String =
+        sqlx::query_scalar("SELECT price FROM leader_events ORDER BY id DESC LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        price, "0.45",
+        "all previously admitted bounds must be retained"
+    );
+    plan_next_batch(&pool, 1).await.unwrap();
     assert_eq!(count(&pool,"copy_intents").await,3,"verified Activity snapshot can promote the old audit row without replaying the consumed credit");
-    assert_eq!(count(&pool,"signal_group_claims").await,3);
+    assert_eq!(count(&pool, "signal_group_claims").await, 3);
 }

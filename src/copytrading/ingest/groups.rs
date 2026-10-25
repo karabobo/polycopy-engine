@@ -168,10 +168,10 @@ fn matches_snapshot(
             .or_insert(0usize) += 1;
     }
     let mut proven = BTreeMap::new();
-    for m in &proof.members {
+    for m in proof.members() {
         let principal = decimal(&m.principal)?;
         let fee = decimal(&m.fee)?;
-        let cash = if proof.side == "BUY" {
+        let cash = if proof.side() == "BUY" {
             principal.checked_add(fee)
         } else {
             principal.checked_sub(fee)
@@ -199,7 +199,7 @@ pub async fn confirm(
     pool: &sqlx::SqlitePool,
     proof: &crate::venue::signal_evidence::SignalGroupProof,
 ) -> Result<usize, String> {
-    if proof.members.is_empty() {
+    if proof.members().is_empty() {
         return Err("empty member proof".into());
     }
     let mut tx = pool
@@ -207,9 +207,9 @@ pub async fn confirm(
         .await
         .map_err(|e| e.to_string())?;
     let group:Option<(i64,String,Option<String>)>=sqlx::query_as("SELECT id,state,proof_block_hash FROM signal_groups WHERE wallet=? AND tx_hash=? AND token_id=? AND side=?")
-        .bind(&proof.wallet).bind(&proof.tx_hash).bind(&proof.token).bind(&proof.side).fetch_optional(&mut *tx).await.map_err(|e|e.to_string())?;
+        .bind(proof.wallet()).bind(proof.tx_hash()).bind(proof.token()).bind(proof.side()).fetch_optional(&mut *tx).await.map_err(|e|e.to_string())?;
     let (group, state, block) = group.ok_or("no existing Activity group")?;
-    let mut members = proof.members.clone();
+    let mut members = proof.members().to_vec();
     members.sort();
     if members
         .windows(2)
@@ -233,7 +233,7 @@ pub async fn confirm(
                 )
             })
             .collect();
-        if block.as_ref() != Some(&proof.block_hash) || stored != expected {
+        if block.as_deref() != Some(proof.block_hash()) || stored != expected {
             return Err("confirmed member set conflicts with receipt".into());
         }
         return Ok(0);
@@ -295,12 +295,20 @@ pub async fn confirm(
     // All prices are constraints, never identity. Extra rights use the stricter
     // of the original and complete-snapshot prices; no leader-price cap rises.
     let mut price = decimal(&first.price)?;
+    for credit in &credits {
+        let p = decimal(&credit.price)?;
+        price = if proof.side() == "BUY" {
+            price.min(p)
+        } else {
+            price.max(p)
+        };
+    }
     for r in &rows {
         let p = decimal(&r.price)?;
         if p <= Decimal::ZERO || p >= Decimal::ONE {
             return Err("invalid Activity price".into());
         }
-        price = if proof.side == "BUY" {
+        price = if proof.side() == "BUY" {
             price.min(p)
         } else {
             price.max(p)
@@ -333,9 +341,12 @@ pub async fn confirm(
     }
     for m in members {
         sqlx::query("INSERT INTO signal_group_members(group_id,exchange,tx_hash,log_index,order_hash,shares,principal,fee) VALUES(?,?,?,?,?,?,?,?)")
-            .bind(group).bind(m.exchange).bind(&proof.tx_hash).bind(m.log_index).bind(m.order_hash).bind(m.shares).bind(m.principal).bind(m.fee).execute(&mut *tx).await.map_err(|e|e.to_string())?;
+            .bind(group).bind(m.exchange).bind(proof.tx_hash()).bind(m.log_index).bind(m.order_hash).bind(m.shares).bind(m.principal).bind(m.fee).execute(&mut *tx).await.map_err(|e|e.to_string())?;
     }
     for c in &credits {
+        sqlx::query("INSERT OR IGNORE INTO leader_event_execution_queue(account_id,event_id) \
+            SELECT a.id,? FROM accounts a WHERE NOT EXISTS(SELECT 1 FROM copy_intents ci WHERE ci.account_id=a.id AND ci.event_id=?)")
+            .bind(c.id).bind(c.id).execute(&mut *tx).await.map_err(|e|e.to_string())?;
         sqlx::query("UPDATE leader_events SET onchain_confirmed=1 WHERE id=?")
             .bind(c.id)
             .execute(&mut *tx)
@@ -345,7 +356,7 @@ pub async fn confirm(
     sqlx::query(
         "UPDATE signal_groups SET state='confirmed',proof_block_hash=?,last_error=NULL WHERE id=?",
     )
-    .bind(&proof.block_hash)
+    .bind(proof.block_hash())
     .bind(group)
     .execute(&mut *tx)
     .await

@@ -12,12 +12,59 @@ pub struct SignalMember {
 /// Fields are private: only the RPC verifier can issue this capability.
 #[derive(Debug, Clone)]
 pub struct SignalGroupProof {
-    pub(crate) tx_hash: String,
-    pub(crate) wallet: String,
-    pub(crate) token: String,
-    pub(crate) side: String,
-    pub(crate) block_hash: String,
-    pub(crate) members: Vec<SignalMember>,
+    tx_hash: String,
+    wallet: String,
+    token: String,
+    side: String,
+    block_hash: String,
+    members: Vec<SignalMember>,
+}
+
+impl SignalGroupProof {
+    pub fn tx_hash(&self) -> &str {
+        &self.tx_hash
+    }
+    pub fn wallet(&self) -> &str {
+        &self.wallet
+    }
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+    pub fn side(&self) -> &str {
+        &self.side
+    }
+    pub fn block_hash(&self) -> &str {
+        &self.block_hash
+    }
+    pub fn members(&self) -> &[SignalMember] {
+        &self.members
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        tx_hash: String,
+        wallet: String,
+        token: String,
+        side: String,
+        block_hash: String,
+        members: Vec<SignalMember>,
+    ) -> Self {
+        Self {
+            tx_hash,
+            wallet,
+            token,
+            side,
+            block_hash,
+            members,
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn members_mut(&mut self) -> &mut Vec<SignalMember> {
+        &mut self.members
+    }
+    #[cfg(test)]
+    pub(crate) fn set_tx_hash(&mut self, tx: String) {
+        self.tx_hash = tx;
+    }
 }
 
 #[cfg(test)]
