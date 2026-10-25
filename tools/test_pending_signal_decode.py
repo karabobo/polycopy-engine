@@ -53,6 +53,9 @@ class DecodeTests(unittest.TestCase):
         self.assertEqual(full['legs'],[0,1])
         self.assertEqual(full['unallocated_legs'],[])
         self.assertFalse(full['execution_authority'])
+        aggregate={**p,'size':'10','usdcSize':'4.000014'}
+        self.assertEqual(decoder.associate_buy_snapshot([aggregate],c,tx,c['legs'])['legs'],[0,1])
+        self.assertEqual(decoder.associate_buy_snapshot([aggregate,p],c,tx,c['legs'])['status'],'conflict')
         self.assertEqual(decoder.associate_buy_snapshot([p],c,tx,c['legs'])['status'],'ambiguous')
         self.assertEqual(decoder.associate_buy_snapshot([p,p,p],c,tx,c['legs'])['status'],'conflict')
         self.assertEqual(decoder.associate_buy_snapshot([p,p],c,tx,c['legs'][:-1])['status'],'receipt_mismatch')
