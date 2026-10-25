@@ -56,6 +56,15 @@ class DecodeTests(unittest.TestCase):
         p['price']='0.5';p['size']='4.00000000000000000000000000000000001'
         self.assertEqual(decoder.match_activity(p,c,tx)['status'],'unmatched')
 
+    def test_activity_asset_must_not_be_truncated_from_float(self):
+        taker,_=signed_order(1,0,2000000,4000000)
+        maker,_=signed_order(2,1,4000000,2000000)
+        c=decoder.decode_call(calldata(taker,[maker],2000000,[4000000]),EXCHANGE)
+        tx='0x'+'a'*64
+        p={'transactionHash':tx,'proxyWallet':maker[1],'conditionId':c['condition'],
+           'asset':123.75,'side':'SELL','size':'4','price':'0.5'}
+        self.assertEqual(decoder.match_activity(p,c,tx)['status'],'invalid_amount')
+
     def test_receipt_hash_and_log_multiplicity_are_required(self):
         taker,_=signed_order(1,0,2000000,4000000)
         maker,_=signed_order(2,1,4000000,2000000)
