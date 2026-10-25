@@ -103,6 +103,13 @@ pub(crate) async fn capture(
     if unsafe_work {
         return Err("funding account is not quiescent or has independent safety gates".into());
     }
+    let rejected: Vec<String> = sqlx::query_scalar("SELECT a.accounted_filled_qty FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id WHERE i.account_id=? AND a.status='rejected'")
+        .bind(account_id).fetch_all(&mut *conn).await.map_err(db)?;
+    for qty in rejected {
+        if decimal(&qty)? != Decimal::ZERO {
+            return Err("rejected historical attempt has accounted shares; reconciliation required".into());
+        }
+    }
     let epoch: i64 = row.get("epoch");
     let late:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shared_funding_receipts WHERE account_id=? AND retired=0 AND epoch<?)")
         .bind(account_id).bind(epoch).fetch_one(&mut *conn).await.map_err(db)?;
