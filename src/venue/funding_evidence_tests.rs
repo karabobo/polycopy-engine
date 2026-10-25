@@ -965,3 +965,15 @@ async fn cash_segments_must_share_the_exact_same_boundary_balance() {
     assert!(rpc.prove_funding(request(),&QuietVenue).await.is_err(),
         "a checkpoint cannot bridge different cash values for the same canonical block");
 }
+
+#[tokio::test]
+async fn malformed_checkpoint_chain_is_invalidated_without_becoming_authority() {
+    let rpc = Rpc { transport:Arc::new(HistoricalRpc { base:FakeRpc {failure:"",now:chrono::Utc::now().timestamp()},
+        head:40_102,ranges:Default::default()}),endpoints:vec!["https://synthetic-a".into(),"https://synthetic-b".into()] };
+    let progress = TestProgress::default();
+    rpc.prove_funding_with_progress(request(),&QuietVenue,&progress).await.unwrap();
+    progress.saved.lock().unwrap()[0].end.hash = format!("0x{}","f".repeat(64));
+    assert!(rpc.prove_funding_with_progress(request(),&QuietVenue,&progress).await.is_err());
+    assert!(progress.saved.lock().unwrap().is_empty(),"invalidate malformed manifest and descendants before retry");
+    assert!(rpc.prove_funding_with_progress(request(),&QuietVenue,&progress).await.is_ok());
+}
