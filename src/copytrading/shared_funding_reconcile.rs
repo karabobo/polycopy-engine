@@ -245,6 +245,7 @@ pub(super) async fn apply_transaction(
         return Err("funding evidence is stale".into());
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
+    require_fresh_proof(proof)?;
     let fresh = capture(&mut tx, proof.request().account_id).await?;
     if &fresh != proof.request() {
         return Err("funding epoch/revision/obligations changed during audit".into());
@@ -334,5 +335,15 @@ pub(super) async fn apply_transaction(
     if fail_before_commit {
         return Err("injected funding rebase commit failure".into());
     }
+    require_fresh_proof(proof)?;
     tx.commit().await.map_err(db)
+}
+
+fn require_fresh_proof(proof: &VerifiedReconciliation) -> Result<(),String> {
+    let now = chrono::Utc::now().timestamp_millis();
+    if !(0..=10_000).contains(&(now-proof.verified_at_ms()))
+        || !(0..=120_000).contains(&(now-proof.anchor().timestamp_ms)) {
+        return Err("funding evidence is stale after waiting for the writer".into());
+    }
+    Ok(())
 }
