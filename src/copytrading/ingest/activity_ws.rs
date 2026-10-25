@@ -203,6 +203,12 @@ pub async fn process_message(
 /// `WS_EVENT:` lines back out later (see `ingest_report`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WsConnectionEvent {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub connection_id: u32,
+    #[serde(default)]
+    pub generation: u64,
     pub at_utc: String,
     pub kind: WsConnectionEventKind,
     pub detail: String,
@@ -268,6 +274,9 @@ pub(super) async fn run_with_wakeup(
                 execution_gate.mark_disconnected();
                 eprintln!("activity ws: {error}, reconnecting in {reconnect_delay:?}");
                 log_ws_event(&WsConnectionEvent {
+                    session_id: String::new(),
+                    connection_id: 0,
+                    generation: 0,
                     at_utc: now_utc(),
                     kind: WsConnectionEventKind::Disconnected,
                     detail: error.to_string(),
@@ -309,6 +318,9 @@ async fn run_once(
         .await
         .map_err(|error| ActivityWsError::Send(Box::new(error)))?;
     log_ws_event(&WsConnectionEvent {
+        session_id: String::new(),
+        connection_id: 0,
+        generation: 0,
         at_utc: now_utc(),
         kind: WsConnectionEventKind::Connected,
         detail: String::new(),
@@ -440,6 +452,9 @@ mod tests {
     #[test]
     fn a_ws_connection_event_round_trips_through_the_ws_event_prefixed_json_line() {
         let event = WsConnectionEvent {
+            session_id: String::new(),
+            connection_id: 0,
+            generation: 0,
             at_utc: "2026-09-04T00:00:00.000Z".to_owned(),
             kind: WsConnectionEventKind::Disconnected,
             detail: "connection closed".to_owned(),

@@ -224,6 +224,8 @@ pub fn build_connection_health_report(log: &str, as_of: Option<&str>) -> Connect
     let mut connected_at: Option<DateTime<FixedOffset>> = None;
     let mut disconnected_at: Option<DateTime<FixedOffset>> = None;
 
+    let mut active = std::collections::BTreeMap::new();
+    let mut current_session = String::new();
     for line in log.lines() {
         let Some(raw) = line.trim().strip_prefix(WS_EVENT_PREFIX) else {
             continue;
@@ -237,9 +239,20 @@ pub fn build_connection_health_report(log: &str, as_of: Option<&str>) -> Connect
             continue;
         };
 
+        // A new process cannot inherit the health of an unclosed old log span.
+        if event.session_id != current_session {
+            if let Some(connected) = connected_at.take() {
+                report.total_connected_ms += (at - connected).num_milliseconds().max(0);
+            }
+            active.clear();
+            current_session = event.session_id.clone();
+        }
         match event.kind {
             WsConnectionEventKind::Connected => {
                 report.connected_events += 1;
+                let was_offline = active.is_empty();
+                active.insert(event.connection_id, event.generation);
+                if !was_offline { continue; }
                 if let Some(disconnected) = disconnected_at.take() {
                     let downtime = (at - disconnected).num_milliseconds();
                     report.longest_downtime_ms = Some(
@@ -252,6 +265,11 @@ pub fn build_connection_health_report(log: &str, as_of: Option<&str>) -> Connect
             }
             WsConnectionEventKind::Disconnected => {
                 report.disconnected_events += 1;
+                if let Some(generation) = active.get(&event.connection_id) {
+                    if *generation != event.generation { continue; }
+                    active.remove(&event.connection_id);
+                }
+                if !active.is_empty() { continue; }
                 if let Some(connected) = connected_at.take() {
                     report.total_connected_ms += (at - connected).num_milliseconds();
                 }
@@ -473,6 +491,9 @@ mod tests {
 
     fn ws_event_line(at_utc: &str, kind: WsConnectionEventKind) -> String {
         let event = WsConnectionEvent {
+            session_id: String::new(),
+            connection_id: 0,
+            generation: 0,
             at_utc: at_utc.to_owned(),
             kind,
             detail: String::new(),
