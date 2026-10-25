@@ -1,5 +1,5 @@
 use super::*;
-type CashSnapshot = (Anchor, Decimal, Vec<CashSettlement>, Vec<Value>);
+pub(super) type CashSnapshot = (Anchor, Decimal, Vec<CashSettlement>, Vec<Value>);
 
 impl Rpc {
     /// Health is a veto/freshness observation, never a new funding baseline.
@@ -96,7 +96,7 @@ impl Rpc {
             verified_at_ms: chrono::Utc::now().timestamp_millis(),
         })
     }
-    async fn funding_anchor(&self, url: &str, tag: Value) -> Result<Anchor, String> {
+    pub(super) async fn funding_anchor(&self, url: &str, tag: Value) -> Result<Anchor, String> {
         let block = self
             .call(url, "eth_getBlockByNumber", json!([tag, false]))
             .await?;
@@ -123,7 +123,7 @@ impl Rpc {
         )
         .await
     }
-    async fn funding_balance(
+    pub(super) async fn funding_balance(
         &self,
         url: &str,
         binding: &FundingBinding,
@@ -151,6 +151,12 @@ impl Rpc {
         request: ReconciliationRequest,
         venue: &V,
     ) -> Result<VerifiedReconciliation, String> {
+        self.prove_funding_with_progress(request, venue, &super::history::NoProgress).await
+    }
+
+    pub async fn prove_funding_with_progress<V: FundingVenueAudit, P: FundingProgress>(
+        &self, request: ReconciliationRequest, venue: &V, progress: &P,
+    ) -> Result<VerifiedReconciliation,String> {
         if request.binding.chain_id != 137 || request.binding.history_start_block == 0 {
             return Err("unsupported chain or missing audit boundary".into());
         }
@@ -183,23 +189,12 @@ impl Rpc {
             }
             height = height.min(self.funding_anchor(url, json!("finalized")).await?.number);
         }
-        let mut consensus: Option<CashSnapshot> = None;
-        for url in &self.endpoints {
-            let anchor = self
-                .funding_anchor(url, json!(format!("0x{height:x}")))
-                .await?;
-            let age = chrono::Utc::now().timestamp_millis() - anchor.timestamp_ms;
-            if !(0..=120_000).contains(&age) || anchor.number != height {
-                return Err("finalized funding anchor is stale or invalid".into());
-            }
-            let snapshot = self.funding_snapshot(url, &request, &anchor).await?;
-            if consensus.as_ref().is_some_and(|old| old != &snapshot) {
-                return Err("funding RPC providers disagree".into());
-            }
-            consensus = Some(snapshot);
-        }
-        let (anchor, balance, settlements, transfer_evidence) =
-            consensus.ok_or("missing funding RPC providers")?;
+        let target = self.agreed_funding_anchor(height).await?;
+        let mut history = self.start_cash_history(&request, &target).await?;
+        let cached = progress.load(&request).await?;
+        history.validate_checkpoints(&cached, target.number)?;
+        self.collect_cash_through(&request, &mut history, &target, &cached, progress).await?;
+        let anchor = history.cursor.clone();
         let mut zero_fill_attempts = Vec::new();
         for obligation in &request.obligations {
             if amount(&obligation.filled_qty)? != Decimal::ZERO {
@@ -235,9 +230,29 @@ impl Rpc {
             .await?;
             zero_fill_attempts.push(obligation.attempt_id);
         }
+        // Collection may take longer than the baseline freshness lease. Extend
+        // to a newly agreed finalized tip after all historical/absence work.
+        for _ in 0..3 {
+            let target = self.current_funding_anchor().await?;
+            if target.number < history.cursor.number { return Err("finalized funding height regressed".into()); }
+            if target.number == history.cursor.number { break; }
+            self.collect_cash_through(&request, &mut history, &target, &[], progress).await?;
+        }
+        history.verify_totals(&request)?;
+        let anchor = history.cursor.clone();
+        let balance = history.balance;
+        let settlements = history.settlements;
+        let transfer_evidence = history.transfers;
         let (venue_balance, venue_allowance) = venue.audit_quiescent(&request).await?;
         if venue_balance < balance || venue_allowance < balance {
             return Err("venue cash/allowance vetoes candidate baseline".into());
+        }
+        for checkpoint in &history.checkpoints {
+            if self.agreed_funding_anchor(checkpoint.start.number).await? != checkpoint.start
+                || self.agreed_funding_anchor(checkpoint.end.number).await? != checkpoint.end {
+                progress.invalidate(&request, checkpoint.start.number).await?;
+                return Err("funding history changed during audit".into());
+            }
         }
         for url in &self.endpoints {
             if self
@@ -252,6 +267,9 @@ impl Rpc {
                 return Err("cash changed after candidate anchor".into());
             }
         }
+        if !(0..=120_000).contains(&(chrono::Utc::now().timestamp_millis()-anchor.timestamp_ms)) {
+            return Err("finalized funding anchor became stale during audit".into());
+        }
         Ok(VerifiedReconciliation {
             request,
             anchor,
@@ -263,63 +281,7 @@ impl Rpc {
         })
     }
 
-    pub async fn prove_funding_with_progress<V: FundingVenueAudit, P: FundingProgress>(
-        &self, request: ReconciliationRequest, venue: &V, _progress: &P,
-    ) -> Result<VerifiedReconciliation,String> {
-        self.prove_funding(request, venue).await
-    }
-
-    async fn funding_snapshot(
-        &self, url: &str, request: &ReconciliationRequest, anchor: &Anchor,
-    ) -> Result<CashSnapshot, String> {
-        let start = request.previous_anchor.as_ref()
-            .map_or(request.binding.history_start_block, |a| a.number);
-        if anchor.number < start { return Err("funding anchor regressed".into()); }
-        let before = self.funding_anchor(url, json!(format!("0x{start:x}"))).await?;
-        if request.previous_anchor.as_ref().is_some_and(|old| old != &before) {
-            return Err("previous funding anchor is no longer canonical".into());
-        }
-        for obligation in &request.obligations {
-            if obligation.submitted_ms <= before.timestamp_ms
-                || obligation.mature_after_ms > anchor.timestamp_ms
-            {
-                return Err("funding scan does not cover complete mature order lifetime".into());
-            }
-            verify_envelope_binding(&obligation.envelope, &request.binding)?;
-        }
-        let mut cursor = before;
-        let mut settlements = Vec::new();
-        let mut transfers = Vec::new();
-        let mut balance;
-        loop {
-            let height = cursor.number.saturating_add(20_000).min(anchor.number);
-            let end = self.funding_anchor(url, json!(format!("0x{height:x}"))).await?;
-            let (_, cash, fills, logs) = self.funding_segment(url, request, &cursor, &end).await?;
-            settlements.extend(fills);
-            transfers.extend(logs);
-            balance = cash;
-            cursor = end;
-            if cursor.number == anchor.number { break; }
-        }
-        for obligation in &request.obligations {
-            let expected = amount(&obligation.filled_qty)?;
-            let actual = settlements
-                .iter()
-                .filter(|s| s.attempt_id == obligation.attempt_id)
-                .try_fold(Decimal::ZERO, |total, s| {
-                    total
-                        .checked_add(amount(&s.shares)?)
-                        .ok_or_else(|| "share total overflow".to_owned())
-                })?;
-            if actual != expected {
-                return Err("settlement shares do not cover the accounted receipt exactly".into());
-            }
-        }
-        settlements.sort_by(|a,b| (&a.transaction_hash,a.log_index).cmp(&(&b.transaction_hash,b.log_index)));
-        Ok((anchor.clone(), balance, settlements, transfers))
-    }
-
-    async fn funding_segment(
+    pub(super) async fn funding_segment(
         &self, url: &str, request: &ReconciliationRequest, before: &Anchor, anchor: &Anchor,
     ) -> Result<CashSnapshot, String> {
         let binding = &request.binding;

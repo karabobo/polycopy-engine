@@ -16,6 +16,7 @@ use std::{
 #[path = "funding_evidence_tests.rs"]
 mod protocol_tests;
 mod rpc;
+mod history;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FundingBinding {
