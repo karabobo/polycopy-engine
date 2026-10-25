@@ -80,7 +80,7 @@ pub async fn capture_reconciliation_read_only(
     Ok(request)
 }
 
-async fn capture(
+pub(crate) async fn capture(
     conn: &mut SqliteConnection,
     account_id: i64,
 ) -> Result<ReconciliationRequest, String> {

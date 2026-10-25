@@ -75,6 +75,7 @@ pub struct Availability {
 /// it cannot establish a spendable baseline.
 #[path = "shared_funding_reconcile.rs"]
 mod reconciliation;
+pub(crate) use reconciliation::capture as capture_reconciliation_with_conn;
 pub use reconciliation::{
     apply_reconciliation_evidence, capture_reconciliation, capture_reconciliation_read_only, enroll,
 };
