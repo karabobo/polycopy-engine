@@ -302,6 +302,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn restarted_intents_do_not_fabricate_pre_execution_stage_measurements() {
+        let line = line_without_observations(900_101);
+        for field in ["ingest_apply", "plan_wait", "plan", "ready_wait",
+                      "dispatch_setup", "token_wait", "market_wait"] {
+            assert!(line.contains(&format!("{field}=unavailable")),
+                "missing process-local evidence must be explicit: {field}: {line}");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn each_submit_attempt_is_timed_separately() {
         CURRENT.scope(RefCell::new(IntentTiming::default()), async {
