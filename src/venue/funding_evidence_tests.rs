@@ -936,3 +936,32 @@ async fn interrupted_cash_collection_retains_only_verified_progress_and_revalida
         "saved progress must be independently revalidated, never imported as authority");
     assert!(progress.saved.lock().unwrap().is_empty(),"invalidate descendants of a corrupt segment");
 }
+
+struct DiscontinuousCashRpc {
+    base: HistoricalRpc,
+    reads: std::sync::Mutex<BTreeMap<String,u64>>,
+}
+#[async_trait::async_trait]
+impl RpcTransport for DiscontinuousCashRpc {
+    async fn call(&self,url:&str,method:&str,params:Value) -> Result<Value,String> {
+        if method == "eth_call" && params[0]["data"].as_str().unwrap().starts_with(&selector("balanceOf(address)")) {
+            let number = u64::from_str_radix(params[1]["blockHash"].as_str().unwrap().trim_start_matches("0x"),16).unwrap();
+            if number >= 20_100 {
+                let mut reads = self.reads.lock().unwrap();
+                let count = reads.entry(url.to_owned()).or_default();
+                if number == 20_100 { *count += 1; }
+                let value = if number == 20_100 && *count == 1 {100_000_000u64} else {90_000_000};
+                return Ok(json!({"jsonrpc":"2.0","id":1,"result":format!("0x{value:064x}")}));
+            }
+        }
+        self.base.call(url,method,params).await
+    }
+}
+#[tokio::test]
+async fn cash_segments_must_share_the_exact_same_boundary_balance() {
+    let rpc = Rpc { transport: Arc::new(DiscontinuousCashRpc { base:HistoricalRpc {
+        base:FakeRpc{failure:"",now:chrono::Utc::now().timestamp()}, head:40_102,ranges:Default::default(),
+    },reads:Default::default()}),endpoints:vec!["https://synthetic-a".into(),"https://synthetic-b".into()] };
+    assert!(rpc.prove_funding(request(),&QuietVenue).await.is_err(),
+        "a checkpoint cannot bridge different cash values for the same canonical block");
+}
