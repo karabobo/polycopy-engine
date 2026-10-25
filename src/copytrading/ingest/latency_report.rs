@@ -729,3 +729,37 @@ mod multiconnection_regressions {
             "there is no outage between overlapping healthy connections");
     }
 }
+
+#[cfg(test)]
+mod pool_observation_regressions {
+    use super::*;
+    #[test]
+    fn connection_report_keeps_duplicate_observations_and_marks_gaps() {
+        let mut log=String::new();
+        for (connection,generation,sequence,mono) in [(0,1,1,100),(1,1,1,200),(0,2,1,300)] {
+            log.push_str(&format!("WS_MESSAGE: {}\n",serde_json::json!({
+                "observation":{"session_id":"synthetic","connection_id":connection,
+                    "generation":generation,"sequence":sequence,"received_mono_us":mono},
+                "canonical_event_key":"synthetic-group","outcome":"ingested","queue_us":50,"persist_us":80
+            })));
+        }
+        log.push_str("WS_GAP: {\"reason\":\"queue_full\"}\n");
+        let report=build_ws_pool_report(&log,None);
+        assert_eq!(report.observed_groups,1);
+        assert_eq!(report.connections.len(),2);
+        assert_eq!(report.connections[0].messages,2);
+        assert_eq!(report.connections[0].observed_groups,1);
+        assert_eq!(report.connections[0].first_groups,1);
+        assert_eq!(report.connections[1].first_groups,0);
+        assert_eq!(report.gaps,1);
+        assert!(!report.complete());
+    }
+    #[test]
+    fn aborted_queue_and_invalid_telemetry_cannot_report_complete_coverage() {
+        let log="WS_STATS: {\"session_id\":\"synthetic\",\"connection_id\":0,\"generation\":1,\"counters\":{\"enqueued\":2}}\nWS_MESSAGE: broken";
+        let report=build_ws_pool_report(log,None);
+        assert_eq!(report.unprocessed,2);
+        assert_eq!(report.unparseable_lines,1);
+        assert!(!report.complete());
+    }
+}
