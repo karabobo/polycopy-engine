@@ -215,32 +215,8 @@ async fn apply_trade_once(
         Ok(value) if value > Decimal::ZERO => value.normalize().to_string(),
         _ => return ProcessOutcome::Rejected("invalid size in normalized trade"),
     };
-    // transaction_hash alone is not a safe identity: one settlement can
-    // carry multiple fills. So the identity is every field that describes the
-    // fill itself -- hash, trader, market, token, outcome, side, price, size
-    // -- and nothing that merely describes an observation of it.
-    //
-    // occurred_at was in here, and that is what turned one fill into two live
-    // orders. The engine subscribes to `trades` and `orders_matched`, and 38%
-    // of fills arrive on both (measured 2026-09-16: 5,357 of 14,175 in ninety
-    // seconds). The two topics stamp the same fill up to a second apart, so
-    // one execution produced two keys, two leader_events rows and two
-    // intents; REST disagrees by a second as well. A timestamp says when an
-    // observer saw the fill, not which fill it was.
-    //
-    // Removing it collapses almost nothing. Measured on one topic over two
-    // minutes, the key separated 35 of 12,978 messages with the timestamp and
-    // 38 without it: three pairs identical in transaction, trader, token,
-    // side, price and size, which no observer could tell apart regardless.
-    // And the two errors do not cost the same -- splitting one fill in two
-    // submits a second live order, while collapsing two fills into one copies
-    // slightly less than the leader. Only one of those spends money, so this
-    // identity deliberately errs toward collapsing.
-    //
-    // Hash and addresses are lowercased so EIP-55 and mixed-case REST
-    // spellings converge to one identity. token_id is rendered as the
-    // canonical decimal of its U256 magnitude so leading zeros or quoted
-    // padding do not split a single fill across two events.
+    // This legacy key remains an observation label. Group resolution below
+    // owns execution identity; price and row aggregation cannot mint rights.
     let canonical_token_id =
         canonical_decimal_token_id(&trade.token_id).unwrap_or_else(|| trade.token_id.clone());
     let canonical_event_key = format!(
@@ -259,6 +235,13 @@ async fn apply_trade_once(
         Ok(tx) => tx,
         Err(error) => return ProcessOutcome::DatabaseError(error.to_string()),
     };
+
+    let canonical_event_key = if matches!(source, "activity_ws" | "activity_backfill") {
+        match super::groups::event_key(&mut tx, leader_id, trade, &canonical_event_key).await {
+            Ok(key) => key,
+            Err(error) => return ProcessOutcome::DatabaseError(error.to_string()),
+        }
+    } else { canonical_event_key };
 
     // A WS arrival during an interrupted REST page must not grant its
     // unstaged tail a fresh deadline. This conservative bound applies only
@@ -302,6 +285,13 @@ async fn apply_trade_once(
     .await;
     if let Err(error) = insert_event {
         return ProcessOutcome::DatabaseError(error.to_string());
+    }
+
+    if matches!(source, "activity_ws" | "activity_backfill") {
+        if let Err(error) = super::groups::record(&mut tx, leader_id, trade,
+            &canonical_event_key, source, source_identifier, raw_payload, received_at).await {
+            return ProcessOutcome::DatabaseError(error.to_string());
+        }
     }
 
     // Keep WS provenance separate from execution eligibility. Both live

@@ -11,6 +11,7 @@ pub mod activity_ws;
 pub mod address_resolver;
 pub mod apply;
 pub mod backfill;
+pub mod groups;
 pub mod latency_report;
 pub mod normalize;
 pub mod runtime;
