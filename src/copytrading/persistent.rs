@@ -39,14 +39,9 @@ pub const TICK_SECONDS_ENV: &str = "POLYCOPY_PERSISTENT_TICK_SECONDS";
 pub const DEFAULT_BACKFILL_SECONDS: u64 = 2;
 pub const BACKFILL_SECONDS_ENV: &str = "POLYCOPY_PERSISTENT_BACKFILL_EVERY_SECONDS";
 
-/// Shortest budget window an operator may set. Below a minute the window
-/// stops bounding anything useful: a burst inside one tick would clear it.
-pub const MIN_BUDGET_WINDOW_SECONDS: u64 = 60;
-
-/// Longest budget window. A day is the coarsest ceiling that still resets
-/// often enough for an operator to reason about, and was the only value this
-/// field previously accepted.
-pub const MAX_BUDGET_WINDOW_SECONDS: u64 = 86_400;
+// Keep the established public paths while sharing validation bounds with
+// configuration code that also builds without the execution feature.
+pub use super::setup::{MAX_BUDGET_WINDOW_SECONDS, MIN_BUDGET_WINDOW_SECONDS};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistentRuntimeConfig {

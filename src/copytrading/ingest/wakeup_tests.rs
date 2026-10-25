@@ -191,10 +191,15 @@ async fn rest_failure_cannot_pause_a_healthy_ws_or_clear_a_breaker() {
     };
     health.unavailable(&(1, "synthetic-alias".into()));
     assert!(supervisor.execution_available());
-    let submission_gate = crate::copytrading::gate::SupervisorGate::new();
-    submission_gate.latch_breaker();
-    if supervisor.execution_available() {
-        submission_gate.open_admission();
+    // Standalone ingest has source health, but deliberately no financial gate.
+    // The full-feature gate still exercises the breaker invariant below.
+    #[cfg(feature = "execute")]
+    {
+        let submission_gate = crate::copytrading::gate::SupervisorGate::new();
+        submission_gate.latch_breaker();
+        if supervisor.execution_available() {
+            submission_gate.open_admission();
+        }
+        assert!(!submission_gate.admission_is_open());
     }
-    assert!(!submission_gate.admission_is_open());
 }

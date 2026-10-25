@@ -57,7 +57,14 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
-use crate::copytrading::persistent::{MAX_BUDGET_WINDOW_SECONDS, MIN_BUDGET_WINDOW_SECONDS};
+/// Shortest budget window an operator may set. Below a minute the window
+/// stops bounding anything useful: a burst inside one tick would clear it.
+pub const MIN_BUDGET_WINDOW_SECONDS: u64 = 60;
+
+/// Longest budget window. A day is the coarsest ceiling that still resets
+/// often enough for an operator to reason about, and was the only value this
+/// field previously accepted.
+pub const MAX_BUDGET_WINDOW_SECONDS: u64 = 86_400;
 
 pub const CONFIG_APPLIED_PREFIX: &str = "CONFIG_APPLIED: ";
 
