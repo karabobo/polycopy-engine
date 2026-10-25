@@ -2688,9 +2688,21 @@ async fn runner_notification_dispatches_before_the_in_flight_scan_timer() {
     assert_ne!(shards[0], shards[1], "the new signal has an idle lane");
     wakeup.0.notify_one();
     let immediate = tokio::time::timeout(Duration::from_secs(3), started.notified()).await;
+    release.notify_one();
+    // Let the receipt/apply phases finish before closing admission; a stop
+    // deliberately leaves any undispatched recovery phase for a new runner.
+    if immediate.is_ok() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let done: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM copy_intents WHERE status='completed'")
+                    .fetch_one(&pool).await.unwrap();
+                if done == 2 { break; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("both receipts finalize");
+    }
     // Always unblock/stop before reporting a failed regression assertion.
     gate.request_stop();
-    release.notify_one();
     wakeup.0.notify_one();
     tokio::time::timeout(Duration::from_secs(3), task).await.expect("runner drains").unwrap().unwrap();
     assert!(immediate.is_ok(), "new signal waited for the 60s scan despite a committed-work notification");
