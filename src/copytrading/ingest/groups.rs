@@ -51,7 +51,7 @@ pub(super) async fn event_key(
     );
     let old: Option<String> = sqlx::query_scalar(
         "SELECT canonical_event_key FROM leader_events WHERE leader_id=? AND instr(lower(canonical_event_key),?)=1 \
-         AND token_id=? AND side=? ORDER BY id LIMIT 1")
+         AND COALESCE(NULLIF(ltrim(trim(token_id),'0'),''),'0')=? AND side=? ORDER BY id LIMIT 1")
         .bind(leader_id).bind(prefix).bind(token(&t.token_id)).bind(side(t.side)).fetch_optional(&mut *c).await?;
     Ok(old.unwrap_or_else(|| fallback.into()))
 }
@@ -85,7 +85,7 @@ pub(super) async fn record(
             t.trader_address.to_ascii_lowercase()
         );
         let events: Vec<i64> = sqlx::query_scalar(
-            "SELECT id FROM leader_events WHERE canonical_event_key=? OR (leader_id=? AND instr(lower(canonical_event_key),?)=1 AND token_id=? AND side=?) ORDER BY id")
+            "SELECT id FROM leader_events WHERE canonical_event_key=? OR (leader_id=? AND instr(lower(canonical_event_key),?)=1 AND COALESCE(NULLIF(ltrim(trim(token_id),'0'),''),'0')=? AND side=?) ORDER BY id")
             .bind(key).bind(leader_id).bind(prefix).bind(token(&t.token_id)).bind(side(t.side)).fetch_all(&mut *c).await?;
         for (slot, event) in events.iter().enumerate() {
             sqlx::query("INSERT INTO signal_group_slots(group_id,slot,event_id) VALUES (?,?,?)")
@@ -206,7 +206,7 @@ pub async fn confirm(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| e.to_string())?;
-    let group:Option<(i64,String,Option<String>)>=sqlx::query_as("SELECT id,state,proof_block_hash FROM signal_groups WHERE wallet=? AND tx_hash=? AND token_id=? AND side=?")
+    let group:Option<(i64,String,Option<String>)>=sqlx::query_as("SELECT id,state,proof_block_hash FROM signal_groups WHERE wallet=? AND tx_hash=? AND COALESCE(NULLIF(ltrim(trim(token_id),'0'),''),'0')=? AND side=?")
         .bind(proof.wallet()).bind(proof.tx_hash()).bind(proof.token()).bind(proof.side()).fetch_optional(&mut *tx).await.map_err(|e|e.to_string())?;
     let (group, state, block) = group.ok_or("no existing Activity group")?;
     let mut members = proof.members().to_vec();
@@ -319,13 +319,26 @@ pub async fn confirm(
     } else {
         price.normalize().to_string()
     };
+    let mut observed_at = first.observed_at.as_str();
+    let mut occurred_at = first.occurred_at.as_str();
+    let time = |value: &str| {
+        chrono::DateTime::parse_from_rfc3339(value).map_err(|_| "invalid legacy Activity time")
+    };
+    for c in &credits {
+        if time(&c.observed_at)? < time(observed_at)? {
+            observed_at = &c.observed_at;
+        }
+        if time(&c.occurred_at)? < time(occurred_at)? {
+            occurred_at = &c.occurred_at;
+        }
+    }
     let mut slot = credits.len() as i64;
     let mut added = 0;
     for (size, n) in remaining {
         for _ in 0..n {
             let key = format!("{}:group-slot:{slot}", first.canonical_event_key);
             let event=sqlx::query("INSERT INTO leader_events(canonical_event_key,leader_id,condition_id,token_id,outcome_index,side,size,price,tx_hash,occurred_at,observed_at,onchain_confirmed) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)")
-                .bind(key).bind(first.leader_id).bind(&first.condition_id).bind(&first.token_id).bind(first.outcome_index).bind(&first.side).bind(&size).bind(&price_text).bind(&first.tx_hash).bind(&first.occurred_at).bind(&first.observed_at)
+                .bind(key).bind(first.leader_id).bind(&first.condition_id).bind(&first.token_id).bind(first.outcome_index).bind(&first.side).bind(&size).bind(&price_text).bind(&first.tx_hash).bind(occurred_at).bind(observed_at)
                 .execute(&mut *tx).await.map_err(|e|e.to_string())?.last_insert_rowid();
             sqlx::query("INSERT INTO signal_group_slots(group_id,slot,event_id) VALUES(?,?,?)")
                 .bind(group)

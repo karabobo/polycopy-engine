@@ -188,7 +188,7 @@ history merely to make an old binary start.
 
 Activation order:
 
-1. Back up, then deploy the release (migrations 0027-0032 apply when the engine
+1. Back up, then deploy the release (migrations 0027-0033 apply when the engine
    starts).
 2. Stop the engine; `funding_control enroll …`; then `funding_control rebase …`
    (dry run), optionally `--collect` for durable audit progress, and only then
@@ -276,3 +276,16 @@ ssh aliyun-8-220-180-39 'rm -rf /opt/polycopy-engine/releases/<full-commit>'
 ## ssh connection drops
 
 `Connection closed by … port 22` before a command runs means the host dropped the connection under `MaxStartups`, caused by scanner traffic. The command did not run: retry it.
+
+## Activity group confirmation (migration 0033)
+
+The signal-group change adds durable observations, snapshots, members, credits
+and per-account claims. It does not enroll funding, clear a fuse, or start
+trading. Before an authorized rollout, back up the database and read
+[Group confirmation configuration and limits](DUAL_ACTIVITY_EXECUTION.md#group-confirmation-configuration-and-limits).
+The optional `POLYCOPY_SIGNAL_RPC_URLS` setting supplies independent HTTPS Polygon
+providers for off-path confirmation. Without it, additional members remain
+unconfirmed and only the first provisional Activity credit is available.
+Neither this documentation nor successful local tests authorizes deployment or
+resuming the stopped trading service. An old binary requires a compatible schema;
+use the recorded backup/rollback procedure for this migration.

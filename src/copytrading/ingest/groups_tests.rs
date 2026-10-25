@@ -329,8 +329,15 @@ async fn legacy_token_spellings_cannot_hide_previously_consumed_credits() {
         price, "0.45",
         "all previously admitted bounds must be retained"
     );
-    let times:Vec<String>=sqlx::query_scalar("SELECT observed_at FROM leader_events ORDER BY id").fetch_all(&pool).await.unwrap();
-    assert_eq!(times[2],times[1],"additional rights inherit the earliest legacy observation");
+    let times: Vec<String> =
+        sqlx::query_scalar("SELECT observed_at FROM leader_events ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        times[2], times[1],
+        "additional rights inherit the earliest legacy observation"
+    );
     plan_next_batch(&pool, 1).await.unwrap();
     assert_eq!(count(&pool,"copy_intents").await,3,"verified Activity snapshot can promote the old audit row without replaying the consumed credit");
     assert_eq!(count(&pool, "signal_group_claims").await, 3);
