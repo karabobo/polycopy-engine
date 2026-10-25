@@ -137,3 +137,67 @@ def match_activity(payload, candidate, transaction_hash):
                 found.append(list(subset))
                 if len(found)>1:return {'status':'ambiguous'}
     return {'status':'unique','legs':found[0]}if found else {'status':'unmatched'}
+
+
+def associate_buy_snapshot(rows, candidate, transaction_hash, receipt_fills):
+    """Offline BUY association from ONE source snapshot, retaining multiplicity.
+
+    Caller must first verify successful canonical receipt provenance. Exact
+    receipt/candidate equality is checked again here. Cash = principal + fee
+    is an observed row constraint, not a general API or wallet-settlement rule.
+    Unique union of disjoint legs is enough to identify a group; row-to-order
+    correspondence is not invented. Price conflicts remain explicit. Nothing
+    here grants execution authority or changes fixed-share/pricing policy.
+    Never concatenate repeated polls, WS connections or topics into `rows`.
+    """
+    if not receipt_matches(candidate,receipt_fills):return {'status':'receipt_mismatch'}
+    if not rows:return {'status':'insufficient_cash_evidence'}
+    options=[];price_discrepancies=[];owners=set()
+    if len(rows)>16:return {'status':'search_limit'}
+    for row_index,p in enumerate(rows):
+        if 'usdcSize'not in p:return {'status':'insufficient_cash_evidence'}
+        try:
+            owner=(p.get('proxyWallet')or(p.get('trader')or{}).get('address','')).lower()
+            raw_token=p.get('asset',p.get('token_id'))
+            if isinstance(raw_token,bool)or not isinstance(raw_token,(str,int)):raise ValueError()
+            if isinstance(raw_token,str)and(not raw_token.isascii()or not raw_token.isdecimal()):raise ValueError()
+            token=str(int(raw_token))
+            qty=Fraction(Decimal(str(p['size'])))*1000000
+            cash=Fraction(Decimal(str(p['usdcSize'])))*1000000
+            displayed_principal=qty*Fraction(Decimal(str(p['price'])))
+            if int(token)<0 or min(qty,cash,displayed_principal)<=0:raise ValueError()
+            if p.get('transactionHash','').lower()!=transaction_hash.lower():raise ValueError()
+            if p.get('conditionId','').lower()!=candidate['condition'].lower():raise ValueError()
+            if p.get('side')!='BUY':return {'status':'unsupported_side'}
+        except Exception:return {'status':'invalid_row'}
+        owners.add(owner)
+        eligible=[i for i,l in enumerate(candidate['legs'])if l['maker']==owner and l['token']==token and l['side']==0]
+        if len(eligible)>16:return {'status':'search_limit'}
+        masks=[];principals=set()
+        for n in range(1,len(eligible)+1):
+            for subset in combinations(eligible,n):
+                legs=[candidate['legs'][i]for i in subset]
+                if sum(l['shares']for l in legs)==qty and sum(l['principal']+l['fee']for l in legs)==cash:
+                    masks.append(sum(1<<i for i in subset));principals.add(sum(l['principal']for l in legs))
+        if not masks:return {'status':'conflict'}
+        if principals!={displayed_principal}:price_discrepancies.append(row_index)
+        options.append(masks)
+    states={0};work=0
+    for masks in options:
+        next_states=set()
+        for used in states:
+            for mask in masks:
+                work+=1
+                if work>200000:return {'status':'search_limit'}
+                if not used&mask:next_states.add(used|mask)
+        if not next_states:return {'status':'conflict'}
+        if len(next_states)>4096:return {'status':'search_limit'}
+        states=next_states
+    if len(states)!=1:return {'status':'ambiguous'}
+    used=next(iter(states))
+    legs=[i for i in range(len(candidate['legs']))if used&(1<<i)]
+    unallocated=[i for i,l in enumerate(candidate['legs'])if l['maker']in owners and not used&(1<<i)]
+    return {'status':'unique_group','transaction_hash':transaction_hash.lower(),
+            'legs':legs,'unallocated_legs':unallocated,'row_count':len(rows),
+            'price_discrepancy_rows':price_discrepancies,'execution_authority':False,
+            'scope':'represented owners only; individual row correspondence not asserted'}
