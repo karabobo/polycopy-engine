@@ -308,7 +308,7 @@ impl Rpc {
             return Err("unsupported collateral decimals".into());
         }
         let balance = self.funding_balance(url, binding, anchor).await?;
-        let initial = self.funding_balance(url, binding, &before).await?;
+        let initial = self.funding_balance(url, binding, before).await?;
         for exchange in EXCHANGES {
             let collateral = self
                 .funding_call(url, exchange, &selector("getCollateral()"), anchor)

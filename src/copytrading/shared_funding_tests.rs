@@ -1700,3 +1700,26 @@ async fn legacy_rejected_attempt_with_accounted_shares_is_never_skipped() {
     assert!(capture_reconciliation(&pool,1).await.is_err(),
         "a contradictory legacy attempt cannot be silently omitted from history");
 }
+
+#[tokio::test]
+async fn interrupted_checkpoint_transaction_has_no_partial_manifest_or_cash_changes() {
+    use crate::{copytrading::funding_history::SqliteFundingProgress,
+        venue::funding_evidence::{FundingProgress,CashCheckpoint,Anchor}};
+    let pool = seed().await;
+    reserve(&pool,1,"40").await.unwrap();
+    quiet(&pool).await;
+    let request = capture_reconciliation(&pool,1).await.unwrap();
+    let checkpoint = CashCheckpoint {start:Anchor{number:100,hash:"synthetic-start".into(),timestamp_ms:1},
+        end:Anchor{number:200,hash:"synthetic-end".into(),timestamp_ms:2},evidence_digest:"synthetic".into()};
+    let store = SqliteFundingProgress::new(pool.clone(),true);
+    sqlx::raw_sql("CREATE TRIGGER interrupt_checkpoint BEFORE INSERT ON funding_history_segments BEGIN SELECT RAISE(ABORT,'injected checkpoint failure'); END;")
+        .execute(&pool).await.unwrap();
+    assert!(store.save(&request,&checkpoint).await.is_err());
+    let count:i64 = sqlx::query_scalar("SELECT COUNT(*) FROM funding_history_runs").fetch_one(&pool).await.unwrap();
+    assert_eq!(count,0,"manifest and checkpoint share the same transaction");
+    assert_eq!(capture_reconciliation(&pool,1).await.unwrap(),request);
+    sqlx::query("DROP TRIGGER interrupt_checkpoint").execute(&pool).await.unwrap();
+    store.save(&request,&checkpoint).await.unwrap();
+    assert_eq!(store.load(&request).await.unwrap(),vec![checkpoint]);
+    assert_eq!(capture_reconciliation(&pool,1).await.unwrap(),request);
+}

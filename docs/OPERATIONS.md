@@ -134,7 +134,7 @@ entry point.
 **read-only**: they take no engine lock, run no migration and write nothing, so
 they may run while the engine is running. They still perform read-only network
 evidence calls, so both need `POLYCOPY_FUNDING_RPC_URLS`. `enroll`,
-`maintenance` and the `--apply` form of `rebase`/`health` take the engine lock
+`maintenance`, `rebase --collect` and the `--apply` form of `rebase`/`health` take the engine lock
 and migrate first: **stop the engine before running those**.
 
 ```bash
@@ -144,7 +144,8 @@ funding_control status
 funding_control enroll <account-id> --collateral <0x…> --history-start-block <block>
 funding_control maintenance <account-id>
 funding_control rebase <account-id>          # read-only proof; prints the result
-funding_control rebase <account-id> --apply  # engine stopped; commits the baseline
+funding_control rebase <account-id> --collect # engine stopped; persists audit progress only
+funding_control rebase <account-id> --apply  # engine stopped; complete proof then atomic baseline
 funding_control health <account-id>          # read-only proof
 # Engine health renewal owns its process-bound lease. An independent CLI
 # health --apply cannot take over that session or revive an expired lease.
@@ -163,12 +164,31 @@ engine renewal loop and submission continue to require the existing session
 and unexpired lease. For a stopped/expired engine, recovery remains verified
 rebase/startup reconciliation; a successful dry run is not recovery approval.
 
+History collection never skips old orders or treats the latest venue balance as
+an imported baseline. It uses bounded cash and zero-fill segments; a checkpoint
+cannot release cash. `--collect` and `--apply` are mutually exclusive. Both take
+the engine lock and may install migrations; the plain dry run remains strictly
+read-only. Retry an interrupted collection with the same command. Saved segments
+are independently re-proved from both RPCs before continuing, so recovery can
+repeat historical RPC work. Invalid progress is discarded without modifying
+financial records. Changed ledger inventory requires a complete fresh audit.
+See [history evidence and recovery](SHARED_FUNDING.md#complete-history-bootstrap-and-segmented-reconciliation).
+
+Keep the configured start strictly before every uncovered order. Unsupported
+legacy payloads, contradictory fills, unavailable historical state, provider
+disagreement or missing receipts block collection; never advance the start to
+hide them. Reserve a no-manual-trading/transfer window for final proof/adoption.
+The actual account and configured providers still need a full dry run before
+activation. Migration 0032 is additive audit storage; back up before installing,
+and restore the pre-migration backup when rolling back to an older binary.
+
 Activation order:
 
-1. Back up, then deploy the release (migrations 0027-0031 apply when the engine
+1. Back up, then deploy the release (migrations 0027-0032 apply when the engine
    starts).
 2. Stop the engine; `funding_control enroll …`; then `funding_control rebase …`
-   (dry run) and only then `--apply`.
+   (dry run), optionally `--collect` for durable audit progress, and only then
+   `--apply` after the complete proof passes.
 3. **Start the engine.** Startup re-closes admission by design (the offline
    proof came from another process), and the engine itself then runs the same
    verified reconciliation under its own process session and reopens admission.
