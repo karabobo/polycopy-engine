@@ -217,6 +217,14 @@ pub(super) async fn backfill_leader_with_hints(
             ProcessOutcome::DatabaseError(error) => return Err(BackfillError::Database(error)),
         }
     }
+    // Preserve multiplicity from this completed fetch only. Never concatenate
+    // reconnect messages, overlapping polls or partially staged pages.
+    let snapshot: Vec<_> = activities.iter().filter_map(|(a,_)| {
+        normalize_rest_activity(a).filter(|t|t.trader_address.eq_ignore_ascii_case(leader_address))
+            .map(|t|(t,a.usdc_size.to_string()))
+    }).collect();
+    super::groups::save_completed_snapshot(pool,leader_id,&snapshot).await
+        .map_err(BackfillError::Database)?;
     // A complete inclusive whole-second window owns every row at its end.
     // Resume at the next second within this fixed pass. Only a new pass adds
     // the overlap; interruption cannot keep resetting a dense overlap forever.
