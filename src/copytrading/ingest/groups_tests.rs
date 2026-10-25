@@ -270,3 +270,24 @@ async fn member_rights_keep_fixed_share_policy_without_rewriting_sizes() {
         assert_eq!(policy.max_order_shares.as_deref(), Some("7"));
     }
 }
+
+#[tokio::test]
+async fn legacy_credits_keep_every_price_bound_and_promote_unplanned_audit_rows() {
+    let(pool,r,mut t,mut p)=fixture().await;
+    observe(&pool,&r,&t).await;plan_next_batch(&pool,1).await.unwrap();
+    // Reconstruct a pre-migration ledger: one already consumed credit and one
+    // historical Activity row behind the cursor, at a stricter original price.
+    sqlx::raw_sql("DELETE FROM signal_group_claims; DELETE FROM signal_group_observations; DELETE FROM signal_group_slots; DELETE FROM signal_groups;
+        INSERT INTO leader_events(canonical_event_key,leader_id,condition_id,token_id,outcome_index,side,size,price,tx_hash,occurred_at,observed_at)
+        SELECT canonical_event_key||':legacy',leader_id,condition_id,token_id,outcome_index,side,size,'0.45',tx_hash,occurred_at,observed_at FROM leader_events LIMIT 1;
+        UPDATE planner_cursor SET last_event_id=1000;").execute(&pool).await.unwrap();
+    observe(&pool,&r,&t).await;
+    let mut third=p.members[0].clone();third.log_index=2;third.order_hash="0xsynthetic-third".into();p.members.push(third);
+    t.price="0.55".into();snapshot(&pool,&t,3).await;
+    assert_eq!(confirm(&pool,&p).await.unwrap(),1);
+    let price:String=sqlx::query_scalar("SELECT price FROM leader_events ORDER BY id DESC LIMIT 1").fetch_one(&pool).await.unwrap();
+    assert_eq!(price,"0.45","all previously admitted bounds must be retained");
+    plan_next_batch(&pool,1).await.unwrap();
+    assert_eq!(count(&pool,"copy_intents").await,3,"verified Activity snapshot can promote the old audit row without replaying the consumed credit");
+    assert_eq!(count(&pool,"signal_group_claims").await,3);
+}
