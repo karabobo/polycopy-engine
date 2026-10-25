@@ -56,6 +56,8 @@ def decode_call(data, exchange, chain=137, verify_signatures=True):
         if order[4]<=0 or order[5]<=0 or order[6]not in (0,1) or order[7]not in (0,1,2,3):
             raise ValueError('invalid order')
     complementary=all(m[6]!=taker[6]for m in makers)
+    if any((m[6]!=taker[6])!=(m[3]==taker[3])for m in makers):
+        raise ValueError('inconsistent match token')
     taking=[f*m[5]//m[4]for m,f in zip(makers,fills)]
     if any(f<=0 or f>m[4]for m,f in zip(makers,fills)):raise ValueError('invalid fill')
     if complementary:
@@ -65,7 +67,7 @@ def decode_call(data, exchange, chain=137, verify_signatures=True):
         tm=ceiling;tt=sum(f if m[6]==1 else t for m,f,t in zip(makers,fills,taking));path='mint_or_mixed_buy'
     else:
         tm=ceiling;tt=sum(f if m[6]==0 else f-t for m,f,t in zip(makers,fills,taking));path='merge_or_mixed_sell'
-    if tm<=0 or tt<=0 or tm>taker[4] or tt*taker[4]<tm*taker[5]:raise ValueError('invalid taker amounts')
+    if tm<=0 or tt<=0 or tm>taker[4] or tt<tm*taker[5]//taker[4]:raise ValueError('invalid taker amounts')
     legs=[]
     for role,index,order,making,taking_amount,fee in [
             *[('maker',i,m,f,t,fee)for i,(m,f,t,fee)in enumerate(zip(makers,fills,taking,fees))],
