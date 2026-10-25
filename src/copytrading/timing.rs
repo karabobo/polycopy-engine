@@ -1,51 +1,93 @@
 //! Advisory monotonic intent timing. Never used for execution decisions.
 use std::{cell::RefCell, collections::HashMap, future::Future, sync::{Mutex, OnceLock}, time::Duration};
 
-// Advisory, bounded process-local observations. Restarted/evicted events report
-// unavailable rather than mixing wall-clock timestamps with monotonic deltas.
-static OBSERVED: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+// Advisory, bounded process-local observations. Missing, evicted or restarted
+// events report unavailable; wall-clock ledger timestamps are never subtracted.
+static OBSERVED: OnceLock<Mutex<HashMap<String, EventMarks>>> = OnceLock::new();
 
-// How long each intent waited for its serialization guards before execution
-// started. Kept outside the task-local scope on purpose: the wait happens in
-// the dispatcher, before the instrumented future exists.
-static QUEUE_WAITS: OnceLock<Mutex<HashMap<i64, Duration>>> = OnceLock::new();
+#[derive(Clone)]
+struct EventMarks {
+    committed: Instant,
+    ingest_apply: Duration,
+    plans: HashMap<i64, PlanMarks>,
+}
 
-fn remember(map: &OnceLock<Mutex<HashMap<String, Instant>>>, key: &str) {
-    let mut observations = map.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+#[derive(Clone, Copy)]
+struct PlanMarks {
+    started: Instant,
+    committed: Instant,
+}
+
+pub(crate) fn observe_ingested(key: &str, apply_started: Instant) {
+    let committed = Instant::now();
+    let mut observations = OBSERVED.get_or_init(Default::default)
+        .lock().unwrap_or_else(|e| e.into_inner());
+    // A repeated WS/REST delivery must not reset the event's clock.
     if observations.contains_key(key) { return; }
     if observations.len() >= 4096 {
-        if let Some(oldest) = observations.iter().min_by_key(|(_, time)| **time).map(|(key, _)| key.clone()) {
+        if let Some(oldest) = observations.iter().min_by_key(|(_, marks)| marks.committed)
+            .map(|(key, _)| key.clone()) {
             observations.remove(&oldest);
         }
     }
-    observations.insert(key.to_owned(), Instant::now());
+    observations.insert(key.to_owned(), EventMarks {
+        committed, ingest_apply: committed.duration_since(apply_started), plans: HashMap::new(),
+    });
 }
 
-pub(crate) fn observe(key: &str) {
-    remember(&OBSERVED, key);
-}
-
-/// Records how long an intent waited for the ownership, token and same-market
-/// guards. This is the "why was this intent late" question, and it is a
-/// different wait from every stage inside execution: nothing of the order's
-/// own work had started yet.
-pub(crate) fn record_queue_wait(intent_id: i64, waited: Duration) {
-    let mut waits = QUEUE_WAITS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if waits.len() >= 4096 && !waits.contains_key(&intent_id) {
-        if let Some(oldest) = waits.iter().min_by_key(|(_, wait)| **wait).map(|(id, _)| *id) {
-            waits.remove(&oldest);
+pub(crate) fn observe_planned(key: &str, account_id: i64, started: Instant) {
+    if let Some(observations) = OBSERVED.get() {
+        if let Some(event) = observations.lock().unwrap_or_else(|e| e.into_inner()).get_mut(key) {
+            event.plans.entry(account_id).or_insert(PlanMarks { started, committed: Instant::now() });
         }
     }
-    waits.insert(intent_id, waited);
 }
 
-fn take_queue_wait(intent_id: i64) -> Option<Duration> {
-    QUEUE_WAITS
-        .get()
-        .and_then(|waits| waits.lock().unwrap_or_else(|e| e.into_inner()).remove(&intent_id))
+/// Carried in the executing task, not in a process-global intent-id map:
+/// another lane/database cannot consume or overwrite this operation's waits.
+#[derive(Clone, Copy)]
+pub(crate) struct DispatchMarks {
+    pub dispatched: Instant,
+    pub guards_started: Instant,
+    pub token_acquired: Instant,
+    pub market_acquired: Instant,
+}
+
+tokio::task_local! { static DISPATCH: DispatchMarks; }
+
+pub(crate) async fn with_dispatch<T>(marks: DispatchMarks, work: impl Future<Output = T>) -> T {
+    DISPATCH.scope(marks, work).await
+}
+
+#[derive(Default)]
+struct ExecutionWaits {
+    ingest_apply: Option<Duration>,
+    plan_wait: Option<Duration>,
+    plan: Option<Duration>,
+    ready_wait: Option<Duration>,
+    dispatch_setup: Option<Duration>,
+    token_wait: Option<Duration>,
+    market_wait: Option<Duration>,
+}
+
+impl ExecutionWaits {
+    fn measured(event: Option<&EventMarks>, account_id: i64, dispatch: Option<DispatchMarks>) -> Self {
+        let mut waits = Self::default();
+        if let Some(event) = event {
+            waits.ingest_apply = Some(event.ingest_apply);
+            if let Some(plan) = event.plans.get(&account_id) {
+                waits.plan_wait = plan.started.checked_duration_since(event.committed);
+                waits.plan = plan.committed.checked_duration_since(plan.started);
+                waits.ready_wait = dispatch.and_then(|d| d.dispatched.checked_duration_since(plan.committed));
+            }
+        }
+        if let Some(d) = dispatch {
+            waits.dispatch_setup = d.guards_started.checked_duration_since(d.dispatched);
+            waits.token_wait = d.token_acquired.checked_duration_since(d.guards_started);
+            waits.market_wait = d.market_acquired.checked_duration_since(d.token_acquired);
+        }
+        waits
+    }
 }
 
 use chrono::{DateTime, Utc};
@@ -77,6 +119,7 @@ struct IntentTiming {
     /// A different wait from every stage below, and the reason a multi-lane
     /// queue can be slower than a single lane even when no order is late.
     queue: Option<Duration>,
+    waits: ExecutionWaits,
     /// The funds admission transaction: active reservations and the
     /// collateral snapshot re-derived under the write lock.
     admission: Duration,
@@ -181,7 +224,8 @@ impl IntentTiming {
         format!(
             "intent {intent_id} timing: side={} tick_wait={} queue={} admission={} balance={} \
              market={} book={} build={} sign={} negrisk={} submit_attempts={} \
-             submit_rtt_first={} submit_rtt_total={} total={} submit_at={} reply_at={} unit=ms",
+             submit_rtt_first={} submit_rtt_total={} total={} submit_at={} reply_at={} \
+             ingest_apply={} plan_wait={} plan={} ready_wait={} dispatch_setup={} token_wait={} market_wait={} unit=ms",
             self.side.map_or("unknown", Side::as_str),
             millis(tick_wait),
             millis(self.queue),
@@ -198,6 +242,13 @@ impl IntentTiming {
             total.as_millis(),
             wall(self.submit_at),
             wall(self.reply_at),
+            millis(self.waits.ingest_apply),
+            millis(self.waits.plan_wait),
+            millis(self.waits.plan),
+            millis(self.waits.ready_wait),
+            millis(self.waits.dispatch_setup),
+            millis(self.waits.token_wait),
+            millis(self.waits.market_wait),
         )
     }
 }
@@ -215,22 +266,29 @@ pub(crate) async fn instrument<T>(pool: &sqlx::SqlitePool, intent_id: i64, work:
         let start = Instant::now();
         let result = work.await;
         let total = start.elapsed();
-        let queue_wait = take_queue_wait(intent_id);
+        let dispatch = DISPATCH.try_with(|marks| *marks).ok();
         // Resolve diagnostic identity only after execution; never add a query
         // before submitting. Timing failure cannot change the intent outcome.
         if CURRENT.with(|cell| {
             let mut timing = cell.borrow_mut();
-            timing.queue = queue_wait;
+            timing.queue = dispatch.and_then(|d| d.market_acquired.checked_duration_since(d.guards_started));
             timing.side.is_some()
         }) {
-            let key: Option<String> = sqlx::query_scalar(
-                "SELECT e.canonical_event_key FROM leader_events e JOIN copy_intents i ON i.event_id = e.id WHERE i.id = ?",
+            let identity: Option<(String, i64)> = sqlx::query_as(
+                "SELECT e.canonical_event_key, i.account_id FROM leader_events e JOIN copy_intents i ON i.event_id = e.id WHERE i.id = ?",
             ).bind(intent_id).fetch_optional(pool).await.ok().flatten();
-            let tick_wait = key.and_then(|key| OBSERVED.get().and_then(|map| {
-                map.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
-                    .and_then(|observed| start.checked_duration_since(*observed))
-            }));
-            CURRENT.with(|cell| eprintln!("{}", cell.borrow().line(intent_id, total, tick_wait)));
+            let (event, account_id) = identity.map_or((None, 0), |(key, account_id)| {
+                let event = OBSERVED.get().and_then(|map| {
+                    map.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned()
+                });
+                (event, account_id)
+            });
+            let tick_wait = event.as_ref().and_then(|event| start.checked_duration_since(event.committed));
+            CURRENT.with(|cell| {
+                let mut timing = cell.borrow_mut();
+                timing.waits = ExecutionWaits::measured(event.as_ref(), account_id, dispatch);
+                eprintln!("{}", timing.line(intent_id, total, tick_wait));
+            });
         }
         result
     }).await
@@ -310,6 +368,61 @@ mod tests {
             assert!(line.contains(&format!("{field}=unavailable")),
                 "missing process-local evidence must be explicit: {field}: {line}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pre_execution_phases_are_disjoint_and_duplicate_observations_preserve_first_clock() {
+        let key = "synthetic-timing-phases";
+        let received = Instant::now();
+        tokio::time::advance(Duration::from_millis(11)).await;
+        observe_ingested(key, received);
+        tokio::time::advance(Duration::from_millis(13)).await;
+        let plan_start = Instant::now();
+        tokio::time::advance(Duration::from_millis(17)).await;
+        observe_planned(key, 900_201, plan_start);
+        tokio::time::advance(Duration::from_millis(19)).await;
+        let dispatched = Instant::now();
+        tokio::time::advance(Duration::from_millis(23)).await;
+        let guards_started = Instant::now();
+        tokio::time::advance(Duration::from_millis(29)).await;
+        let token_acquired = Instant::now();
+        tokio::time::advance(Duration::from_millis(31)).await;
+        let market_acquired = Instant::now();
+        observe_ingested(key, Instant::now());
+        observe_planned(key, 900_201, Instant::now());
+        let event = OBSERVED.get().unwrap().lock().unwrap().get(key).unwrap().clone();
+        let dispatch = DispatchMarks { dispatched, guards_started, token_acquired, market_acquired };
+        let waits = ExecutionWaits::measured(Some(&event), 900_201, Some(dispatch));
+        let tick_wait = market_acquired.duration_since(event.committed);
+        assert_eq!(tick_wait, [waits.plan_wait, waits.plan, waits.ready_wait,
+            waits.dispatch_setup, waits.token_wait, waits.market_wait]
+            .into_iter().map(Option::unwrap).sum::<Duration>());
+        let line = IntentTiming { waits, queue: Some(market_acquired.duration_since(guards_started)),
+            ..Default::default() }.line(900_201, Duration::ZERO, Some(tick_wait));
+        for field in ["ingest_apply=11", "plan_wait=13", "plan=17", "ready_wait=19",
+            "dispatch_setup=23", "token_wait=29", "market_wait=31", "queue=60", "tick_wait=132"] {
+            assert!(line.contains(field), "{field}: {line}");
+        }
+        let other_account = ExecutionWaits::measured(Some(&event), 900_202, Some(dispatch));
+        assert!(other_account.plan.is_none());
+        assert!(other_account.ready_wait.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dispatch_measurements_are_task_local_and_expire_with_the_operation() {
+        let now = Instant::now();
+        let first = DispatchMarks { dispatched: now, guards_started: now,
+            token_acquired: now + Duration::from_millis(7), market_acquired: now + Duration::from_millis(9) };
+        let second = DispatchMarks { token_acquired: now + Duration::from_millis(70),
+            market_acquired: now + Duration::from_millis(90), ..first };
+        let (one, two) = tokio::join!(
+            with_dispatch(first, async { tokio::task::yield_now().await; DISPATCH.with(|d| *d) }),
+            with_dispatch(second, async { tokio::task::yield_now().await; DISPATCH.with(|d| *d) }),
+        );
+        assert_eq!(ExecutionWaits::measured(None, 1, Some(one)).token_wait, Some(Duration::from_millis(7)));
+        assert_eq!(ExecutionWaits::measured(None, 1, Some(two)).token_wait, Some(Duration::from_millis(70)));
+        assert!(DISPATCH.try_with(|d| *d).is_err(), "a later recovery cannot inherit old guards");
+        assert!(ExecutionWaits::measured(None, 1, Some(one)).ready_wait.is_none());
     }
 
     #[tokio::test(start_paused = true)]

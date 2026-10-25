@@ -91,14 +91,56 @@ bearing: a test that violates the rule deadlocks rather than passes slowly.
   lane, or a GTD lookup that has become due. With every lane busy, dispatch
   is a no-op, so draining costs one select per freed lane rather than one
   per completed intent.
-* An idle lane also races a `tick`-paced re-read against the next completion.
-  That is what lets work queued while every other lane was busy reach an idle
-  lane without waiting for the slow one. The pacing is what stops a wakeup
-  that finds nothing from turning the loop into a spin.
+* While other operations are in flight, an idle lane also waits on the same
+  coalesced ingestion notification used by the idle runner. A committed-work
+  hint returns through supervision, planning and ledger selection immediately;
+  it does not carry an executable event or bypass any gate. The remaining
+  `tick` interval is a fallback when a notification is absent or lost. The
+  timer-only wakeup used without an ingest supervisor waits that interval
+  rather than returning immediately. When all lanes are busy, completion and
+  supervision still govern progress; a notification cannot create another lane.
 * Each lane builds its own short-lived collateral cache. A cache shared by
   all workers would serve a figure the account has since moved past.
 * The execution ceiling is read from the persisted `execution_schedule`. It
   is not a second configuration knob.
+
+## Execution latency diagnostics
+
+The monotonic timing fields are diagnostic only. They add no network request,
+extra pre-submit database query, persisted timestamp or migration. They do not
+change deadlines, fixed shares, original price ceilings, funding reservations,
+submission recovery or serialization. Event observations remain bounded to 4096
+process-local keys; duplicate WS/REST observations retain the first clock.
+Dispatch/lock marks live in the executing task and cannot be consumed by another
+lane with the same numeric intent id.
+
+| Field | Measured interval |
+|---|---|
+| `ingest_apply` | Common normalized-trade apply entry to successful commit, including SQLite waits and local busy retries |
+| `plan_wait` | First observed commit to evaluation of this account's event; includes dispatch/planner backlog and any wait for REST completeness |
+| `plan` | Event evaluation through durable intent/claim commit |
+| `ready_wait` | Committed intent to lane dispatch; includes scheduler selection and lane backlog, not exclusively lane contention |
+| `dispatch_setup` | Lane dispatch through task scheduling and identity lookup, before serialization guards |
+| `token_wait` | Account/token guard acquisition |
+| `market_wait` | Same-market guard acquisition after the token guard |
+
+`tick_wait` retains its old meaning: first observed **commit** to the start of
+instrumented execution. It never included socket receive or ingestion writes.
+`queue` remains the combined token/market guard interval, a subset of
+`tick_wait`; do not add the two. `total` begins after the guards and measures
+execution through its outcome. The new phases subdivide the pre-execution wait
+(with small instrumentation/rounding gaps), while `ingest_apply` precedes it.
+WS reader-to-consumer queue time remains in `WS_MESSAGE.queue_us`, and
+`WS_MESSAGE.persist_us` covers that consumer's apply call; these overlap the
+new ingestion measurement and must not be summed blindly.
+
+Absent, evicted or pre-restart monotonic evidence renders `unavailable`, never
+zero or a wall-clock-derived estimate. The breakdown identifies where to
+investigate; a long `ready_wait` alone does not prove shard collisions, and a
+long `plan` alone does not prove database lock contention. Compare the same
+strategy/funding mode and distinguish first-submit RTT, cumulative submit RTT,
+retries and time to an actual fill. No production latency reduction is claimed
+from regression tests.
 
 ## Funding admission
 

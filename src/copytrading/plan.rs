@@ -52,7 +52,7 @@ pub async fn plan_next_batch_with_limit(
            SELECT id FROM (SELECT id FROM leader_events WHERE id > ? ORDER BY id LIMIT ?) \
            UNION SELECT event_id FROM (SELECT event_id FROM leader_event_execution_queue \
                WHERE account_id = ? ORDER BY event_id LIMIT ?)\
-         ) SELECT e.id, e.leader_id, e.condition_id, e.token_id, e.side, e.size, \
+         ) SELECT e.id, e.canonical_event_key, e.leader_id, e.condition_id, e.token_id, e.side, e.size, \
            e.occurred_at, e.observed_at, e.realtime_observed, \
            EXISTS(SELECT 1 FROM leader_event_execution_queue q \
                   WHERE q.account_id = ? AND q.event_id = e.id) AS execution_queued \
@@ -79,6 +79,8 @@ pub async fn plan_next_batch_with_limit(
             summary.processed += 1;
             continue;
         }
+        #[cfg(feature = "execute")]
+        let plan_started = tokio::time::Instant::now();
         let decision = evaluate_event(pool, account_id, event, &schedule).await?;
 
         let mut tx = pool
@@ -202,6 +204,10 @@ pub async fn plan_next_batch_with_limit(
             .await
             .map_err(|error| PlanError::Database(error.to_string()))?;
 
+        #[cfg(feature = "execute")]
+        if inserted.rows_affected() == 1 {
+            super::timing::observe_planned(&event.canonical_event_key, account_id, plan_started);
+        }
         summary.processed += 1;
         if decision.rejection_reason.is_some() || market_limit_rejected {
             summary.rejected += 1;
@@ -235,6 +241,8 @@ async fn advance_cursor(
 #[derive(Debug, FromRow)]
 struct LeaderEventRow {
     id: i64,
+    #[cfg(feature = "execute")]
+    canonical_event_key: String,
     leader_id: i64,
     condition_id: String,
     token_id: String,
