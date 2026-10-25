@@ -870,3 +870,24 @@ async fn complete_history_crosses_cash_segments_without_skipping_the_opening_bou
             "uncovered historical block {block}");
     }
 }
+
+#[tokio::test]
+async fn historical_zero_covers_a_long_order_lifetime_with_complete_controls() {
+    let (base, mut req) = zero_funding_fixture(7_500,"BUY",true,"");
+    let submitted = req.obligations[0].submitted_ms;
+    let settled = submitted + 6_000 * 20_000;
+    let expiry = chrono::DateTime::from_timestamp_millis(settled - 30*60_000).unwrap();
+    let env = &mut req.obligations[0].envelope;
+    let mut raw: Value = serde_json::from_str(&env.signed_order_json).unwrap();
+    raw["order"]["expiration"] = json!(expiry.timestamp().to_string());
+    rehash_envelope(env,raw);
+    env.expires_at = Some(expiry.to_rfc3339());
+    req.obligations[0].mature_after_ms = settled;
+    let _ = base;
+    let rpc = Rpc { transport: Arc::new(ZeroFundingRpc { base: FakeRpc {
+        failure: "", now: chrono::Utc::now().timestamp(),
+    }, head:7_500, env:req.obligations[0].envelope.clone(), failure:"" }),
+        endpoints:vec!["https://synthetic-a".into(),"https://synthetic-b".into()] };
+    let proof = rpc.prove_funding(req,&QuietVenue).await.unwrap();
+    assert_eq!(proof.zero_fill_attempts(), &[1]);
+}
