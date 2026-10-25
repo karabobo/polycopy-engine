@@ -50,17 +50,18 @@ pub struct WsExecutionGate {
 }
 
 impl WsExecutionGate {
-    pub fn is_connected(&self) -> bool {
-        !self.connected.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    pub fn is_connected(&self) -> bool { self.connected_count() > 0 }
+    pub fn connected_count(&self) -> usize {
+        self.connected.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
+    #[cfg(test)]
     pub(super) fn mark_connected(&self) {
         self.set(0, true);
     }
 
-    fn mark_disconnected(&self) {
-        self.set(0, false);
-    }
+    #[cfg(test)]
+    fn mark_disconnected(&self) { self.set(0, false); }
     fn set(&self, connection: u32, connected: bool) {
         let mut states = self.connected.lock().unwrap_or_else(|e| e.into_inner());
         if connected { states.insert(connection); } else { states.remove(&connection); }
@@ -275,146 +276,29 @@ pub async fn run_with_execution_gate(
     run_with_wakeup(pool, resolver, execution_gate, None, None).await
 }
 
+#[path = "ws_pool.rs"]
+mod pool;
+pub use pool::WsPoolConfig;
+
 pub(super) async fn run_with_wakeup(
     pool: SqlitePool,
     resolver: &AddressResolver,
     execution_gate: WsExecutionGate,
-    wakeup: Option<std::sync::Arc<tokio::sync::Notify>>,
+    wakeup: Option<Arc<tokio::sync::Notify>>,
     prefetch: Option<tokio::sync::mpsc::Sender<String>>,
 ) -> ! {
-    let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
-    execution_gate.mark_disconnected();
-    loop {
-        match run_once(&pool, resolver, &mut reconnect_delay, &execution_gate, wakeup.as_deref(), prefetch.as_ref()).await {
-            Err(error) => {
-                execution_gate.mark_disconnected();
-                eprintln!("activity ws: {error}, reconnecting in {reconnect_delay:?}");
-                log_ws_event(&WsConnectionEvent {
-                    session_id: String::new(),
-                    connection_id: 0,
-                    generation: 0,
-                    at_utc: now_utc(),
-                    kind: WsConnectionEventKind::Disconnected,
-                    detail: error.to_string(),
-                    next_reconnect_delay_ms: Some(reconnect_delay.as_millis() as u64),
-                });
-            }
-            Ok(never) => match never {},
-        }
-        tokio::time::sleep(reconnect_delay).await;
-        reconnect_delay = (reconnect_delay * 2).min(MAX_RECONNECT_DELAY);
-    }
+    run_with_config(pool, resolver, execution_gate, WsPoolConfig::default(), wakeup, prefetch).await
 }
 
-/// One connection attempt. Returns `Ok` only in the unreachable case (there
-/// is currently no clean-shutdown signal); every real exit path is an
-/// `Err`, including a graceful server-initiated close, so the caller always
-/// treats leaving this function as "reconnect".
-///
-/// On successful connection establishment (after the Connected event is
-/// logged), `reconnect_delay` is reset to INITIAL_RECONNECT_DELAY so the
-/// next failure starts the backoff from the beginning.
-async fn run_once(
-    pool: &SqlitePool,
+pub async fn run_with_config(
+    pool: SqlitePool,
     resolver: &AddressResolver,
-    reconnect_delay: &mut Duration,
-    execution_gate: &WsExecutionGate,
-    wakeup: Option<&tokio::sync::Notify>,
-    prefetch: Option<&tokio::sync::mpsc::Sender<String>>,
-) -> Result<std::convert::Infallible, ActivityWsError> {
-    ensure_crypto_provider_installed();
-
-    let (ws_stream, _response) = tokio_tungstenite::connect_async(RTDS_URL)
-        .await
-        .map_err(|error| ActivityWsError::Connect(Box::new(error)))?;
-    let (mut writer, mut reader) = ws_stream.split();
-
-    writer
-        .send(Message::Text(SUBSCRIBE_MESSAGE.into()))
-        .await
-        .map_err(|error| ActivityWsError::Send(Box::new(error)))?;
-    log_ws_event(&WsConnectionEvent {
-        session_id: String::new(),
-        connection_id: 0,
-        generation: 0,
-        at_utc: now_utc(),
-        kind: WsConnectionEventKind::Connected,
-        detail: String::new(),
-        next_reconnect_delay_ms: None,
-    });
-    execution_gate.mark_connected();
-    // Reset backoff on every successful connection establishment.
-    // A future failure will start the exponential sequence from the beginning.
-    *reconnect_delay = INITIAL_RECONNECT_DELAY;
-
-    let mut ping_interval = tokio::time::interval(PING_INTERVAL);
-    ping_interval.tick().await; // the first tick fires immediately; skip it.
-    let mut heartbeat = ApplicationHeartbeat::default();
-    let mut stream = StreamWatchdog::started_at(tokio::time::Instant::now());
-
-    loop {
-        tokio::select! {
-            _ = ping_interval.tick() => {
-                // Checked before the heartbeat: a silent subscription is the
-                // failure PING/PONG cannot see, so it must not be masked by a
-                // transport that is answering perfectly.
-                if stream.is_silent(tokio::time::Instant::now()) {
-                    return Err(ActivityWsError::StreamSilent);
-                }
-                match heartbeat.tick(tokio::time::Instant::now()) {
-                    HeartbeatTick::SendPing => {
-                        writer
-                            .send(Message::Text("PING".into()))
-                            .await
-                            .map_err(|error| ActivityWsError::Send(Box::new(error)))?;
-                        writer
-                            .send(Message::Ping(Vec::new()))
-                            .await
-                            .map_err(|error| ActivityWsError::Send(Box::new(error)))?;
-                    }
-                    HeartbeatTick::AwaitingPong => {}
-                    HeartbeatTick::TimedOut => return Err(ActivityWsError::HeartbeatTimedOut),
-                }
-            }
-            message = reader.next() => {
-                match message {
-                    Some(Ok(Message::Text(text))) => {
-                        if is_application_pong(&text) {
-                            heartbeat.observe_pong();
-                        } else {
-                            // Any activity message, watched or not, proves the
-                            // subscription is still delivering.
-                            stream.observe_message(tokio::time::Instant::now());
-                            let outcome = process_message(pool, resolver, &text).await;
-                            // apply_trade committed the ledger before returning Ingested.
-                            // No executable data crosses this wakeup channel.
-                            if matches!(&outcome, ProcessOutcome::Ingested { .. }) {
-                                if let Some(wakeup) = wakeup {
-                                    wakeup.notify_one();
-                                }
-                                if let (Some(sender), ParseResult::Trade(trade)) = (prefetch, normalize::parse(&text)) {
-                                    // Bounded, nonblocking advisory hint, not executable work.
-                                    let _ = sender.try_send(trade.token_id);
-                                }
-                            }
-                            if let ProcessOutcome::DatabaseError(_) = &outcome {
-                                eprintln!("activity ws: {outcome}");
-                            }
-                        }
-                    }
-                    Some(Ok(Message::Pong(_))) => heartbeat.observe_pong(),
-                    Some(Ok(Message::Ping(payload))) => writer
-                        .send(Message::Pong(payload))
-                        .await
-                        .map_err(|error| ActivityWsError::Send(Box::new(error)))?,
-                    Some(Ok(Message::Close(_))) | None => return Err(ActivityWsError::ConnectionClosed),
-                    // Binary frames carry no activity or heartbeat semantics.
-                    Some(Ok(_)) => {}
-                    Some(Err(error)) => return Err(ActivityWsError::Stream(Box::new(error))),
-                }
-            }
-        }
-    }
+    execution_gate: WsExecutionGate,
+    config: WsPoolConfig,
+    wakeup: Option<Arc<tokio::sync::Notify>>,
+    prefetch: Option<tokio::sync::mpsc::Sender<String>>,
+) -> ! {
+    pool::run_at(pool, resolver, execution_gate, config, RTDS_URL, wakeup, prefetch).await
 }
 
 #[derive(Debug)]
@@ -427,6 +311,9 @@ pub enum ActivityWsError {
     ConnectionClosed,
     HeartbeatTimedOut,
     StreamSilent,
+    Timeout,
+    QueueFull,
+    ConsumerStopped,
 }
 
 impl fmt::Display for ActivityWsError {
@@ -435,6 +322,9 @@ impl fmt::Display for ActivityWsError {
             Self::Connect(source) => write!(formatter, "unable to connect: {source}"),
             Self::Send(source) => write!(formatter, "unable to send: {source}"),
             Self::Stream(source) => write!(formatter, "stream error: {source}"),
+            Self::Timeout => write!(formatter, "WS connect/write deadline exceeded"),
+            Self::QueueFull => write!(formatter, "WS observation queue full; coverage gap"),
+            Self::ConsumerStopped => write!(formatter, "WS observation consumer stopped"),
             Self::ConnectionClosed => write!(formatter, "connection closed"),
             Self::HeartbeatTimedOut => write!(
                 formatter,
@@ -453,7 +343,7 @@ impl StdError for ActivityWsError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
             Self::Connect(source) | Self::Send(source) | Self::Stream(source) => Some(source),
-            Self::ConnectionClosed | Self::HeartbeatTimedOut | Self::StreamSilent => None,
+            Self::ConnectionClosed | Self::HeartbeatTimedOut | Self::StreamSilent | Self::Timeout | Self::QueueFull | Self::ConsumerStopped => None,
         }
     }
 }

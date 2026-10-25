@@ -116,6 +116,7 @@ pub fn spawn_supervised_ingest_with_prefetch(
     if backfill_every.is_zero() {
         return Err("REST polling interval must be positive".into());
     }
+    let ws_config = activity_ws::WsPoolConfig::from_env()?;
     let client = polymarket_client_sdk_v2::data::Client::new(DATA_API_HOST)?;
     let execution_gate = WsExecutionGate::default();
     let rest_health = RestHealth::default();
@@ -130,10 +131,11 @@ pub fn spawn_supervised_ingest_with_prefetch(
         prefetch.clone(),
     );
     let realtime = tokio::spawn(async move {
-        activity_ws::run_with_wakeup(
+        activity_ws::run_with_config(
             ws_pool,
             ws_resolver.as_ref(),
             ws_gate,
+            ws_config,
             Some(ws_wakeup),
             ws_prefetch,
         )
