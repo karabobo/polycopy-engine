@@ -597,9 +597,10 @@ impl RpcTransport for ZeroFundingRpc {
                 if self.failure == "zero-rpc-error" && (exact || control) {
                     return Err("injected zero scan failure".into());
                 }
-                let target = exact && matches!(self.failure, "hidden-target" | "post-submission-target");
+                let target = exact && matches!(self.failure, "hidden-target" | "post-submission-target" | "late-target");
                 // Controls must exist inside the actual order lifetime, including narrow FAK windows.
-                let event_block = if target && self.failure == "post-submission-target" { 250 } else { 201 };
+                let event_block = if target && self.failure == "post-submission-target" { 250 }
+                    else if target && self.failure == "late-target" { 6_000 } else { 201 };
                 let first = hex(&filter["fromBlock"])?;
                 let last = hex(&filter["toBlock"])?;
                 if ((control && self.failure != "empty-control") || target)
@@ -886,12 +887,15 @@ async fn historical_zero_covers_a_long_order_lifetime_with_complete_controls() {
     env.expires_at = Some(expiry.to_rfc3339());
     req.obligations[0].mature_after_ms = settled;
     let _ = base;
-    let rpc = Rpc { transport: Arc::new(ZeroFundingRpc { base: FakeRpc {
-        failure: "", now: chrono::Utc::now().timestamp(),
-    }, head:7_500, env:req.obligations[0].envelope.clone(), failure:"" }),
-        endpoints:vec!["https://synthetic-a".into(),"https://synthetic-b".into()] };
-    let proof = rpc.prove_funding(req,&QuietVenue).await.unwrap();
-    assert_eq!(proof.zero_fill_attempts(), &[1]);
+    for failure in ["", "late-target", "empty-control", "zero-rpc-error"] {
+        let rpc = Rpc { transport: Arc::new(ZeroFundingRpc { base: FakeRpc {
+            failure: "", now: chrono::Utc::now().timestamp(),
+        }, head:7_500, env:req.obligations[0].envelope.clone(), failure }),
+            endpoints:vec!["https://synthetic-a".into(),"https://synthetic-b".into()] };
+        let result = rpc.prove_funding(req.clone(),&QuietVenue).await;
+        if failure.is_empty() { assert_eq!(result.unwrap().zero_fill_attempts(), &[1]); }
+        else { assert!(result.is_err(),"{failure} must veto the whole zero-fill aggregate"); }
+    }
 }
 
 #[derive(Default)]
@@ -977,3 +981,6 @@ async fn malformed_checkpoint_chain_is_invalidated_without_becoming_authority() 
     assert!(progress.saved.lock().unwrap().is_empty(),"invalidate malformed manifest and descendants before retry");
     assert!(rpc.prove_funding_with_progress(request(),&QuietVenue,&progress).await.is_ok());
 }
+
+#[path = "funding_history_tests.rs"]
+mod historical_cases;
