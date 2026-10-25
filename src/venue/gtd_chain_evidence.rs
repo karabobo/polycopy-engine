@@ -198,8 +198,19 @@ impl Rpc {
     /// `start` must be the first block that could contain a post-submission fill;
     /// `end` must contain all events through expiry plus settlement margin.
     pub async fn prove_zero(&self, request: ScanRequest<'_>) -> Result<ZeroProof,String> {
+        self.prove_zero_window(request, false).await
+    }
+
+    /// Funding history only: bounded segments form one complete absence proof.
+    /// Nonempty controls are required over the whole lifetime on each exchange;
+    /// no individual empty segment is a zero-fill proof.
+    pub(super) async fn prove_zero_segmented(&self, request: ScanRequest<'_>) -> Result<ZeroProof,String> {
+        self.prove_zero_window(request, true).await
+    }
+
+    async fn prove_zero_window(&self, request: ScanRequest<'_>, segmented: bool) -> Result<ZeroProof,String> {
         let ScanRequest { order_hash, maker, token, start, end, submitted, settled } = request;
-        if start == 0 || end < start || end-start >= MAX_BLOCKS || Utc::now() < settled
+        if start == 0 || end < start || (!segmented && end-start >= MAX_BLOCKS) || Utc::now() < settled
             || submitted.timestamp() < 0 || settled.timestamp() < submitted.timestamp()
             || order_hash.len()!=66 || !order_hash.starts_with("0x") || !order_hash[2..].bytes().all(|c|c.is_ascii_hexdigit())
             || maker.len()!=42 || !maker.starts_with("0x") || !maker[2..].bytes().all(|c|c.is_ascii_hexdigit())
@@ -210,15 +221,19 @@ impl Rpc {
         for url in &self.endpoints {
             let head=hex_number(&self.call(url,"eth_blockNumber",json!([])).await?)?;
             if head < end.saturating_add(FINALITY) {return Err(invalid("insufficient finality"));}
-            let blocks=vec![self.block(url,start-1).await?,self.block(url,start).await?,
+            let mut blocks=vec![self.block(url,start-1).await?,self.block(url,start).await?,
                 self.block(url,end).await?,self.block(url,end+1).await?];
             if blocks[0].1 >= submitted.timestamp() as u64
                 || blocks[2].1 < settled.timestamp() as u64 {
                 return Err(invalid("scan does not cover submission through settlement"));
             }
             let mut controls=vec![Vec::<String>::new();2];
-            for first in (start..=end).step_by(100) {
-                let last=(first+99).min(end);
+            for segment_start in (start..=end).step_by(MAX_BLOCKS as usize) {
+                let segment_end = segment_start.saturating_add(MAX_BLOCKS-1).min(end);
+                blocks.push(self.block(url,segment_start).await?);
+                blocks.push(self.block(url,segment_end).await?);
+                for first in (segment_start..=segment_end).step_by(100) {
+                let last=first.saturating_add(99).min(segment_end);
                 for (index,exchange) in EXCHANGES.iter().enumerate() {
                     for control in [false,true] {
                         let topics=if control { json!([TOPIC]) } else {json!([TOPIC,order_hash])};
@@ -266,6 +281,7 @@ impl Rpc {
                         }
                     }
                 }
+            }
             }
             if controls.iter().any(Vec::is_empty) {return Err(invalid("control query found no OrderFilled on a scanned exchange"));}
             for stream in &mut controls {stream.sort();}

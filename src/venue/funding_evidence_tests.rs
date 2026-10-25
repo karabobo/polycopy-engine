@@ -21,6 +21,7 @@ fn request() -> ReconciliationRequest {
         previous_anchor: None,
         obligations: vec![],
         tracked_positions: BTreeMap::new(),
+        inventory_digest: String::new(),
     }
 }
 struct QuietVenue;
@@ -596,8 +597,10 @@ impl RpcTransport for ZeroFundingRpc {
                 if self.failure == "zero-rpc-error" && (exact || control) {
                     return Err("injected zero scan failure".into());
                 }
-                let target = exact && matches!(self.failure, "hidden-target" | "post-submission-target");
-                let event_block = if target && self.failure == "post-submission-target" { 250 } else { 180 };
+                let target = exact && matches!(self.failure, "hidden-target" | "post-submission-target" | "late-target");
+                // Controls must exist inside the actual order lifetime, including narrow FAK windows.
+                let event_block = if target && self.failure == "post-submission-target" { 250 }
+                    else if target && self.failure == "late-target" { 6_000 } else { 201 };
                 let first = hex(&filter["fromBlock"])?;
                 let last = hex(&filter["toBlock"])?;
                 if ((control && self.failure != "empty-control") || target)
@@ -825,3 +828,159 @@ async fn fund03_zero_fak_waits_for_the_extended_boundary_to_be_final() {
         }
     }
 }
+
+struct HistoricalRpc {
+    base: FakeRpc,
+    head: u64,
+    ranges: std::sync::Mutex<Vec<(u64, u64)>>,
+}
+#[async_trait::async_trait]
+impl RpcTransport for HistoricalRpc {
+    async fn call(&self, url: &str, method: &str, params: Value) -> Result<Value, String> {
+        if method == "eth_getBlockByNumber" {
+            let n = match params[0].as_str().unwrap() {
+                "finalized" => self.head,
+                "latest" => self.head + 1,
+                _ => hex(&params[0])?,
+            };
+            let time = self.base.now - 5 + (n as i64 - self.head as i64) * 2;
+            return Ok(json!({"jsonrpc":"2.0","id":1,"result":{
+                "number":format!("0x{n:x}"),"hash":format!("0x{n:064x}"),
+                "timestamp":format!("0x{time:x}")}}));
+        }
+        if method == "eth_getLogs" {
+            let first = hex(&params[0]["fromBlock"])?;
+            let last = hex(&params[0]["toBlock"])?;
+            assert!(last - first < 100, "RPC log batches must remain bounded");
+            self.ranges.lock().unwrap().push((first,last));
+        }
+        self.base.call(url,method,params).await
+    }
+}
+#[tokio::test]
+async fn complete_history_crosses_cash_segments_without_skipping_the_opening_boundary() {
+    let transport = Arc::new(HistoricalRpc { base: FakeRpc {
+        failure: "", now: chrono::Utc::now().timestamp(),
+    }, head: 40_102, ranges: Default::default() });
+    let rpc = Rpc { transport: transport.clone(),
+        endpoints: vec!["https://synthetic-a".into(),"https://synthetic-b".into()] };
+    let proof = rpc.prove_funding(request(), &QuietVenue).await.unwrap();
+    assert_eq!(proof.balance().unwrap(), Decimal::from(100));
+    assert_eq!(proof.anchor().number,40_102);
+    let ranges = transport.ranges.lock().unwrap();
+    for block in 101..=40_102 {
+        assert!(ranges.iter().any(|(first,last)| *first <= block && block <= *last),
+            "uncovered historical block {block}");
+    }
+}
+
+#[tokio::test]
+async fn historical_zero_covers_a_long_order_lifetime_with_complete_controls() {
+    let (base, mut req) = zero_funding_fixture(7_500,"BUY",true,"");
+    let submitted = req.obligations[0].submitted_ms;
+    let settled = submitted + 6_000 * 20_000;
+    let expiry = chrono::DateTime::from_timestamp_millis(settled - 30*60_000).unwrap();
+    let env = &mut req.obligations[0].envelope;
+    let mut raw: Value = serde_json::from_str(&env.signed_order_json).unwrap();
+    raw["order"]["expiration"] = json!(expiry.timestamp().to_string());
+    rehash_envelope(env,raw);
+    env.expires_at = Some(expiry.to_rfc3339());
+    req.obligations[0].mature_after_ms = settled;
+    let _ = base;
+    for failure in ["", "late-target", "empty-control", "zero-rpc-error"] {
+        let rpc = Rpc { transport: Arc::new(ZeroFundingRpc { base: FakeRpc {
+            failure: "", now: chrono::Utc::now().timestamp(),
+        }, head:7_500, env:req.obligations[0].envelope.clone(), failure }),
+            endpoints:vec!["https://synthetic-a".into(),"https://synthetic-b".into()] };
+        let result = rpc.prove_funding(req.clone(),&QuietVenue).await;
+        if failure.is_empty() { assert_eq!(result.unwrap().zero_fill_attempts(), &[1]); }
+        else { assert!(result.is_err(),"{failure} must veto the whole zero-fill aggregate"); }
+    }
+}
+
+#[derive(Default)]
+struct TestProgress {
+    saved: std::sync::Mutex<Vec<CashCheckpoint>>,
+    fail_at: std::sync::Mutex<Option<u64>>,
+}
+#[async_trait::async_trait]
+impl FundingProgress for TestProgress {
+    async fn load(&self, _: &ReconciliationRequest) -> Result<Vec<CashCheckpoint>,String> {
+        Ok(self.saved.lock().unwrap().clone())
+    }
+    async fn save(&self, _: &ReconciliationRequest, checkpoint: &CashCheckpoint) -> Result<(),String> {
+        if *self.fail_at.lock().unwrap() == Some(checkpoint.start.number) {
+            return Err("injected checkpoint interruption".into());
+        }
+        let mut saved = self.saved.lock().unwrap();
+        if !saved.contains(checkpoint) { saved.push(checkpoint.clone()); }
+        Ok(())
+    }
+    async fn invalidate(&self, _: &ReconciliationRequest, from: u64) -> Result<(),String> {
+        self.saved.lock().unwrap().retain(|c| c.start.number < from);
+        Ok(())
+    }
+}
+#[tokio::test]
+async fn interrupted_cash_collection_retains_only_verified_progress_and_revalidates_it() {
+    let transport = Arc::new(HistoricalRpc { base: FakeRpc {
+        failure: "", now: chrono::Utc::now().timestamp(),
+    }, head:40_102, ranges:Default::default() });
+    let rpc = Rpc { transport, endpoints:vec!["https://synthetic-a".into(),"https://synthetic-b".into()] };
+    let progress = TestProgress::default();
+    *progress.fail_at.lock().unwrap() = Some(20_100);
+    assert!(rpc.prove_funding_with_progress(request(),&QuietVenue,&progress).await.is_err());
+    assert_eq!(progress.saved.lock().unwrap().len(),1);
+    *progress.fail_at.lock().unwrap() = None;
+    let proof = rpc.prove_funding_with_progress(request(),&QuietVenue,&progress).await.unwrap();
+    assert_eq!(proof.anchor().number,40_102);
+    assert_eq!(progress.saved.lock().unwrap().len(),3);
+    progress.saved.lock().unwrap()[0].evidence_digest = "synthetic-corrupt-progress".into();
+    assert!(rpc.prove_funding_with_progress(request(),&QuietVenue,&progress).await.is_err(),
+        "saved progress must be independently revalidated, never imported as authority");
+    assert!(progress.saved.lock().unwrap().is_empty(),"invalidate descendants of a corrupt segment");
+}
+
+struct DiscontinuousCashRpc {
+    base: HistoricalRpc,
+    reads: std::sync::Mutex<BTreeMap<String,u64>>,
+}
+#[async_trait::async_trait]
+impl RpcTransport for DiscontinuousCashRpc {
+    async fn call(&self,url:&str,method:&str,params:Value) -> Result<Value,String> {
+        if method == "eth_call" && params[0]["data"].as_str().unwrap().starts_with(&selector("balanceOf(address)")) {
+            let number = u64::from_str_radix(params[1]["blockHash"].as_str().unwrap().trim_start_matches("0x"),16).unwrap();
+            if number >= 20_100 {
+                let mut reads = self.reads.lock().unwrap();
+                let count = reads.entry(url.to_owned()).or_default();
+                if number == 20_100 { *count += 1; }
+                let value = if number == 20_100 && *count == 1 {100_000_000u64} else {90_000_000};
+                return Ok(json!({"jsonrpc":"2.0","id":1,"result":format!("0x{value:064x}")}));
+            }
+        }
+        self.base.call(url,method,params).await
+    }
+}
+#[tokio::test]
+async fn cash_segments_must_share_the_exact_same_boundary_balance() {
+    let rpc = Rpc { transport: Arc::new(DiscontinuousCashRpc { base:HistoricalRpc {
+        base:FakeRpc{failure:"",now:chrono::Utc::now().timestamp()}, head:40_102,ranges:Default::default(),
+    },reads:Default::default()}),endpoints:vec!["https://synthetic-a".into(),"https://synthetic-b".into()] };
+    assert!(rpc.prove_funding(request(),&QuietVenue).await.is_err(),
+        "a checkpoint cannot bridge different cash values for the same canonical block");
+}
+
+#[tokio::test]
+async fn malformed_checkpoint_chain_is_invalidated_without_becoming_authority() {
+    let rpc = Rpc { transport:Arc::new(HistoricalRpc { base:FakeRpc {failure:"",now:chrono::Utc::now().timestamp()},
+        head:40_102,ranges:Default::default()}),endpoints:vec!["https://synthetic-a".into(),"https://synthetic-b".into()] };
+    let progress = TestProgress::default();
+    rpc.prove_funding_with_progress(request(),&QuietVenue,&progress).await.unwrap();
+    progress.saved.lock().unwrap()[0].end.hash = format!("0x{}","f".repeat(64));
+    assert!(rpc.prove_funding_with_progress(request(),&QuietVenue,&progress).await.is_err());
+    assert!(progress.saved.lock().unwrap().is_empty(),"invalidate malformed manifest and descendants before retry");
+    assert!(rpc.prove_funding_with_progress(request(),&QuietVenue,&progress).await.is_ok());
+}
+
+#[path = "funding_history_tests.rs"]
+mod historical_cases;

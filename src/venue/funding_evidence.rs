@@ -16,6 +16,7 @@ use std::{
 #[path = "funding_evidence_tests.rs"]
 mod protocol_tests;
 mod rpc;
+mod history;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FundingBinding {
@@ -52,6 +53,9 @@ pub struct ReconciliationRequest {
     pub previous_anchor: Option<Anchor>,
     pub obligations: Vec<CashObligation>,
     pub tracked_positions: BTreeMap<String, String>,
+    /// Digest of the complete ledger inventory, including retained cash holds.
+    #[serde(default)]
+    pub inventory_digest: String,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CashSettlement {
@@ -128,6 +132,11 @@ impl VerifiedReconciliation {
     }
     pub fn verified_at_ms(&self) -> i64 {
         self.verified_at_ms
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_at(mut self, verified_at_ms: i64) -> Self {
+        self.verified_at_ms = verified_at_ms;
+        self
     }
     #[cfg(test)]
     pub(crate) fn fixture(
@@ -585,4 +594,18 @@ mod tests {
             assert!(decode_cash(&malformed).is_err());
         }
     }
+}
+
+/// Audit progress only. Loading this value never constructs a verified proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CashCheckpoint {
+    pub start: Anchor,
+    pub end: Anchor,
+    pub evidence_digest: String,
+}
+#[async_trait::async_trait]
+pub trait FundingProgress: Send + Sync {
+    async fn load(&self, request: &ReconciliationRequest) -> Result<Vec<CashCheckpoint>, String>;
+    async fn save(&self, request: &ReconciliationRequest, checkpoint: &CashCheckpoint) -> Result<(),String>;
+    async fn invalidate(&self, request: &ReconciliationRequest, from: u64) -> Result<(),String>;
 }

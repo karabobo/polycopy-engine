@@ -74,11 +74,13 @@ pub async fn capture_reconciliation_read_only(
     pool: &SqlitePool,
     account_id: i64,
 ) -> Result<ReconciliationRequest, String> {
-    let mut conn = pool.acquire().await.map_err(db)?;
-    capture(&mut conn, account_id).await
+    let mut tx = pool.begin().await.map_err(db)?;
+    let request = capture(&mut tx, account_id).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(request)
 }
 
-async fn capture(
+pub(crate) async fn capture(
     conn: &mut SqliteConnection,
     account_id: i64,
 ) -> Result<ReconciliationRequest, String> {
@@ -100,6 +102,13 @@ async fn capture(
         .bind(account_id).bind(account_id).bind(account_id).bind(account_id).fetch_one(&mut *conn).await.map_err(db)?;
     if unsafe_work {
         return Err("funding account is not quiescent or has independent safety gates".into());
+    }
+    let rejected: Vec<String> = sqlx::query_scalar("SELECT a.accounted_filled_qty FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id WHERE i.account_id=? AND a.status='rejected'")
+        .bind(account_id).fetch_all(&mut *conn).await.map_err(db)?;
+    for qty in rejected {
+        if decimal(&qty)? != Decimal::ZERO {
+            return Err("rejected historical attempt has accounted shares; reconciliation required".into());
+        }
     }
     let epoch: i64 = row.get("epoch");
     let late:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shared_funding_receipts WHERE account_id=? AND retired=0 AND epoch<?)")
@@ -199,11 +208,31 @@ async fn capture(
         binding,
         previous_anchor,
         obligations,
+        inventory_digest: inventory_digest(conn, account_id).await?,
         tracked_positions: totals
             .into_iter()
             .map(|(k, v)| (k, v.to_string()))
             .collect(),
     })
+}
+
+// Progress and final adoption bind all persisted responsibilities, including
+// records without shared-funding receipts. Revision alone is not the inventory.
+async fn inventory_digest(conn: &mut SqliteConnection, account: i64) -> Result<String,String> {
+    let queries = [
+        "SELECT json_object('id',intent_id,'epoch',epoch,'amount',amount,'phase',phase) FROM shared_funding_holds WHERE account_id=? ORDER BY intent_id",
+        "SELECT json_object('id',attempt_id,'intent',intent_id,'amount',amount,'retired',retired) FROM post_only_cancel_holds WHERE account_id=? ORDER BY attempt_id",
+        "SELECT json_object('id',attempt_id,'intent',intent_id,'epoch',epoch,'qty',filled_qty,'debit',debit,'credit',pending_credit,'retired',retired) FROM shared_funding_receipts WHERE account_id=? ORDER BY attempt_id",
+        "SELECT json_object('id',a.id,'intent',a.intent_id,'status',a.status,'envelope',a.envelope_json,'qty',a.accounted_filled_qty,'submitted',a.submission_started_at,'intent_status',i.status) FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id WHERE i.account_id=? ORDER BY a.id",
+        "SELECT json_object('token',token_id,'leader',leader_id,'qty',qty) FROM position_lots WHERE account_id=? ORDER BY token_id,leader_id",
+        "SELECT json_object('baseline',baseline,'gate',gate,'maintenance',operator_maintenance) FROM shared_funding_accounts WHERE account_id=?",
+    ];
+    let mut inventory: Vec<Vec<String>> = Vec::new();
+    for query in queries {
+        inventory.push(sqlx::query_scalar(query).bind(account).fetch_all(&mut *conn).await.map_err(db)?);
+    }
+    let raw = serde_json::to_vec(&inventory).map_err(|_| "cannot encode funding inventory")?;
+    Ok(format!("{:x}",alloy::primitives::keccak256(raw)))
 }
 
 pub async fn apply_reconciliation_evidence(
@@ -223,6 +252,7 @@ pub(super) async fn apply_transaction(
         return Err("funding evidence is stale".into());
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
+    require_fresh_proof(proof)?;
     let fresh = capture(&mut tx, proof.request().account_id).await?;
     if &fresh != proof.request() {
         return Err("funding epoch/revision/obligations changed during audit".into());
@@ -312,5 +342,15 @@ pub(super) async fn apply_transaction(
     if fail_before_commit {
         return Err("injected funding rebase commit failure".into());
     }
+    require_fresh_proof(proof)?;
     tx.commit().await.map_err(db)
+}
+
+fn require_fresh_proof(proof: &VerifiedReconciliation) -> Result<(),String> {
+    let now = chrono::Utc::now().timestamp_millis();
+    if !(0..=10_000).contains(&(now-proof.verified_at_ms()))
+        || !(0..=120_000).contains(&(now-proof.anchor().timestamp_ms)) {
+        return Err("funding evidence is stale after waiting for the writer".into());
+    }
+    Ok(())
 }

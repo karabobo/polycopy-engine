@@ -5,13 +5,15 @@ use sqlx::SqlitePool;
 use std::{path::PathBuf, process::Command};
 
 async fn fixture() -> (SqlitePool, PathBuf) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
-        "funding-diagnostics-{}-{}.sqlite",
+        "funding-diagnostics-{}-{}-{}.sqlite",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let pool = open_and_migrate(&path).await.unwrap();
     sqlx::raw_sql("INSERT INTO accounts(id,label,signing_address,signature_type) VALUES
@@ -110,6 +112,22 @@ async fn health_dry_run_crosses_process_boundary_without_taking_authority() {
     let after: String = sqlx::query_scalar("SELECT json_object('gate',gate,'revision',revision,'session',process_session,'until',health_until_ms,'baseline',baseline,'epoch',epoch,'maintenance',operator_maintenance) FROM shared_funding_accounts WHERE account_id=1")
         .fetch_one(&pool).await.unwrap();
     assert_eq!(after, before);
+    drop(lock);
+    pool.close().await;
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn history_collection_requires_the_engine_lock_and_cannot_also_apply() {
+    let (pool,path) = fixture().await;
+    let lock = EngineLock::acquire_for_database(&path).unwrap();
+    let output = command(&path,&["rebase","1","--collect"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("lock"),
+        "collection writes only progress but must own the engine lock: {}",String::from_utf8_lossy(&output.stderr));
+    let output = command(&path,&["rebase","1","--collect","--apply"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("mutually exclusive"));
     drop(lock);
     pool.close().await;
     std::fs::remove_file(path).unwrap();

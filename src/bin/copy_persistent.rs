@@ -154,6 +154,7 @@ mod live {
                 polycopy_engine::copytrading::funding_activation::RpcReconciliationProver {
                     rpc: rpc.as_ref(),
                     venue: &adapter,
+                    pool: &pool,
                 };
             let mut activation_retry: Option<tokio::task::JoinHandle<()>> = None;
             match polycopy_engine::copytrading::funding_activation::activate_after_restart_with(
@@ -208,6 +209,7 @@ mod live {
                                 polycopy_engine::copytrading::funding_activation::RpcReconciliationProver {
                                     rpc: rpc.as_ref(),
                                     venue: retry_adapter.as_ref(),
+                                    pool: &retry_pool,
                                 };
                             match polycopy_engine::copytrading::funding_activation::activate_after_restart_with(
                                 &retry_pool, account_id, &prover,
