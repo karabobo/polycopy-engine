@@ -831,3 +831,34 @@ mod tests {
         assert_eq!(observation_count, 1);
     }
 }
+
+#[cfg(test)]
+mod pool_health_regressions {
+    use super::*;
+    #[test]
+    fn dropping_one_connection_does_not_close_healthy_siblings() {
+        let gate = WsExecutionGate::default();
+        let first = gate.connection(0);
+        let second = gate.connection(1);
+        first.mark_connected();
+        second.mark_connected();
+        first.mark_disconnected();
+        first.mark_disconnected();
+        assert!(gate.is_connected());
+        drop(first);
+        assert!(gate.is_connected());
+        drop(second);
+        assert!(!gate.is_connected(), "aborting the last reader withdraws availability");
+    }
+    #[cfg(feature = "execute")]
+    #[test]
+    fn ws_recovery_never_clears_a_financial_breaker() {
+        let financial = crate::copytrading::gate::SupervisorGate::new();
+        financial.latch_breaker();
+        let gate = WsExecutionGate::default();
+        let connection = gate.connection(0);
+        connection.mark_connected();
+        if gate.is_connected() { financial.open_admission(); }
+        assert!(!financial.admission_is_open());
+    }
+}
