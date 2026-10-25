@@ -893,3 +893,46 @@ async fn historical_zero_covers_a_long_order_lifetime_with_complete_controls() {
     let proof = rpc.prove_funding(req,&QuietVenue).await.unwrap();
     assert_eq!(proof.zero_fill_attempts(), &[1]);
 }
+
+#[derive(Default)]
+struct TestProgress {
+    saved: std::sync::Mutex<Vec<CashCheckpoint>>,
+    fail_at: std::sync::Mutex<Option<u64>>,
+}
+#[async_trait::async_trait]
+impl FundingProgress for TestProgress {
+    async fn load(&self, _: &ReconciliationRequest) -> Result<Vec<CashCheckpoint>,String> {
+        Ok(self.saved.lock().unwrap().clone())
+    }
+    async fn save(&self, _: &ReconciliationRequest, checkpoint: &CashCheckpoint) -> Result<(),String> {
+        if *self.fail_at.lock().unwrap() == Some(checkpoint.start.number) {
+            return Err("injected checkpoint interruption".into());
+        }
+        let mut saved = self.saved.lock().unwrap();
+        if !saved.contains(checkpoint) { saved.push(checkpoint.clone()); }
+        Ok(())
+    }
+    async fn invalidate(&self, _: &ReconciliationRequest, from: u64) -> Result<(),String> {
+        self.saved.lock().unwrap().retain(|c| c.start.number < from);
+        Ok(())
+    }
+}
+#[tokio::test]
+async fn interrupted_cash_collection_retains_only_verified_progress_and_revalidates_it() {
+    let transport = Arc::new(HistoricalRpc { base: FakeRpc {
+        failure: "", now: chrono::Utc::now().timestamp(),
+    }, head:40_102, ranges:Default::default() });
+    let rpc = Rpc { transport, endpoints:vec!["https://synthetic-a".into(),"https://synthetic-b".into()] };
+    let progress = TestProgress::default();
+    *progress.fail_at.lock().unwrap() = Some(20_100);
+    assert!(rpc.prove_funding_with_progress(request(),&QuietVenue,&progress).await.is_err());
+    assert_eq!(progress.saved.lock().unwrap().len(),1);
+    *progress.fail_at.lock().unwrap() = None;
+    let proof = rpc.prove_funding_with_progress(request(),&QuietVenue,&progress).await.unwrap();
+    assert_eq!(proof.anchor().number,40_102);
+    assert_eq!(progress.saved.lock().unwrap().len(),3);
+    progress.saved.lock().unwrap()[0].evidence_digest = "synthetic-corrupt-progress".into();
+    assert!(rpc.prove_funding_with_progress(request(),&QuietVenue,&progress).await.is_err(),
+        "saved progress must be independently revalidated, never imported as authority");
+    assert!(progress.saved.lock().unwrap().is_empty(),"invalidate descendants of a corrupt segment");
+}

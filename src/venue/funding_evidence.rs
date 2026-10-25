@@ -589,3 +589,17 @@ mod tests {
         }
     }
 }
+
+/// Audit progress only. Loading this value never constructs a verified proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CashCheckpoint {
+    pub start: Anchor,
+    pub end: Anchor,
+    pub evidence_digest: String,
+}
+#[async_trait::async_trait]
+pub trait FundingProgress: Send + Sync {
+    async fn load(&self, request: &ReconciliationRequest) -> Result<Vec<CashCheckpoint>, String>;
+    async fn save(&self, request: &ReconciliationRequest, checkpoint: &CashCheckpoint) -> Result<(),String>;
+    async fn invalidate(&self, request: &ReconciliationRequest, from: u64) -> Result<(),String>;
+}

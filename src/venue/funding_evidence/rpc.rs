@@ -263,6 +263,12 @@ impl Rpc {
         })
     }
 
+    pub async fn prove_funding_with_progress<V: FundingVenueAudit, P: FundingProgress>(
+        &self, request: ReconciliationRequest, venue: &V, _progress: &P,
+    ) -> Result<VerifiedReconciliation,String> {
+        self.prove_funding(request, venue).await
+    }
+
     async fn funding_snapshot(
         &self, url: &str, request: &ReconciliationRequest, anchor: &Anchor,
     ) -> Result<CashSnapshot, String> {
