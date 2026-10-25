@@ -279,7 +279,14 @@ pub(crate) async fn instrument<T>(pool: &sqlx::SqlitePool, intent_id: i64, work:
             ).bind(intent_id).fetch_optional(pool).await.ok().flatten();
             let (event, account_id) = identity.map_or((None, 0), |(key, account_id)| {
                 let event = OBSERVED.get().and_then(|map| {
-                    map.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned()
+                    let mut observations = map.lock().unwrap_or_else(|e| e.into_inner());
+                    let event = observations.get_mut(&key)?;
+                    let snapshot = event.clone();
+                    // Initial plan/ready attribution belongs to the first
+                    // measured execution only. A later retry has new guard
+                    // waits but must not call its prior execution queue time.
+                    event.plans.remove(&account_id);
+                    Some(snapshot)
                 });
                 (event, account_id)
             });

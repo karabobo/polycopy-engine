@@ -134,6 +134,10 @@ WS reader-to-consumer queue time remains in `WS_MESSAGE.queue_us`, and
 `WS_MESSAGE.persist_us` covers that consumer's apply call; these overlap the
 new ingestion measurement and must not be summed blindly.
 
+Initial plan/ready stamps are consumed after the first measured execution; a
+retry retains its own dispatch/guard timings without calling previous execution
+time initial queueing.
+
 Absent, evicted or pre-restart monotonic evidence renders `unavailable`, never
 zero or a wall-clock-derived estimate. The breakdown identifies where to
 investigate; a long `ready_wait` alone does not prove shard collisions, and a
