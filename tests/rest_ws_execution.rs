@@ -178,7 +178,7 @@ async fn separate_fills_in_one_transaction_keep_both_source_observations() {
             observe(&pool, &resolver, &trade, source).await;
         }
     }
-    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM leader_event_observations")
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM signal_group_observations")
         .fetch_one(&pool)
         .await
         .unwrap();

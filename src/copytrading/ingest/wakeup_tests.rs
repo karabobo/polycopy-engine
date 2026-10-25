@@ -31,6 +31,8 @@ async fn a_stopped_ws_worker_does_not_kill_an_independent_rest_worker() {
         tokio::task::yield_now().await;
     }
     let supervisor = IngestSupervisor {
+        #[cfg(feature = "execute")]
+        groups: None,
         realtime,
         rest: tokio::spawn(std::future::pending()),
         execution_gate: WsExecutionGate::default(),
@@ -50,6 +52,8 @@ async fn rest_health_expires_and_one_failed_alias_does_not_mask_another() {
     let first = (1, "synthetic-first".into());
     let second = (2, "synthetic-second".into());
     let supervisor = IngestSupervisor {
+        #[cfg(feature = "execute")]
+        groups: None,
         realtime: tokio::spawn(std::future::pending()),
         rest: tokio::spawn(std::future::pending()),
         execution_gate: WsExecutionGate::default(),
@@ -176,6 +180,8 @@ async fn rest_failure_cannot_pause_a_healthy_ws_or_clear_a_breaker() {
     let gate = WsExecutionGate::default();
     gate.mark_connected();
     let supervisor = IngestSupervisor {
+        #[cfg(feature = "execute")]
+        groups: None,
         realtime: tokio::spawn(std::future::pending()),
         rest: tokio::spawn(std::future::pending()),
         execution_gate: gate,

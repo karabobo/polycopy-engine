@@ -1,0 +1,5 @@
+# Isolated observation tools only; not production engine dependencies.
+eth-abi==5.2.0
+eth-account==0.13.7
+websockets==15.0.1
+aiohttp==3.13.2

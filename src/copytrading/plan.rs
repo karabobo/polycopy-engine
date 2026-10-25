@@ -123,6 +123,14 @@ pub async fn plan_next_batch_with_limit(
         // condition `is_none() && inserted == 1 && !allow_repeated` matches
         // the original `is_none() && inserted == 1` for every leader that
         // does not opt out -- nothing about the default behaviour changes.
+        // Claim and intent live in the same transaction, including rejected
+        // intents. A restart/replay cannot recycle a consumed group credit.
+        sqlx::query("INSERT OR IGNORE INTO signal_group_claims(account_id,group_id,slot,intent_id) \
+            SELECT ci.account_id,s.group_id,s.slot,ci.id FROM signal_group_slots s \
+            JOIN copy_intents ci ON ci.event_id=s.event_id WHERE ci.account_id=? AND ci.event_id=?")
+            .bind(account_id).bind(event.id).execute(&mut *tx).await
+            .map_err(|e| PlanError::Database(e.to_string()))?;
+
         let market_limit_rejected = if decision.rejection_reason.is_none()
             && inserted.rows_affected() == 1
             && !decision.allow_repeated_market_direction

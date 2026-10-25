@@ -7,12 +7,66 @@ policy, order construction, budgets, recovery and financial fuse.
 
 ## Canonical identity and durable planning
 
-A canonical fill identifies transaction, leader alias, market, token, outcome,
-side, normalized price and normalized size. Observation timestamps are not part
-of identity. Distinct price/size fills in one transaction remain distinct;
-indistinguishable fills still deliberately collapse rather than duplicate spend.
-Each source records one observation per canonical fill. `realtime_observed`
-continues to mean WS provenance, even when REST caused execution.
+Migration **0033** separates Activity observations, fill groups, receipt members
+and per-account execution claims. A group identifies leader, normalized wallet,
+transaction, token and side. Display price, size, timestamps, WS topic and
+reconnect count do not independently create execution rights. The original
+canonical key remains an observation label for compatibility.
+
+The first valid Activity observation retains one provisional execution credit.
+Subsequent observations are retained in `signal_group_observations`; they do not
+create another credit merely because their displayed price or aggregation differs.
+This changes the old behavior that immediately treated different price/size rows
+as separate fills. Additional rights now require complete-group evidence. The
+first event's price, quantity and timestamps are immutable.
+
+A completed REST window persists its row multiset as one
+`signal_group_snapshots` record. Partial pages, different WS connections and
+repeated polls are never added together. A background verifier compares one such
+snapshot with a successful Polygon receipt from at least two distinct HTTPS RPC
+endpoints. Each endpoint must bind the receipt to the requested transaction and
+its current canonical block. Only configured exchange `OrderFilled` logs for the
+exact wallet/token/side count. ABI, removed-log, duplicate-index, failed-receipt,
+wrong-chain, wrong-transaction or provider disagreement errors leave the group open.
+This is canonical receipt evidence at query time, **not finality or a funding
+settlement proof**.
+
+The supported association is an exact multiset of individual share/cash amounts:
+BUY cash is principal plus fee, SELL cash is principal minus fee. These equations
+are checked, not assumed from display prices. Price discrepancies remain in the
+observations. Aggregated or overlapping views that cannot match individual rows
+stay unresolved; the verifier never invents a row-to-order correspondence.
+
+Confirmed members use `(exchange, transaction, log_index)` identity and retain the
+order hash, shares, principal and fee. The same order may have several real partial
+fills, within one transaction or across transactions. It is never deduplicated
+by order hash alone. Equal-size/cash members are an unordered set. Execution slots
+are credits against that set, not a fabricated assignment of identical messages
+to particular order hashes.
+
+`signal_group_slots` links each group credit to exactly one canonical event.
+`signal_group_claims` gives each account at most one intent per slot. The first
+credit and every adopted pre-migration credit are deducted from the verified
+member counts before adding slots. Rejected/cancelled/completed intents all keep
+their claim. Member installation, additional events, queues and group closure
+commit in one immediate transaction. Intent insertion, claim and queue consumption
+also commit atomically. Replays and restarts reuse these records; an injected
+failure rolls back the entire transition.
+
+Existing Activity events and intents are adopted without resetting their status,
+quantities or claims. A complete verified snapshot can queue an unplanned legacy
+Activity row behind the cursor. If an existing aggregate credit cannot be covered
+by an individual member, or old credits exceed proven multiplicity, no extra
+right is granted. This remains an explicit unresolved group rather than silently
+skipping old execution history.
+
+New member events preserve the earliest existing observation/time boundary and use
+the stricter of existing and complete-snapshot price constraints (BUY minimum,
+SELL maximum). The normal planner still applies activation, age, market-direction
+limits and fixed-share policy. Existing lane sizing, original price caps, budgets,
+shared-funding reservations, receipt debits and financial gates remain authoritative.
+No member confirmation releases funds or submits an order directly. `realtime_observed`
+still means WS provenance, not receipt confirmation.
 
 Migration **0026** adds an account/event planning queue and REST completion
 cursors. Ingestion writes canonical event, source observation and queue entry in
@@ -92,3 +146,37 @@ states, source observations, queue consumption, intent uniqueness, stale-signal
 rejections and financial recovery state after startup. A new live execution has
 not been established by synthetic tests; this PR does not deploy or enable
 additional execution lanes.
+
+## Group confirmation configuration and limits
+
+`POLYCOPY_SIGNAL_RPC_URLS` is a comma-separated list of at least two distinct
+HTTPS Polygon RPC URLs. Use independent providers; distinct URL strings alone
+cannot establish independent infrastructure. This setting is separate from
+funding RPC configuration and is not installed or changed automatically.
+
+The ingest supervisor owns a separate confirmation worker when configured.
+It polls durable open groups with completed snapshots, runs one bounded request
+at a time, records `last_error` and retries after ten seconds. Each attempt has a
+15-second total timeout. It holds no database transaction over the network and
+adds **no synchronous network call** to signal-to-submit. RPC failure cannot stop
+WS/REST or open a financial gate. Dropping the supervisor aborts the worker;
+unfinished transitions replay from durable state.
+
+Without this setting, startup logs that member confirmation is disabled: groups
+retain their first provisional credit and do **not** automatically regain
+additional member rights. This is an operational prerequisite for benefiting
+from the new multiplicity path. Validate provider coverage/quota and REST timing
+before any owner-authorized rollout. Late evidence cannot refresh a signal or
+bypass its deadline; no latency or completeness improvement is claimed from the
+synthetic regressions.
+
+Inspect `signal_groups.state/last_error/next_check_at`, snapshots, members, slots
+and claims for unresolved groups. Unsupported ABI, incomplete indexing, cash
+mismatch, aggregate-only observations and conflicting old credits stay explicit.
+There is no manual override, financial gate bypass, pending-only execution or
+automatic replay of expired opportunities in this change. The prior pending
+observation tools remain research inputs, not executable evidence.
+
+0033 is additive. Back up before a separately authorized deployment; panel and
+notifier do not migrate. Follow the schema-compatible backup/rollback procedure
+in [Operations](OPERATIONS.md), not a blind old-binary symlink rollback.
