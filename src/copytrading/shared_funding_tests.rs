@@ -1606,3 +1606,45 @@ async fn historical_inventory_change_cannot_retire_a_new_or_changed_hold() {
         .fetch_one(&pool).await.unwrap();
     assert_eq!(epoch,0);
 }
+
+#[tokio::test]
+async fn historical_checkpoints_survive_reopen_without_releasing_any_cash() {
+    use crate::{copytrading::funding_history::SqliteFundingProgress,
+        venue::funding_evidence::{FundingProgress,CashCheckpoint,Anchor}};
+    let pool = seed().await;
+    reserve(&pool,1,"40").await.unwrap();
+    quiet(&pool).await;
+    // A legacy finalized attempt has no shared-funding receipt yet.
+    let env = serde_json::json!({"token_id":"900001","side":"BUY","price":"0.5",
+        "size":"56","buy_budget_usdc":"28","buy_shares_exact":true,"salt":1,
+        "order_type":"FAK","expires_at":null,"post_only":false,
+        "expected_taker_order_id":format!("0x{}","d".repeat(64)),"signed_order_json":"{}"});
+    sqlx::query("INSERT INTO order_attempts(id,intent_id,attempt_number,envelope_json,requested_qty,status,accounted_filled_qty,submission_started_at) VALUES(1,1,1,?,'56','finalized','0','2026-01-01T00:00:00Z')")
+        .bind(env.to_string()).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO post_only_cancel_holds(attempt_id,intent_id,account_id,amount) VALUES(1,1,1,'12.123456')")
+        .execute(&pool).await.unwrap();
+    begin_maintenance(&pool,1).await.unwrap();
+    let request = capture_reconciliation(&pool,1).await.unwrap();
+    assert_eq!(request.obligations.len(),1,"legacy receipt-less attempt must remain in full inventory");
+    let checkpoint = CashCheckpoint {
+        start:Anchor{number:100,hash:format!("0x{:064x}",100),timestamp_ms:1},
+        end:Anchor{number:20_100,hash:format!("0x{:064x}",20_100),timestamp_ms:2},
+        evidence_digest:"synthetic-digest".into(),
+    };
+    let store = SqliteFundingProgress::new(pool.clone(),true);
+    store.save(&request,&checkpoint).await.unwrap();
+    store.save(&request,&checkpoint).await.unwrap();
+    drop(store);
+    let reopened = SqliteFundingProgress::new(pool.clone(),false);
+    assert_eq!(reopened.load(&request).await.unwrap(),vec![checkpoint.clone()]);
+    // A read-only diagnostic cannot persist new progress.
+    reopened.save(&request,&checkpoint).await.unwrap();
+    assert_eq!(capture_reconciliation(&pool,1).await.unwrap(),request);
+    let values:(String,String,i64,i64,i64) = sqlx::query_as("SELECT h.amount,c.amount,c.retired,f.operator_maintenance,f.epoch FROM shared_funding_holds h JOIN post_only_cancel_holds c ON c.intent_id=h.intent_id JOIN shared_funding_accounts f ON f.account_id=h.account_id WHERE h.intent_id=1")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(values,("40".into(),"12.123456".into(),0,1,0));
+    assert!(!admission_open(&pool,1).await.unwrap());
+    sqlx::query("UPDATE post_only_cancel_holds SET amount='13' WHERE attempt_id=1").execute(&pool).await.unwrap();
+    let store = SqliteFundingProgress::new(pool.clone(),true);
+    assert!(store.save(&request,&checkpoint).await.is_err(),"stale inventory cannot checkpoint over new obligations");
+}
