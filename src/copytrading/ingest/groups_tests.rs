@@ -300,3 +300,38 @@ async fn legacy_credits_keep_every_price_bound_and_promote_unplanned_audit_rows(
     assert_eq!(count(&pool,"copy_intents").await,3,"verified Activity snapshot can promote the old audit row without replaying the consumed credit");
     assert_eq!(count(&pool, "signal_group_claims").await, 3);
 }
+
+#[tokio::test]
+async fn legacy_token_spellings_cannot_hide_previously_consumed_credits() {
+    let (pool, r, mut t, mut p) = fixture().await;
+    observe(&pool, &r, &t).await;
+    plan_next_batch(&pool, 1).await.unwrap();
+    // Reconstruct a pre-migration ledger: one already consumed credit and one
+    // historical Activity row behind the cursor, at a stricter original price.
+    sqlx::raw_sql("DELETE FROM signal_group_claims; DELETE FROM signal_group_observations; DELETE FROM signal_group_slots; DELETE FROM signal_groups;
+        INSERT INTO leader_events(canonical_event_key,leader_id,condition_id,token_id,outcome_index,side,size,price,tx_hash,occurred_at,observed_at)
+        SELECT canonical_event_key||':legacy',leader_id,condition_id,token_id,outcome_index,side,size,'0.45',tx_hash,occurred_at,observed_at FROM leader_events LIMIT 1;
+        UPDATE leader_events SET token_id='000980001'; UPDATE leader_events SET observed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 seconds') WHERE id=2; UPDATE planner_cursor SET last_event_id=1000;").execute(&pool).await.unwrap();
+    observe(&pool, &r, &t).await;
+    let mut third = p.members_mut()[0].clone();
+    third.log_index = 2;
+    third.order_hash = "0xsynthetic-third".into();
+    p.members_mut().push(third);
+    t.price = "0.55".into();
+    snapshot(&pool, &t, 3).await;
+    assert_eq!(confirm(&pool, &p).await.unwrap(), 1);
+    let price: String =
+        sqlx::query_scalar("SELECT price FROM leader_events ORDER BY id DESC LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        price, "0.45",
+        "all previously admitted bounds must be retained"
+    );
+    let times:Vec<String>=sqlx::query_scalar("SELECT observed_at FROM leader_events ORDER BY id").fetch_all(&pool).await.unwrap();
+    assert_eq!(times[2],times[1],"additional rights inherit the earliest legacy observation");
+    plan_next_batch(&pool, 1).await.unwrap();
+    assert_eq!(count(&pool,"copy_intents").await,3,"verified Activity snapshot can promote the old audit row without replaying the consumed credit");
+    assert_eq!(count(&pool, "signal_group_claims").await, 3);
+}
