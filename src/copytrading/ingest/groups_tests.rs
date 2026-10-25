@@ -4,7 +4,8 @@ use crate::{copytrading::{db, ingest::{apply_trade, AddressResolver, ProcessOutc
 use sqlx::SqlitePool;
 
 async fn fixture() -> (SqlitePool, AddressResolver, NormalizedTrade, SignalGroupProof) {
-    let path = std::env::temp_dir().join(format!("signal-groups-{}.sqlite", format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos())));
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!("signal-groups-{}.sqlite", format!("{}-{}-{}", std::process::id(), COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos())));
     let pool = db::open_and_migrate(path).await.unwrap();
     sqlx::raw_sql("INSERT INTO accounts(id,label,signing_address,signature_type) VALUES(1,'synthetic','0xaccount','eoa');
         INSERT INTO leader_config(id,label,enabled,activation_at) VALUES(1,'synthetic',1,'2020-01-01T00:00:00Z');
