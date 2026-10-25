@@ -2669,11 +2669,12 @@ async fn runner_notification_dispatches_before_the_in_flight_scan_timer() {
     script.submit_park = std::sync::Mutex::new(Some(release.clone()));
     let (venue, log) = FakeVenue::new(script);
     let wakeup = Arc::new(NotifiedWakeup(tokio::sync::Notify::new()));
-    let runner = Runner::with_wakeup(
+    let gate = Arc::new(polycopy_engine::copytrading::runner::SupervisorGate::new());
+    let runner = Runner::with_wakeup_and_gate(
         pool.clone(), RunnerSettings { tick: Duration::from_secs(60), ..settings().with_lane_count(2) },
         venue.clone(), venue.clone(), venue.clone(), venue.clone(),
-        Arc::new(RecordingMarker { reached: Arc::new(std::sync::atomic::AtomicUsize::new(0)) }),
-        wakeup.clone(),
+        Arc::new(polycopy_engine::copytrading::orchestrate::StandardSubmitAttemptMarker { gate: Some(gate.clone()) }),
+        wakeup.clone(), gate.clone(),
     );
     let gate = runner.gate();
     let task = tokio::spawn(async move { runner.run_with_observer(|_| {}).await });
