@@ -116,7 +116,13 @@ def match_activity(payload, candidate, transaction_hash):
     if payload.get('conditionId','').lower()!=candidate['condition'].lower():return {'status':'market_mismatch'}
     side={'BUY':0,'SELL':1}.get(payload.get('side'))
     try:
-        token=str(int(payload.get('asset',payload.get('token_id'))))
+        raw_token=payload.get('asset',payload.get('token_id'))
+        if isinstance(raw_token,bool) or not isinstance(raw_token,(str,int)):
+            return {'status':'invalid_amount'}
+        if isinstance(raw_token,str) and (not raw_token.isascii() or not raw_token.isdecimal()):
+            return {'status':'invalid_amount'}
+        token=str(int(raw_token))
+        if int(token)<0:return {'status':'invalid_amount'}
         quantity=Fraction(Decimal(str(payload['size'])))*1000000
         principal=quantity*Fraction(Decimal(str(payload['price'])))
         if quantity<=0 or principal<=0:
