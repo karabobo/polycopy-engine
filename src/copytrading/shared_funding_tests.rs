@@ -1665,3 +1665,24 @@ async fn complete_history_adoption_rechecks_proof_age_after_waiting_for_the_writ
         .fetch_one(&pool).await.unwrap();
     assert_eq!(state,("maintenance".into(),0,"100".into()));
 }
+
+#[tokio::test]
+async fn corrupt_history_manifest_can_be_recollected_without_touching_funds() {
+    use crate::{copytrading::funding_history::SqliteFundingProgress,
+        venue::funding_evidence::{FundingProgress,CashCheckpoint,Anchor}};
+    let pool = seed().await;
+    reserve(&pool,1,"40").await.unwrap();
+    quiet(&pool).await;
+    let request = capture_reconciliation(&pool,1).await.unwrap();
+    let checkpoint = CashCheckpoint {start:Anchor{number:100,hash:"synthetic-start".into(),timestamp_ms:1},
+        end:Anchor{number:200,hash:"synthetic-end".into(),timestamp_ms:2},evidence_digest:"synthetic".into()};
+    let store = SqliteFundingProgress::new(pool.clone(),true);
+    store.save(&request,&checkpoint).await.unwrap();
+    sqlx::query("UPDATE funding_history_runs SET request_json='corrupt'").execute(&pool).await.unwrap();
+    assert!(store.load(&request).await.is_err());
+    store.invalidate(&request,100).await.unwrap();
+    assert!(store.load(&request).await.unwrap().is_empty(),"invalidated manifest must not poison every retry");
+    store.save(&request,&checkpoint).await.unwrap();
+    assert_eq!(store.load(&request).await.unwrap(),vec![checkpoint]);
+    assert_eq!(capture_reconciliation(&pool,1).await.unwrap(),request);
+}
