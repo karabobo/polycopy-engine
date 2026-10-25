@@ -597,7 +597,8 @@ impl RpcTransport for ZeroFundingRpc {
                     return Err("injected zero scan failure".into());
                 }
                 let target = exact && matches!(self.failure, "hidden-target" | "post-submission-target");
-                let event_block = if target && self.failure == "post-submission-target" { 250 } else { 180 };
+                // Controls must exist inside the actual order lifetime, including narrow FAK windows.
+                let event_block = if target && self.failure == "post-submission-target" { 250 } else { 201 };
                 let first = hex(&filter["fromBlock"])?;
                 let last = hex(&filter["toBlock"])?;
                 if ((control && self.failure != "empty-control") || target)
