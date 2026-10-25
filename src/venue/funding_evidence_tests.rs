@@ -825,3 +825,48 @@ async fn fund03_zero_fak_waits_for_the_extended_boundary_to_be_final() {
         }
     }
 }
+
+struct HistoricalRpc {
+    base: FakeRpc,
+    head: u64,
+    ranges: std::sync::Mutex<Vec<(u64, u64)>>,
+}
+#[async_trait::async_trait]
+impl RpcTransport for HistoricalRpc {
+    async fn call(&self, url: &str, method: &str, params: Value) -> Result<Value, String> {
+        if method == "eth_getBlockByNumber" {
+            let n = match params[0].as_str().unwrap() {
+                "finalized" => self.head,
+                "latest" => self.head + 1,
+                _ => hex(&params[0])?,
+            };
+            let time = self.base.now - 5 + (n as i64 - self.head as i64) * 2;
+            return Ok(json!({"jsonrpc":"2.0","id":1,"result":{
+                "number":format!("0x{n:x}"),"hash":format!("0x{n:064x}"),
+                "timestamp":format!("0x{time:x}")}}));
+        }
+        if method == "eth_getLogs" {
+            let first = hex(&params[0]["fromBlock"])?;
+            let last = hex(&params[0]["toBlock"])?;
+            assert!(last - first < 100, "RPC log batches must remain bounded");
+            self.ranges.lock().unwrap().push((first,last));
+        }
+        self.base.call(url,method,params).await
+    }
+}
+#[tokio::test]
+async fn complete_history_crosses_cash_segments_without_skipping_the_opening_boundary() {
+    let transport = Arc::new(HistoricalRpc { base: FakeRpc {
+        failure: "", now: chrono::Utc::now().timestamp(),
+    }, head: 40_102, ranges: Default::default() });
+    let rpc = Rpc { transport: transport.clone(),
+        endpoints: vec!["https://synthetic-a".into(),"https://synthetic-b".into()] };
+    let proof = rpc.prove_funding(request(), &QuietVenue).await.unwrap();
+    assert_eq!(proof.balance().unwrap(), Decimal::from(100));
+    assert_eq!(proof.anchor().number,40_102);
+    let ranges = transport.ranges.lock().unwrap();
+    for block in 101..=40_102 {
+        assert!(ranges.iter().any(|(first,last)| *first <= block && block <= *last),
+            "uncovered historical block {block}");
+    }
+}
