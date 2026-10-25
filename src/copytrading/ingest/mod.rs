@@ -26,7 +26,7 @@ pub use address_resolver::AddressResolver;
 pub use apply::{apply_trade, ProcessOutcome};
 pub use backfill::{backfill_leader, BackfillError, BackfillSummary};
 pub use latency_report::{
-    build_connection_health_report, build_report, parse_observe_window, query_observation_rows,
+    build_connection_health_report, build_ws_pool_report, build_report, parse_observe_window, query_observation_rows,
     ConnectionHealthReport, LatencyReport, ObservationRow, ObserveEvent, ObserveEventKind,
     ObserveWindow, SourceLatencyStats, OBSERVE_EVENT_PREFIX,
 };

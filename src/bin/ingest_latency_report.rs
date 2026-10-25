@@ -29,7 +29,7 @@ async fn main() {
 
     use polycopy_engine::copytrading::{
         ingest::{
-            build_connection_health_report, build_report, parse_observe_window,
+            build_connection_health_report, build_ws_pool_report, build_report, parse_observe_window,
             query_observation_rows,
         },
         open_read_only,
@@ -171,6 +171,19 @@ async fn main() {
             complete = false;
         }
 
+        let pool_report = build_ws_pool_report(&log, window.stopped_at.as_deref());
+        println!("=== WS per-connection observations (not confirmed fill coverage) ===");
+        for connection in &pool_report.connections {
+            println!("session={} connection={} observations={} groups={} first_groups={} max_queue_us={} max_persist_us={} connected_ms={}",
+                connection.session_id, connection.connection_id, connection.messages,
+                connection.observed_groups, connection.first_groups, connection.max_queue_us,
+                connection.max_persist_us, connection.health.total_connected_ms);
+        }
+        if !pool_report.complete() {
+            println!("WARNING: WS gaps={} unprocessed={} invalid_telemetry={}; observation coverage incomplete",
+                pool_report.gaps, pool_report.unprocessed, pool_report.unparseable_lines);
+            complete = false;
+        }
         Ok(complete)
     }
     .await;

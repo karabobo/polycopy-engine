@@ -763,3 +763,7 @@ mod pool_observation_regressions {
         assert!(!report.complete());
     }
 }
+
+#[path = "ws_report.rs"]
+mod ws_report;
+pub use ws_report::{build_ws_pool_report, WsPoolReport, WsConnectionReport};

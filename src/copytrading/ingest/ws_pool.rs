@@ -244,9 +244,18 @@ async fn consume(
             source:"activity_ws",source_identifier:&identifier,raw_payload:&item.raw,
             observed_at:&item.observation.received_at,received_at:&item.observation.received_at,executable:true,
         }).await;
+        let (status,key)=match &outcome {
+            ProcessOutcome::Ingested{canonical_event_key,..}=>("ingested",Some(canonical_event_key.as_str())),
+            ProcessOutcome::DatabaseError(_)=>("database_error",None),
+            ProcessOutcome::NotWatched=>("not_watched",None),
+            ProcessOutcome::LeaderNotActivated=>("not_activated",None),
+            ProcessOutcome::BeforeActivation=>("before_activation",None),
+            ProcessOutcome::Rejected(_)=>("rejected",None),
+            ProcessOutcome::Skip=>("skip",None),
+        };
         println!("WS_MESSAGE: {}",serde_json::json!({"observation":item.observation,
             "queue_us":started.duration_since(item.received).as_micros() as u64,
-            "persist_us":started.elapsed().as_micros() as u64,"outcome":outcome.to_string()}));
+            "persist_us":started.elapsed().as_micros() as u64,"outcome":status,"canonical_event_key":key}));
         if let ProcessOutcome::DatabaseError(_) = &outcome {
             println!("WS_GAP: {}",serde_json::json!({"observation":item.observation,"reason":"database_error"}));
         }
