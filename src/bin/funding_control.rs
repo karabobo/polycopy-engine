@@ -3,7 +3,7 @@
 //! `status` and the dry-run form of `rebase`/`health` open the database
 //! read-only: no engine lock, no migration, no write transaction, and no
 //! engine stop is required. `enroll`, `maintenance`, and the `--apply` form of
-//! `rebase`/`health` take the single-engine lock (stop the engine first) and
+//! `rebase`/`health`, plus `rebase --collect`, take the single-engine lock (stop the engine first) and
 //! open with migrations. `rebase` and `health` still perform read-only network
 //! evidence calls; they need the authenticated venue adapter plus at least two
 //! distinct HTTPS RPC endpoints in `POLYCOPY_FUNDING_RPC_URLS`.
@@ -12,7 +12,7 @@
 //!   funding_control status
 //!   funding_control enroll <account-id> --collateral <0x…> --history-start-block <n>
 //!   funding_control maintenance <account-id>
-//!   funding_control rebase <account-id> [--apply]
+//!   funding_control rebase <account-id> [--collect | --apply]
 //!   funding_control health <account-id> [--apply]
 //!
 //! `POLYCOPY_DB_PATH` is required. The writing commands require the engine to
@@ -264,8 +264,11 @@ async fn open_for_command(apply: bool) -> Result<(SqlitePool, Option<EngineLock>
 async fn rebase_command(args: &[String]) -> Result<(), String> {
     let account = account_arg(args)?;
     let apply = apply_requested(args);
-    let (pool, _lock) = open_for_command(apply).await?;
-    let request = if apply {
+    let collect = args.iter().any(|arg| arg == "--collect");
+    if apply && collect { return Err("--collect and --apply are mutually exclusive".into()); }
+    let writable = apply || collect;
+    let (pool, _lock) = open_for_command(writable).await?;
+    let request = if writable {
         capture_reconciliation(&pool, account).await
     } else {
         capture_reconciliation_read_only(&pool, account).await
@@ -273,7 +276,7 @@ async fn rebase_command(args: &[String]) -> Result<(), String> {
     .map_err(|error| format!("capture rejected: {error}"))?;
     println!(
         "capture ({}): account={account} epoch={} revision={} obligations={} tracked_positions={} previous_anchor={}",
-        if apply { "write path" } else { "read-only dry run" },
+        if writable { "locked audit" } else { "read-only dry run" },
         request.epoch,
         request.revision,
         request.obligations.len(),
@@ -288,7 +291,8 @@ async fn rebase_command(args: &[String]) -> Result<(), String> {
     );
     let rpc = rpc_from_env()?;
     let adapter = adapter().await?;
-    let proof = rpc.prove_funding(request, &adapter).await?;
+    let progress = polycopy_engine::copytrading::funding_history::SqliteFundingProgress::new(pool.clone(), writable);
+    let proof = rpc.prove_funding_with_progress(request, &adapter, &progress).await?;
     println!(
         "proof: anchor=block {} hash {} balance={} settlements={} zero_fill_attempts={}",
         proof.anchor().number,
@@ -300,6 +304,8 @@ async fn rebase_command(args: &[String]) -> Result<(), String> {
     if apply {
         apply_reconciliation_evidence(&pool, &proof).await?;
         println!("applied: new baseline committed and covered obligations retired; gate is ready");
+    } else if collect {
+        println!("collected: verified history checkpoints persisted; baseline, cash obligations and admission unchanged");
     } else {
         println!(
             "dry run: database opened read-only (no lock, no migration, no writes); re-run with --apply to commit the verified baseline"

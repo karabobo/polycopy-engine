@@ -49,6 +49,7 @@ pub trait ReconciliationProver: Send + Sync {
 pub struct RpcReconciliationProver<'a, V: FundingVenueAudit> {
     pub rpc: &'a Rpc,
     pub venue: &'a V,
+    pub pool: &'a SqlitePool,
 }
 
 #[async_trait::async_trait]
@@ -57,7 +58,8 @@ impl<V: FundingVenueAudit> ReconciliationProver for RpcReconciliationProver<'_, 
         &self,
         request: ReconciliationRequest,
     ) -> Result<VerifiedReconciliation, String> {
-        self.rpc.prove_funding(request, self.venue).await
+        let progress = super::funding_history::SqliteFundingProgress::new(self.pool.clone(), true);
+        self.rpc.prove_funding_with_progress(request, self.venue, &progress).await
     }
 }
 
