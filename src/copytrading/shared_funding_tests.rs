@@ -1686,3 +1686,13 @@ async fn corrupt_history_manifest_can_be_recollected_without_touching_funds() {
     assert_eq!(store.load(&request).await.unwrap(),vec![checkpoint]);
     assert_eq!(capture_reconciliation(&pool,1).await.unwrap(),request);
 }
+
+#[tokio::test]
+async fn legacy_rejected_attempt_with_accounted_shares_is_never_skipped() {
+    let pool = seed().await;
+    quiet(&pool).await;
+    sqlx::query("INSERT INTO order_attempts(id,intent_id,attempt_number,envelope_json,requested_qty,status,accounted_filled_qty) VALUES(1,1,1,'{}','56','rejected','1')")
+        .execute(&pool).await.unwrap();
+    assert!(capture_reconciliation(&pool,1).await.is_err(),
+        "a contradictory legacy attempt cannot be silently omitted from history");
+}
