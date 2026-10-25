@@ -425,6 +425,32 @@ mod tests {
         assert!(ExecutionWaits::measured(None, 1, Some(one)).ready_wait.is_none());
     }
 
+    #[tokio::test]
+    async fn retry_does_not_label_prior_execution_as_initial_ready_wait() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql("CREATE TABLE leader_events(id INTEGER, canonical_event_key TEXT);
+            CREATE TABLE copy_intents(id INTEGER, event_id INTEGER, account_id INTEGER);
+            INSERT INTO leader_events VALUES(1, 'synthetic-first-dispatch');
+            INSERT INTO copy_intents VALUES(1, 1, 900301);").execute(&pool).await.unwrap();
+        let key = "synthetic-first-dispatch";
+        observe_ingested(key, Instant::now());
+        observe_planned(key, 900_301, Instant::now());
+        let now = Instant::now();
+        let dispatch = DispatchMarks { dispatched: now, guards_started: now,
+            token_acquired: now, market_acquired: now };
+        let value = with_dispatch(dispatch, instrument(&pool, 1, async {
+            mark_buy(); 17
+        })).await;
+        assert_eq!(value, 17, "diagnostics preserve execution outcomes");
+        let event = OBSERVED.get().unwrap().lock().unwrap().get(key).unwrap().clone();
+        assert!(!event.plans.contains_key(&900_301),
+            "initial plan/ready timestamps must be consumed after the first measured execution");
+        let retry = ExecutionWaits::measured(Some(&event), 900_301, Some(dispatch));
+        assert!(retry.ready_wait.is_none(), "a recovery/retry must not count earlier execution as queueing");
+        assert!(retry.token_wait.is_some(), "current dispatch guards are still measurable");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn each_submit_attempt_is_timed_separately() {
         CURRENT.scope(RefCell::new(IntentTiming::default()), async {
