@@ -1,5 +1,5 @@
 use super::*;
-pub(super) type CashSnapshot = (Anchor, Decimal, Vec<CashSettlement>, Vec<Value>);
+pub(super) type CashSnapshot = (Anchor, Decimal, Vec<CashSettlement>, Vec<Value>, Decimal);
 
 impl Rpc {
     /// Health is a veto/freshness observation, never a new funding baseline.
@@ -448,6 +448,7 @@ impl Rpc {
             balance,
             settlements,
             transfers.into_values().collect(),
+            initial,
         ))
     }
 

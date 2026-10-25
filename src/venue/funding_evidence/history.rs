@@ -119,6 +119,9 @@ impl Rpc {
                 consensus = Some(snapshot);
             }
             let snapshot = consensus.ok_or("missing cash segment providers")?;
+            if snapshot.4 != history.balance {
+                return Err("cash segments disagree on their shared boundary balance".into());
+            }
             let raw = serde_json::to_vec(&(&history.cursor,history.balance.to_string(),&snapshot))
                 .map_err(|_| "cannot encode funding segment")?;
             let checkpoint = CashCheckpoint { start:history.cursor.clone(),end:end.clone(),
