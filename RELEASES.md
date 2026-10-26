@@ -11,6 +11,56 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## e47e223 — 2026-10-26 14:13 (`main` through PR #28; trading resumed)
+
+- **Authorization and source:** owner explicitly authorized deployment and
+  trading resume. Deployed reviewed main
+  `e47e2234fb94b76c8433474e877dc0d0dea48e4d`; its CI passed before deployment.
+  PR #28 validation included 812 all-feature Rust tests, strict Clippy and the
+  standalone ingest check. This operation changed no application code.
+- **Installed scope:** shared-funding support and operator tools, FAK fallback
+  pricing, optional direct post-only replacement, durable signal-group claims,
+  three independent Activity WS connections, immediate runner wakeups and wait
+  diagnostics. Installation does not activate every optional path: the account
+  remains unenrolled in shared funding, its strategy override remains NULL, and
+  existing per-leader strategy/risk settings and venue-balance reads remain in
+  use. Signal and funding RPC settings remain unset; extra signal-group members
+  stay unconfirmed and pending execution is not enabled.
+- **Build/install:** the reviewed remote-release script built the exact commit
+  with locked all-feature release settings in 14m 07s. Required Linux ELF
+  binaries, source/build provenance and the canary binary's embedded commit were
+  checked; the canary was not run. Both `current` and the live engine executable
+  resolve to the exact release directory. Local tag: `prod-20261026-e47e223`.
+- **Backup and migration:** before starting, the stopped database passed integrity
+  checks and had no unfinished attempts, pending/in-progress intents, open cases
+  or fuse. A consistent mode-0600 backup remains at
+  `/var/lib/polycopy-engine/backups/polycopy-20261026T055733Z-pre-main-e47e223.sqlite`;
+  configuration/unit backups are in the root-only
+  `/var/lib/polycopy-engine/backups/pre-main-e47e223-config` directory.
+  Startup applied additive migrations 0027–0033, upgrading schema 26 to 33;
+  migration failures remain zero and the live database quick check returned OK.
+- **Resume and observation:** service started at 14:13:30 CST. Through 14:20 CST,
+  one engine process, zero automatic restarts, no open reconciliation cases or
+  fuse, no duplicate event intents or group claims, and no queue drops or
+  aggregate WS gaps were observed. One WS connection hit its no-data deadline
+  and reconnected while the other two stayed connected. REST received three
+  HTTP 429 responses, then recovered: both enabled leader cursors reached
+  14:20:55 CST. These upstream interruptions remain observation findings rather
+  than a claim of uninterrupted per-connection delivery.
+- **Preserved configuration:** public environment, trading configuration and
+  service-unit checksums match the backups. Original account, leader policy and
+  schedule fields match the database backup; persisted lane count remains 3.
+  Notifier and sampler remained running without a restart. No financial gate
+  was cleared, no manual/canary order was placed and no old obligation was
+  skipped.
+- **Evidence boundary and rollback:** 81 historical catch-up intents were
+  rejected for exceeding signal-age policy without new order attempts. No new
+  live fill or execution timing sample was observed during this window, so
+  live-fill correctness and latency gains are not newly demonstrated. The old
+  release is retained; an old-binary rollback after these migrations requires
+  the documented database recovery procedure, preserving any post-backup
+  financial activity rather than blindly restoring the old snapshot.
+
 ## a877a79 — 2026-10-24 11:55 (`main`, PR #13)
 
 - **Authorization and baseline:** owner authorized deployment after PR #13
