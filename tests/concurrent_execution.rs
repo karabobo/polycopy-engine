@@ -2637,3 +2637,83 @@ async fn funding_regression_runner_recovers_existing_orders_while_new_orders_sta
         );
     }
 }
+
+
+/// A committed event must wake an idle lane while another lane is parked in
+/// submit, without waiting for either the scan timer or the first reply.
+#[tokio::test]
+async fn runner_notification_dispatches_before_the_in_flight_scan_timer() {
+    struct NotifiedWakeup(tokio::sync::Notify);
+    impl RunnerWakeup for NotifiedWakeup {
+        fn execution_available(&self) -> bool { true }
+        fn ingestion_finished(&self) -> bool { false }
+        fn wait_for_work(&self, tick: Duration)
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            Box::pin(async move {
+                tokio::select! {
+                    _ = self.0.notified() => {},
+                    _ = tokio::time::sleep(tick) => {},
+                }
+            })
+        }
+    }
+    let pool = common::open_temp_db("notify-in-flight").await;
+    seed_account_and_schedule(&pool, 2).await;
+    let slow = common::seed_intent_in_condition(
+        &pool, "900010", Side::Buy, "4", "0.50", "notify-slow", "notify-market-a",
+    ).await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut script = VenueScript::new("1000");
+    script.submit_started_notify = std::sync::Mutex::new(Some(started.clone()));
+    script.submit_park = std::sync::Mutex::new(Some(release.clone()));
+    let (venue, log) = FakeVenue::new(script);
+    let wakeup = Arc::new(NotifiedWakeup(tokio::sync::Notify::new()));
+    let gate = Arc::new(polycopy_engine::copytrading::runner::SupervisorGate::new());
+    let runner = Runner::with_wakeup_and_gate(
+        pool.clone(), RunnerSettings { tick: Duration::from_secs(60), ..settings().with_lane_count(2) },
+        venue.clone(), venue.clone(), venue.clone(), venue.clone(),
+        Arc::new(polycopy_engine::copytrading::orchestrate::StandardSubmitAttemptMarker { gate: Some(gate.clone()) }),
+        wakeup.clone(), gate.clone(),
+    );
+    let gate = runner.gate();
+    let task = tokio::spawn(async move { runner.run_with_observer(|_| {}).await });
+    tokio::time::timeout(Duration::from_secs(3), started.notified()).await.expect("first submit");
+    // The first call retains its park; subsequent submissions can finish.
+    *venue.script().submit_park.lock().unwrap() = None;
+    let fast = common::seed_intent_in_condition(
+        &pool, "900011", Side::Buy, "4", "0.50", "notify-fast", "notify-market-b",
+    ).await;
+    let shards: Vec<i64> = sqlx::query_scalar("SELECT shard_id FROM copy_intents ORDER BY id")
+        .fetch_all(&pool).await.unwrap();
+    assert_ne!(shards[0], shards[1], "the new signal has an idle lane");
+    wakeup.0.notify_one();
+    let immediate = tokio::time::timeout(Duration::from_secs(3), started.notified()).await;
+    release.notify_one();
+    // Let the receipt/apply phases finish before closing admission; a stop
+    // deliberately leaves any undispatched recovery phase for a new runner.
+    if immediate.is_ok() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let done: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM copy_intents WHERE status='completed'")
+                    .fetch_one(&pool).await.unwrap();
+                if done == 2 { break; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("both receipts finalize");
+    }
+    // Always unblock/stop before reporting a failed regression assertion.
+    gate.request_stop();
+    wakeup.0.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), task).await.expect("runner drains").unwrap().unwrap();
+    assert!(immediate.is_ok(), "new signal waited for the 60s scan despite a committed-work notification");
+    assert_eq!(log.submit_count(), 2);
+    assert_eq!(common::intent_row(&pool, slow).await.status, "completed");
+    assert_eq!(common::intent_row(&pool, fast).await.status, "completed");
+    // Duplicate hints and a new runner cannot grant another execution right.
+    wakeup.0.notify_one();
+    let replay = Runner::new_standard(pool, settings().with_lane_count(2),
+        venue.clone(), venue.clone(), venue.clone(), venue);
+    replay.run_round().await.unwrap();
+    assert_eq!(log.submit_count(), 2);
+}

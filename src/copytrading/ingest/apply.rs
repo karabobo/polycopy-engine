@@ -128,21 +128,30 @@ pub(super) async fn apply_observed_trade(
     trade: &NormalizedTrade,
     observation: TradeObservation<'_>,
 ) -> ProcessOutcome {
-    for (attempt, delay) in BUSY_RETRY_DELAYS.iter().enumerate() {
-        let outcome = apply_trade_once(pool, resolver, trade, observation).await;
-        if matches!(&outcome, ProcessOutcome::DatabaseError(error) if is_sqlite_busy(error)) {
-            eprintln!(
-                "DB_BUSY: component=ingest source={} retry={} delay_ms={}",
-                observation.source,
-                attempt + 1,
-                delay.as_millis()
-            );
-            tokio::time::sleep(*delay).await;
-            continue;
+    #[cfg(feature = "execute")]
+    let started = tokio::time::Instant::now();
+    let outcome = 'retry: {
+        for (attempt, delay) in BUSY_RETRY_DELAYS.iter().enumerate() {
+            let outcome = apply_trade_once(pool, resolver, trade, observation).await;
+            if matches!(&outcome, ProcessOutcome::DatabaseError(error) if is_sqlite_busy(error)) {
+                eprintln!(
+                    "DB_BUSY: component=ingest source={} retry={} delay_ms={}",
+                    observation.source, attempt + 1, delay.as_millis()
+                );
+                tokio::time::sleep(*delay).await;
+                continue;
+            }
+            break 'retry outcome;
         }
-        return outcome;
+        apply_trade_once(pool, resolver, trade, observation).await
+    };
+    #[cfg(feature = "execute")]
+    if matches!(observation.source, "activity_ws" | "activity_backfill") {
+        if let ProcessOutcome::Ingested { canonical_event_key, .. } = &outcome {
+            crate::copytrading::timing::observe_ingested(canonical_event_key, started);
+        }
     }
-    apply_trade_once(pool, resolver, trade, observation).await
+    outcome
 }
 
 async fn apply_trade_once(
@@ -352,11 +361,6 @@ async fn apply_trade_once(
 
     if let Err(error) = tx.commit().await {
         return ProcessOutcome::DatabaseError(error.to_string());
-    }
-
-    #[cfg(feature = "execute")]
-    if matches!(source, "activity_ws" | "activity_backfill") {
-        crate::copytrading::timing::observe(&canonical_event_key);
     }
 
     ProcessOutcome::Ingested {

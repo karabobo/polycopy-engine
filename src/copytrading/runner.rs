@@ -72,8 +72,8 @@ use super::{
     reconcile::CopyExecution,
 };
 
-/// The wakeup and execution-feed health source the runner blocks on when it has no
-/// work. Object safe so the real ingest guard and a test double are
+/// The ingestion hint and health source used when the runner has idle lanes.
+/// Object safe so the real ingest guard and a test double are
 /// interchangeable.
 pub trait RunnerWakeup: Send + Sync {
     /// True when either execution feed is healthy. All-source loss pauses
@@ -81,6 +81,8 @@ pub trait RunnerWakeup: Send + Sync {
     fn execution_available(&self) -> bool;
     /// True once both independent ingestion supervisors have stopped.
     fn ingestion_finished(&self) -> bool;
+    /// Cancellation-safe wait for a coalesced work hint or the supplied timeout.
+    /// Without a hint, implementations must wait rather than immediately return.
     fn wait_for_work(
         &self,
         tick: Duration,
@@ -265,10 +267,8 @@ struct Scheduler {
     executed: Vec<i64>,
     consecutive: u32,
     last_polls: Option<tokio::time::Instant>,
-    /// When the ledger was last re-read. Bounds how often an *idle* lane is
-    /// allowed to wake up and look for work that arrived while every other
-    /// lane was busy, so the loop cannot spin on a wakeup that reports
-    /// nothing.
+    /// When the ledger was last re-read. Sets the fallback scan deadline;
+    /// an ingestion hint may request an earlier scan of an idle lane.
     last_select: Option<tokio::time::Instant>,
     /// When the supervision timer last fired. The supervisor itself is
     /// called at the top of every loop iteration; the timer arm exists
@@ -770,6 +770,7 @@ where
                 continue;
             };
             state.busy_shards.insert(shard);
+            let dispatched_at = tokio::time::Instant::now();
             let task = tokio::spawn(async move {
                 // A fresh collateral cache per operation. A longer lived cache
                 // shared by all workers would serve a figure the account has
@@ -777,7 +778,7 @@ where
                 // intent that read it.
                 let balance = Arc::clone(&deps.balance);
                 let collateral = TickCollateralCache::new(balance.as_ref());
-                execute_owned(deps, &collateral, owner).await
+                execute_owned(deps, &collateral, owner, dispatched_at).await
             });
             state.hot.push(Box::pin(async move { (shard, intent_id, task.await) }));
             dispatched = true;
@@ -832,12 +833,8 @@ where
     /// soon as it fails, not after its whole batch drains, and a freed lane is
     /// refilled on the very next dispatch.
     ///
-    /// With `allow_redispatch`, an idle lane also races a `tick`-paced
-    /// re-read of the ledger against the next completion. That is what lets a
-    /// signal which arrived while every other lane was busy reach an idle
-    /// lane without waiting for the slow one to finish. The pacing is what
-    /// keeps a wakeup that finds nothing new from turning the loop into a
-    /// spin.
+    /// With `allow_redispatch`, an idle lane also listens for ingestion hints.
+    /// The tick-paced fallback still discovers durable work if a hint is lost.
     async fn complete_next(
         &self,
         state: &mut Scheduler,
@@ -846,14 +843,9 @@ where
         // Hot work wins a tie so a steady stream of resting-order lookups
         // cannot starve submissions.
         //
-        // When at least one lane is idle the select races the next completion
-        // against a `tick`-paced re-read of the ledger. Without the timer
-        // arm, a slow in-flight submit would block the loop from noticing a
-        // signal that arrived mid-drain: the select would only wake on the
-        // slow submit's reply. With it, the idle lane re-reads on every tick
-        // and picks up the new signal even if the slow one is still in
-        // flight. The `tick` keeps a wakeup that finds nothing new from
-        // turning into a spin.
+        // Hints never contain executable work: every wake returns through
+        // supervision and ledger selection. Notify coalesces repeated hints;
+        // the remaining scan interval is used when no hint is pending.
         let has_idle_lane =
             (state.busy_shards.len() as u32) < self.deps.settings.lane_count;
         let next_select_at = state
@@ -871,7 +863,9 @@ where
         // not after the next completion.
         let supervise_at = tokio::time::Instant::now() + self.deps.settings.tick;
         let step = if allow_redispatch && has_idle_lane {
-            let wakeup = tokio::time::sleep_until(next_select_at);
+            let wakeup = self.wakeup.wait_for_work(
+                next_select_at.saturating_duration_since(tokio::time::Instant::now()),
+            );
             let supervise_tick = tokio::time::sleep_until(supervise_at);
             tokio::pin!(wakeup);
             tokio::pin!(supervise_tick);
@@ -1136,7 +1130,7 @@ enum Step {
         intent_id: i64,
         result: Result<OrchestrateOutcome, OrchestrateError>,
     },
-    /// Nothing completed within the tick-paced window: go re-read the ledger
+    /// An ingestion hint or the fallback timer fired: re-read the ledger
     /// so an idle lane can pick up work that arrived while the others were
     /// busy.
     Redispatch,
@@ -1172,6 +1166,7 @@ async fn execute_owned<B, E, F, H, M>(
     deps: Arc<LaneDeps<B, E, F, H, M>>,
     collateral: &TickCollateralCache<'_, B>,
     owner: IntentOwner,
+    dispatched_at: tokio::time::Instant,
 ) -> Result<OrchestrateOutcome, OrchestrateError>
 where
     B: StrictAccountBalanceReader + Send + Sync + 'static,
@@ -1191,14 +1186,15 @@ where
         return Ok(OrchestrateOutcome::NotClaimed);
     }
 
-    // Queue time is everything between being dispatched and being allowed to
-    // execute. It is recorded here, in the dispatcher, because the
+    // Queue time covers the serialization guards; dispatch/task/identity
+    // setup is recorded separately. It is measured here because the
     // instrumented future does not exist yet: this wait is a different thing
     // from any stage inside the order's own work, and conflating the two is
     // how a queueing regression hides inside a latency number.
     let queued_at = tokio::time::Instant::now();
     let token_guard = deps.registry.token_guard(identity.account_id, &identity.token_id);
     let _token = token_guard.lock().await;
+    let token_acquired = tokio::time::Instant::now();
 
     // The same-market guard is taken unconditionally. Tying it to *this*
     // intent's own `balance_within_market` snapshot was wrong: an intent
@@ -1212,9 +1208,14 @@ where
         .market_guard(identity.account_id, identity.leader_id, &identity.condition_id);
     let _market = market_guard.lock().await;
 
-    super::timing::record_queue_wait(intent_id, queued_at.elapsed());
+    let marks = super::timing::DispatchMarks {
+        dispatched: dispatched_at,
+        guards_started: queued_at,
+        token_acquired,
+        market_acquired: tokio::time::Instant::now(),
+    };
 
-    execute_one_intent_with_marker(
+    super::timing::with_dispatch(marks, execute_one_intent_with_marker(
         &deps.pool,
         collateral,
         deps.execution.as_ref(),
@@ -1223,7 +1224,7 @@ where
         deps.marker.as_ref(),
         intent_id,
         Utc::now(),
-    )
+    ))
     .await
 }
 
@@ -1541,8 +1542,8 @@ where
     work().await
 }
 
-/// Wakeup source that never blocks. Used by a caller that drives rounds
-/// itself (tests, and any operator tool that wants one deterministic pass).
+/// Timer-only fallback for callers without an ingestion notification source.
+/// A one-shot round does not wait; continuous operation still needs pacing.
 struct ImmediateWakeup;
 
 impl RunnerWakeup for ImmediateWakeup {
@@ -1554,8 +1555,8 @@ impl RunnerWakeup for ImmediateWakeup {
         false
     }
 
-    fn wait_for_work(&self, _tick: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        Box::pin(async {})
+    fn wait_for_work(&self, tick: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(tokio::time::sleep(tick))
     }
 }
 
