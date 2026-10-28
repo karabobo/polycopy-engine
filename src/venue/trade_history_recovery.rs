@@ -102,6 +102,7 @@ pub enum TradeHistoryRecoveryError {
     UnsupportedOrderType,
     MissingOrderFingerprint,
     MissingMakerOrderId,
+    UnsettledMakerTrade,
     InvalidSignedOrderJson,
     ConflictingDuplicateTrade { trade_id: String },
     Query(StrictTradeHistoryError),
@@ -127,6 +128,7 @@ impl std::fmt::Display for TradeHistoryRecoveryError {
                 formatter,
                 "prepared envelope has no precomputed taker-order identifier"
             ),
+            Self::UnsettledMakerTrade => write!(formatter, "exact maker order has unsettled or failed trades; reconciliation required"),
             Self::MissingMakerOrderId => write!(
                 formatter,
                 "no persisted maker order ID was supplied to match against trade history"
@@ -356,16 +358,15 @@ pub fn recover_gtd_maker_order_from_trades(
             continue;
         }
 
-        if trade.role != AccountTradeRole::Maker
-            || !matches!(
-                trade.status,
-                AccountTradeStatus::Matched
-                    | AccountTradeStatus::Mined
-                    | AccountTradeStatus::Confirmed
-            )
-            || !window.contains(trade.match_time)
-        {
+        if trade.role != AccountTradeRole::Maker || !window.contains(trade.match_time) {
             continue;
+        }
+        // Do not finalize even the confirmed subset while another exact-order
+        // member may settle, retry, or needs independent failure evidence.
+        if trade.maker_orders.iter().any(|fill| fill.order_id == maker_order_id)
+            && trade.status != AccountTradeStatus::Confirmed
+        {
+            return Err(TradeHistoryRecoveryError::UnsettledMakerTrade);
         }
 
         for fill in &trade.maker_orders {

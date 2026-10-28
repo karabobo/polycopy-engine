@@ -1151,7 +1151,7 @@ mod tests {
                 .single()
                 .expect("timestamp must be valid"),
             role: AccountTradeRole::Maker,
-            status: AccountTradeStatus::Matched,
+            status: AccountTradeStatus::Confirmed,
             maker_orders,
         }
     }
