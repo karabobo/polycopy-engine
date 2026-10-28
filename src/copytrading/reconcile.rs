@@ -1642,6 +1642,22 @@ mod tests {
             trade_history_window(), &[trade]), Ok(TradeHistoryLookup::NotFound));
     }
 
+    #[test]
+    fn gtd_settlement_unresolved_member_must_not_finalize_confirmed_subset() {
+        for status in [AccountTradeStatus::Matched, AccountTradeStatus::Mined,
+            AccountTradeStatus::Retrying, AccountTradeStatus::Failed, AccountTradeStatus::Unknown] {
+            let mut confirmed = maker_role_trade("settled", AccountTradeSide::Buy,
+                vec![maker_fill("maker-a", Decimal::new(3, 0), Decimal::new(49, 2))], 1);
+            confirmed.status = AccountTradeStatus::Confirmed;
+            let mut unresolved = maker_role_trade("unresolved", AccountTradeSide::Buy,
+                vec![maker_fill("maker-a", Decimal::new(2, 0), Decimal::new(49, 2))], 2);
+            unresolved.status = status;
+            assert!(recover_gtd_maker_order_from_trades(&gtd_envelope(42), "maker-a",
+                trade_history_window(), &[confirmed, unresolved]).is_err(),
+                "unresolved or failed settlement must retain the obligation, not finalize a subset");
+        }
+    }
+
     // GTD/post-only maker-fill matcher
     // (docs/poll-resting-gtd-404-permanently-blocks-startup.md, "the
     // load-bearing gap"). Mirrors the FAK matcher's test structure above,
