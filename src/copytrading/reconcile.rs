@@ -2633,6 +2633,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gtd_settlement_operator_recovery_keeps_failed_and_pending_cases_open() {
+        for status in [AccountTradeStatus::Matched, AccountTradeStatus::Failed] {
+            let db = TestDb::new().await;
+            let intent_id = seed_intent(&db).await;
+            let gtd = gtd_envelope(42);
+            load_or_prepare_attempt(&db, intent_id, 1, &gtd).await.unwrap();
+            let attempt_id: i64 = sqlx::query_scalar("SELECT id FROM order_attempts WHERE intent_id=?")
+                .bind(intent_id).fetch_one(&*db).await.unwrap();
+            sqlx::query("UPDATE order_attempts SET status='accepted',submission_started_at=?,venue_order_id=? WHERE id=?")
+                .bind(trade_history_window().after().to_rfc3339()).bind(&gtd.expected_taker_order_id)
+                .bind(attempt_id).execute(&*db).await.unwrap();
+            mark_attempt_gtd_lookup_failed(&db,intent_id,attempt_id,"synthetic settlement gap").await.unwrap();
+            let mut trade=maker_role_trade("member",AccountTradeSide::Buy,
+                vec![maker_fill(&gtd.expected_taker_order_id,Decimal::from(2),Decimal::new(49,2))],1);
+            trade.status=status;
+            let reader=FakeTradeHistoryReader {reply:FakeTradeHistoryReply::Trades(vec![trade])};
+            assert!(inspect_uncertain_attempt_for_operator(&db,&reader,1,attempt_id,
+                trade_history_window().before()).await.is_err());
+            let state:(String,String)=sqlx::query_as("SELECT status,accounted_filled_qty FROM order_attempts WHERE id=?")
+                .bind(attempt_id).fetch_one(&*db).await.unwrap();
+            assert_eq!(state,("uncertain".into(),"0".into()));
+            let cases:i64=sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE order_attempt_id=? AND resolved_at IS NULL")
+                .bind(attempt_id).fetch_one(&*db).await.unwrap();
+            assert_eq!(cases,1);
+        }
+    }
+
+    #[tokio::test]
     async fn a_promoted_gtd_attempt_with_a_matching_maker_fill_is_recovered() {
         let db = TestDb::new().await;
         let intent_id = seed_intent(&db).await;

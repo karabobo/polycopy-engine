@@ -2221,6 +2221,13 @@ fn receipt_from_terminal_order_state(
             state.status, state.order_id.0
         ));
     }
+    if envelope.order_type == "GTD" {
+        let requested = envelope.size.parse::<Decimal>().map_err(|_| "invalid GTD size")?;
+        // An order's matched shares are not its USDC principal. Leave the
+        // entire funding obligation for independent cash reconciliation.
+        return OrderReceipt::from_expired_gtd_shares(requested, state.size_matched)
+            .map_err(|error| error.to_string());
+    }
     // FAK order status proves shares, not actual USDC spent. Require
     // authenticated fills for FAK BUY; preserve the existing GTD recovery.
     if envelope.order_type == "FAK" && envelope.side == "BUY" {

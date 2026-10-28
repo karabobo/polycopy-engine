@@ -304,14 +304,30 @@ impl CopyExecution for IntlClobCopyAdapter {
         order_id: &OrderId,
     ) -> impl std::future::Future<Output = Result<VenueOrderState, String>> + Send {
         let client = self.client.clone();
+        let read = self.read.clone();
         let order_id_owned = order_id.0.clone();
         async move {
             let response = client
                 .order(&order_id_owned)
                 .await
                 .map_err(|error| error.to_string())?;
+            let mut gtd_settlement = crate::venue::types::GtdSettlement::Unverified;
+            // Only resting-order polling/recovery reaches this read. The
+            // signal-to-submit path and FAK submit response remain unchanged.
+            if response.order_type == polymarket_client_sdk_v2::clob::types::OrderType::GTD
+                && matches!(response.status.to_string().to_ascii_lowercase().as_str(),
+                    "matched" | "filled" | "confirmed" | "mined" | "canceled" | "cancelled" | "expired")
+            {
+                let token = OutcomeTokenId::from_str(&response.asset_id.to_string())
+                    .map_err(|error| error.to_string())?;
+                let after = response.created_at.checked_sub_signed(chrono::Duration::seconds(1))
+                    .ok_or("invalid GTD creation time")?;
+                let trades = read.trades_between_unfiltered(&token, after, chrono::Utc::now()).await
+                    .map_err(|error| error.to_string())?;
+                gtd_settlement = crate::venue::gtd_settlement::verify_order_trades(&response, &trades);
+            }
             Ok(VenueOrderState {
-                gtd_settlement: crate::venue::types::GtdSettlement::Unverified,
+                gtd_settlement,
                 order_id: OrderId(response.id),
                 status: format!("{}", response.status),
                 size_matched: response.size_matched,

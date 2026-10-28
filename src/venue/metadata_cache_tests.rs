@@ -199,3 +199,65 @@ async fn warmed_signing_client_builds_and_signs_without_network_calls() {
     server.join().unwrap();
     if let Err(panic) = result { std::panic::resume_unwind(panic); }
 }
+
+#[tokio::test]
+async fn gtd_settlement_authenticated_poll_consumes_all_unfiltered_pages_and_keeps_errors() {
+    use crate::venue::types::GtdSettlement;
+    for (status, expected) in [("CONFIRMED", Some(GtdSettlement::Confirmed)),
+        ("FAILED", Some(GtdSettlement::Failed)), ("MATCHED", Some(GtdSettlement::Pending)),
+        ("MINED", Some(GtdSettlement::Pending)), ("RETRYING", Some(GtdSettlement::Pending)),
+        ("HTTP_ERROR", None)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut requests = Vec::new();
+            while requests.len() < 3 && std::time::Instant::now() < deadline {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(1)); continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+                let bytes = read_request_headers(&mut stream).unwrap();
+                let request = String::from_utf8_lossy(&bytes).into_owned();
+                let index = requests.len();
+                requests.push(request);
+                let address = "0x1111111111111111111111111111111111111111";
+                let owner = "00000000-0000-0000-0000-000000000001";
+                let market = format!("0x{}", "00".repeat(32));
+                let body = if index == 0 { serde_json::json!({
+                    "id":"maker-a","status":"MATCHED","owner":owner,"maker_address":address,
+                    "market":market,"asset_id":"123456","side":"BUY","original_size":"10",
+                    "size_matched":"5","price":"0.50","associate_trades":["a","b"],"outcome":"YES",
+                    "created_at":1700000000,"expiration":"1700000300","order_type":"GTD"
+                }) } else { serde_json::json!({"data":[{
+                    "id":if index==1 {"a"} else {"b"},"taker_order_id":"other","market":market,
+                    "asset_id":"654321","side":"BUY","size":"100","fee_rate_bps":"0","price":"0.50",
+                    "status":if index==1 || status=="HTTP_ERROR" {"CONFIRMED"} else {status},
+                    "match_time":"1700000001","last_update":"1700000002","outcome":"NO","bucket_index":0,
+                    "owner":owner,"maker_address":address,"trader_side":"MAKER","transaction_hash":"",
+                    "maker_orders":[{"order_id":"maker-a","owner":owner,"maker_address":address,
+                        "matched_amount":if index==1 {"3"} else {"2"},"price":"0.50","fee_rate_bps":"0",
+                        "asset_id":"123456","outcome":"YES","side":"BUY"}]
+                }],"limit":1,"count":1,"next_cursor":if index==1 {"second"} else {"LTE="}}) }.to_string();
+                let http = if index==2 && status=="HTTP_ERROR" {"503 Service Unavailable"} else {"200 OK"};
+                write!(stream,"HTTP/1.1 {http}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+            requests
+        });
+        let signer = PrivateKeySigner::random().with_chain_id(Some(POLYGON));
+        let credentials = Credentials::new(Default::default(),"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),"test".into());
+        let client=Client::new(&host,Config::default()).unwrap().authentication_builder(&signer)
+            .credentials(credentials).authenticate().await.unwrap();
+        let adapter=IntlClobCopyAdapter {read:IntlClobReadAdapter::new(client.clone()),client,signer,
+            funder:None,signature_type:SignatureType::Eoa,markets:Default::default()};
+        let result = adapter.order_for_receipt(&OrderId("maker-a".into())).await;
+        let requests=server.join().unwrap();
+        assert_eq!(requests.len(),3,"every associated trade must be examined");
+        assert!(requests[0].starts_with("GET /data/order/maker-a "));
+        assert!(requests[1..].iter().all(|r| r.starts_with("GET /data/trades?") && !r.contains("asset_id=")));
+        assert!(requests[2].contains("next_cursor=second"));
+        match expected {Some(evidence)=>assert_eq!(result.unwrap().gtd_settlement,evidence),None=>assert!(result.is_err())}
+    }
+}

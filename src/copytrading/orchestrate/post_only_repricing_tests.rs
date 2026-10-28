@@ -865,30 +865,53 @@ async fn direct_reprice_full_fill_recovers_as_completed_after_confirmation_crash
     assert_eq!(held.parse::<Decimal>().unwrap(), Decimal::new(240, 2));
 }
 
-async fn settlement_observation(db: &TestDb, id: i64, venue: &FakeVenue,
-    status: &str, settlement: crate::venue::types::GtdSettlement) {
+async fn settlement_observation(
+    db: &TestDb,
+    id: i64,
+    venue: &FakeVenue,
+    status: &str,
+    settlement: crate::venue::types::GtdSettlement,
+) {
     let attempt = load_latest_attempt(&db.pool, id).await.unwrap().unwrap();
     *venue.order_lookup_result.lock().unwrap() = Some(Ok(VenueOrderState {
         order_id: OrderId(attempt.envelope.expected_taker_order_id),
-        status: status.into(), size_matched: Decimal::from(3), gtd_settlement: settlement,
+        status: status.into(),
+        size_matched: Decimal::from(3),
+        gtd_settlement: settlement,
     }));
 }
 
 async fn outstanding_cash(db: &TestDb, id: i64) -> String {
     sqlx::query_scalar("SELECT amount FROM shared_funding_holds WHERE intent_id=?")
-        .bind(id).fetch_one(&db.pool).await.unwrap()
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
 }
 
 async fn assert_no_settlement_accounting(db: &TestDb, id: i64, held: &str) {
-    let quantities: Vec<String> = sqlx::query_scalar("SELECT accounted_filled_qty FROM order_attempts WHERE intent_id=?")
-        .bind(id).fetch_all(&db.pool).await.unwrap();
-    assert!(quantities.iter().all(|q| q.parse::<Decimal>().unwrap().is_zero()));
+    let quantities: Vec<String> =
+        sqlx::query_scalar("SELECT accounted_filled_qty FROM order_attempts WHERE intent_id=?")
+            .bind(id)
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert!(quantities
+        .iter()
+        .all(|q| q.parse::<Decimal>().unwrap().is_zero()));
     let lots: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM position_lots WHERE qty != '0'")
-        .fetch_one(&db.pool).await.unwrap();
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
     assert_eq!(lots, 0, "unsettled fills must not create sellable lots");
     assert_eq!(outstanding_cash(db, id).await, held);
-    let retired: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shared_funding_receipts WHERE intent_id=? AND retired != 0")
-        .bind(id).fetch_one(&db.pool).await.unwrap();
+    let retired: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM shared_funding_receipts WHERE intent_id=? AND retired != 0",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
     assert_eq!(retired, 0);
 }
 
@@ -900,7 +923,9 @@ async fn gtd_settlement_poll_retains_failed_pending_and_unverified_obligations()
         step(&db, id, &venue, Utc::now()).await;
         let held = outstanding_cash(&db, id).await;
         settlement_observation(&db, id, &venue, "MATCHED", evidence).await;
-        poll_accepted_gtd_intent(&db.pool, &venue, id, Utc::now()).await.unwrap();
+        poll_accepted_gtd_intent(&db.pool, &venue, id, Utc::now())
+            .await
+            .unwrap();
         assert_no_settlement_accounting(&db, id, &held).await;
         assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
     }
@@ -931,22 +956,41 @@ async fn gtd_settlement_pending_survives_restart_and_confirmed_fill_is_applied_o
     step(&db, id, &venue, Utc::now()).await;
     let held = outstanding_cash(&db, id).await;
     settlement_observation(&db, id, &venue, "MATCHED", Pending).await;
-    poll_accepted_gtd_intent(&db.pool, &venue, id, Utc::now()).await.unwrap();
+    poll_accepted_gtd_intent(&db.pool, &venue, id, Utc::now())
+        .await
+        .unwrap();
     assert_no_settlement_accounting(&db, id, &held).await;
     db.pool.close().await;
     db.pool = open_and_migrate(&db.path).await.unwrap();
-    crate::copytrading::shared_funding::recover_after_restart(&db.pool).await.unwrap();
-    poll_accepted_gtd_intent(&db.pool, &venue, id, Utc::now()).await.unwrap();
+    crate::copytrading::shared_funding::recover_after_restart(&db.pool)
+        .await
+        .unwrap();
+    poll_accepted_gtd_intent(&db.pool, &venue, id, Utc::now())
+        .await
+        .unwrap();
     assert_no_settlement_accounting(&db, id, &held).await;
     settlement_observation(&db, id, &venue, "MATCHED", Confirmed).await;
-    let fetched = fetch_accepted_gtd_status(&db.pool, &venue, id).await.unwrap().unwrap();
-    assert_eq!(apply_gtd_status(&db.pool, fetched.clone(), Utc::now()).await.unwrap(),
-        OrchestrateOutcome::Filled { filled_qty: Decimal::from(3) });
+    let fetched = fetch_accepted_gtd_status(&db.pool, &venue, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        apply_gtd_status(&db.pool, fetched.clone(), Utc::now())
+            .await
+            .unwrap(),
+        OrchestrateOutcome::Filled {
+            filled_qty: Decimal::from(3)
+        }
+    );
     db.pool.close().await;
     db.pool = open_and_migrate(&db.path).await.unwrap();
-    apply_gtd_status(&db.pool, fetched, Utc::now()).await.unwrap();
+    apply_gtd_status(&db.pool, fetched, Utc::now())
+        .await
+        .unwrap();
     let qty: String = sqlx::query_scalar("SELECT qty FROM position_lots")
-        .fetch_one(&db.pool).await.unwrap();
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
     assert_eq!(qty.parse::<Decimal>().unwrap(), Decimal::from(3));
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
 }
@@ -960,7 +1004,9 @@ async fn gtd_settlement_terminal_recovery_refuses_unverified_order_totals() {
     for evidence in [Pending, Failed, Unverified] {
         let observation = VenueOrderState {
             order_id: OrderId(attempt.envelope.expected_taker_order_id.clone()),
-            status: "MATCHED".into(), size_matched: Decimal::from(3), gtd_settlement: evidence,
+            status: "MATCHED".into(),
+            size_matched: Decimal::from(3),
+            gtd_settlement: evidence,
         };
         assert!(receipt_from_terminal_order_state(&attempt.envelope, &observation).is_err());
     }
@@ -973,9 +1019,140 @@ async fn gtd_settlement_recovery_does_not_treat_shares_as_cash_principal() {
     let attempt = load_latest_attempt(&db.pool, id).await.unwrap().unwrap();
     let observation = VenueOrderState {
         order_id: OrderId(attempt.envelope.expected_taker_order_id.clone()),
-        status: "MATCHED".into(), size_matched: Decimal::from(3),
+        status: "MATCHED".into(),
+        size_matched: Decimal::from(3),
         gtd_settlement: crate::venue::types::GtdSettlement::Confirmed,
     };
     let receipt = receipt_from_terminal_order_state(&attempt.envelope, &observation).unwrap();
-    assert_eq!(receipt.executed_principal(), None, "confirmed shares alone cannot retire a cash obligation");
+    assert_eq!(
+        receipt.executed_principal(),
+        None,
+        "confirmed shares alone cannot retire a cash obligation"
+    );
+}
+
+#[tokio::test]
+async fn gtd_settlement_cancel_restart_keeps_old_cash_and_accounts_once_with_gate_closed() {
+    use crate::venue::types::GtdSettlement::*;
+    let (mut db, id, venue) = fixture().await;
+    let start = Utc::now();
+    request_cancel(&db, id, &venue, start).await;
+    let held = outstanding_cash(&db, id).await;
+    settlement_observation(&db, id, &venue, "CANCELED", Pending).await;
+    step(&db, id, &venue, start + chrono::Duration::seconds(4)).await;
+    assert_no_settlement_accounting(&db, id, &held).await;
+    db.pool.close().await;
+    db.pool = open_and_migrate(&db.path).await.unwrap();
+    crate::copytrading::shared_funding::recover_after_restart(&db.pool)
+        .await
+        .unwrap();
+    settlement_observation(&db, id, &venue, "CANCELED", Confirmed).await;
+    let fetched = fetch_accepted_gtd_status(&db.pool, &venue, id)
+        .await
+        .unwrap()
+        .unwrap();
+    let attempt_id = fetched.attempt_id;
+    for _ in 0..2 {
+        post_only_repricing::apply_with_repricing(
+            &db.pool,
+            &FixedBalance(Decimal::from(100)),
+            &venue,
+            &venue,
+            &StandardSubmitAttemptMarker::default(),
+            fetched.clone(),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    }
+    let quantity: String = sqlx::query_scalar("SELECT qty FROM position_lots")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(quantity.parse::<Decimal>().unwrap(), Decimal::from(3));
+    let old_cash: String = sqlx::query_scalar(
+        "SELECT amount FROM post_only_cancel_holds WHERE attempt_id=? AND retired=0",
+    )
+    .bind(attempt_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(old_cash, held);
+    assert_eq!(
+        venue.submit_count.load(Ordering::SeqCst),
+        1,
+        "closed funding gate forbids replacement after restart"
+    );
+}
+
+#[tokio::test]
+async fn gtd_settlement_cancel_accounting_failure_rolls_back_before_replay() {
+    let (db, id, venue) = fixture().await;
+    let start = Utc::now();
+    request_cancel(&db, id, &venue, start).await;
+    let held = outstanding_cash(&db, id).await;
+    settlement_observation(
+        &db,
+        id,
+        &venue,
+        "CANCELED",
+        crate::venue::types::GtdSettlement::Confirmed,
+    )
+    .await;
+    let fetched = fetch_accepted_gtd_status(&db.pool, &venue, id)
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("CREATE TRIGGER fail_settlement BEFORE INSERT ON position_lots BEGIN SELECT RAISE(ABORT, 'injected accounting failure'); END")
+        .execute(&db.pool).await.unwrap();
+    let result = post_only_repricing::apply_with_repricing(
+        &db.pool,
+        &FixedBalance(Decimal::from(100)),
+        &venue,
+        &venue,
+        &StandardSubmitAttemptMarker::default(),
+        fetched.clone(),
+        Utc::now(),
+    )
+    .await;
+    assert!(result.is_err());
+    assert_no_settlement_accounting(&db, id, &held).await;
+    let phase: String =
+        sqlx::query_scalar("SELECT phase FROM post_only_repricing WHERE intent_id=?")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(phase, "cancel_pending");
+    sqlx::query("DROP TRIGGER fail_settlement")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        post_only_repricing::apply_with_repricing(
+            &db.pool,
+            &FixedBalance(Decimal::from(100)),
+            &venue,
+            &venue,
+            &StandardSubmitAttemptMarker::default(),
+            fetched.clone(),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    }
+    let qty: String = sqlx::query_scalar("SELECT qty FROM position_lots")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(qty.parse::<Decimal>().unwrap(), Decimal::from(3));
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst), 2);
+    let old_cash: String = sqlx::query_scalar(
+        "SELECT amount FROM post_only_cancel_holds WHERE attempt_id=? AND retired=0",
+    )
+    .bind(fetched.attempt_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(old_cash, held);
 }
