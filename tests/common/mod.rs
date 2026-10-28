@@ -725,6 +725,7 @@ impl CopyExecution for FakeVenue {
         let outcome = match self.script.order_lookup_error.lock().expect("script lock").take() {
             Some(detail) => Err(detail),
             None => Ok(VenueOrderState {
+                gtd_settlement: polycopy_engine::venue::types::GtdSettlement::Confirmed,
                 order_id: order_id.clone(),
                 status: self.script.resting_status.clone(),
                 size_matched: *self.script.resting_matched.lock().expect("script lock"),

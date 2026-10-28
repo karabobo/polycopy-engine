@@ -818,6 +818,7 @@ impl CopyExecution for FakeVenue {
                 return result;
             }
             Ok(crate::venue::types::VenueOrderState {
+                gtd_settlement: crate::venue::types::GtdSettlement::Confirmed,
                 order_id,
                 status,
                 size_matched: size_override.unwrap_or_else(|| Decimal::new(5, 0)),
@@ -4055,6 +4056,7 @@ fn terminal_gtd_buy_is_not_blocked_by_fak_principal_requirement() {
         signed_order_json: "{}".to_owned(),
     };
     let state = crate::venue::types::VenueOrderState {
+                gtd_settlement: crate::venue::types::GtdSettlement::Confirmed,
         order_id: OrderId("0xdead".to_owned()),
         status: "MATCHED".to_owned(),
         size_matched: Decimal::new(5, 0),
@@ -6655,6 +6657,7 @@ async fn direct_post_only_terminal_observation_must_match_the_requested_order() 
     assert_eq!(execute_one_intent(&db, &FixedBalance(Decimal::from(100)),
         &venue, &venue, &EmptyHistory, id, Utc::now()).await.unwrap(), OrchestrateOutcome::Resting);
     *venue.order_lookup_result.lock().unwrap() = Some(Ok(VenueOrderState {
+                gtd_settlement: crate::venue::types::GtdSettlement::Confirmed,
         order_id: OrderId("different-synthetic-order".into()),
         status: "CANCELED".into(), size_matched: Decimal::from(2),
     }));

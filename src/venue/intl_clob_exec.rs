@@ -311,6 +311,7 @@ impl CopyExecution for IntlClobCopyAdapter {
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(VenueOrderState {
+                gtd_settlement: crate::venue::types::GtdSettlement::Unverified,
                 order_id: OrderId(response.id),
                 status: format!("{}", response.status),
                 size_matched: response.size_matched,
