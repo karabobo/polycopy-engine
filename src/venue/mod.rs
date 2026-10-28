@@ -48,3 +48,6 @@ pub use receipt::{OrderReceipt, ReceiptError};
 
 #[cfg(feature = "execute")]
 pub mod signal_evidence;
+
+#[cfg(feature = "execute")]
+mod gtd_settlement;

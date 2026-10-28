@@ -965,3 +965,17 @@ async fn gtd_settlement_terminal_recovery_refuses_unverified_order_totals() {
         assert!(receipt_from_terminal_order_state(&attempt.envelope, &observation).is_err());
     }
 }
+
+#[tokio::test]
+async fn gtd_settlement_recovery_does_not_treat_shares_as_cash_principal() {
+    let (db, id, venue) = fixture().await;
+    step(&db, id, &venue, Utc::now()).await;
+    let attempt = load_latest_attempt(&db.pool, id).await.unwrap().unwrap();
+    let observation = VenueOrderState {
+        order_id: OrderId(attempt.envelope.expected_taker_order_id.clone()),
+        status: "MATCHED".into(), size_matched: Decimal::from(3),
+        gtd_settlement: crate::venue::types::GtdSettlement::Confirmed,
+    };
+    let receipt = receipt_from_terminal_order_state(&attempt.envelope, &observation).unwrap();
+    assert_eq!(receipt.executed_principal(), None, "confirmed shares alone cannot retire a cash obligation");
+}
