@@ -355,3 +355,64 @@ new order-form canaries remain. Health renewal only renews freshness; it never
 credits SELL proceeds, retires cancel holds or updates a baseline. Periodic
 quiescent rebase remains necessary as obligations accumulate; automatic live
 baseline changes and automatic expired-lease recovery are outside this change.
+
+## GTD matched exposure and confirmed settlement
+
+An order's terminal status and `size_matched` describe matching, not necessarily
+successful settlement. Both FAK-first fallback GTDs and direct post-only GTDs
+must verify complete authenticated maker settlement before adding a virtual lot.
+The normal poll obtains all pages of unfiltered authenticated history (the taker
+asset may be complementary), matches the exact maker order, token and side, and
+requires the order's associated trade identities and total matched quantity to
+agree. Identical trade replays count once; conflicts, missing members and malformed
+legs are not confirmation. Only `CONFIRMED` members establish settlement;
+`MATCHED`, `MINED`, and `RETRYING` remain pending. FAK execution is unchanged.
+
+Pending or incomplete evidence leaves the accepted attempt and its funding
+obligation intact. The existing expiry plus five-minute retry bound remains;
+a failed exact-order member, or evidence still unresolved at that bound, opens
+reconciliation without booking even the confirmed subset. This intentionally
+requires independent reconciliation for a mixed confirmed/failed order rather
+than guessing a smaller final quantity. It can delay availability of real shares.
+
+The same boundary applies to GTD recovery and direct-maker cancel confirmation.
+An authenticated cancellation acknowledgement is still necessary, but while
+matched settlement is unresolved this implementation waits before accounting or
+replacement. It therefore never frees a share allowance based on a failed or
+still-retrying member. Once settlement is confirmed, the original target, limit,
+budget and expiry remain authoritative and the old cash hold is retained as before.
+This is a conservative implementation within [ADR 0002](adr/0002-post-only-replacement-evidence.md),
+not permission to weaken its old-obligation rule. GTD recovery never substitutes
+matched shares for USDC principal. SELL proceeds and cash availability still
+require the existing independent cash reconciliation.
+
+Evidence requests run in GTD polling/recovery, not the signal-to-submit path.
+They add authenticated history reads to terminal GTD polls and may increase
+post-trade confirmation latency/API usage. No migration, funding enrollment,
+strategy/configuration change, new order form or production data correction is
+part of this change. Reopening the database, replaying a previously fetched
+observation and recovering after a closed-gate restart do not book twice.
+
+### Historical overstatement correction plan (not implemented)
+
+Do not replay a smaller receipt through the monotone normal finalizer and do not
+replace virtual lots with the wallet's current balance. Neither proves ownership
+or repairs the linked records.
+
+A separately reviewed operator tool should first produce a read-only proposal:
+resolve the exact signed order, complete authenticated trade identities/statuses,
+independent canonical chain fills and cash evidence; reconstruct all subsequent
+BUY/SELL/transfer/redemption activity and leader attribution; compare the original
+receipt, accounted quantity, lots, rolling budgets and any funding obligations.
+Missing or conflicting evidence blocks the proposal. The difference alone is not
+permission to release cash or erase history.
+
+After separate owner authorization, take a consistent backup, stop the engine
+and acquire its lock. Apply a version-checked, idempotent correction in one
+transaction, retaining immutable old/new evidence and updating only the affected
+attempt, attributable lot and independently proven budget/funding differences.
+Reject negative lots, changed source rows, already consumed ownership, or an
+incomplete cash proof. Keep unresolved cash held and safety gates closed; a failed
+transaction must roll back completely. Re-run the whole-history dry run and
+review the resulting invariants before any separate resume/activation decision.
+This branch contains no repair command and performs no historical correction.

@@ -1199,6 +1199,33 @@ where
     }
 }
 
+/// Matching is provisional. Keep the original obligation until all members
+/// settle; a failed member requires independent reconciliation, never a smaller
+/// replacement allowance or a replay of a guessed final receipt.
+async fn defer_unsettled_gtd(
+    pool: &SqlitePool,
+    intent_id: i64,
+    attempt: &AttemptRow,
+    state: &VenueOrderState,
+    now: DateTime<Utc>,
+) -> Result<Option<OrchestrateOutcome>, OrchestrateError> {
+    use crate::venue::types::GtdSettlement;
+    if state.gtd_settlement == GtdSettlement::Confirmed {
+        return Ok(None);
+    }
+    let retry_until = attempt.envelope.expires_at.as_deref()
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+        .and_then(|expiry| expiry.checked_add_signed(chrono::Duration::minutes(5)));
+    if state.gtd_settlement != GtdSettlement::Failed
+        && retry_until.is_some_and(|deadline| now < deadline)
+    {
+        return Ok(Some(OrchestrateOutcome::Resting));
+    }
+    mark_attempt_gtd_lookup_failed(pool, intent_id, attempt.id,
+        "GTD matched quantity lacks complete confirmed settlement; preserve obligations").await?;
+    Ok(Some(OrchestrateOutcome::NeedsReconcile("GTD settlement unresolved")))
+}
+
 async fn poll_resting_gtd(
     pool: &SqlitePool,
     fetched: GtdStatusFetch,
@@ -1273,6 +1300,9 @@ async fn poll_resting_gtd(
         .await
         .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
         return Ok(OrchestrateOutcome::Resting);
+    }
+    if let Some(outcome) = defer_unsettled_gtd(pool, intent_id, &attempt, &state, now).await? {
+        return Ok(outcome);
     }
     if state.size_matched > Decimal::ZERO {
         let requested: Decimal = attempt
@@ -2179,11 +2209,24 @@ fn receipt_from_terminal_order_state(
             state.status, state.order_id.0
         ));
     }
+    if envelope.order_type == "GTD"
+        && (state.order_id.0 != envelope.expected_taker_order_id
+            || state.gtd_settlement != crate::venue::types::GtdSettlement::Confirmed)
+    {
+        return Err("GTD recovery lacks exact-order confirmed settlement".into());
+    }
     if state.size_matched <= Decimal::ZERO {
         return Err(format!(
             "strict order lookup returned terminal status {} but zero matched size for {}",
             state.status, state.order_id.0
         ));
+    }
+    if envelope.order_type == "GTD" {
+        let requested = envelope.size.parse::<Decimal>().map_err(|_| "invalid GTD size")?;
+        // An order's matched shares are not its USDC principal. Leave the
+        // entire funding obligation for independent cash reconciliation.
+        return OrderReceipt::from_expired_gtd_shares(requested, state.size_matched)
+            .map_err(|error| error.to_string());
     }
     // FAK order status proves shares, not actual USDC spent. Require
     // authenticated fills for FAK BUY; preserve the existing GTD recovery.

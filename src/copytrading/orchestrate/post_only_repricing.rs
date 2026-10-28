@@ -191,6 +191,9 @@ pub async fn apply_with_repricing<
                 && s.cancel_ack_ms
                     .is_some_and(|ack| fetched.observed_at.timestamp_millis() > ack)
             {
+                if let Some(outcome) = defer_unsettled_gtd(pool, id, &attempt, &observation, now).await? {
+                    return Ok(outcome);
+                }
                 confirm_cancel(pool, &claimed, &attempt, &s, &observation).await?;
                 return Ok(resume_ready(
                     pool, balance, execution, envelopes, marker, &claimed, now,
@@ -283,8 +286,8 @@ async fn confirm_cancel(
 ) -> Result<(), OrchestrateError> {
     let id = claimed.intent_id;
     let size = dec(&attempt.envelope.size)?;
-    // A terminal matched quantity establishes shares, not exact settled
-    // collateral. Keep the full cash hold; chain evidence supplies principal.
+    // The caller verified complete confirmed settlement for the matched
+    // quantity. Keep the full cash hold; chain evidence supplies principal.
     let receipt = OrderReceipt::new(
         size,
         size,

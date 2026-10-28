@@ -206,7 +206,7 @@ impl IntlClobReadAdapter {
         Ok(trades.into_iter().map(AccountTrade::from).collect())
     }
 
-    /// Operator-only diagnosis: the same authenticated paginated stream,
+    /// Off-path settlement/recovery: the same authenticated paginated stream,
     /// without an asset filter. Do not interpret an empty result as no fill.
     pub async fn trades_between_unfiltered(
         &self,

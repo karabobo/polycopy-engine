@@ -16,13 +16,21 @@ use rust_decimal::Decimal;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OrderId(pub String);
 
-/// The subset of a venue order's state that the orchestrator needs to
-/// decide recovery actions. The `size_matched` field is authoritative for
-/// lot accounting — only a confirmed non-zero `size_matched` on a
-/// terminal status may credit or decrement a virtual lot.
+/// Settlement evidence for a GTD order's complete matched quantity.
+/// Order status alone never establishes this evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GtdSettlement {
+    Unverified,
+    Pending,
+    Failed,
+    Confirmed,
+}
+
+/// Order lifecycle and matched exposure; settlement is a separate fact.
 #[derive(Clone, Debug)]
 pub struct VenueOrderState {
     pub order_id: OrderId,
     pub status: String,
     pub size_matched: Decimal,
+    pub gtd_settlement: GtdSettlement,
 }
