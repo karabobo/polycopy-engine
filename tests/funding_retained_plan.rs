@@ -106,3 +106,14 @@ async fn retained_plan_keeps_all_old_buy_principal_and_never_writes_or_grants_ca
     drop(lock);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn cash_audit_cli_rejects_apply_before_opening_any_database() {
+    let out = Command::new(env!("CARGO_BIN_EXE_funding_control"))
+        .env_remove("POLYCOPY_DB_PATH")
+        .env_remove("POLYCOPY_FUNDING_RPC_URLS")
+        .args(["cash-audit", "1", "--apply"])
+        .output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cash-audit is read-only"));
+}
