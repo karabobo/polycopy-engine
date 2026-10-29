@@ -168,12 +168,42 @@ impl RunnerSettings {
 struct Candidate {
     intent_id: i64,
     shard_id: i64,
+    /// The leader the intent was planned from. The same-market guard is keyed
+    /// by it, so the dispatcher needs it before it can take that guard.
+    leader_id: i64,
     token_id: String,
+    /// The market the intent belongs to. The same-market guard is keyed by
+    /// it, so the dispatcher needs it before it can take that guard.
+    condition_id: String,
     /// Read by the timing attribution stage, which reports BUY and SELL
     /// waits separately.
     #[allow(dead_code)]
     side: String,
     deadline: Option<DateTime<Utc>>,
+}
+
+/// One executable intent the dispatcher may start, with everything the
+/// dispatcher needs to take its guards before the operation begins.
+#[derive(Debug, Clone)]
+struct SelectedHead {
+    shard_id: i64,
+    intent_id: i64,
+    leader_id: i64,
+    token_id: String,
+    condition_id: String,
+    deadline: Option<DateTime<Utc>>,
+}
+
+impl SelectedHead {
+    /// The order key of a head: a missing deadline sorts last, matching the
+    /// ledger query's own `ORDER BY CASE WHEN deadline IS NULL THEN 1 ELSE 0
+    /// END, deadline ASC, id ASC`.
+    fn order_key(&self) -> (u8, DateTime<Utc>, i64) {
+        match self.deadline {
+            Some(deadline) => (0u8, deadline, self.intent_id),
+            None => (1u8, DateTime::<Utc>::MIN_UTC, self.intent_id),
+        }
+    }
 }
 
 /// A `RunnerEvent` is something the operator must be able to see. The binary
@@ -280,6 +310,10 @@ struct Scheduler {
     busy_shards: std::collections::BTreeSet<i64>,
     hot: FuturesUnordered<HotCompletion>,
     polls: FuturesUnordered<PollCompletion>,
+    /// Whether the bounded enhanced scheduler applies to this account in
+    /// this round. It is refreshed by the dispatcher, which is the only
+    /// place that reads the account's funding authority.
+    enhanced: bool,
     events: Vec<RunnerEvent>,
     executed: Vec<i64>,
     consecutive: u32,
@@ -682,10 +716,15 @@ where
     /// anything was dispatched.
     ///
     /// The ledger is re-read only when re-reading can actually admit
-    /// something: an idle lane, or a GTD lookup that has become due. With
-    /// every lane busy this is a no-op, so a drain costs one select per free
-    /// lane rather than one select per completed intent.
+    /// something: free hot capacity, or a GTD lookup that has become due.
+    /// With every slot busy this is a no-op, so a drain costs one select per
+    /// free slot rather than one select per completed intent.
     async fn dispatch(&self, state: &mut Scheduler) -> Result<bool, RunnerError> {
+        // Whether the bounded enhanced scheduler applies is a property of the
+        // account's funding authority. It is consulted once per round, and
+        // only when the operator configured a capacity, so the legacy path
+        // pays nothing for it.
+        state.enhanced = self.enhanced_scheduling().await?;
         if !self.wakeup.execution_available() || !self.deps.gate.admission_is_open() {
             return Ok(false);
         }
@@ -693,8 +732,8 @@ where
         let now = tokio::time::Instant::now();
         let poll_due = self.polls_are_due(state, now);
         let poll_room = self.poll_room(state) > 0;
-        let has_idle_lane = (state.busy_shards.len() as u32) < self.deps.settings.lane_count;
-        if !has_idle_lane && !(poll_due && poll_room) {
+        let has_room = state.hot.len() < self.hot_capacity(state);
+        if !has_room && !(poll_due && poll_room) {
             return Ok(false);
         }
 
@@ -755,7 +794,12 @@ where
             }
         }
         let selection = match retry_local_busy("list_runnable_intents", || {
-            select_work(&self.deps.pool, &self.deps.settings, recovery_only)
+            select_work(
+                &self.deps.pool,
+                &self.deps.settings,
+                recovery_only,
+                state.enhanced,
+            )
         })
         .await
         {
@@ -775,30 +819,39 @@ where
 
         let mut dispatched = false;
 
-        // Fill every idle lane. A shard already running one operation is
-        // skipped, so "one hot operation per lane" is structural rather than
-        // something a queue has to police.
-        for (shard, intent_id) in selection.hot_work {
-            if state.busy_shards.contains(&shard) || !self.deps.gate.admission_is_open() {
-                continue;
+        if state.enhanced {
+            // Fill the hot capacity. Unlike the legacy cut, more than one
+            // operation may run in the same shard: what keeps them apart is
+            // not the shard but the guards each one takes.
+            dispatched |= self.dispatch_enhanced(state, selection.hot_work).await?;
+        } else {
+            // Fill every idle lane. A shard already running one operation is
+            // skipped, so "one hot operation per lane" is structural rather
+            // than something a queue has to police.
+            for head in selection.hot_work {
+                let shard = head.shard_id;
+                let intent_id = head.intent_id;
+                if state.busy_shards.contains(&shard) || !self.deps.gate.admission_is_open() {
+                    continue;
+                }
+                let deps = Arc::clone(&self.deps);
+                let Some(owner) = deps.registry.try_claim_intent(intent_id) else {
+                    continue;
+                };
+                state.busy_shards.insert(shard);
+                let dispatched_at = tokio::time::Instant::now();
+                let task = tokio::spawn(async move {
+                    // A fresh collateral cache per operation. A longer lived
+                    // cache shared by all workers would serve a figure the
+                    // account has since moved past; one per operation cannot
+                    // outlive the intent that read it.
+                    let balance = Arc::clone(&deps.balance);
+                    let collateral = TickCollateralCache::new(balance.as_ref());
+                    execute_owned(deps, &collateral, owner, dispatched_at, None).await
+                });
+                state.hot.push(Box::pin(async move { (shard, intent_id, task.await) }));
+                dispatched = true;
             }
-            let deps = Arc::clone(&self.deps);
-            let Some(owner) = deps.registry.try_claim_intent(intent_id) else {
-                continue;
-            };
-            state.busy_shards.insert(shard);
-            let dispatched_at = tokio::time::Instant::now();
-            let task = tokio::spawn(async move {
-                // A fresh collateral cache per operation. A longer lived cache
-                // shared by all workers would serve a figure the account has
-                // since moved past; one per operation cannot outlive the
-                // intent that read it.
-                let balance = Arc::clone(&deps.balance);
-                let collateral = TickCollateralCache::new(balance.as_ref());
-                execute_owned(deps, &collateral, owner, dispatched_at).await
-            });
-            state.hot.push(Box::pin(async move { (shard, intent_id, task.await) }));
-            dispatched = true;
         }
 
         // Poll throttling happens here, before anything is dispatched. A
@@ -829,6 +882,125 @@ where
             }
         }
 
+        Ok(dispatched)
+    }
+
+    /// How many hot operations may be in flight at once.
+    ///
+    /// The legacy scheduler runs one hot operation per persisted shard. The
+    /// enhanced scheduler runs up to the configured capacity in total, across
+    /// shards. The capacity counts whole hot operations, not venue requests:
+    /// one operation issues its venue calls one after another, so it never
+    /// holds more than one request open at a time.
+    fn hot_capacity(&self, state: &Scheduler) -> usize {
+        if state.enhanced {
+            self.deps
+                .settings
+                .max_inflight_orders
+                .unwrap_or(1)
+                .max(1) as usize
+        } else {
+            self.deps.settings.lane_count.max(1) as usize
+        }
+    }
+
+    /// Whether the bounded enhanced scheduler applies to this account.
+    ///
+    /// It applies only when the operator configured a capacity *and* the
+    /// account holds shared-funding authority. The shared ledger is what makes
+    /// several independent operations safe to fund at the same time; an
+    /// account without it keeps the legacy lane scheduling whatever the
+    /// capacity says.
+    async fn enhanced_scheduling(&self) -> Result<bool, RunnerError> {
+        let Some(capacity) = self.deps.settings.max_inflight_orders else {
+            return Ok(false);
+        };
+        if capacity == 0 {
+            return Ok(false);
+        }
+        Ok(
+            super::shared_funding::is_enrolled(&self.deps.pool, self.deps.settings.account_id)
+                .await
+                .map_err(RunnerError::Other)?,
+        )
+    }
+
+    /// Starts as many independent operations as the hot capacity allows.
+    ///
+    /// Each operation takes its guards *before* it starts, and it takes them
+    /// in the order ownership, token, same-market. A guard that is already
+    /// held is never waited for: the candidate is skipped and the dispatcher
+    /// moves on to the next one, and everything acquired so far is released
+    /// on the way out. That is what keeps the scheduler from parking a waiter
+    /// on a lock and what keeps an unrelated intent from queueing behind a
+    /// slow response.
+    async fn dispatch_enhanced(
+        &self,
+        state: &mut Scheduler,
+        heads: Vec<SelectedHead>,
+    ) -> Result<bool, RunnerError> {
+        let capacity = self.hot_capacity(state);
+        let account_id = self.deps.settings.account_id;
+        let mut dispatched = false;
+        for head in heads {
+            if state.hot.len() >= capacity {
+                break;
+            }
+            if !self.deps.gate.admission_is_open() {
+                break;
+            }
+            let deps = Arc::clone(&self.deps);
+            // Ownership first: only one unit of work may own an intent.
+            let Some(owner) = deps.registry.try_claim_intent(head.intent_id) else {
+                continue;
+            };
+            let guards_started = tokio::time::Instant::now();
+            // Then the token guard, then the same-market guard. Both are
+            // taken without waiting, so a contended guard releases what was
+            // already taken and lets independent work start instead.
+            let token_guard = deps.registry.token_guard(account_id, &head.token_id);
+            let Ok(token) = token_guard.clone().try_lock_owned() else {
+                continue;
+            };
+            let token_acquired = tokio::time::Instant::now();
+            let market_guard =
+                deps.registry.market_guard(account_id, head.leader_id, &head.condition_id);
+            let Ok(market) = market_guard.clone().try_lock_owned() else {
+                continue;
+            };
+            let market_acquired = tokio::time::Instant::now();
+            let dispatched_at = guards_started;
+            let marks = super::timing::DispatchMarks {
+                dispatched: dispatched_at,
+                guards_started,
+                token_acquired,
+                market_acquired,
+            };
+            let shard = head.shard_id;
+            let intent_id = head.intent_id;
+            let task = tokio::spawn(async move {
+                // A fresh collateral cache per operation. A longer lived cache
+                // shared by all workers would serve a figure the account has
+                // since moved past; one per operation cannot outlive the
+                // intent that read it.
+                let balance = Arc::clone(&deps.balance);
+                let collateral = TickCollateralCache::new(balance.as_ref());
+                execute_owned(
+                    deps,
+                    &collateral,
+                    owner,
+                    dispatched_at,
+                    Some(HeldGuards {
+                        token,
+                        market,
+                        marks,
+                    }),
+                )
+                .await
+            });
+            state.hot.push(Box::pin(async move { (shard, intent_id, task.await) }));
+            dispatched = true;
+        }
         Ok(dispatched)
     }
 
@@ -863,8 +1035,10 @@ where
         // Hints never contain executable work: every wake returns through
         // supervision and ledger selection. Notify coalesces repeated hints;
         // the remaining scan interval is used when no hint is pending.
-        let has_idle_lane =
-            (state.busy_shards.len() as u32) < self.deps.settings.lane_count;
+        //
+        // "Idle" means free hot capacity: one free lane under the legacy
+        // scheduler, one free slot under the enhanced one.
+        let has_idle_lane = state.hot.len() < self.hot_capacity(state);
         let next_select_at = state
             .last_select
             .map(|last| last + self.deps.settings.tick)
@@ -1184,6 +1358,7 @@ async fn execute_owned<B, E, F, H, M>(
     collateral: &TickCollateralCache<'_, B>,
     owner: IntentOwner,
     dispatched_at: tokio::time::Instant,
+    held: Option<HeldGuards>,
 ) -> Result<OrchestrateOutcome, OrchestrateError>
 where
     B: StrictAccountBalanceReader + Send + Sync + 'static,
@@ -1193,9 +1368,6 @@ where
     M: SubmitAttemptMarker + Send + Sync + 'static,
 {
     let intent_id = owner.intent_id();
-    let Some(identity) = load_intent_identity(&deps.pool, intent_id).await? else {
-        return Ok(OrchestrateOutcome::NotClaimed);
-    };
 
     // Admission closed: the circuit breaker refuses new submissions, but the
     // intent stays in the ledger for recovery rather than being rejected.
@@ -1203,34 +1375,62 @@ where
         return Ok(OrchestrateOutcome::NotClaimed);
     }
 
-    // Queue time covers the serialization guards; dispatch/task/identity
-    // setup is recorded separately. It is measured here because the
-    // instrumented future does not exist yet: this wait is a different thing
-    // from any stage inside the order's own work, and conflating the two is
-    // how a queueing regression hides inside a latency number.
-    let queued_at = tokio::time::Instant::now();
-    let token_guard = deps.registry.token_guard(identity.account_id, &identity.token_id);
-    let _token = token_guard.lock().await;
-    let token_acquired = tokio::time::Instant::now();
+    // The guards this operation holds. The dispatcher may hand them over
+    // already taken -- that is the point of the enhanced scheduler, which
+    // takes them without waiting so a contended guard skips to independent
+    // work instead of parking a waiter on a lock. They must not be taken
+    // again here: taking the same guard twice is either a deadlock or a
+    // silently widened guard, and this function is where the venue call and
+    // the accounting happen.
+    let mut held = held;
+    if held.is_none() {
+        let Some(identity) = load_intent_identity(&deps.pool, intent_id).await? else {
+            return Ok(OrchestrateOutcome::NotClaimed);
+        };
 
-    // The same-market guard is taken unconditionally. Tying it to *this*
-    // intent's own `balance_within_market` snapshot was wrong: an intent
-    // planned while the flag was off -- an older resting order, a SELL, a poll
-    // apply -- would write the opposite token's lots without the guard while a
-    // new balancing intent held it and was sizing from the same rows. The
-    // resource is the confirmed-lot group, so every writer of that group
-    // takes it, whatever its own policy says.
-    let market_guard = deps
-        .registry
-        .market_guard(identity.account_id, identity.leader_id, &identity.condition_id);
-    let _market = market_guard.lock().await;
+        // Queue time covers the serialization guards; dispatch/task/identity
+        // setup is recorded separately. It is measured here because the
+        // instrumented future does not exist yet: this wait is a different
+        // thing from any stage inside the order's own work, and conflating the
+        // two is how a queueing regression hides inside a latency number.
+        let queued_at = tokio::time::Instant::now();
+        let token_guard = deps.registry.token_guard(identity.account_id, &identity.token_id);
+        let token = token_guard.clone().lock_owned().await;
+        let token_acquired = tokio::time::Instant::now();
 
-    let marks = super::timing::DispatchMarks {
-        dispatched: dispatched_at,
-        guards_started: queued_at,
-        token_acquired,
-        market_acquired: tokio::time::Instant::now(),
-    };
+        // The same-market guard is taken unconditionally. Tying it to *this*
+        // intent's own `balance_within_market` snapshot was wrong: an intent
+        // planned while the flag was off -- an older resting order, a SELL, a
+        // poll apply -- would write the opposite token's lots without the guard
+        // while a new balancing intent held it and was sizing from the same
+        // rows. The resource is the confirmed-lot group, so every writer of
+        // that group takes it, whatever its own policy says.
+        let market_guard = deps
+            .registry
+            .market_guard(identity.account_id, identity.leader_id, &identity.condition_id);
+        let market = market_guard.clone().lock_owned().await;
+
+        held = Some(HeldGuards {
+            token,
+            market,
+            marks: super::timing::DispatchMarks {
+                dispatched: dispatched_at,
+                guards_started: queued_at,
+                token_acquired,
+                market_acquired: tokio::time::Instant::now(),
+            },
+        });
+    }
+    let held = held.expect("the guards are taken above when they were not handed over");
+    // The guards stay bound until this function returns: holding them is the
+    // point, and releasing them earlier would let another writer of the same
+    // token or the same confirmed-lot group read a figure this operation has
+    // not written yet.
+    let HeldGuards {
+        token: _token,
+        market: _market,
+        marks,
+    } = held;
 
     super::timing::with_dispatch(marks, execute_one_intent_with_marker(
         &deps.pool,
@@ -1243,6 +1443,19 @@ where
         Utc::now(),
     ))
     .await
+}
+
+/// The guards one operation holds for its whole life, and the timing marks of
+/// the moment they were taken.
+///
+/// The guards are held through the venue call and through the accounting:
+/// releasing them earlier would let another writer of the same token or the
+/// same confirmed-lot group read a figure the first operation has not
+/// written yet.
+struct HeldGuards {
+    token: tokio::sync::OwnedMutexGuard<()>,
+    market: tokio::sync::OwnedMutexGuard<()>,
+    marks: super::timing::DispatchMarks,
 }
 
 impl<B, E, F, H> Runner<B, E, F, H, super::orchestrate::StandardSubmitAttemptMarker>
@@ -1375,7 +1588,9 @@ async fn load_intent_identity(
 #[derive(Debug, Default)]
 struct WorkSelection {
     /// One intent per active shard, with the shard it was persisted under.
-    hot_work: Vec<(i64, i64)>,
+    /// Under the enhanced scheduler this is every eligible head, not one per
+    /// shard.
+    hot_work: Vec<SelectedHead>,
     polls: Vec<i64>,
 }
 
@@ -1387,6 +1602,7 @@ async fn select_work(
     pool: &SqlitePool,
     settings: &RunnerSettings,
     recovery_only: bool,
+    enhanced: bool,
 ) -> Result<WorkSelection, PersistentError> {
     let (poll_ids, mut work_ids) = list_runnable_intents_by_phase(pool, settings.account_id)
         .await
@@ -1408,8 +1624,13 @@ async fn select_work(
     }
     let polls = hydrate(pool, settings, &poll_ids).await?;
     let work = hydrate(pool, settings, &work_ids).await?;
+    let hot_work = if enhanced {
+        pick_expanded_heads(work, settings.lane_count)
+    } else {
+        pick_lane_heads(work, settings.lane_count)
+    };
     Ok(WorkSelection {
-        hot_work: pick_lane_heads(work, settings.lane_count),
+        hot_work,
         polls: polls.into_iter().map(|candidate| candidate.intent_id).collect(),
     })
 }
@@ -1423,15 +1644,20 @@ async fn hydrate(
 ) -> Result<Vec<Candidate>, PersistentError> {
     let mut candidates = Vec::with_capacity(ids.len());
     for id in ids {
-        let row: Option<(i64, i64, String, String, Option<String>, String)> = sqlx::query_as(
-            "SELECT leader_id, shard_id, token_id, side, decision_deadline_at, config_snapshot_json \
-             FROM copy_intents WHERE id = ?",
+        // The leader and the market travel with the intent because the
+        // dispatcher has to key the same-market guard before it starts the
+        // operation. One query, one row per candidate: the round trip count
+        // stays the same as before.
+        let row: Option<(i64, i64, String, String, String, Option<String>, String)> = sqlx::query_as(
+            "SELECT i.leader_id, i.shard_id, i.token_id, i.side, e.condition_id, i.decision_deadline_at, i.config_snapshot_json \
+             FROM copy_intents i JOIN leader_events e ON e.id = i.event_id WHERE i.id = ?",
         )
         .bind(id)
         .fetch_optional(pool)
         .await
         .map_err(|error| PersistentError::Database(error.to_string()))?;
-        let Some((leader_id, shard_id, token_id, side, deadline, snapshot_json)) = row else {
+        let Some((leader_id, shard_id, token_id, side, condition_id, deadline, snapshot_json)) = row
+        else {
             continue;
         };
         if !settings.allowed_leader_ids.contains(&leader_id) {
@@ -1449,7 +1675,9 @@ async fn hydrate(
         candidates.push(Candidate {
             intent_id: *id,
             shard_id,
+            leader_id,
             token_id,
+            condition_id,
             side,
             deadline: deadline
                 .as_deref()
@@ -1460,12 +1688,23 @@ async fn hydrate(
     Ok(candidates)
 }
 
+/// The order key of a candidate: a missing deadline sorts last, matching the
+/// ledger query's own `ORDER BY CASE WHEN deadline IS NULL THEN 1 ELSE 0 END,
+/// deadline ASC, id ASC`. `Option`'s natural order is the opposite, so the key
+/// carries an explicit rank rather than leaning on it.
+fn candidate_order_key(candidate: &Candidate) -> (u8, DateTime<Utc>, i64) {
+    match candidate.deadline {
+        Some(deadline) => (0u8, deadline, candidate.intent_id),
+        None => (1u8, DateTime::<Utc>::MIN_UTC, candidate.intent_id),
+    }
+}
+
 /// Chooses at most one executable intent per shard.
 ///
 /// Within a shard, each token contributes only its queue head (lowest
 /// persisted id) so a later intent for the same token can never overtake an
 /// earlier one; between those heads the earliest deadline wins.
-fn pick_lane_heads(work: Vec<Candidate>, lane_count: u32) -> Vec<(i64, i64)> {
+fn pick_lane_heads(work: Vec<Candidate>, lane_count: u32) -> Vec<SelectedHead> {
     if work.is_empty() {
         return Vec::new();
     }
@@ -1494,22 +1733,64 @@ fn pick_lane_heads(work: Vec<Candidate>, lane_count: u32) -> Vec<(i64, i64)> {
         }
         let head = token_heads
             .into_values()
-            .min_by(|left, right| {
-                // A missing deadline sorts last, matching the ledger query's
-                // own `ORDER BY CASE WHEN deadline IS NULL THEN 1 ELSE 0 END,
-                // deadline ASC, id ASC`. `Option`'s natural order is the
-                // opposite, so the key carries an explicit rank rather than
-                // leaning on it.
-                let key = |candidate: &Candidate| match candidate.deadline {
-                    Some(deadline) => (0u8, deadline, candidate.intent_id),
-                    None => (1u8, DateTime::<Utc>::MIN_UTC, candidate.intent_id),
-                };
-                key(left).cmp(&key(right))
-            })
+            .min_by(|left, right| candidate_order_key(left).cmp(&candidate_order_key(right)))
             .expect("a lane always has at least one candidate");
-        heads.push((shard, head.intent_id));
+        heads.push(SelectedHead {
+            shard_id: shard,
+            intent_id: head.intent_id,
+            leader_id: head.leader_id,
+            token_id: head.token_id,
+            condition_id: head.condition_id,
+            deadline: head.deadline,
+        });
     }
-    heads.sort_unstable();
+    heads.sort_unstable_by_key(|head| (head.shard_id, head.intent_id));
+    heads
+}
+
+/// Chooses every executable intent that may start now, not one per shard.
+///
+/// The legacy cut -- one head per shard -- is what makes a slow response for
+/// one intent hold back an unrelated one in the same shard. The enhanced
+/// scheduler keeps the two rules that make concurrent execution safe and
+/// drops only that cut:
+///
+/// * each token still contributes only its queue head (lowest persisted id),
+///   so a later intent for the same token can never overtake an earlier one;
+/// * a shard outside the active schedule is still never rerouted.
+///
+/// The heads are ordered by the same rule the legacy cut uses inside a shard
+/// (earliest deadline first, a missing deadline last), so the earliest
+/// eligible work starts first and a busy head cannot starve the rest: the
+/// dispatcher simply moves on to the next head it can start.
+fn pick_expanded_heads(work: Vec<Candidate>, lane_count: u32) -> Vec<SelectedHead> {
+    if work.is_empty() {
+        return Vec::new();
+    }
+    let lanes = lane_count.max(1) as i64;
+    let mut token_heads: HashMap<String, Candidate> = HashMap::new();
+    for candidate in work {
+        // A shard outside the active schedule is never rerouted, exactly as
+        // in the legacy cut.
+        if candidate.shard_id < 0 || candidate.shard_id >= lanes {
+            continue;
+        }
+        token_heads
+            .entry(candidate.token_id.clone())
+            .or_insert(candidate);
+    }
+    let mut heads: Vec<SelectedHead> = token_heads
+        .into_values()
+        .map(|candidate| SelectedHead {
+            shard_id: candidate.shard_id,
+            intent_id: candidate.intent_id,
+            leader_id: candidate.leader_id,
+            token_id: candidate.token_id,
+            condition_id: candidate.condition_id,
+            deadline: candidate.deadline,
+        })
+        .collect();
+    heads.sort_by(|left, right| left.order_key().cmp(&right.order_key()));
     heads
 }
 
