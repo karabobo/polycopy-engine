@@ -40,7 +40,7 @@ use rust_decimal::Decimal;
 use sqlx::{Row, SqlitePool};
 
 fn usage() -> &'static str {
-    "usage: funding_control status | retained-plan <account-id> --observed-balance <amount> | enroll <account-id> --collateral <0x…> --history-start-block <n> | maintenance <account-id> | rebase <account-id> [--apply] | health <account-id> [--apply]"
+    "usage: funding_control status | cash-audit <account-id> | retained-plan <account-id> --observed-balance <amount> | enroll <account-id> --collateral <0x…> --history-start-block <n> | maintenance <account-id> | rebase <account-id> [--apply] | health <account-id> [--apply]"
 }
 
 fn arg_value(args: &[String], flag: &str) -> Result<String, String> {
@@ -94,6 +94,18 @@ fn sum_decimal(values: Vec<String>) -> Result<Decimal, String> {
             .ok_or_else(|| "funding sum overflow".to_owned())?;
     }
     Ok(total)
+}
+
+async fn cash_audit_command(args: &[String]) -> Result<(), String> {
+    if args.len() != 3 {
+        return Err("cash-audit is read-only: expected cash-audit <account-id>; no --apply or --collect".into());
+    }
+    let account = account_arg(args)?;
+    let (pool, _lock) = open_for_command(false).await?;
+    let request = capture_reconciliation_read_only(&pool, account).await?;
+    let report = rpc_from_env()?.audit_cash_history(request).await?;
+    println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+    Ok(())
 }
 
 async fn status() -> Result<(), String> {
@@ -375,6 +387,7 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let result = match args.get(1).map(String::as_str) {
         Some("status") => status().await,
+        Some("cash-audit") => cash_audit_command(&args).await,
         Some("retained-plan") => retained_plan_command(&args).await,
         Some("enroll") => enroll_command(&args).await,
         Some("maintenance") => maintenance_command(&args).await,
