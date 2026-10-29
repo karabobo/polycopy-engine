@@ -89,7 +89,10 @@ pub(super) async fn install(
             .iter()
             .find(|m| m.attempt_id == member.owner_attempt_id)
             .ok_or("missing cutover owner")?;
-        if !member.included && obligation.envelope.side=="BUY" && decimal(&owner.retained)?<observed_principal {
+        if !member.included
+            && obligation.envelope.side == "BUY"
+            && decimal(&owner.retained)? < observed_principal
+        {
             return Err("retained cash is below the observed responsibility".into());
         }
         if owner.owner_attempt_id != owner.attempt_id

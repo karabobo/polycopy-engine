@@ -9,7 +9,9 @@
 //! the restart check is preserved rather than bypassed.
 use super::shared_funding::{apply_reconciliation_evidence, capture_reconciliation};
 use crate::venue::{
-    funding_evidence::{CashOrderReader, FundingVenueAudit, ReconciliationRequest, VerifiedReconciliation},
+    funding_evidence::{
+        CashOrderReader, FundingVenueAudit, ReconciliationRequest, VerifiedReconciliation,
+    },
     gtd_chain_evidence::Rpc,
 };
 use rust_decimal::Decimal;
@@ -38,10 +40,8 @@ pub enum ActivationOutcome {
 /// so the startup decision can be tested without live RPCs.
 #[async_trait::async_trait]
 pub trait ReconciliationProver: Send + Sync {
-    async fn prove(
-        &self,
-        request: ReconciliationRequest,
-    ) -> Result<VerifiedReconciliation, String>;
+    async fn prove(&self, request: ReconciliationRequest)
+        -> Result<VerifiedReconciliation, String>;
 }
 
 /// Proves the baseline with two hash-pinned RPC providers plus the
@@ -53,14 +53,20 @@ pub struct RpcReconciliationProver<'a, V: FundingVenueAudit> {
 }
 
 #[async_trait::async_trait]
-impl<V: FundingVenueAudit + CashOrderReader> ReconciliationProver for RpcReconciliationProver<'_, V> {
+impl<V: FundingVenueAudit + CashOrderReader> ReconciliationProver
+    for RpcReconciliationProver<'_, V>
+{
     async fn prove(
         &self,
         request: ReconciliationRequest,
     ) -> Result<VerifiedReconciliation, String> {
-        if request.cash_cutover { return self.rpc.prove_cash_cutover(request,self.venue).await; }
+        if request.cash_cutover {
+            return self.rpc.prove_cash_cutover(request, self.venue).await;
+        }
         let progress = super::funding_history::SqliteFundingProgress::new(self.pool.clone(), true);
-        self.rpc.prove_funding_with_progress(request, self.venue, &progress).await
+        self.rpc
+            .prove_funding_with_progress(request, self.venue, &progress)
+            .await
     }
 }
 
@@ -125,13 +131,12 @@ pub async fn activate_after_restart_with<P: ReconciliationProver>(
             reason: format!("funding proof could not be applied: {error}"),
         });
     }
-    let (epoch, baseline): (i64, String) = sqlx::query_as(
-        "SELECT epoch, baseline FROM shared_funding_accounts WHERE account_id = ?",
-    )
-    .bind(account)
-    .fetch_one(pool)
-    .await
-    .map_err(|error| error.to_string())?;
+    let (epoch, baseline): (i64, String) =
+        sqlx::query_as("SELECT epoch, baseline FROM shared_funding_accounts WHERE account_id = ?")
+            .bind(account)
+            .fetch_one(pool)
+            .await
+            .map_err(|error| error.to_string())?;
     let baseline: Decimal = baseline
         .parse()
         .map_err(|_| "invalid applied funding baseline".to_owned())?;
@@ -145,20 +150,45 @@ pub async fn activate_after_restart_with<P: ReconciliationProver>(
 /// Off-path refresh boundary for opted-in cash accounts. Stop new admission,
 /// let the existing runner drain work, then reuse the restart proof/apply path.
 /// Explicit operator maintenance is never cleared here.
-pub async fn refresh_cash_once_with<P:ReconciliationProver>(pool:&SqlitePool,account:i64,prover:&P)->Result<ActivationOutcome,String> {
-    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(|e|e.to_string())?;
+pub async fn refresh_cash_once_with<P: ReconciliationProver>(
+    pool: &SqlitePool,
+    account: i64,
+    prover: &P,
+) -> Result<ActivationOutcome, String> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| e.to_string())?;
     let row:Option<(String,i64,i64,i64,i64)>=sqlx::query_as(
         "SELECT a.gate,a.operator_maintenance,a.health_until_ms,a.cash_cutover,COALESCE(json_extract(e.proof_json,'$.verified_at_ms'),0)
          FROM shared_funding_accounts a LEFT JOIN shared_funding_epochs e ON e.account_id=a.account_id AND e.epoch=a.epoch WHERE a.account_id=?")
         .bind(account).fetch_optional(&mut *tx).await.map_err(|e|e.to_string())?;
-    let Some((gate,maintenance,health,cash_mode,verified))=row else {return Ok(ActivationOutcome::NotEnrolled);};
-    if cash_mode==0 {return Ok(ActivationOutcome::NotEnrolled);}
-    if maintenance!=0 || gate=="maintenance" {return Ok(ActivationOutcome::Deferred {reason:"operator maintenance".into()});}
-    let now=chrono::Utc::now().timestamp_millis();
-    if gate=="ready" {
-        if health>now && now.saturating_sub(verified)<60_000 {return Ok(ActivationOutcome::AlreadyOpen);}
-        super::shared_funding::invalidate_with_conn(&mut tx,account,"cash refresh boundary").await?;
+    let Some((gate, maintenance, health, cash_mode, verified)) = row else {
+        return Ok(ActivationOutcome::NotEnrolled);
+    };
+    if cash_mode == 0 {
+        return Ok(ActivationOutcome::NotEnrolled);
     }
-    tx.commit().await.map_err(|e|e.to_string())?;
-    activate_after_restart_with(pool,account,prover).await
+    if maintenance != 0 || gate == "maintenance" {
+        return Ok(ActivationOutcome::Deferred {
+            reason: "operator maintenance".into(),
+        });
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    if gate == "ready" {
+        if health > now && now.saturating_sub(verified) < 60_000 {
+            return Ok(ActivationOutcome::AlreadyOpen);
+        }
+        if health > now {
+            let busy:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM copy_intents WHERE account_id=? AND status IN ('in_progress','needs_reconcile')) OR EXISTS(SELECT 1 FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id WHERE i.account_id=? AND a.status NOT IN ('rejected','finalized'))")
+                .bind(account).bind(account).fetch_one(&mut *tx).await.map_err(|e|e.to_string())?;
+            if busy {
+                return Ok(ActivationOutcome::AlreadyOpen);
+            }
+        }
+        super::shared_funding::invalidate_with_conn(&mut tx, account, "cash refresh boundary")
+            .await?;
+    }
+    tx.commit().await.map_err(|e| e.to_string())?;
+    activate_after_restart_with(pool, account, prover).await
 }

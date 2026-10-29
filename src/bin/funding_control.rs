@@ -115,7 +115,7 @@ async fn status() -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?;
     let rows = sqlx::query(
-        "SELECT account_id,gate,reason,epoch,revision,baseline,health_until_ms,process_session,operator_maintenance FROM shared_funding_accounts ORDER BY account_id",
+        "SELECT account_id,gate,reason,epoch,revision,baseline,health_until_ms,process_session,operator_maintenance,cash_cutover FROM shared_funding_accounts ORDER BY account_id",
     )
     .fetch_all(&pool)
     .await
@@ -188,10 +188,11 @@ async fn status() -> Result<(), String> {
         };
         let health_remaining = row.get::<i64, _>("health_until_ms") - now;
         println!(
-            "account {account}: gate={} epoch={epoch} revision={} operator_maintenance={} reason={}",
+            "account {account}: gate={} epoch={epoch} revision={} operator_maintenance={} cash_cutover={} reason={}",
             row.get::<String, _>("gate"),
             row.get::<i64, _>("revision"),
             row.get::<i64, _>("operator_maintenance"),
+            row.get::<i64, _>("cash_cutover"),
             row.get::<String, _>("reason"),
         );
         println!(
@@ -294,10 +295,10 @@ async fn rebase_command(args: &[String]) -> Result<(), String> {
     let apply = apply_requested(args);
     let collect = args.iter().any(|arg| arg == "--collect");
     if apply && collect { return Err("--collect and --apply are mutually exclusive".into()); }
-    let writable = apply || collect;
-    let (pool, _lock) = open_for_command(writable).await?;
     let cash_cutover = args.get(1).is_some_and(|command|command=="cash-cutover");
     if cash_cutover && collect {return Err("cash-cutover does not use history checkpoints".into());}
+    let writable = apply || collect;
+    let (pool, _lock) = open_for_command(writable).await?;
     let request = if cash_cutover {
         polycopy_engine::copytrading::shared_funding::capture_cash_cutover(&pool,account).await
     } else if writable {
@@ -334,9 +335,13 @@ async fn rebase_command(args: &[String]) -> Result<(), String> {
         proof.settlements().len(),
         proof.zero_fill_attempts().len(),
     );
+    if let Some(members)=proof.cash_members() {
+        let retained=sum_decimal(members.iter().filter(|m|m.attempt_id==m.owner_attempt_id).map(|m|m.retained.clone()).collect())?;
+        println!("cash classification: members={} included={} retained_cash={retained}",members.len(),members.iter().filter(|m|m.included).count());
+    }
     if apply {
         apply_reconciliation_evidence(&pool, &proof).await?;
-        println!("applied: new baseline committed and covered obligations retired; gate is ready");
+        println!("applied: new baseline committed; covered obligations retired and unresolved cash retained; gate is ready");
     } else if collect {
         println!("collected: verified history checkpoints persisted; baseline, cash obligations and admission unchanged");
     } else {
