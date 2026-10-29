@@ -46,3 +46,33 @@ async fn cutover_proves_settled_cash_from_exact_receipts_without_log_scanning() 
         assert_eq!(proof.anchor(),&anchor);
     }
 }
+
+struct ChangedVenue { base:ClosedVenue, failure:&'static str }
+#[async_trait::async_trait]
+impl CashOrderReader for ChangedVenue {
+    async fn cash_order(&self,b:&FundingBinding,e:&PreparedOrderEnvelope)->Result<CashOrderObservation,String> {
+        let mut v=self.base.cash_order(b,e).await?;
+        match self.failure {
+            "expiry"=>v.order.expiration=chrono::DateTime::from_timestamp(1700000001,0).unwrap(),
+            "pending"=>v.trades[0].status=serde_json::from_value(json!("MINED")).unwrap(),
+            "failed"=>v.trades[0].status=serde_json::from_value(json!("FAILED")).unwrap(),
+            "missing"=>v.trades.clear(),
+            "unrelated"=>v.order.id="unrelated".into(),
+            "open"=>v.order.status=serde_json::from_value(json!("LIVE")).unwrap(),
+            "zero"=>{v.order.size_matched=Decimal::ZERO;v.order.associate_trades.clear();v.trades.clear();},
+            "duplicate"=>v.trades.push(v.trades[0].clone()),
+            "conflict"=>{let mut t=v.trades[0].clone();t.size=Decimal::ONE;v.trades.push(t);},
+            _=>{}
+        }
+        Ok(v)
+    }
+}
+fn direct_rpc(env:&PreparedOrderEnvelope,now:i64)->Rpc {
+    Rpc { transport:Arc::new(DirectRpc {inner:SettlementRpc{base:FakeRpc{failure:"",now},env:env.clone(),bad_transfer:false,wrong_exchange:false,fill_amounts:None}}),endpoints:vec!["https://synthetic-a".into(),"https://synthetic-b".into()] }
+}
+#[tokio::test]
+async fn cutover_rejects_order_expiry_different_from_signed_envelope() {
+    let now=chrono::Utc::now().timestamp();let env=envelope("BUY");
+    let anchor=Anchor{number:102,hash:format!("0x{:064x}",102),timestamp_ms:(now-5)*1000};
+    assert!(direct_rpc(&env,now).prove_closed_order_cash(&binding(),&env,&anchor,&ChangedVenue{base:ClosedVenue{env:env.clone()},failure:"expiry"}).await.is_err());
+}
