@@ -449,3 +449,25 @@ async fn cutover_post_only_partial_cancel_requires_complete_confirmed_maker_rece
     assert_eq!(proof.shares(), Decimal::from(28));
     assert_eq!(proof.cash_delta(), Decimal::new(-145, 1));
 }
+
+#[async_trait::async_trait]
+impl FundingVenueAudit for ClosedVenue {
+    async fn audit_quiescent(&self, request:&ReconciliationRequest)->Result<(Decimal,Decimal),String> {
+        assert!(request.tracked_positions.is_empty(), "cash cutover must not require historical lot correction");
+        Ok((Decimal::from(100),Decimal::from(100)))
+    }
+}
+#[tokio::test]
+async fn cash_cutover_verifier_uses_current_cash_and_exact_receipts() {
+    let now=chrono::Utc::now().timestamp();
+    let env=envelope("BUY");
+    let rpc=Rpc {transport:Arc::new(DirectRpc {inner:SettlementRpc {base:FakeRpc {failure:"",now},env:env.clone(),bad_transfer:false,wrong_exchange:false,fill_amounts:None}}),endpoints:vec!["https://synthetic-a".into(),"https://synthetic-b".into()]};
+    let mut request=request(); request.cash_cutover=true;
+    request.obligations.push(CashObligation {attempt_id:1,intent_id:1,envelope:env.clone(),filled_qty:"56".into(),debit:"28".into(),submitted_ms:1,mature_after_ms:1});
+    let proof=rpc.prove_cash_cutover(request,&ClosedVenue {env}).await.unwrap();
+    assert_eq!(proof.balance().unwrap(),Decimal::from(100));
+    assert_eq!(proof.cash_members().unwrap()[0].retained,"0");
+    assert!(proof.cash_members().unwrap()[0].included);
+    assert_eq!(proof.cash_members().unwrap()[0].covered_principal,"28");
+    assert!(!proof.settlements().is_empty());
+}
