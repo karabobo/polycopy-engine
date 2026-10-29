@@ -215,7 +215,8 @@ async fn capture_mode(
     let mut cutover_fees = BTreeMap::new();
     if cash_cutover {
         totals.clear();
-        let fees: Vec<(i64, Option<String>, Option<i64>, Option<String>)> = sqlx::query_as(
+        type FeeSnapshot = (i64, Option<String>, Option<i64>, Option<String>);
+        let fees: Vec<FeeSnapshot> = sqlx::query_as(
             "SELECT a.id,i.taker_fee_rate,i.taker_fee_exponent,i.tick_size FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id WHERE i.account_id=?")
             .bind(account_id).fetch_all(&mut *conn).await.map_err(db)?;
         for (id, rate, exponent, tick) in fees {
