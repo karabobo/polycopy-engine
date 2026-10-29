@@ -1913,6 +1913,8 @@ mod scheduling_tests {
         Candidate {
             intent_id,
             shard_id,
+            leader_id: 1,
+            condition_id: "synthetic-condition".to_owned(),
             token_id: token_id.to_owned(),
             side: "BUY".to_owned(),
             deadline: deadline
@@ -1922,6 +1924,16 @@ mod scheduling_tests {
                         .with_timezone(&Utc)
                 }),
         }
+    }
+
+    #[test]
+    fn enhanced_heads_choose_oldest_token_id_despite_reversed_deadlines() {
+        let heads = pick_expanded_heads(vec![
+            candidate(2,0,"900001",Some("2030-01-01T00:00:05Z")),
+            candidate(1,0,"900001",Some("2030-01-01T00:00:30Z")),
+            candidate(3,0,"900002",Some("2030-01-01T00:00:20Z")),
+        ],1);
+        assert_eq!(heads.iter().map(|h| h.intent_id).collect::<Vec<_>>(), vec![3,1]);
     }
 
     #[test]
@@ -1936,7 +1948,7 @@ mod scheduling_tests {
         );
         // Lane 0 takes intent 1: it is token 900001's persisted head, even
         // though intent 2 has the earlier deadline.
-        assert_eq!(heads, vec![(0, 1), (1, 3)]);
+        assert_eq!(heads.iter().map(|h| (h.shard_id, h.intent_id)).collect::<Vec<_>>(), vec![(0, 1), (1, 3)]);
     }
 
     #[test]
@@ -1948,7 +1960,7 @@ mod scheduling_tests {
             ],
             1,
         );
-        assert_eq!(heads, vec![(0, 2)]);
+        assert_eq!(heads.iter().map(|h| (h.shard_id, h.intent_id)).collect::<Vec<_>>(), vec![(0, 2)]);
     }
 
     #[test]
@@ -1960,7 +1972,7 @@ mod scheduling_tests {
             ],
             1,
         );
-        assert_eq!(heads, vec![(0, 2)]);
+        assert_eq!(heads.iter().map(|h| (h.shard_id, h.intent_id)).collect::<Vec<_>>(), vec![(0, 2)]);
     }
 
     #[test]
@@ -1972,7 +1984,7 @@ mod scheduling_tests {
             ],
             2,
         );
-        assert_eq!(heads, vec![(0, 2)], "shard 7 is refused, not folded into lane 0");
+        assert_eq!(heads.iter().map(|h| (h.shard_id, h.intent_id)).collect::<Vec<_>>(), vec![(0, 2)], "shard 7 is refused, not folded into lane 0");
     }
 
     #[tokio::test]
@@ -1984,6 +1996,6 @@ mod scheduling_tests {
             ],
             1,
         );
-        assert_eq!(heads, vec![(0, 4)]);
+        assert_eq!(heads.iter().map(|h| (h.shard_id, h.intent_id)).collect::<Vec<_>>(), vec![(0, 4)]);
     }
 }
