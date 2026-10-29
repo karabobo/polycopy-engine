@@ -144,3 +144,6 @@ pub use persistent::{
     PersistentSubmitMarker, EXIT_BUDGET_STATE,
     EXIT_CONFIG, EXIT_FUSE_OPEN, EXIT_LOCK_COLLISION, EXIT_UNRESOLVED_RECOVERY,
 };
+
+#[cfg(feature = "execute")]
+pub mod funding_retention_plan;

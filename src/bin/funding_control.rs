@@ -40,7 +40,7 @@ use rust_decimal::Decimal;
 use sqlx::{Row, SqlitePool};
 
 fn usage() -> &'static str {
-    "usage: funding_control status | enroll <account-id> --collateral <0x…> --history-start-block <n> | maintenance <account-id> | rebase <account-id> [--apply] | health <account-id> [--apply]"
+    "usage: funding_control status | retained-plan <account-id> --observed-balance <amount> | enroll <account-id> --collateral <0x…> --history-start-block <n> | maintenance <account-id> | rebase <account-id> [--apply] | health <account-id> [--apply]"
 }
 
 fn arg_value(args: &[String], flag: &str) -> Result<String, String> {
@@ -261,6 +261,18 @@ async fn open_for_command(apply: bool) -> Result<(SqlitePool, Option<EngineLock>
     Ok((pool, None))
 }
 
+async fn retained_plan_command(args: &[String]) -> Result<(), String> {
+    if args.len()!=5 || args.get(3).map(String::as_str)!=Some("--observed-balance") {
+        return Err("usage: retained-plan <account-id> --observed-balance <amount>; read-only, no apply".into());
+    }
+    let account=account_arg(args)?;
+    let balance=args[4].parse::<Decimal>().map_err(|_|"invalid observed balance")?;
+    let (pool,_)=open_for_command(false).await?;
+    let plan=polycopy_engine::copytrading::funding_retention_plan::capture(&pool,account,balance).await?;
+    println!("{}",serde_json::to_string_pretty(&plan).map_err(|_|"cannot encode retention plan")?);
+    Ok(())
+}
+
 async fn rebase_command(args: &[String]) -> Result<(), String> {
     let account = account_arg(args)?;
     let apply = apply_requested(args);
@@ -363,6 +375,7 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let result = match args.get(1).map(String::as_str) {
         Some("status") => status().await,
+        Some("retained-plan") => retained_plan_command(&args).await,
         Some("enroll") => enroll_command(&args).await,
         Some("maintenance") => maintenance_command(&args).await,
         Some("rebase") => rebase_command(&args).await,
