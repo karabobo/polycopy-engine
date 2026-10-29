@@ -22,6 +22,8 @@ fn request() -> ReconciliationRequest {
         obligations: vec![],
         tracked_positions: BTreeMap::new(),
         inventory_digest: String::new(),
+        cash_cutover: false,
+        cutover_fees: BTreeMap::new(),
     }
 }
 struct QuietVenue;

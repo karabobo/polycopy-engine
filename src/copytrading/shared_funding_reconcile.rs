@@ -80,9 +80,19 @@ pub async fn capture_reconciliation_read_only(
     Ok(request)
 }
 
-pub(crate) async fn capture(
+pub async fn capture_cash_cutover(pool: &SqlitePool, account_id: i64) -> Result<ReconciliationRequest, String> {
+    let mut tx = pool.begin().await.map_err(db)?;
+    let request = capture_mode(&mut tx, account_id, true).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(request)
+}
+pub(crate) async fn capture(conn: &mut SqliteConnection, account_id: i64) -> Result<ReconciliationRequest, String> {
+    capture_mode(conn, account_id, false).await
+}
+async fn capture_mode(
     conn: &mut SqliteConnection,
     account_id: i64,
+    requested_cutover: bool,
 ) -> Result<ReconciliationRequest, String> {
     let row = sqlx::query("SELECT * FROM shared_funding_accounts WHERE account_id=?")
         .bind(account_id)
@@ -92,6 +102,7 @@ pub(crate) async fn capture(
     if row.get::<String, _>("gate") == "ready" {
         return Err("request funding maintenance before reconciliation".into());
     }
+    let cash_cutover = requested_cutover || row.get::<i64, _>("cash_cutover") != 0;
     let binding: FundingBinding = serde_json::from_str(&row.get::<String, _>("binding_json"))
         .map_err(|_| "invalid persisted funding binding")?;
     verify_binding(conn, account_id, &binding).await?;
@@ -135,7 +146,7 @@ pub(crate) async fn capture(
         "SELECT a.id,a.intent_id,a.envelope_json,a.accounted_filled_qty,a.submission_started_at,
         COALESCE(r.debit,'0') AS debit FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id
         LEFT JOIN shared_funding_receipts r ON r.attempt_id=a.id
-        WHERE i.account_id=? AND a.status='finalized' AND COALESCE(r.retired,0)=0 ORDER BY a.id",
+        WHERE i.account_id=? AND a.status='finalized' AND (COALESCE(r.retired,0)=0 OR EXISTS(SELECT 1 FROM funding_cash_members m WHERE m.attempt_id=a.id AND (m.included=0 OR m.dirty=1))) ORDER BY a.id",
     )
     .bind(account_id)
     .fetch_all(&mut *conn)
@@ -201,7 +212,21 @@ pub(crate) async fn capture(
             .checked_add(decimal(&qty)?)
             .ok_or("position sum overflow")?;
     }
+    let mut cutover_fees = BTreeMap::new();
+    if cash_cutover {
+        totals.clear();
+        let fees: Vec<(i64, Option<String>, Option<i64>, Option<String>)> = sqlx::query_as(
+            "SELECT a.id,i.taker_fee_rate,i.taker_fee_exponent,i.tick_size FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id WHERE i.account_id=?")
+            .bind(account_id).fetch_all(&mut *conn).await.map_err(db)?;
+        for (id, rate, exponent, tick) in fees {
+            if let (Some(rate), Some(exponent), Some(tick)) = (rate, exponent, tick) {
+                cutover_fees.insert(id, (rate, u32::try_from(exponent).map_err(|_| "invalid fee exponent")?, tick));
+            }
+        }
+    }
     Ok(ReconciliationRequest {
+        cash_cutover,
+        cutover_fees,
         account_id,
         epoch,
         revision: row.get("revision"),
@@ -223,14 +248,17 @@ async fn inventory_digest(conn: &mut SqliteConnection, account: i64) -> Result<S
         "SELECT json_object('id',intent_id,'epoch',epoch,'amount',amount,'phase',phase) FROM shared_funding_holds WHERE account_id=? ORDER BY intent_id",
         "SELECT json_object('id',attempt_id,'intent',intent_id,'amount',amount,'retired',retired) FROM post_only_cancel_holds WHERE account_id=? ORDER BY attempt_id",
         "SELECT json_object('id',attempt_id,'intent',intent_id,'epoch',epoch,'qty',filled_qty,'debit',debit,'credit',pending_credit,'retired',retired) FROM shared_funding_receipts WHERE account_id=? ORDER BY attempt_id",
-        "SELECT json_object('id',a.id,'intent',a.intent_id,'status',a.status,'envelope',a.envelope_json,'qty',a.accounted_filled_qty,'submitted',a.submission_started_at,'intent_status',i.status) FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id WHERE i.account_id=? ORDER BY a.id",
+        "SELECT json_object('id',a.id,'intent',a.intent_id,'status',a.status,'envelope',a.envelope_json,'qty',a.accounted_filled_qty,'submitted',a.submission_started_at,'intent_status',i.status,'rate',i.taker_fee_rate,'exponent',i.taker_fee_exponent,'tick',i.tick_size) FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id WHERE i.account_id=? ORDER BY a.id",
         "SELECT json_object('token',token_id,'leader',leader_id,'qty',qty) FROM position_lots WHERE account_id=? ORDER BY token_id,leader_id",
-        "SELECT json_object('baseline',baseline,'gate',gate,'maintenance',operator_maintenance) FROM shared_funding_accounts WHERE account_id=?",
+        "SELECT json_object('baseline',baseline,'gate',gate,'maintenance',operator_maintenance,'cash_cutover',cash_cutover) FROM shared_funding_accounts WHERE account_id=?",
     ];
+    let members: Vec<String> = sqlx::query_scalar("SELECT json_object('attempt',attempt_id,'owner',owner_attempt_id,'epoch',epoch,'included',included,'retained',retained,'qty',covered_qty,'principal',covered_principal,'observed_qty',observed_qty,'observed_principal',observed_principal,'dirty',dirty) FROM funding_cash_members WHERE account_id=? ORDER BY attempt_id")
+        .bind(account).fetch_all(&mut *conn).await.map_err(db)?;
     let mut inventory: Vec<Vec<String>> = Vec::new();
     for query in queries {
         inventory.push(sqlx::query_scalar(query).bind(account).fetch_all(&mut *conn).await.map_err(db)?);
     }
+    inventory.push(members);
     let raw = serde_json::to_vec(&inventory).map_err(|_| "cannot encode funding inventory")?;
     Ok(format!("{:x}",alloy::primitives::keccak256(raw)))
 }
@@ -253,7 +281,7 @@ pub(super) async fn apply_transaction(
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
     require_fresh_proof(proof)?;
-    let fresh = capture(&mut tx, proof.request().account_id).await?;
+    let fresh = capture_mode(&mut tx, proof.request().account_id, proof.request().cash_cutover).await?;
     if &fresh != proof.request() {
         return Err("funding epoch/revision/obligations changed during audit".into());
     }
@@ -265,6 +293,12 @@ pub(super) async fn apply_transaction(
         .is_some_and(|old| proof.anchor().number < old.number)
     {
         return Err("funding anchor regressed".into());
+    }
+    if fresh.cash_cutover {
+        super::cash_cutover::install(&mut tx, proof, epoch).await?;
+        if fail_before_commit { return Err("injected funding cutover commit failure".into()); }
+        require_fresh_proof(proof)?;
+        return tx.commit().await.map_err(db);
     }
     for settlement in proof.settlements() {
         let encoded =

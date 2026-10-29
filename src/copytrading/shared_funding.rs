@@ -75,9 +75,11 @@ pub struct Availability {
 /// it cannot establish a spendable baseline.
 #[path = "shared_funding_reconcile.rs"]
 mod reconciliation;
+#[path = "shared_funding_cutover.rs"]
+mod cash_cutover;
 pub(crate) use reconciliation::capture as capture_reconciliation_with_conn;
 pub use reconciliation::{
-    apply_reconciliation_evidence, capture_reconciliation, capture_reconciliation_read_only, enroll,
+    apply_reconciliation_evidence, capture_cash_cutover, capture_reconciliation, capture_reconciliation_read_only, enroll,
 };
 pub async fn capture_health(
     pool: &SqlitePool,
@@ -240,6 +242,9 @@ async fn availability_snapshot(
     let cancelled: Vec<String> = sqlx::query_scalar("SELECT amount FROM post_only_cancel_holds WHERE account_id=? AND retired=0")
         .bind(account_id).fetch_all(&mut *conn).await.map_err(db)?;
     for amount in cancelled { held = held.checked_add(decimal(&amount)?).ok_or("cancel hold overflow")?; }
+    let retained: Vec<String> = sqlx::query_scalar("SELECT retained FROM funding_cash_members WHERE account_id=? AND attempt_id=owner_attempt_id")
+        .bind(account_id).fetch_all(&mut *conn).await.map_err(db)?;
+    for amount in retained { held = held.checked_add(decimal(&amount)?).ok_or("cutover hold overflow")?; }
     Ok(Availability {
         epoch,
         revision: row.get("revision"),
@@ -373,6 +378,7 @@ pub async fn apply_receipt_with_conn(
     if !enabled {
         return Ok(());
     }
+    if cash_cutover::observe_receipt(conn, account_id, attempt_id, receipt).await? { return Ok(()); }
     let row =
         sqlx::query("SELECT * FROM shared_funding_receipts WHERE attempt_id=? AND intent_id=?")
             .bind(attempt_id)

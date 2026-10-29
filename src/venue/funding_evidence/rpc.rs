@@ -286,6 +286,7 @@ impl Rpc {
             settlements,
             transfer_evidence,
             zero_fill_attempts,
+            cash_members: None,
             verified_at_ms: chrono::Utc::now().timestamp_millis(),
         })
     }
