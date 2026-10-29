@@ -801,6 +801,8 @@ fn draw_config(frame: &mut Frame, state: &AppState, area: Rect) {
         Some(account) => {
             account_lines.push(Line::from(format!("账户:{} (#{})", account.label, account.id)));
             account_lines.push(Line::from(format!("签名方式:{}", account.signature_type)));
+            account_lines.push(Line::from(format!("并发在途上限:{}（启动时读取）",
+                account.max_inflight_orders.map(|v| v.to_string()).unwrap_or_else(|| "旧车道模式".to_owned()))));
             account_lines.push(Line::from(format!(
                 "资金地址:{}",
                 account

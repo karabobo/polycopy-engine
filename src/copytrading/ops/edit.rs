@@ -427,6 +427,18 @@ pub fn describe_changes(
     open_lots: &BTreeMap<i64, i64>,
 ) -> Vec<Change> {
     let mut changes = Vec::new();
+    for account in &after.accounts {
+        let previous = before.accounts.iter().find(|old| old.id == account.id)
+            .and_then(|old| old.max_inflight_orders);
+        if previous != account.max_inflight_orders {
+            let display = |value: Option<u32>| value.map(|v| v.to_string())
+                .unwrap_or_else(|| "旧车道模式".to_owned());
+            changes.push(change(Level::Warn, format!(
+                "账户 {}：并发在途上限 {} → {}，重启后生效；分片规则不变",
+                account.label, display(previous), display(account.max_inflight_orders)
+            )));
+        }
+    }
     for leader in &after.leaders {
         let name = shown(new_names, &leader.label);
         let Some(old) = before.leaders.iter().find(|l| l.label == leader.label) else {

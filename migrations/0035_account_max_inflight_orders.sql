@@ -8,4 +8,4 @@
 -- Additive and nullable: every existing account row keeps its behaviour
 -- without a migration step, and no historical row is rewritten.
 ALTER TABLE accounts ADD COLUMN max_inflight_orders INTEGER
-    CHECK (max_inflight_orders IS NULL OR max_inflight_orders >= 1);
+    CHECK (max_inflight_orders IS NULL OR max_inflight_orders BETWEEN 1 AND 4294967295);

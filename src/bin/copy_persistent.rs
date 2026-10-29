@@ -478,7 +478,9 @@ mod live {
             Some(value) if value < 1 => Err(RunnerError::Other(
                 "accounts.max_inflight_orders must be at least 1".to_owned(),
             )),
-            Some(value) => Ok(Some(value as u32)),
+            Some(value) => u32::try_from(value).map(Some).map_err(|_| RunnerError::Other(
+                "accounts.max_inflight_orders exceeds u32 range".to_owned(),
+            )),
         }
     }
 

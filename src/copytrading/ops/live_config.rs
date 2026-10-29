@@ -125,17 +125,20 @@ pub async fn load_live_config(pool: &SqlitePool) -> Result<LiveConfig, sqlx::Err
     let accounts = accounts
         .into_iter()
         .map(
-            |(id, label, signing_address, funder_address, signature_type,execution_strategy,max_inflight_orders)| LiveAccount {
+            |(id, label, signing_address, funder_address, signature_type,execution_strategy,max_inflight_orders)| Ok(LiveAccount {
                 execution_strategy,
-                max_inflight_orders: max_inflight_orders.map(|value| value as u32),
+                max_inflight_orders: max_inflight_orders.map(|value| {
+                    u32::try_from(value).ok().filter(|v| *v > 0).ok_or_else(||
+                        sqlx::Error::Protocol("accounts.max_inflight_orders must be in 1..=4294967295".to_owned()))
+                }).transpose()?,
                 id,
                 label,
                 signing_address,
                 funder_address,
                 signature_type,
-            },
+            }),
         )
-        .collect();
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
 
     let leader_rows: Vec<(i64, String, bool)> =
         sqlx::query_as("SELECT id, label, enabled FROM leader_config ORDER BY id")
