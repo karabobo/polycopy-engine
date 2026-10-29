@@ -74,11 +74,18 @@ async fn retained_plan_keeps_all_old_buy_principal_and_never_writes_or_grants_ca
         .execute(&db)
         .await
         .unwrap();
-    sqlx::query("UPDATE copy_intents SET status='cancelled' WHERE id=3").execute(&db).await.unwrap();
-    let out=run();assert!(out.status.success());
-    let v:serde_json::Value=serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["unfinished_intents"],0,"cancelled intents are terminal; their cash still remains unresolved");
-    assert_eq!(v["signed_principal_only_headroom"],"0");
+    sqlx::query("UPDATE copy_intents SET status='cancelled' WHERE id=3")
+        .execute(&db)
+        .await
+        .unwrap();
+    let out = run();
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v["unfinished_intents"], 0,
+        "cancelled intents are terminal; their cash still remains unresolved"
+    );
+    assert_eq!(v["signed_principal_only_headroom"], "0");
     sqlx::query("UPDATE order_attempts SET envelope_json='{}' WHERE id=1")
         .execute(&db)
         .await

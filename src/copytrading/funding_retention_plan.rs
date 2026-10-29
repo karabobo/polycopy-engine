@@ -124,7 +124,7 @@ pub async fn capture(
         }
     }
     let unresolved:i64=sqlx::query_scalar("SELECT COUNT(*) FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id WHERE i.account_id=? AND (a.status NOT IN ('finalized','rejected') OR (a.status='rejected' AND a.accounted_filled_qty!='0'))").bind(account).fetch_one(&mut *tx).await.map_err(|e|e.to_string())?;
-    let unfinished:i64=sqlx::query_scalar("SELECT COUNT(*) FROM copy_intents WHERE account_id=? AND status NOT IN ('completed','partially_filled','rejected','expired')").bind(account).fetch_one(&mut *tx).await.map_err(|e|e.to_string())?;
+    let unfinished:i64=sqlx::query_scalar("SELECT COUNT(*) FROM copy_intents WHERE account_id=? AND status NOT IN ('completed','partially_filled','rejected','cancelled')").bind(account).fetch_one(&mut *tx).await.map_err(|e|e.to_string())?;
     let tracked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM position_lots WHERE account_id=?")
         .bind(account)
         .fetch_one(&mut *tx)
