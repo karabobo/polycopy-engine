@@ -18,6 +18,8 @@ mod protocol_tests;
 mod rpc;
 mod history;
 mod cash_audit;
+mod cutover;
+pub use cutover::{CashOrderObservation, CashOrderReader, VerifiedClosedOrderCash};
 pub use cash_audit::{CashHistoryAudit, CashOrderAudit};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

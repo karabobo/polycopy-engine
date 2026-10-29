@@ -109,7 +109,7 @@ impl Rpc {
                 .ok_or("block time overflow")?,
         })
     }
-    async fn funding_call(
+    pub(super) async fn funding_call(
         &self,
         url: &str,
         to: &str,
