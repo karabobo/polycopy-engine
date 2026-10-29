@@ -502,6 +502,33 @@ stage (218 ms median). That is a target saving, not a promise about end-to-end
 percentiles. Both FAK-first, including GTD fallback, and direct post-only retain
 original price limits, fixed shares and fee coverage.
 
+### First implementation slice
+
+Exact-order cash evidence and allocation are now implemented as library APIs;
+there is no new operator command, baseline apply path or activation switch.
+`Rpc::prove_closed_order_cash` reads the authenticated exact order and each
+associated trade, then verifies successful canonical transaction receipts with
+both providers at a common anchor. It never requests `eth_getLogs`. Confirmed
+association coverage, maker/taker identity, signed limits, collateral transfers,
+receipt membership, 128 confirmations and a final closure/anchor recheck are
+required. Zero or pending/failed fills cannot produce this positive-fill proof.
+
+`allocate_cutover_cash` uses these proofs to exclude already-included cash from
+new reservations and retains the full signed BUY principal plus a supplied fee
+ceiling for unresolved orders. Fee ceilings are rounded up; absent ceilings
+withhold an available-cash estimate. Exact signed-envelope aliases share one
+liability owner; unsettled SELL proceeds grant no credit. The input cash and fee
+ceilings still need independent verification before adoption: allocation is not
+an authorizing proof and cannot be passed to existing reconciliation apply.
+
+Regression coverage includes both BUY routes and FAK fallback with a collateral
+reader that fails on any balance/allowance call. They submit successfully using
+the existing local ledger path. This establishes the available hot-path behavior,
+not successful cutover of the live account or measured live latency improvement.
+Atomic initialization, durable covered-receipt replay handling and startup/
+background integration remain the next implementation slices. No migration,
+production write, vendor source change or hot-path network call is introduced.
+
 ### Reuse and actual gap
 
 `execute.rs` already selects shared local funds instead of the venue balance
