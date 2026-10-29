@@ -265,3 +265,33 @@ async fn a12_the_capacity_does_not_mutate_the_persisted_schedule() {
     assert_eq!(algorithm, "hash_mod_lane_count");
     assert_eq!(lanes, 3, "the capacity must not change the lane schedule");
 }
+
+#[tokio::test]
+async fn stored_capacity_overflow_is_rejected_by_panel() {
+    let pool = temp_pool("stored-overflow").await;
+    let cfg = parse_unified(&unified_json("")).unwrap();
+    apply_trading_config(&pool, &cfg.trading_config(), SIGNING_ADDRESS, &ConfigApplyOptions::default()).await.unwrap();
+    sqlx::query("PRAGMA ignore_check_constraints = ON").execute(&pool).await.unwrap();
+    sqlx::query("UPDATE accounts SET max_inflight_orders=4294967296").execute(&pool).await.unwrap();
+    assert!(load_live_config(&pool).await.is_err(), "malformed stored capacity must never truncate into exported zero");
+}
+
+#[tokio::test]
+async fn capacity_preview_and_declarative_clear_are_visible() {
+    use polycopy_engine::copytrading::ops::edit::describe_changes;
+    let pool = temp_pool("capacity-preview").await;
+    let old = parse_unified(&unified_json("")).unwrap();
+    let new = parse_unified(&unified_json(r#", "max_inflight_orders": 3"#)).unwrap();
+    apply_trading_config(&pool, &old.trading_config(), SIGNING_ADDRESS, &ConfigApplyOptions::default()).await.unwrap();
+    let before = load_live_config(&pool).await.unwrap();
+    apply_trading_config(&pool, &new.trading_config(), SIGNING_ADDRESS, &ConfigApplyOptions::default()).await.unwrap();
+    let after = load_live_config(&pool).await.unwrap();
+    let changes = describe_changes(&before, &after, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
+    assert!(changes.iter().any(|c| c.text.contains("3") && c.text.contains("并发")), "capacity-only preview must explain the change: {changes:?}");
+    assert!(!changes.iter().any(|c| c.text.contains("没有任何改动")));
+    apply_trading_config(&pool, &old.trading_config(), SIGNING_ADDRESS, &ConfigApplyOptions::default()).await.unwrap();
+    assert_eq!(stored_capacity(&pool).await, None);
+    let cleared = load_live_config(&pool).await.unwrap();
+    let changes = describe_changes(&after, &cleared, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
+    assert!(changes.iter().any(|c| c.text.contains("旧车道") && c.text.contains("3")));
+}
