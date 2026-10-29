@@ -124,7 +124,7 @@ async fn capture_mode(
     let epoch: i64 = row.get("epoch");
     let late:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM shared_funding_receipts WHERE account_id=? AND retired=0 AND epoch<?)")
         .bind(account_id).bind(epoch).fetch_one(&mut *conn).await.map_err(db)?;
-    let previous_anchor = if epoch == 0 || late {
+    let previous_anchor = if epoch == 0 || (late && !cash_cutover) {
         None
     } else {
         let raw: String = sqlx::query_scalar(
