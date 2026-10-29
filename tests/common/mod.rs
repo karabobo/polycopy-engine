@@ -249,9 +249,9 @@ pub async fn seed_intent_for_leader(
     size: &str,
     price: &str,
     event_key: &str,
-    condition_id: &str,
-    leader_id: i64,
+    identity: (&str, i64),
 ) -> i64 {
+    let (condition_id, leader_id) = identity;
     let side = match side {
         Side::Buy => "BUY",
         Side::Sell => "SELL",

@@ -429,8 +429,7 @@ async fn a03_dependent_work_never_overlaps_and_independent_work_still_runs() {
         "10",
         "0.50",
         "a03-token-a",
-        "0xcond-token",
-        1,
+        ("0xcond-token", 1),
     )
     .await;
     let same_token_second = common::seed_intent_for_leader(
@@ -440,8 +439,7 @@ async fn a03_dependent_work_never_overlaps_and_independent_work_still_runs() {
         "10",
         "0.50",
         "a03-token-b",
-        "0xcond-token",
-        2,
+        ("0xcond-token", 2),
     )
     .await;
     assert_ne!(same_token_first, same_token_second);
@@ -852,7 +850,7 @@ async fn a06_out_of_order_responses_are_attributed_exactly_once() {
             polycopy_engine::copytrading::finalize_receipt_replay(&pool,intent,attempt,&receipt).await.unwrap();
         }
     }
-    let lots: Vec<String> = sqlx::query_scalar("SELECT qty FROM position_lots ORDER BY id").fetch_all(&pool).await.unwrap();
+    let lots: Vec<String> = sqlx::query_scalar("SELECT qty FROM position_lots").fetch_all(&pool).await.unwrap();
     assert_eq!(lots.iter().map(|v| dec(v)).sum::<rust_decimal::Decimal>(), dec("20"));
 
     // Exactly one attempt and one receipt per intent: a late or repeated

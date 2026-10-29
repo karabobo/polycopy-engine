@@ -918,11 +918,9 @@ where
         if capacity == 0 {
             return Ok(false);
         }
-        Ok(
-            super::shared_funding::is_enrolled(&self.deps.pool, self.deps.settings.account_id)
-                .await
-                .map_err(RunnerError::Other)?,
-        )
+        super::shared_funding::is_enrolled(&self.deps.pool, self.deps.settings.account_id)
+            .await
+            .map_err(RunnerError::Other)
     }
 
     /// Starts as many independent operations as the hot capacity allows.
@@ -1648,7 +1646,8 @@ async fn hydrate(
         // dispatcher has to key the same-market guard before it starts the
         // operation. One query, one row per candidate: the round trip count
         // stays the same as before.
-        let row: Option<(i64, i64, String, String, String, Option<String>, String)> = sqlx::query_as(
+        type CandidateRow = (i64, i64, String, String, String, Option<String>, String);
+        let row: Option<CandidateRow> = sqlx::query_as(
             "SELECT i.leader_id, i.shard_id, i.token_id, i.side, e.condition_id, i.decision_deadline_at, i.config_snapshot_json \
              FROM copy_intents i JOIN leader_events e ON e.id = i.event_id WHERE i.id = ?",
         )
@@ -1791,7 +1790,7 @@ fn pick_expanded_heads(work: Vec<Candidate>, lane_count: u32) -> Vec<SelectedHea
             deadline: candidate.deadline,
         })
         .collect();
-    heads.sort_by(|left, right| left.order_key().cmp(&right.order_key()));
+    heads.sort_by_key(|head| head.order_key());
     heads
 }
 

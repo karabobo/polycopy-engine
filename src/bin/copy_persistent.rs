@@ -435,26 +435,6 @@ mod live {
         Ok(lane_count as u32)
     }
 
-    #[cfg(test)]
-    mod capacity_tests {
-        use super::*;
-        #[tokio::test]
-        async fn startup_capacity_load_checks_full_integer_range() {
-            let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
-            sqlx::query("CREATE TABLE accounts(id INTEGER PRIMARY KEY, max_inflight_orders INTEGER)").execute(&pool).await.unwrap();
-            sqlx::query("INSERT INTO accounts VALUES(1,NULL)").execute(&pool).await.unwrap();
-            assert_eq!(read_persisted_max_inflight_orders(&pool,1).await.unwrap(), None);
-            for value in [1i64, 3, u32::MAX as i64] {
-                sqlx::query("UPDATE accounts SET max_inflight_orders=?").bind(value).execute(&pool).await.unwrap();
-                assert_eq!(read_persisted_max_inflight_orders(&pool,1).await.unwrap(), Some(value as u32));
-            }
-            for value in [-1i64, 0, 4294967296, i64::MAX] {
-                sqlx::query("UPDATE accounts SET max_inflight_orders=?").bind(value).execute(&pool).await.unwrap();
-                assert!(read_persisted_max_inflight_orders(&pool,1).await.is_err(), "invalid stored capacity {value}");
-            }
-        }
-    }
-
     async fn read_persisted_max_inflight_orders(
         pool: &SqlitePool,
         account_id: i64,
@@ -498,6 +478,27 @@ mod live {
         }
         Ok(())
     }
+    #[cfg(test)]
+    mod capacity_tests {
+        use super::*;
+        #[tokio::test]
+        async fn startup_capacity_load_checks_full_integer_range() {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+            sqlx::query("CREATE TABLE accounts(id INTEGER PRIMARY KEY, max_inflight_orders INTEGER)").execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO accounts VALUES(1,NULL)").execute(&pool).await.unwrap();
+            assert_eq!(read_persisted_max_inflight_orders(&pool,1).await.unwrap(), None);
+            for value in [1i64, 3, u32::MAX as i64] {
+                sqlx::query("UPDATE accounts SET max_inflight_orders=?").bind(value).execute(&pool).await.unwrap();
+                assert_eq!(read_persisted_max_inflight_orders(&pool,1).await.unwrap(), Some(value as u32));
+            }
+            for value in [-1i64, 0, 4294967296, i64::MAX] {
+                sqlx::query("UPDATE accounts SET max_inflight_orders=?").bind(value).execute(&pool).await.unwrap();
+                assert!(read_persisted_max_inflight_orders(&pool,1).await.is_err(), "invalid stored capacity {value}");
+            }
+        }
+    }
+
+
 }
 
 #[cfg(feature = "copy_run")]

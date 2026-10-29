@@ -99,3 +99,46 @@ Deliver acceptance gaps and suggested minimal tests. This first pass is not a
 review of uncommitted future implementation. Codex later reviews the final diff,
 re-runs targeted proofs/gates as needed and resolves findings before declaring
 completion. Reviewer findings are evidence, not authority to change scope.
+
+## Coordinator verification mapping (2026-10-30)
+
+Implementation branch: `codex/perf03-mcode-implement`. All evidence is local and
+synthetic; no deployment, funding activation or observed production speedup.
+
+- A01/A02/A03/A04: `tests/bounded_inflight.rs` a01–a04 exercise the real runner;
+  `enhanced_heads_choose_oldest_token_id_despite_reversed_deadlines` additionally
+  reproduces and fixes minimum-ID selection with reversed deadline/input order.
+- A05/A06: shared-cash contention and out-of-order completion through the real
+  runner; A06 replays each actual-shaped receipt three times through
+  `finalize_receipt_replay`, checking lots and debit remain unchanged.
+- A07/A08: parked submission plus explicit fuse shutdown, durable hold retention,
+  file-backed database reopen, and rejection of uncertain startup. These simulate
+  crash boundaries, not an OS process kill. Existing
+  `receipt_failure_rolls_back_both_cash_and_lots`,
+  `rollback_never_leaves_a_hold_and_replay_never_doubles_it`, and
+  `direct_reprice_confirmation_is_atomic_and_recovers_after_prepare_crash`
+  cover the unchanged atomic accounting/preparation layers; these are not new
+  enhanced-scheduler process-kill tests.
+- A09/A10: due poll with hot traffic, latched admission closure while queued,
+  and a deadline changed to expire only after the preceding submit is observed.
+  A transient feed close alone is not a persistent stop: healthy supervision
+  can reopen it, so the test uses the existing latched breaker contract.
+- A11: existing FAK fallback and direct post-only lifecycle suites remain in the
+  full gate, including `direct_reprice_waits_for_cancel_ack_and_a_later_terminal_query`
+  and `direct_reprice_preserves_old_cash_and_wont_cancel_without_replacement_funds`.
+  The scheduler does not change those internal state machines.
+- A12: `tests/perf03_config.rs`, plus the binary's
+  `startup_capacity_load_checks_full_integer_range`, cover parsing/apply/export,
+  stored overflow rejection, preview and configured-to-absent clearing.
+- A13: synthetic scheduling comparison and deterministic A01 overlap proof.
+  Microsecond RTT differences are observations, never ordered assertions or a
+  claimed venue latency improvement. Global HTTP rate/peak and live p95 remain
+  outside this local operation-bound proof.
+
+Review dispositions: accounts storage and declarative absent/null clearing are
+intentional; panel and startup reject malformed stored values instead of casting.
+Registry acquisition happens without retaining a database connection; dependency
+guards then remain held across execution/accounting, as before. A blanket ban on
+holding a guard during later database work would break this serialization and was
+not adopted. Existing per-candidate hydration is extended with market identity;
+this change does not add per-candidate identity queries or rewrite the SQL layer.
