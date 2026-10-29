@@ -56,11 +56,40 @@ async fn retained_plan_keeps_all_old_buy_principal_and_never_writes_or_grants_ca
         assert_eq!(v["fees_proven"], false);
     }
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    let db=sqlx::SqlitePool::connect(&format!("sqlite://{}",path.display())).await.unwrap();
-    sqlx::query("UPDATE copy_intents SET status='pending' WHERE id=1").execute(&db).await.unwrap();
-    let out=run();assert!(out.status.success());
-    let v:serde_json::Value=serde_json::from_slice(&out.stdout).unwrap();
-    assert!(v["signed_principal_only_headroom"].is_null(),"pending work must prevent even a provisional headroom report");
+    let db = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE copy_intents SET status='pending' WHERE id=1")
+        .execute(&db)
+        .await
+        .unwrap();
+    let out = run();
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        v["signed_principal_only_headroom"].is_null(),
+        "pending work must prevent even a provisional headroom report"
+    );
+    sqlx::query("UPDATE copy_intents SET status='completed' WHERE id=1")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE order_attempts SET envelope_json='{}' WHERE id=1")
+        .execute(&db)
+        .await
+        .unwrap();
+    let out = run();
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["unparsed_buy_attempts"], 1);
+    assert!(v["signed_principal_only_headroom"].is_null());
+    let out = Command::new(env!("CARGO_BIN_EXE_funding_control"))
+        .env("POLYCOPY_DB_PATH", &path)
+        .args(["retained-plan", "1", "--observed-balance", "20", "--apply"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("read-only"));
     db.close().await;
     drop(lock);
     std::fs::remove_file(path).unwrap();

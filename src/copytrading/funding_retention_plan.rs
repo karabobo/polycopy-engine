@@ -14,6 +14,7 @@ pub struct RetentionPlan {
     pub historical_sell_attempts: usize,
     pub unparsed_buy_attempts: usize,
     pub unresolved_attempts: i64,
+    pub unfinished_intents: i64,
     pub tracked_lots: i64,
     pub unverified_buy_signed_principal: String,
     pub existing_unretired_debits: String,
@@ -123,6 +124,7 @@ pub async fn capture(
         }
     }
     let unresolved:i64=sqlx::query_scalar("SELECT COUNT(*) FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id WHERE i.account_id=? AND (a.status NOT IN ('finalized','rejected') OR (a.status='rejected' AND a.accounted_filled_qty!='0'))").bind(account).fetch_one(&mut *tx).await.map_err(|e|e.to_string())?;
+    let unfinished:i64=sqlx::query_scalar("SELECT COUNT(*) FROM copy_intents WHERE account_id=? AND status NOT IN ('completed','partially_filled','rejected','expired')").bind(account).fetch_one(&mut *tx).await.map_err(|e|e.to_string())?;
     let tracked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM position_lots WHERE account_id=?")
         .bind(account)
         .fetch_one(&mut *tx)
@@ -146,12 +148,13 @@ pub async fn capture(
         historical_sell_attempts: sells,
         unparsed_buy_attempts: unparsed,
         unresolved_attempts: unresolved,
+        unfinished_intents: unfinished,
         tracked_lots: tracked,
         unverified_buy_signed_principal: principal.normalize().to_string(),
         existing_unretired_debits: sum(debits)?.normalize().to_string(),
         existing_live_holds: sum(holds)?.normalize().to_string(),
         observed_balance_unverified: observed.normalize().to_string(),
-        signed_principal_only_headroom: if unparsed == 0 && unresolved == 0 {
+        signed_principal_only_headroom: if unparsed == 0 && unresolved == 0 && unfinished == 0 {
             Some(
                 observed
                     .checked_sub(principal)
