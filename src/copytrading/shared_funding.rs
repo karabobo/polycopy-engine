@@ -153,7 +153,9 @@ async fn health_request(
         revision: view.revision,
         binding,
         anchor,
-        minimum_balance: view.available.to_string(),
+        minimum_balance: if row.get::<i64,_>("cash_cutover")!=0 {
+            (view.baseline-view.debit).max(Decimal::ZERO).to_string()
+        } else {view.available.to_string()},
         required_allowance: view.baseline.to_string(),
     }))
 }
