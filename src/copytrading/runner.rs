@@ -103,6 +103,14 @@ pub struct RunnerSettings {
     pub lane_count: u32,
     /// Upper bound on simultaneous GTD lookups, independent of the hot lanes.
     pub max_gtd_queries: usize,
+    /// Opt-in hot-operation capacity. `None` keeps the legacy lane
+    /// scheduling: one hot operation per persisted shard at a time.
+    ///
+    /// A value only takes effect for an account that has shared-funding
+    /// authority; an account without it keeps the legacy behaviour whatever
+    /// this says, because the shared ledger is what makes several
+    /// independent operations safe to fund at once.
+    pub max_inflight_orders: Option<u32>,
     /// Hard upper bound on how long the runner will keep dispatching and
     /// waiting after a fuse has been latched. The deadline starts the first
     /// time `state.stop` is set and bounds the in-flight drain: a submit
@@ -122,8 +130,17 @@ impl RunnerSettings {
             tick: Duration::from_millis(250),
             lane_count: 1,
             max_gtd_queries: 2,
+            max_inflight_orders: None,
             finalization_deadline: Duration::from_secs(30),
         }
+    }
+
+    /// Opts this runner into the bounded enhanced scheduler with the given
+    /// hot-operation capacity. `None` (the default) keeps the legacy lane
+    /// scheduling unchanged.
+    pub fn with_max_inflight_orders(mut self, max_inflight_orders: u32) -> Self {
+        self.max_inflight_orders = Some(max_inflight_orders);
+        self
     }
 
     pub fn with_lane_count(mut self, lane_count: u32) -> Self {

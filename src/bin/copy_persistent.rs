@@ -123,6 +123,7 @@ mod live {
             tick: config.tick,
             lane_count,
             max_gtd_queries: 2,
+            max_inflight_orders: None,
             finalization_deadline: Duration::from_secs(30),
         };
 

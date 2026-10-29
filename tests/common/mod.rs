@@ -98,6 +98,28 @@ pub fn allowed_leaders() -> BTreeSet<i64> {
     BTreeSet::from([1])
 }
 
+/// Enrolls an account in the shared-funding ledger with a ready gate, a live
+/// health lease and the current process session.
+///
+/// With the account enrolled, the shared ledger -- not the venue balance --
+/// is the authority for collateral, which is what makes several independent
+/// operations fundable at the same time. `baseline` is the synthetic
+/// spendable amount the account starts with.
+pub async fn enroll_shared_funding(pool: &SqlitePool, account_id: i64, baseline: &str) {
+    sqlx::query(
+        "INSERT INTO shared_funding_accounts \
+         (account_id, epoch, gate, reason, binding_json, baseline, health_until_ms, process_session) \
+         VALUES (?, 1, 'ready', 'synthetic test baseline', '{}', ?, ?, ?)",
+    )
+    .bind(account_id)
+    .bind(baseline)
+    .bind(chrono::Utc::now().timestamp_millis() + 3_600_000)
+    .bind(polycopy_engine::copytrading::shared_funding::process_session())
+    .execute(pool)
+    .await
+    .expect("shared funding enrollment");
+}
+
 /// Inserts one canonical leader event and plans it into a copy intent.
 /// Returns the intent id.
 /// Seeds one intent in the engine's default synthetic market.
