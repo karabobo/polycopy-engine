@@ -87,3 +87,19 @@ async fn cash_cutover_background_recovers_expired_session_without_reauditing_cov
     assert!(matches!(refresh_cash_once_with(&pool,1,&CutoverProver).await.unwrap(),ActivationOutcome::Deferred {..}));
     assert!(!admission_open(&pool,1).await.unwrap());
 }
+
+struct UnhealthyCash;
+#[async_trait::async_trait]
+impl crate::copytrading::funding_health::HealthProver for UnhealthyCash {
+    async fn prove(&self,_:crate::venue::funding_evidence::HealthRequest)->Result<crate::venue::funding_evidence::VerifiedHealth,String> {Err("external withdrawal observed".into())}
+}
+#[tokio::test]
+async fn cash_cutover_health_does_not_treat_reserved_cash_as_a_withdrawal_buffer() {
+    let pool=cutover_seed().await;
+    let candidate=proof(capture_cash_cutover(&pool,1).await.unwrap(),"100").fixture_cutover(members());
+    apply_reconciliation_evidence(&pool,&candidate).await.unwrap();
+    let health=capture_health(&pool,1).await.unwrap().unwrap();
+    assert_eq!(health.minimum_balance,"100","retained cash is still owed; observing only available 80 misses a withdrawal");
+    assert!(crate::copytrading::funding_health::renew_once_with(&pool,1,&UnhealthyCash).await.is_err());
+    assert!(!admission_open(&pool,1).await.unwrap());
+}
