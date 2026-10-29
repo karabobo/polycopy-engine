@@ -327,3 +327,38 @@ account or authorize baseline adoption. Check historical RPC coverage and log
 range limits before launching a large scan; failures are not empty history.
 See [cash-history diagnostic](SHARED_FUNDING.md#independent-cash-history-diagnostic)
 for the distinction between matched cash evidence and release authority.
+
+
+## Opt-in cash cutover (migration 0034; not yet deployed)
+
+This is the FUND-06 alternative to a global historical cash bootstrap, with the
+same engine lock, account binding and independent safety gates. It does not
+correct historical position lots or enable an unenrolled account automatically.
+Deploy/activation require separate owner authorization and a database backup.
+For an already enrolled account, close admission and drain/stop the engine before
+applying; unresolved submissions/open cases remain blockers.
+
+```text
+funding_control cash-cutover <account-id>          # read-only capture/proof, no lock or migration
+funding_control cash-cutover <account-id> --apply  # stopped engine; lock, migration, atomic adoption
+```
+
+The dry run must use a database already migrated to 0034 (or a migrated isolated
+copy); it never migrates production. No `--collect` mode is supported. Included
+cash is not subtracted twice; unresolved BUYs retain their principal and verified
+fee ceiling. A missing fee snapshot is reported as a blocker when the order cannot
+otherwise be covered. Retained member amounts are included in `status` held cash.
+
+Successful apply opts this account into cash-mode restart/background recovery.
+The trading process still invalidates the offline session and re-proves before
+opening admission. After 60 seconds the background loop attempts a brief refresh boundary only
+when already quiescent; it does not interrupt a healthy busy account to wait
+for accepted GTD orders. Lease expiry
+or a cash-health failure also requests refresh. Explicit operator maintenance
+requires a stopped-engine, verified apply to clear. No manual balance number can
+install a baseline; a health observation alone cannot raise it.
+
+Migration 0034 is additive but changes the authority used by the new binary.
+Do not run an older binary against an activated cash-mode database: it does not
+understand retained members. Rollback requires the pre-activation backup and the
+existing financial reconciliation/rollback procedure, not just a binary switch.

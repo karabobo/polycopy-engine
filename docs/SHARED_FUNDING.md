@@ -494,7 +494,9 @@ cash-history success has not been established; usable independent providers and
 a practical complete-scan budget are still prerequisites.
 
 
-## BUY latency cutover plan (proposed, not implemented)
+<a id="buy-latency-cutover-plan-proposed-not-implemented"></a>
+
+## BUY latency cash cutover (implemented, not activated)
 
 Objective: remove the synchronous collateral balance/allowance request from
 normal BUY admission. The dated 40-BUY sample had a 219.78 ms mean balance
@@ -505,7 +507,7 @@ original price limits, fixed shares and fee coverage.
 ### First implementation slice
 
 Exact-order cash evidence and allocation are now implemented as library APIs;
-there is no new operator command, baseline apply path or activation switch.
+they are now connected to the opt-in cash cutover command and atomic apply path.
 `Rpc::prove_closed_order_cash` reads the authenticated exact order and each
 associated trade, then verifies successful canonical transaction receipts with
 both providers at a common anchor. It never requests `eth_getLogs`. Confirmed
@@ -525,22 +527,77 @@ Regression coverage includes both BUY routes and FAK fallback with a collateral
 reader that fails on any balance/allowance call. They submit successfully using
 the existing local ledger path. This establishes the available hot-path behavior,
 not successful cutover of the live account or measured live latency improvement.
-Atomic initialization, durable covered-receipt replay handling and startup/
-background integration remain the next implementation slices. No migration,
-production write, vendor source change or hot-path network call is introduced.
+Atomic initialization, replay protection and startup/background integration are
+implemented by migration 0034 and the existing funding authority. This branch
+has not activated or changed production; no vendor source change or new hot-path
+network call is introduced.
+
+### Atomic cash generations and recovery
+
+`funding_control cash-cutover <account-id>` captures an enrolled, quiescent
+account through a read-only connection and proves a fresh pinned cash balance.
+`--apply` takes the engine lock and adopts the sealed evidence atomically.
+Positive fills use exact receipts; zero-fill release still needs the existing
+independent mature exact-hash absence proof. A failed/missing positive proof is
+retained, never treated as zero. Unresolved BUYs retain signed principal plus the
+persisted admission fee curve's conservative ceiling (rounded up to six decimals);
+post-only GTD has no taker fee. Missing taker fee metadata blocks adoption if the
+order cannot otherwise be covered. Unsettled SELLs create no spendable credit.
+The account open-order audit still requires no external or engine open orders.
+
+Migration 0034 stores a cash-mode marker and per-attempt members, canonical
+liability owners, retained amounts, covered watermarks and later observations.
+Only explicitly classified attempts replace their former debit/hold representation;
+unrelated holds remain. Current cash, generation, settlement identities, members
+and session/health are installed in one writer transaction. Capture/revision and
+freshness are rechecked after acquiring the lock and freshness again before commit.
+A failed transaction leaves the previous generation intact. Position lots are not
+changed by cutover; strict execution-side SELL checks remain.
+
+Identical or older covered receipts are cash no-ops. A larger receipt fact is
+persisted, closes admission and returns the attempt to the next proof inventory.
+A proof below that new observed watermark cannot reopen it as covered. Retained
+cash is never released merely because a callback arrived. After database reopen,
+restart invalidates the session/health as before. The startup prover selects cash
+verification for opted-in accounts and queries only uncovered/retained attempts;
+it does not repeat the global historical cash/position bootstrap.
+
+The off-path health loop attempts a short admission boundary after 60 seconds
+since the last cash proof only when the account is already quiescent. A healthy
+busy account keeps trading and renewing health. After lease expiry or a health
+veto, admission closes and existing work drains through the runner;
+non-quiescence or unavailable evidence defers reopening. Explicit
+operator maintenance remains closed. Cash-mode health checks include retained
+responsibilities in the expected cash floor; a failed check closes admission and
+requests a new boundary. Deposits/SELL credits become spendable only through a
+new verified baseline. This is periodic observation, not instant detection of
+manual activity. Legacy funding accounts retain their existing verifier and
+renewal behavior until an explicit cash cutover. The measured live latency gain
+and actual-account cutover rehearsal remain separate validation steps.
+
+### Local verification
+
+The completed FUND-06 slice passes `cargo test --all-features --locked`
+(852 tests with default test scheduling) and strict all-target/all-feature Clippy.
+Regressions cover transaction rollback, stale inventory, covered/late receipts,
+retained cash, read-only capture, database reopen, session recovery, external-cash
+health vetoes, canonical-anchor continuity and non-blocking periodic refresh.
+New API tests were committed failing before implementation; late-watermark,
+retention, health-floor and busy-refresh failures were reproduced at runtime.
+No actual-account cutover, live latency measurement or production write was made.
 
 ### Reuse and actual gap
 
 `execute.rs` already selects shared local funds instead of the venue balance
 reader, including FAK fallback. `shared_funding.rs` already provides transactional
 account-wide reservations, idempotent receipt debits and process/health gates.
-Reuse these paths. The gap is bootstrap and subsequent baseline maintenance:
-current capture imports every finalized unretired historical attempt, and the
-verifier checks all tracked positions before collecting cash history.
+These paths are reused. The legacy bootstrap imports every finalized unretired
+historical attempt and checks tracked positions before collecting cash history;
+the opt-in cash path replaces that bootstrap and subsequent baseline maintenance.
 
-The proposed cutover separates cash state from historical lot attribution.
-It does not modify current activation rules until implementation and tests are
-reviewed. Full-history scanning and redemption/lot cleanup are removed from the
+The opt-in cutover separates cash state from historical lot attribution.
+It does not activate accounts automatically; this branch still requires review
+before integration and deployment. Full-history scanning and redemption/lot cleanup are removed from the
 latency project's critical path; the existing diagnostics remain optional.
 No new order form or third-party adapter is required.
 
@@ -635,6 +692,5 @@ queue twice. Acceptance is removal of the roughly 220 ms balance stage without
 new hot-path network waits; actual total and queue benefits are measured later.
 
 This plan changes no production data and authorizes no historical position
-correction. Full-history RPC capacity is not itself the deliverable. The first
-implementation slice is cutover classification with the worked accounting cases
-above; baseline adoption remains unavailable until its tests are implemented.
+correction. Full-history RPC capacity is not itself the deliverable. Baseline adoption is available through the reviewed transactional tool path in
+this branch; production use still requires separate deployment/activation approval.
