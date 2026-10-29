@@ -6711,3 +6711,31 @@ async fn direct_post_only_initial_price_keeps_original_ceiling_shares_and_budget
 
 #[path = "post_only_repricing_tests.rs"]
 mod post_only_repricing_tests;
+
+struct NoHotPathCollateral;
+#[async_trait]
+impl StrictTokenBalanceReader for NoHotPathCollateral {
+    async fn position_for_token_strict(&self, _: &OutcomeTokenId) -> Result<Decimal,StrictPositionError> { Ok(Decimal::from(100)) }
+}
+#[async_trait]
+impl StrictAccountBalanceReader for NoHotPathCollateral {
+    fn cached_market_tick(&self,_:&str)->Option<Decimal>{Some(Decimal::new(1,2))}
+    async fn taker_fees(&self,_:&str)->Result<crate::venue::fees::TakerFees,String>{Ok(crate::venue::fees::TakerFees{rate:Decimal::ZERO,exponent:1})}
+    async fn collateral_balance_strict(&self)->Result<Decimal,StrictCollateralError>{panic!("BUY hot path queried collateral balance")}
+    async fn collateral_allowance_strict(&self)->Result<Decimal,StrictCollateralError>{panic!("BUY hot path queried collateral allowance")}
+}
+#[tokio::test]
+async fn cutover_goal_both_buy_routes_and_fak_fallback_use_no_balance_rpc() {
+    for mode in ["fak-fill","fak-fallback","direct-post-only"] {
+        let (db,id)=fallback_pricing_fixture("0.50","0.02","0.99").await;
+        let strategy=if mode=="direct-post-only" {"post_only_gtd_v1"} else {"fak_first_v1"};
+        sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.execution_strategy',?) WHERE id=?")
+            .bind(strategy).bind(id).execute(&db.pool).await.unwrap();
+        fallback_pricing_enroll(&db,"100").await;
+        let venue=if mode=="fak-fallback" {FakeVenue::no_fak_then_fill(Decimal::ZERO)} else if mode=="fak-fill" {FakeVenue::succeeding(Decimal::from(5))} else {FakeVenue::succeeding(Decimal::ZERO)};
+        *venue.best_ask_override.lock().unwrap()=Some(Ok(Decimal::new(49,2)));
+        let result=execute_one_intent(&db,&NoHotPathCollateral,&venue,&venue,&EmptyHistory,id,Utc::now()).await.unwrap();
+        if mode=="fak-fill" {assert_eq!(result,OrchestrateOutcome::Filled{filled_qty:Decimal::from(5)});} else {assert_eq!(result,OrchestrateOutcome::Resting);}
+        assert_eq!(venue.submit_count.load(Ordering::SeqCst),if mode=="fak-fallback" {2}else{1});
+    }
+}
