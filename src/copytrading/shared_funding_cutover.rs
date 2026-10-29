@@ -23,6 +23,15 @@ pub(super) async fn install(conn: &mut SqliteConnection, proof: &VerifiedReconci
         let obligation=request.obligations.iter().find(|o|o.attempt_id==member.attempt_id).ok_or("missing cutover obligation")?;
         let retained=decimal(&member.retained)?;
         decimal(&member.covered_qty)?; decimal(&member.covered_principal)?;
+        let prior:Option<(String,String)>=sqlx::query_as("SELECT observed_qty,observed_principal FROM funding_cash_members WHERE attempt_id=?")
+            .bind(member.attempt_id).fetch_optional(&mut *conn).await.map_err(db)?;
+        if member.included && prior.as_ref().is_some_and(|(qty,principal)|
+            decimal(qty).map_or(true,|n|n>decimal(&member.covered_qty).unwrap_or_default()) ||
+            decimal(principal).map_or(true,|n|n>decimal(&member.covered_principal).unwrap_or_default())) {
+            return Err("cash coverage does not include the late receipt observation".into());
+        }
+        let observed_qty=prior.as_ref().map(|p|decimal(&p.0)).transpose()?.unwrap_or_default().max(decimal(&member.covered_qty)?);
+        let observed_principal=prior.as_ref().map(|p|decimal(&p.1)).transpose()?.unwrap_or_default().max(decimal(&member.covered_principal)?);
         let owner=members.iter().find(|m|m.attempt_id==member.owner_attempt_id).ok_or("missing cutover owner")?;
         if owner.owner_attempt_id!=owner.attempt_id || (member.included && retained!=Decimal::ZERO) || (member.attempt_id!=member.owner_attempt_id && retained!=Decimal::ZERO) {
             return Err("invalid cutover cash owner".into());
@@ -30,7 +39,7 @@ pub(super) async fn install(conn: &mut SqliteConnection, proof: &VerifiedReconci
         sqlx::query("INSERT INTO funding_cash_members(attempt_id,owner_attempt_id,account_id,epoch,included,retained,covered_qty,covered_principal,observed_qty,observed_principal) VALUES(?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(attempt_id) DO UPDATE SET owner_attempt_id=excluded.owner_attempt_id,epoch=excluded.epoch,included=excluded.included,retained=excluded.retained,covered_qty=excluded.covered_qty,covered_principal=excluded.covered_principal,observed_qty=excluded.observed_qty,observed_principal=excluded.observed_principal,dirty=0")
             .bind(member.attempt_id).bind(member.owner_attempt_id).bind(request.account_id).bind(epoch).bind(i64::from(member.included)).bind(&member.retained)
-            .bind(&member.covered_qty).bind(&member.covered_principal).bind(&member.covered_qty).bind(&member.covered_principal).execute(&mut *conn).await.map_err(db)?;
+            .bind(&member.covered_qty).bind(&member.covered_principal).bind(observed_qty.to_string()).bind(observed_principal.to_string()).execute(&mut *conn).await.map_err(db)?;
         // Replaced by this attempt's covered watermark or retained cash member,
         // never by a blanket historical retirement or an age cutoff.
         sqlx::query("INSERT INTO shared_funding_receipts(attempt_id,intent_id,account_id,epoch,filled_qty,debit,pending_credit,retired) VALUES(?,?,?,?,?,'0','0',1)
