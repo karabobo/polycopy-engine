@@ -341,3 +341,13 @@ async fn cash_cutover_periodic_refresh_does_not_close_a_healthy_busy_account() {
     );
     assert!(admission_open(&pool, 1).await.unwrap());
 }
+
+#[tokio::test]
+async fn cash_cutover_late_legacy_receipt_keeps_the_previous_canonical_anchor() {
+    let pool=cutover_seed().await;
+    let candidate=proof(capture_cash_cutover(&pool,1).await.unwrap(),"100").fixture_cutover(members());
+    apply_reconciliation_evidence(&pool,&candidate).await.unwrap();
+    sqlx::query("UPDATE shared_funding_receipts SET epoch=0,retired=0 WHERE attempt_id=2").execute(&pool).await.unwrap();
+    recover_after_restart(&pool).await.unwrap();
+    assert!(capture_reconciliation(&pool,1).await.unwrap().previous_anchor.is_some());
+}
