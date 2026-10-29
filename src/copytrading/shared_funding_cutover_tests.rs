@@ -1,0 +1,44 @@
+use super::*;
+use crate::venue::funding_evidence::CashCutoverMember;
+
+async fn cutover_seed() -> SqlitePool {
+    let pool = seed().await;
+    quiet(&pool).await;
+    for id in 1..=2 {
+        let env = serde_json::json!({"token_id":format!("90000{id}"),"side":"BUY","price":"0.5","size":"60","salt":id,
+            "expected_taker_order_id":format!("0x{id:064x}"),"signed_order_json":"{}","buy_budget_usdc":"30"});
+        sqlx::query("INSERT INTO order_attempts(id,intent_id,attempt_number,envelope_json,requested_qty,status,accounted_filled_qty,submission_started_at) VALUES(?,?,1,?,'60','finalized','60','2026-01-01T00:00:00Z')")
+            .bind(id).bind(id).bind(env.to_string()).execute(&pool).await.unwrap();
+    }
+    pool
+}
+fn members() -> Vec<CashCutoverMember> {
+    vec![CashCutoverMember { attempt_id:1,owner_attempt_id:1,retained:"0".into(),included:true,covered_qty:"60".into(),covered_principal:"30".into() },
+         CashCutoverMember { attempt_id:2,owner_attempt_id:2,retained:"20".into(),included:false,covered_qty:"0".into(),covered_principal:"0".into() }]
+}
+#[tokio::test]
+async fn cash_cutover_installs_atomically_and_replay_preserves_retained_cash() {
+    let pool = cutover_seed().await;
+    let request = capture_cash_cutover(&pool, 1).await.unwrap();
+    let candidate = proof(request, "100").fixture_cutover(members());
+    assert!(reconciliation::apply_transaction(&pool,&candidate,true).await.is_err());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM funding_cash_members").fetch_one(&pool).await.unwrap(),0);
+    apply_reconciliation_evidence(&pool,&candidate).await.unwrap();
+    assert_eq!(state(&pool).await.available,d("80"));
+    assert!(apply_reconciliation_evidence(&pool,&candidate).await.is_err());
+    let receipt = OrderReceipt::from_fak_buy_budget(d("30"),d("30"),d("60")).unwrap().with_executed_principal(d("30")).unwrap();
+    for _ in 0..2 {
+        let mut tx=pool.begin().await.unwrap();
+        apply_receipt_with_conn(&mut tx,1,1,&receipt).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    assert_eq!(state(&pool).await.available,d("80"));
+    recover_after_restart(&pool).await.unwrap();
+    assert!(!admission_open(&pool,1).await.unwrap());
+    let request=capture_reconciliation(&pool,1).await.unwrap();
+    assert!(request.cash_cutover);
+    assert_eq!(request.obligations.iter().map(|o|o.attempt_id).collect::<Vec<_>>(),vec![2]);
+    let resumed=proof(request,"100").fixture_cutover(vec![members().remove(1)]);
+    apply_reconciliation_evidence(&pool,&resumed).await.unwrap();
+    assert_eq!(state(&pool).await.available,d("80"));
+}

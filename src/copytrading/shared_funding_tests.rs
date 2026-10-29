@@ -1727,3 +1727,6 @@ async fn interrupted_checkpoint_transaction_has_no_partial_manifest_or_cash_chan
     assert_eq!(store.load(&request).await.unwrap(),vec![checkpoint]);
     assert_eq!(capture_reconciliation(&pool,1).await.unwrap(),request);
 }
+
+#[path = "shared_funding_cutover_tests.rs"]
+mod cutover_tests;
