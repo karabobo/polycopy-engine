@@ -99,6 +99,7 @@ impl RpcTransport for BrokenReceiptRpc {
             let r=&mut v["result"];
             match self.failure {
                 "failed"=>r["status"]=json!("0x0"),
+                "wrong_member"=>r["logs"][2]["transactionHash"]=json!(format!("0x{:064x}",501)),
                 "wrong_tx"=>r["transactionHash"]=json!(format!("0x{:064x}",501)),
                 "fork"=>r["blockHash"]=json!(format!("0x{:064x}",999)),
                 "late"=>r["blockNumber"]=json!("0x100"),
@@ -115,7 +116,7 @@ impl RpcTransport for BrokenReceiptRpc {
 async fn cutover_receipt_failure_fork_late_or_missing_cash_cannot_be_covered() {
     let now=chrono::Utc::now().timestamp();let env=envelope("BUY");
     let anchor=Anchor{number:102,hash:format!("0x{:064x}",102),timestamp_ms:(now-5)*1000};
-    for failure in ["outage","failed","wrong_tx","fork","late","duplicate","missing_fill","removed","bad_cash","wrong_exchange"] {
+    for failure in ["outage","failed","wrong_tx","wrong_member","fork","late","duplicate","missing_fill","removed","bad_cash","wrong_exchange"] {
         let rpc=Rpc{transport:Arc::new(BrokenReceiptRpc{base:DirectRpc{inner:SettlementRpc{base:FakeRpc{failure:"",now},env:env.clone(),bad_transfer:failure=="bad_cash",wrong_exchange:failure=="wrong_exchange",fill_amounts:None}},failure}),endpoints:vec!["https://synthetic-a".into(),"https://synthetic-b".into()]};
         assert!(rpc.prove_closed_order_cash(&binding(),&env,&anchor,&ClosedVenue{env:env.clone()}).await.is_err(),"{failure}");
     }
