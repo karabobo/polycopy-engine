@@ -975,6 +975,7 @@ mod tests {
         LiveConfig {
             accounts: vec![LiveAccount {
                 execution_strategy: None,
+                max_inflight_orders: None,
                 id: 1,
                 label: "acct".into(),
                 signing_address: "0x00000000000000000000000000000000000000aa".into(),

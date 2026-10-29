@@ -15,7 +15,9 @@
 
 use std::collections::BTreeMap;
 
-use polycopy_engine::copytrading::{apply_trading_config, open_and_migrate, ConfigApplyOptions};
+use polycopy_engine::copytrading::{
+    apply_trading_config, open_and_migrate, ConfigApplyOptions, ConfigError,
+};
 use polycopy_engine::copytrading::ops::{
     edit::parse_unified,
     live_config::{export_unified_json, load_live_config},
@@ -73,11 +75,14 @@ async fn temp_pool(tag: &str) -> sqlx::SqlitePool {
 }
 
 /// The stored capacity, read straight from the account row.
+///
+/// Read as a nullable integer on purpose: this driver decodes a NULL column
+/// into a plain `i64` as 0, which would hide "never set" behind "zero".
 async fn stored_capacity(pool: &sqlx::SqlitePool) -> Option<i64> {
-    sqlx::query_scalar("SELECT max_inflight_orders FROM accounts WHERE id = 1")
+    sqlx::query_scalar::<_, Option<i64>>("SELECT max_inflight_orders FROM accounts WHERE id = 1")
         .fetch_one(pool)
         .await
-        .ok()
+        .expect("account row")
 }
 
 /// A12: a valid capacity is accepted, applied, exported again and survives the
@@ -163,11 +168,14 @@ async fn a12_an_invalid_capacity_is_refused_by_value() {
             !error.contains("不认识的字段"),
             "{label}: the capacity must be a known field, not an unknown one: {error}"
         );
-        assert!(
-            error.contains("max_inflight_orders"),
-            "{label}: the refusal must name the field: {error}"
-        );
     }
+    // Zero is the one value the JSON parser accepts, so the engine has to
+    // refuse it itself -- and say which field and which rule.
+    let error = parse_unified(&unified_json(r#", "max_inflight_orders": 0"#)).expect_err("zero");
+    assert!(
+        error.contains("max_inflight_orders"),
+        "the refusal must name the field: {error}"
+    );
 }
 
 /// A12: a refused configuration never reaches the database. The panel parses
@@ -189,6 +197,38 @@ async fn a12_a_refused_capacity_writes_nothing() {
         .await
         .expect("leaders");
     assert_eq!(leaders, 0, "a refused configuration must write nothing");
+}
+
+/// A12: the apply itself refuses a zero capacity, whatever the caller built
+/// the configuration from, and the refusal is atomic.
+#[tokio::test]
+async fn a12_the_apply_refuses_a_zero_capacity_atomically() {
+    let pool = temp_pool("apply-zero").await;
+    let unified = parse_unified(&unified_json("")).expect("an old config file must still parse");
+    let mut config = unified.trading_config();
+    config.account.max_inflight_orders = Some(0);
+
+    let outcome = apply_trading_config(
+        &pool,
+        &config,
+        SIGNING_ADDRESS,
+        &ConfigApplyOptions::default(),
+    )
+    .await;
+    assert!(
+        matches!(outcome, Err(ConfigError::InvalidMaxInflightOrders(0))),
+        "unexpected outcome: {outcome:?}"
+    );
+    let accounts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
+        .fetch_one(&pool)
+        .await
+        .expect("accounts");
+    assert_eq!(accounts, 0, "a refused capacity must write nothing");
+    let leaders: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM leader_config")
+        .fetch_one(&pool)
+        .await
+        .expect("leaders");
+    assert_eq!(leaders, 0, "a refused capacity must write nothing");
 }
 
 /// A12: the capacity is not a schedule change. Applying it must leave the

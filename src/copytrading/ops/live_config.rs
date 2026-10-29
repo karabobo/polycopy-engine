@@ -19,6 +19,9 @@ use sqlx::SqlitePool;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveAccount {
     pub execution_strategy: Option<String>,
+    /// The persisted hot-operation capacity. `None` is the legacy lane
+    /// scheduling.
+    pub max_inflight_orders: Option<u32>,
     pub id: i64,
     pub label: String,
     pub signing_address: String,
@@ -112,9 +115,9 @@ impl LiveConfig {
 }
 
 pub async fn load_live_config(pool: &SqlitePool) -> Result<LiveConfig, sqlx::Error> {
-    type AccountRow=(i64, String, String, Option<String>, String,Option<String>);
+    type AccountRow=(i64, String, String, Option<String>, String,Option<String>,Option<i64>);
     let accounts: Vec<AccountRow> = sqlx::query_as(
-        "SELECT id, label, signing_address, funder_address, signature_type,execution_strategy \
+        "SELECT id, label, signing_address, funder_address, signature_type,execution_strategy,max_inflight_orders \
          FROM accounts ORDER BY id",
     )
     .fetch_all(pool)
@@ -122,8 +125,9 @@ pub async fn load_live_config(pool: &SqlitePool) -> Result<LiveConfig, sqlx::Err
     let accounts = accounts
         .into_iter()
         .map(
-            |(id, label, signing_address, funder_address, signature_type,execution_strategy)| LiveAccount {
+            |(id, label, signing_address, funder_address, signature_type,execution_strategy,max_inflight_orders)| LiveAccount {
                 execution_strategy,
+                max_inflight_orders: max_inflight_orders.map(|value| value as u32),
                 id,
                 label,
                 signing_address,
@@ -198,6 +202,10 @@ struct UnifiedConfig<'a> {
 struct AccountOut<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     execution_strategy: Option<&'a str>,
+    /// Written only when the operator set it, so a config file that never
+    /// mentions the capacity keeps the legacy behaviour on the round trip.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_inflight_orders: Option<u32>,
     label: &'a str,
     signature_type: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -304,6 +312,7 @@ pub fn export_unified_json(
     let unified = UnifiedConfig {
         account: AccountOut {
             execution_strategy: account.execution_strategy.as_deref(),
+            max_inflight_orders: account.max_inflight_orders,
             label: &account.label,
             signature_type: &account.signature_type,
             funder_address: account.funder_address.as_deref(),
@@ -397,6 +406,7 @@ mod tests {
         TradingConfig {
             account: AccountConfigInput {
                 execution_strategy: None,
+                max_inflight_orders: None,
                 label: "test-account".to_owned(),
                 signature_type: "proxy".to_owned(),
                 funder_address: Some("0x00000000000000000000000000000000000000bb".to_owned()),

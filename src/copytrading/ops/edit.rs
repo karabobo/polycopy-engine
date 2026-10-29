@@ -41,7 +41,13 @@ use crate::copytrading::{
     LeaderPolicyInput, TradingConfig,
 };
 
-const ACCOUNT_KEYS: [&str; 4] = ["label", "signature_type", "funder_address", "execution_strategy"];
+const ACCOUNT_KEYS: [&str; 5] = [
+    "label",
+    "signature_type",
+    "funder_address",
+    "execution_strategy",
+    "max_inflight_orders",
+];
 const RUNTIME_KEYS: [&str; 5] = [
     "max_order_notional_usdc",
     "rolling_budget_usdc",
@@ -152,6 +158,11 @@ pub fn parse_unified(text: &str) -> Result<UnifiedConfig, String> {
         }
     }
     let config: UnifiedConfig = serde_json::from_value(value).map_err(|error| format!("配置内容不完整或类型不对:{error}"))?;
+    // The hot-operation capacity is a positive integer when it is set. A
+    // negative, fractional or overflowing number never reaches this point --
+    // the JSON parser refused it -- so only zero is left to refuse here.
+    crate::copytrading::setup::validate_max_inflight_orders(config.account.max_inflight_orders)
+        .map_err(|error| format!("account:{error}"))?;
     for leader in &config.leaders {
         crate::copytrading::setup::validate_maker_floor(&leader.policy).map_err(|error| error.to_string())?;
         crate::copytrading::setup::validate_min_price(&leader.policy.min_price).map_err(|error| error.to_string())?;

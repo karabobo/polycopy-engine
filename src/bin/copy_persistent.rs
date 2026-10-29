@@ -116,6 +116,12 @@ mod live {
         // configuration knob: two sources of truth for "how many lanes" is how
         // a process ends up believing it owns work another lane owns.
         let lane_count = read_persisted_lane_count(&pool).await?;
+        // The hot-operation capacity is account-level runtime policy read from
+        // the account row the config apply writes. It is not a second source
+        // of truth for the lane schedule and it is not an environment
+        // variable: an absent value keeps the legacy lane scheduling.
+        let max_inflight_orders =
+            read_persisted_max_inflight_orders(&pool, config.account_id).await?;
         let settings = RunnerSettings {
             account_id: config.account_id,
             allowed_leader_ids: config.allowed_leader_ids.clone(),
@@ -123,7 +129,7 @@ mod live {
             tick: config.tick,
             lane_count,
             max_gtd_queries: 2,
-            max_inflight_orders: None,
+            max_inflight_orders,
             finalization_deadline: Duration::from_secs(30),
         };
 
@@ -428,6 +434,32 @@ mod live {
             ));
         }
         Ok(lane_count as u32)
+    }
+
+    async fn read_persisted_max_inflight_orders(
+        pool: &SqlitePool,
+        account_id: i64,
+    ) -> Result<Option<u32>, RunnerError> {
+        // Read the column as a nullable integer on purpose: this driver
+        // decodes a NULL column into a plain `i64` as 0, which would turn
+        // "the operator never set a capacity" into "capacity zero".
+        let stored: Option<i64> =
+            sqlx::query_scalar::<_, Option<i64>>("SELECT max_inflight_orders FROM accounts WHERE id = ?")
+                .bind(account_id)
+                .fetch_one(pool)
+                .await
+                .map_err(|error| RunnerError::Other(error.to_string()))?;
+        // The stored value is written by the config apply, which refuses
+        // zero. A row that somehow holds zero is refused here rather than
+        // silently treated as "no capacity": the operator asked for
+        // something impossible and deserves to be told.
+        match stored {
+            None => Ok(None),
+            Some(value) if value < 1 => Err(RunnerError::Other(
+                "accounts.max_inflight_orders must be at least 1".to_owned(),
+            )),
+            Some(value) => Ok(Some(value as u32)),
+        }
     }
 
     async fn verify_single_allowed_leader_scope(

@@ -82,6 +82,34 @@ pub struct AccountConfigInput {
     pub signature_type: String,
     #[serde(default)]
     pub funder_address: Option<String>,
+    /// Optional hot-operation capacity for the engine process.
+    ///
+    /// `None` (the default, and the value every config file written before
+    /// this field existed keeps) means the legacy lane scheduling: one hot
+    /// operation per persisted shard at a time. A positive integer is the
+    /// number of hot operations that may be in flight at once.
+    ///
+    /// It is a scheduling capacity, not a financial limit: it bounds how much
+    /// work runs concurrently, never how much money may be spent. The
+    /// per-order cap, the rolling budgets and the fuse remain the financial
+    /// limits, and they are unchanged by this field.
+    ///
+    /// Zero is refused: "no hot operation may run" is a stop, not a
+    /// capacity. Negative, fractional and overflowing values never reach
+    /// this type -- the JSON parser refuses them first.
+    #[serde(default)]
+    pub max_inflight_orders: Option<u32>,
+}
+
+/// The hot-operation capacity must be a positive integer when it is set.
+///
+/// Returns the reason as text so the operator panel can show it in the same
+/// shape as its other messages.
+pub fn validate_max_inflight_orders(value: Option<u32>) -> Result<(), String> {
+    if value == Some(0) {
+        return Err("max_inflight_orders must be a positive integer (at least 1)".to_owned());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -239,6 +267,11 @@ pub async fn apply_trading_config(
         config.account.funder_address.as_deref(),
         &config.account.signature_type,
     )?;
+    // Refused before the transaction opens, so an invalid capacity writes
+    // nothing at all -- not the account, not a leader, not a policy.
+    validate_max_inflight_orders(config.account.max_inflight_orders).map_err(|_| {
+        ConfigError::InvalidMaxInflightOrders(config.account.max_inflight_orders.unwrap_or_default())
+    })?;
     if config.leaders.is_empty() {
         return Err(ConfigError::NoLeaders);
     }
@@ -329,6 +362,14 @@ pub async fn apply_trading_config(
     let strategy=config.account.execution_strategy.map(|v|v.as_str());
     let changed=sqlx::query("UPDATE accounts SET execution_strategy=? WHERE id=? AND execution_strategy IS NOT ?")
         .bind(strategy).bind(account_id).bind(strategy).execute(&mut *tx).await.map_err(ConfigError::Database)?.rows_affected();
+    if changed>0 && account_change==ChangeKind::Unchanged {account_change=ChangeKind::Updated;}
+
+    // The hot-operation capacity is account-level runtime policy, like the
+    // execution strategy above: it is applied, persisted and exported again
+    // with the rest of the account, and it never touches the shard schedule.
+    let capacity=config.account.max_inflight_orders.map(|value| value as i64);
+    let changed=sqlx::query("UPDATE accounts SET max_inflight_orders=? WHERE id=? AND max_inflight_orders IS NOT ?")
+        .bind(capacity).bind(account_id).bind(capacity).execute(&mut *tx).await.map_err(ConfigError::Database)?.rows_affected();
     if changed>0 && account_change==ChangeKind::Unchanged {account_change=ChangeKind::Updated;}
 
     sqlx::query(
@@ -941,6 +982,9 @@ pub enum ConfigError {
     AccountIdentityLocked,
     NoLeaders,
     DuplicateLeaderLabel(String),
+    /// The hot-operation capacity was set to zero. A capacity of zero is a
+    /// stop, not a capacity, and is refused before anything is written.
+    InvalidMaxInflightOrders(u32),
 }
 
 impl fmt::Display for ConfigError {
@@ -974,6 +1018,10 @@ impl fmt::Display for ConfigError {
             Self::DuplicateLeaderLabel(label) => {
                 write!(formatter, "leader label \"{label}\" appears more than once")
             }
+            Self::InvalidMaxInflightOrders(value) => write!(
+                formatter,
+                "max_inflight_orders must be a positive integer (at least 1), got {value}"
+            ),
         }
     }
 }
@@ -1056,6 +1104,7 @@ mod tests {
         TradingConfig {
             account: AccountConfigInput {
                 execution_strategy: None,
+                max_inflight_orders: None,
                 label: "test-account".to_owned(),
                 signature_type: "gnosis_safe".to_owned(),
                 funder_address: Some("0x2222222222222222222222222222222222222222".to_owned()),
