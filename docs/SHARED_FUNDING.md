@@ -416,3 +416,41 @@ incomplete cash proof. Keep unresolved cash held and safety gates closed; a fail
 transaction must roll back completely. Re-run the whole-history dry run and
 review the resulting invariants before any separate resume/activation decision.
 This branch contains no repair command and performs no historical correction.
+
+## Retained-history feasibility before cash activation
+
+`funding_control retained-plan <account-id> --observed-balance <amount>` is an
+explicitly non-authoritative, read-only diagnostic. It requires no enrollment,
+RPC setting, engine lock or migration and rejects `--apply`. The balance is an
+unverified observation supplied for a scenario, never a new cash baseline.
+
+The report includes every finalized, unretired historical attempt. BUY principal
+comes from the stored signed maker amount, not the accounted partial-fill
+quantity. Identical signed order identities/payloads are counted once; a
+conflicting identity, malformed BUY payload or unresolved execution prevents a
+headroom estimate. Cancelled intents are terminal but do not retire their cash
+obligations. SELL history provides no speculative credit. Existing unretired
+debits and cash holds are reported separately to avoid silently equating them
+with signed principal. Account and token fields are checked for consistency;
+this diagnostic does not verify signatures, chain settlement or fee coverage.
+
+`signed_principal_only_headroom` is the scenario balance minus historical signed
+BUY principal, floored at zero, before fees and any additional obligations.
+It is not available funding. `fees_proven=false` and
+`authorizes_baseline=false` are unconditional. The diagnostic never changes lots,
+receipt accounting, holds, reconciliation checkpoints or safety gates. No
+NautilusTrader code, dependency or builder attribution is used.
+
+The owner-approved direction separates cash readiness from historical position
+attribution while retaining all unproven cash responsibilities and restricting
+SELL for affected assets. This command implements the feasibility step only;
+it does not implement a new baseline adoption path or change SELL behavior.
+An isolated historical-copy scenario found retained BUY principal greater than
+the separately observed cash balance, even before fees. Retain-everything
+activation would therefore provide no spendable capacity. Further work must
+prove the relevant historical cash settlements before removing their holds;
+no missing-position cleanup or balance decrease alone grants that release.
+Current strict reconciliation and startup behavior remain unchanged. Future
+cash-only adoption and asset isolation require their own regressions and proof
+binding before they can be enabled. No production activation is authorized by
+this report.

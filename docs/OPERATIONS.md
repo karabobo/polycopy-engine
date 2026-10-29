@@ -290,7 +290,6 @@ Neither this documentation nor successful local tests authorizes deployment or
 resuming the stopped trading service. An old binary requires a compatible schema;
 use the recorded backup/rollback procedure for this migration.
 
-
 ## Activity WS connection count and telemetry
 
 The new supervised ingest runtime defaults to three official WS connections.
@@ -307,3 +306,14 @@ coverage/timing and refuses a complete-telemetry result on reported gaps or
 unprocessed observations. See [connection-pool behavior and evidence limits](
 DUAL_ACTIVITY_EXECUTION.md#official-activity-ws-connection-pool). No live coverage
 or latency improvement is implied by local regression results.
+
+### Read-only retained-funding feasibility
+
+With `POLYCOPY_DB_PATH` pointing to the desired ledger, run
+`funding_control retained-plan <account-id> --observed-balance <amount>`.
+This diagnostic also works on an isolated copy and with an engine lock held.
+It never migrates, enrolls, changes positions, releases obligations or sets a
+baseline. There is no `--apply` form. The observation is not authenticated by
+this command; do not interpret its headroom field as spendable funds. Malformed
+or unfinished work returns no headroom estimate. See [retained-history
+feasibility](SHARED_FUNDING.md#retained-history-feasibility-before-cash-activation).
