@@ -984,3 +984,7 @@ async fn malformed_checkpoint_chain_is_invalidated_without_becoming_authority() 
 
 #[path = "funding_history_tests.rs"]
 mod historical_cases;
+
+#[cfg(test)]
+#[path = "funding_cutover_tests.rs"]
+mod cutover_cases;
