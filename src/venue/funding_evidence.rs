@@ -17,6 +17,8 @@ use std::{
 mod protocol_tests;
 mod rpc;
 mod history;
+mod cash_audit;
+pub use cash_audit::{CashHistoryAudit, CashOrderAudit};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FundingBinding {
