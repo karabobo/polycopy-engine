@@ -120,3 +120,20 @@ async fn cutover_receipt_failure_fork_late_or_missing_cash_cannot_be_covered() {
         assert!(rpc.prove_closed_order_cash(&binding(),&env,&anchor,&ClosedVenue{env:env.clone()}).await.is_err(),"{failure}");
     }
 }
+
+#[tokio::test]
+async fn cutover_allocation_does_not_charge_settled_cash_again_and_retains_pending_cash() {
+    let now=chrono::Utc::now().timestamp();let env=envelope("BUY");
+    let anchor=Anchor{number:102,hash:format!("0x{:064x}",102),timestamp_ms:(now-5)*1000};
+    let proof=direct_rpc(&env,now).prove_closed_order_cash(&binding(),&env,&anchor,&ClosedVenue{env:env.clone()}).await.unwrap();
+    let mut pending=env.clone();pending.size="40".into();pending.buy_budget_usdc=Some("20".into());
+    let mut raw:Value=serde_json::from_str(&pending.signed_order_json).unwrap();
+    raw["order"]["makerAmount"]=json!("20000000");raw["order"]["takerAmount"]=json!("40000000");rehash_envelope(&mut pending,raw);
+    let orders=vec![CutoverOrder{attempt_id:1,envelope:env,maximum_fee:None},CutoverOrder{attempt_id:2,envelope:pending,maximum_fee:Some(Decimal::ZERO)}];
+    let allocation=allocate_cutover_cash(&binding(),&anchor,Decimal::from(100),&orders,&[proof]).unwrap();
+    assert_eq!(allocation.available,Some(Decimal::from(80)));
+    assert_eq!(allocation.retained,Decimal::from(20));
+    assert_eq!(allocation.included_buy_cash,Decimal::new(285,1));
+    assert_eq!(allocation.orders[0].treatment,CutoverTreatment::Included);
+    assert_eq!(allocation.orders[1].treatment,CutoverTreatment::Retained);
+}
