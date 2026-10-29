@@ -15,7 +15,7 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 
 | ID | Task / completion evidence | State | Owner | Branch / PR | Relevant reference / ADR |
 |---|---|---|---|---|---|
-| FUND-06 | Remove synchronous BUY balance reads (~220 ms observed); reuse local reservations and implement a bounded cash cutover | First slice implemented: exact-receipt cash proof and allocation; both BUY routes/fallback tested with no balance calls. 841 tests passed with serial test scheduling; strict Clippy passed. Atomic initialization, durable replay and background integration remain pending; no activation or production change | Codex | `codex/funding-cash-cutover` (base `0fd7dbb`) | [BUY latency cutover plan](docs/SHARED_FUNDING.md#buy-latency-cutover-plan-proposed-not-implemented) |
+| FUND-06 | Remove synchronous BUY balance reads (~220 ms observed); reuse local reservations and implement a bounded cash cutover | First slice implemented: exact-receipt cash proof and allocation; both BUY routes/fallback tested with no balance calls. 841 tests passed with serial test scheduling; strict Clippy passed. Atomic initialization, durable replay and startup recovery now in progress (test first); bounded in-flight requests remain deferred; no activation or production change | Codex | `codex/funding-cash-cutover` (base `0fd7dbb`) | [BUY latency cutover plan](docs/SHARED_FUNDING.md#buy-latency-cutover-plan-proposed-not-implemented) |
 | EXEC-05 | Prevent premature GTD accounting: polling, recovery and cancel confirmation require settled fill evidence; retain unresolved obligations and restart idempotency. Historical correction is design only | Merged to main via PR #29 (6cd1172); failing regressions reproduced before fixes; complete maker settlement gates polling/recovery/cancel confirmation, retains unresolved obligations and restart idempotency. 826 tests, strict Clippy and PR CI passed; historical correction remains a proposal. Not deployed; production unchanged | Codex | `fix/gtd-settlement-accounting` / [PR #29](https://github.com/karabobo/polycopy-engine/pull/29) | [Shared funding](docs/SHARED_FUNDING.md) |
 | OPS-04 | Owner-authorized deploy and trading resume of reviewed main `e47e223`; preserve risk settings and existing venue-balance funding path | Completed: deployed `e47e223` and resumed at 14:13 CST on 2026-10-26; schema 33, single engine and feed recovery verified. Existing funding/strategy configuration preserved; no fresh-fill timing sample yet | Codex | `codex/deploy-main-20261026` | [Operations](docs/OPERATIONS.md), [releases](RELEASES.md) |
 | OPS-01 | Decide rollback procedure for migration 0023; verify binary/schema compatibility rather than assuming a symlink rollback | Owner decision needed | Owner; implementation unassigned | | [Concurrency](docs/CONCURRENT_EXECUTION.md) |
@@ -26,6 +26,7 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 | TEST-01 | Close reliability evidence gaps: real process kill/restart, end-to-end startup and operator command coverage | Backlog | Unassigned | | [Review evidence](docs/archive/concurrency-review-history.md) |
 | PERF-01 | Measure live three-lane overlap/latency and tick_wait p90/p95 when an authorized observation window exists | Blocked on observation window | Unassigned | | [Concurrency](docs/CONCURRENT_EXECUTION.md), [deployments](RELEASES.md) |
 | PERF-02 | Add immediate ingestion wakeups while other lanes are in flight and advisory execution-wait breakdown; test first, retain timer fallback, durable ownership, serialization and funding gates | Merged via PR #28 at `03e6f17` after review and green CI. Notification regression reproduced on base; 812 all-feature tests, strict Clippy and standalone ingest check passed. Timer fallback, replay/serialization/funding coverage and first-execution-only timing retained. No migration; deployed in `e47e223` on 2026-10-26; trading resumed (see RELEASES) | Codex | `codex/runner-wakeup-timing` / [PR #28](https://github.com/karabobo/polycopy-engine/pull/28) (base `74303d8`) | [Concurrency](docs/CONCURRENT_EXECUTION.md) |
+| PERF-03 | Separate ordered decisions/reservations/accounting from bounded in-flight network requests; attribute results by durable order identity | Planned follow-up after FUND-06 cutover/recovery closure; design direction recorded, implementation not started. Reduce independent orders waiting behind a slow request without changing funding or per-account/token safety | Unassigned | | [Latency implementation sequence](#buy-latency-implementation-sequence), [Concurrency](docs/CONCURRENT_EXECUTION.md) |
 | FUND-01 | Measure venue balance-read lag and refusal/uncertain rates; do not infer block-bound settlement consistency | Backlog | Unassigned | | [Concurrency](docs/CONCURRENT_EXECUTION.md) |
 | FUND-02 | Implement shared durable funding reservations, receipt debits, evidence-bound quiescent rebasing and recovery; retain versioned post-only GTD and FAK-first strategies | Main integration merged via PR #18. Activation integration merged via [PR #19](https://github.com/karabobo/polycopy-engine/pull/19); code deployed in `e47e223` on 2026-10-26 (see RELEASES). Branch `fix/shared-funding-activation-prereq`: review must-fixes, expired pre-submit sweep, admission-close classification, health-proof negative control, off-path health renewal, `funding_control` operator tooling, in-engine startup activation bridge (restart check preserved; engine re-proves its own session; a restart with unfinished work defers and retries after the runner recovers, with accepted-GTD and expired-intent regressions; a maintenance request from a reconcile gate is durable and blocks auto-activation), and strictly read-only dry-run semantics. FAK taker-fill `OrderFilled` layout confirmed against six existing real fills. FUND-03 is integrated; shared funding remains unenrolled. Actual-provider/account evidence and any required owner-approved canary remain prerequisites for separate activation | Codex | `fix/shared-funding-activation-prereq` | [Shared funding](docs/SHARED_FUNDING.md) |
 | FUND-03 | Extend the zero-fill FAK absence window through submission plus the existing 30-minute settlement margin; preserve fresh cash anchors, 128-confirmation boundaries, dual-RPC controls and cash-flow vetoes | Merged via PR #20; 742 Rust tests, strict Clippy and CI passed. Nonzero FAK and GTD unchanged. Code deployed in `e47e223` on 2026-10-26 (see RELEASES); shared funding remains unenrolled | Codex | `codex/funding-fak-window` | [Shared funding](docs/SHARED_FUNDING.md) |
@@ -41,6 +42,7 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 | DOC-02 | Consolidate panel behavior/history, retain unresolved actions and remove obsolete identity text | Ready for review | Documentation agent | `docs/topic-consolidation` / [PR #11](https://github.com/karabobo/polycopy-engine/pull/11) | [Panel](docs/OPS_PANEL.md), [blueprint](docs/COPY_ENGINE_BLUEPRINT.md) |
 | OPS-02 | Establish evidence for the panel apply/rollback workflow on the target host; local tests do not prove production use | Needs verification; any writes require owner scope | Unassigned | | [Panel](docs/OPS_PANEL.md) |
 | OPS-03 | Assess pre-build disk checks and release-retention policy; current deploy script preserves old releases, so automatic deletion needs a separate decision | Backlog | Unassigned | | [Operations](docs/OPERATIONS.md) |
+| CONFIG-02 | Make the operational leader/address roster easy to add, edit, disable, archive and restore while retaining ledger identity/history | Planning only, requested 2026-10-29. Existing config apply already supports membership changes; assess panel/archive UX and pending-work semantics before implementation. Independent of FUND-06/PERF-03 | Unassigned | | [Mutable leader roster](#mutable-leader-roster), [Panel](docs/OPS_PANEL.md), [ADR 0001](docs/adr/0001-trading-config-apply-is-declarative.md) |
 | CONFIG-01 | Identify whether the old local trading-config copy still exists and is used before proposing removal; verify old leader-setting requests against current intent | Needs verification | Unassigned | | [Historical plan](docs/archive/ops-panel-implementation.md) |
 | ARCH-01 | Restore venue dependency direction and add a parsed-source regression; align runtime documentation and locked CI | Merged in PR #13; deployed a877a79 on 2026-10-24 (see RELEASES) | Codex | `codex/architecture-governance` / [PR #13](https://github.com/karabobo/polycopy-engine/pull/13) | [Blueprint](docs/COPY_ENGINE_BLUEPRINT.md) |
 | ARCH-02 | Verified all source paths and endpoint IDs; qualified the shared library source mapping, corrected external flags and SQLx/scratch-copy relationships. Preserve runtime containers; shared-directory and external-endpoint recognition still limit the scanner | Model corrections complete; remaining scanner limitation documented | Codex | [PR #13 scope and evidence](https://github.com/karabobo/polycopy-engine/pull/13) | [Source mapping and interpretation](docs/COPY_ENGINE_BLUEPRINT.md#archyl-source-mapping-and-interpretation) |
@@ -54,3 +56,84 @@ other former status text remains in Git history at `4f714e5:docs/STATUS.md`.
 RESEARCH-01 includes the old small-trade analysis before changing minimum trade
 size. Archived setting requests require current verification. DOC-01 was merged
 in [PR #10](https://github.com/karabobo/polycopy-engine/pull/10).
+
+## BUY latency implementation sequence
+
+Agreed direction (2026-10-29): shared funding and bounded in-flight requests
+are complementary. Ordered cash mutations do not require serial network waits.
+Keep these as two implementation steps, not one combined rewrite.
+
+1. **FUND-06 first — remove the synchronous BUY balance read.** Complete atomic
+   cash-baseline initialization, durable covered-receipt replay protection and
+   startup/background integration using the existing shared reservations. Both
+   FAK-first (including GTD fallback) and direct post-only retain their original
+   price limits, fixed shares and funding constraints. The observed roughly
+   220 ms per BUY is the removable request cost, not a measured end-to-end
+   improvement from this implementation. Historical position attribution work
+   remains separate from this latency goal.
+2. **PERF-03 next — shorten the submission entry and track bounded in-flight
+   work.** Persist the decision, reserve funds and record submission ownership
+   in short ordered transactions before sending. End the database transaction
+   before network I/O. Subject to available funding and concurrency limits,
+   independent orders may overlap their network requests; responses are
+   attributed by durable attempt/order identity and applied atomically and
+   idempotently, regardless of arrival order. Reuse the funding module rather
+   than introducing a second balance or reservation authority.
+
+The current runner already overlaps work across lanes and refills idle lanes;
+its one-operation-per-lane rule can still make unrelated orders on the same
+lane wait behind a slow request. PERF-03 should separate this network wait from
+ordered admission while preserving dependency serialization for
+`(account_id, token_id)`. Sending a request alone does not make dependent work
+safe to run. Do not alter the persisted schedule while non-terminal work exists.
+An uncertain submission keeps its cash obligation and is recovered by exact
+order lookup; it is neither an automatic release nor permission to submit a new
+order. Confirmed receipts move reserved cash into accounted spend exactly once.
+Restart recovery must retain in-flight ownership and prevent duplicate execution.
+
+Verification for PERF-03 starts with regressions for reversed response order,
+shared-account reservation contention, timeout/late receipts, duplicate replies,
+restart recovery and same-token dependencies. Demonstrate that a slow request
+does not block eligible independent work and that the in-flight limit is enforced.
+Measure scheduling wait separately from submission RTT: overlap targets queueing,
+not the venue's own response time. Compare live outcomes only in a separately
+authorized rollout/observation window; neither item authorizes deployment,
+activation or production changes. Use the short-entry/state-machine design idea
+without importing Nautilus adapter code, dependencies or builder attribution.
+
+## Mutable leader roster
+
+Requested 2026-10-29; plan only. Here "roster" means the configured leaders and
+wallet aliases, not deletion of the execution database. Clarify a different
+roster/database target before implementing if the owner means another store.
+
+Current behavior already permits adding leaders, changing policies/display names,
+and adding/removing enabled wallet aliases through Trading Config. Omitted
+leaders and aliases are disabled rather than physically deleted (ADR 0001).
+Leader identity is referenced by events, intents and position lots; retaining
+those rows does not require keeping the leader on the active operational list.
+
+Proposed scope:
+- Reuse the existing config-apply and panel preview workflow for membership
+  changes. Present add, disable, archive/remove-from-active-list and restore as
+  clear operations. Keep archived entries available in history and avoid
+  unintentionally reactivating them when exporting/reapplying configuration.
+- Preserve stable leader IDs and historical wallet attribution. Change display
+  names independently; do not repurpose an old leader identity for a new trader.
+- Specify what happens to already planned work and existing positions when a
+  leader is disabled: new-entry admission, pending/unsubmitted intents, accepted
+  orders, recovery and later SELL following must have explicit semantics. Keep
+  outstanding order recovery and cash obligations intact. Do not silently assume
+  disabling a leader means flattening its positions or releasing its reservations.
+- Validate disable/restore, alias changes/conflicts, configuration round trips,
+  historical attribution and restart behavior with regression tests before code
+  changes. This is separate from shared-funding activation and not a prerequisite
+  for the BUY latency work.
+
+Initial effort assessment: ordinary membership/policy changes are already
+supported and low effort; a clear archive/restore panel workflow is small to
+medium scope, subject to configuration round-trip behavior. Live hot reload and
+new exit-only behavior are separate medium-scope extensions, not implied here.
+Physical deletion of referenced leader/history rows is a larger data-lifecycle
+change and is not needed to make the roster adjustable; it is outside this plan.
+No production configuration or database changes are authorized by this entry.
