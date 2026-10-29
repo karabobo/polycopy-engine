@@ -31,7 +31,7 @@ ssh -t <服务器别名> /opt/polycopy-engine/current/target/release/ops_panel
 
 ## 修改配置
 
-所有设置只在 `/etc/polycopy-engine/trading-config.json` 这一个文件里改。账户级参数写在 `runtime` 段,leader 的显示名写在 `display_name`。`persistent-public.env` 和数据库里的运行参数都由面板自动生成,不要手改。私钥仍单独放在 `credentials/copy-secrets.env`。
+所有设置只在 `/etc/polycopy-engine/trading-config.json` 这一个文件里改。运行预算和轮询参数写在 `runtime` 段；执行策略及 `max_inflight_orders` 写在 `account` 段。leader 的显示名写在 `display_name`。`persistent-public.env` 和数据库里的运行参数都由面板自动生成,不要手改。私钥仍单独放在 `credentials/copy-secrets.env`。
 
 在配置页按 e:
 1. 面板按数据库当前的实际配置重新生成一份待编辑的文件,并用 `VISUAL` / `EDITOR` 指定的编辑器打开（默认 nano）。服务器上原来那份即使过时也不影响。
@@ -91,3 +91,13 @@ leader 名称显示 `trading-config.json` 里的 `display_name`,没有设置时�
 ## Related decision
 
 [Declarative configuration application](adr/0001-trading-config-apply-is-declarative.md) explains why omitted leaders are disabled.
+
+### Bounded in-flight execution (PERF-03)
+
+Set `max_inflight_orders` in the `account` block, not `runtime`. Positive integers
+are accepted; missing/null declaratively clears a previous setting. The preview
+shows old/new capacity (including return to legacy lanes), and the account view
+shows the stored value. Changes apply at the next engine start and do not alter
+shard mapping. Migration 0035 is additive; deployment is not funding activation.
+The option has effect only with shared funding. Existing cash limits and gates
+remain authoritative. This branch has not been deployed.

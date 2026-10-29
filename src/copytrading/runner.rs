@@ -1775,9 +1775,10 @@ fn pick_expanded_heads(work: Vec<Candidate>, lane_count: u32) -> Vec<SelectedHea
         if candidate.shard_id < 0 || candidate.shard_id >= lanes {
             continue;
         }
-        token_heads
-            .entry(candidate.token_id.clone())
-            .or_insert(candidate);
+        let head = token_heads.entry(candidate.token_id.clone()).or_insert_with(|| candidate.clone());
+        if candidate.intent_id < head.intent_id {
+            *head = candidate;
+        }
     }
     let mut heads: Vec<SelectedHead> = token_heads
         .into_values()

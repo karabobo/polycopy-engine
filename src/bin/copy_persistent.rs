@@ -112,9 +112,8 @@ mod live {
             .await
             .map_err(RunnerError::Persistent)?;
 
-        // The execution ceiling is the persisted lane schedule, never a second
-        // configuration knob: two sources of truth for "how many lanes" is how
-        // a process ends up believing it owns work another lane owns.
+        // Persisted lanes define shard ownership. The independent opt-in hot
+        // capacity below changes simultaneous work, never the shard mapping.
         let lane_count = read_persisted_lane_count(&pool).await?;
         // The hot-operation capacity is account-level runtime policy read from
         // the account row the config apply writes. It is not a second source
