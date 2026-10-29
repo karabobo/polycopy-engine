@@ -61,3 +61,29 @@ async fn cash_cutover_late_fact_cannot_be_erased_by_a_stale_coverage_watermark()
     let dirty:i64=sqlx::query_scalar("SELECT dirty FROM funding_cash_members WHERE attempt_id=1").fetch_one(&pool).await.unwrap();
     assert_eq!(dirty,1);
 }
+
+struct CutoverProver;
+#[async_trait::async_trait]
+impl crate::copytrading::funding_activation::ReconciliationProver for CutoverProver {
+    async fn prove(&self, request:ReconciliationRequest)->Result<VerifiedReconciliation,String> {
+        assert!(request.cash_cutover);
+        assert_eq!(request.obligations.iter().map(|o|o.attempt_id).collect::<Vec<_>>(),vec![2]);
+        Ok(proof(request,"100").fixture_cutover(vec![members().remove(1)]))
+    }
+}
+#[tokio::test]
+async fn cash_cutover_background_recovers_expired_session_without_reauditing_covered_orders() {
+    use crate::copytrading::funding_activation::{refresh_cash_once_with,ActivationOutcome};
+    let pool=cutover_seed().await;
+    let candidate=proof(capture_cash_cutover(&pool,1).await.unwrap(),"100").fixture_cutover(members());
+    apply_reconciliation_evidence(&pool,&candidate).await.unwrap();
+    sqlx::query("UPDATE shared_funding_accounts SET health_until_ms=0").execute(&pool).await.unwrap();
+    assert!(matches!(refresh_cash_once_with(&pool,1,&CutoverProver).await.unwrap(),ActivationOutcome::Activated {..}));
+    assert!(admission_open(&pool,1).await.unwrap());
+    assert_eq!(state(&pool).await.available,d("80"));
+    recover_after_restart(&pool).await.unwrap();
+    assert!(matches!(refresh_cash_once_with(&pool,1,&CutoverProver).await.unwrap(),ActivationOutcome::Activated {..}));
+    begin_maintenance(&pool,1).await.unwrap();
+    assert!(matches!(refresh_cash_once_with(&pool,1,&CutoverProver).await.unwrap(),ActivationOutcome::Deferred {..}));
+    assert!(!admission_open(&pool,1).await.unwrap());
+}
