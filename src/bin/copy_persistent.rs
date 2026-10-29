@@ -302,6 +302,14 @@ mod live {
                     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
                         ticker.tick().await;
+                        let cash_prover = polycopy_engine::copytrading::funding_activation::RpcReconciliationProver {
+                            rpc: rpc.as_ref(), venue: adapter.as_ref(), pool: &pool,
+                        };
+                        if let Err(error) = polycopy_engine::copytrading::funding_activation::refresh_cash_once_with(
+                            &pool, account_id, &cash_prover,
+                        ).await {
+                            eprintln!("shared funding cash refresh deferred for account {account_id}: {error}");
+                        }
                         let prover =
                             polycopy_engine::copytrading::funding_health::RpcHealthProver {
                                 rpc: rpc.as_ref(),

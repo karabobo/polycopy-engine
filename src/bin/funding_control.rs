@@ -40,7 +40,7 @@ use rust_decimal::Decimal;
 use sqlx::{Row, SqlitePool};
 
 fn usage() -> &'static str {
-    "usage: funding_control status | cash-audit <account-id> | retained-plan <account-id> --observed-balance <amount> | enroll <account-id> --collateral <0x…> --history-start-block <n> | maintenance <account-id> | rebase <account-id> [--apply] | health <account-id> [--apply]"
+    "usage: funding_control status | cash-audit <account-id> | retained-plan <account-id> --observed-balance <amount> | enroll <account-id> --collateral <0x…> --history-start-block <n> | maintenance <account-id> | cash-cutover <account-id> [--apply] | rebase <account-id> [--apply] | health <account-id> [--apply]"
 }
 
 fn arg_value(args: &[String], flag: &str) -> Result<String, String> {
@@ -138,8 +138,10 @@ async fn status() -> Result<(), String> {
         let debit = sum_decimal(debit_rows)?;
         let held_rows: Vec<String> = sqlx::query_scalar(
             "SELECT amount FROM shared_funding_holds WHERE account_id=? AND phase NOT IN ('released','retired')
-             UNION ALL SELECT amount FROM post_only_cancel_holds WHERE account_id=? AND retired=0",
+             UNION ALL SELECT amount FROM post_only_cancel_holds WHERE account_id=? AND retired=0
+             UNION ALL SELECT retained FROM funding_cash_members WHERE account_id=? AND attempt_id=owner_attempt_id",
         )
+        .bind(account)
         .bind(account)
         .bind(account)
         .fetch_all(&pool)
@@ -148,8 +150,10 @@ async fn status() -> Result<(), String> {
         let held = sum_decimal(held_rows)?;
         let active_holds: i64 = sqlx::query_scalar(
             "SELECT (SELECT COUNT(*) FROM shared_funding_holds WHERE account_id=? AND phase NOT IN ('released','retired'))
-              + (SELECT COUNT(*) FROM post_only_cancel_holds WHERE account_id=? AND retired=0)",
+              + (SELECT COUNT(*) FROM post_only_cancel_holds WHERE account_id=? AND retired=0)
+              + (SELECT COUNT(*) FROM funding_cash_members WHERE account_id=? AND attempt_id=owner_attempt_id AND included=0)",
         )
+        .bind(account)
         .bind(account)
         .bind(account)
         .fetch_one(&pool)
@@ -292,7 +296,11 @@ async fn rebase_command(args: &[String]) -> Result<(), String> {
     if apply && collect { return Err("--collect and --apply are mutually exclusive".into()); }
     let writable = apply || collect;
     let (pool, _lock) = open_for_command(writable).await?;
-    let request = if writable {
+    let cash_cutover = args.get(1).is_some_and(|command|command=="cash-cutover");
+    if cash_cutover && collect {return Err("cash-cutover does not use history checkpoints".into());}
+    let request = if cash_cutover {
+        polycopy_engine::copytrading::shared_funding::capture_cash_cutover(&pool,account).await
+    } else if writable {
         capture_reconciliation(&pool, account).await
     } else {
         capture_reconciliation_read_only(&pool, account).await
@@ -316,7 +324,8 @@ async fn rebase_command(args: &[String]) -> Result<(), String> {
     let rpc = rpc_from_env()?;
     let adapter = adapter().await?;
     let progress = polycopy_engine::copytrading::funding_history::SqliteFundingProgress::new(pool.clone(), writable);
-    let proof = rpc.prove_funding_with_progress(request, &adapter, &progress).await?;
+    let proof = if request.cash_cutover { rpc.prove_cash_cutover(request,&adapter).await? }
+        else {rpc.prove_funding_with_progress(request, &adapter, &progress).await?};
     println!(
         "proof: anchor=block {} hash {} balance={} settlements={} zero_fill_attempts={}",
         proof.anchor().number,
@@ -391,7 +400,7 @@ async fn main() {
         Some("retained-plan") => retained_plan_command(&args).await,
         Some("enroll") => enroll_command(&args).await,
         Some("maintenance") => maintenance_command(&args).await,
-        Some("rebase") => rebase_command(&args).await,
+        Some("rebase" | "cash-cutover") => rebase_command(&args).await,
         Some("health") => health_command(&args).await,
         Some("--help") | Some("-h") | None => {
             println!("{}", usage());

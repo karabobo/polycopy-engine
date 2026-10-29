@@ -990,3 +990,10 @@ mod historical_cases;
 #[cfg(test)]
 #[path = "funding_cutover_tests.rs"]
 mod cutover_cases;
+
+#[async_trait::async_trait]
+impl CashOrderReader for QuietVenue {
+    async fn cash_order(&self,_:&FundingBinding,_:&PreparedOrderEnvelope)->Result<CashOrderObservation,String> {
+        Err("no exact orders in legacy quiet fixture".into())
+    }
+}
