@@ -454,3 +454,41 @@ Current strict reconciliation and startup behavior remain unchanged. Future
 cash-only adoption and asset isolation require their own regressions and proof
 binding before they can be enabled. No production activation is authorized by
 this report.
+
+
+### Independent cash-history diagnostic
+
+`funding_control cash-audit <account-id>` captures the existing enrolled ledger
+inventory read-only and scans its entire requested cash history through an agreed
+finalized anchor. It can be run on an enrolled isolated rehearsal copy without
+production enrollment. It does not instantiate the authenticated venue adapter,
+so a historical position discrepancy cannot prevent the chain audit from starting.
+Account/binding and quiescence checks at inventory capture remain in force.
+
+The scan reuses the existing two-provider canonical anchors, hash-pinned state
+negative control, exchange/collateral binding, complete transfer/balance checks,
+successful receipt checks, signed-order binding and segmented cash collection.
+Every segment boundary is rechecked after collection. Errors produce no report;
+no checkpoint, quantity, receipt, hold, epoch, lease or safety gate is written.
+The command rejects both `--apply` and `--collect` and takes no engine lock or
+migration. It needs the configured `POLYCOPY_FUNDING_RPC_URLS` but no signing key.
+
+The separate `CashHistoryAudit` type cannot be supplied to reconciliation apply.
+Each order is classified as `matched_nonzero`, `quantity_mismatch`, or
+`absence_unproven`. Zero matching events are never an independent no-fill proof.
+A matching quantity does not establish final order closure or permission to
+release cash. The output always has `venue_checked=false`,
+`authorizes_baseline=false` and `authorizes_release=false`; it is not a new
+spendable balance. It does not extend its anchor to current state or prove a
+manual-operation-free window. Existing activation and SELL behavior are unchanged.
+
+A bounded provider preflight on 2026-10-29 found Alchemy accepted a 10-block
+historical log request but refused the 100-block range used by the current
+scanner. The configured public dRPC endpoint returned HTTP 403 from both local
+and server probes. This is a time-specific access observation, not proof of
+missing chain data. The inspected inventory spans approximately 2.74 million
+blocks: four log filters require about 110,000 requests per provider at 100
+blocks, or about 1.1 million at 10 blocks, before receipt and state queries.
+Do not silently shrink the history or treat errors as empty results. Full
+cash-history success has not been established; usable independent providers and
+a practical complete-scan budget are still prerequisites.

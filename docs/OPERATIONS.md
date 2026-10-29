@@ -317,3 +317,13 @@ baseline. There is no `--apply` form. The observation is not authenticated by
 this command; do not interpret its headroom field as spendable funds. Malformed
 or unfinished work returns no headroom estimate. See [retained-history
 feasibility](SHARED_FUNDING.md#retained-history-feasibility-before-cash-activation).
+
+
+For a chain-only historical diagnostic on an already enrolled isolated copy,
+run `funding_control cash-audit <account-id>` with two independent endpoints in
+`POLYCOPY_FUNDING_RPC_URLS`. This command has no apply/collect mode, writes no
+progress and requires no venue credentials. It does not enroll a production
+account or authorize baseline adoption. Check historical RPC coverage and log
+range limits before launching a large scan; failures are not empty history.
+See [cash-history diagnostic](SHARED_FUNDING.md#independent-cash-history-diagnostic)
+for the distinction between matched cash evidence and release authority.
