@@ -354,3 +354,18 @@ async fn long_collection_extends_to_a_fresh_finalized_tail_before_adoption() {
     );
     assert!(chrono::Utc::now().timestamp_millis() - proof.anchor().timestamp_ms < 120_000);
 }
+
+#[tokio::test]
+async fn cash_history_audit_is_independent_of_positions_but_never_authorizes_release() {
+    let (rpc, mut request) = historical_fills("BUY", "");
+    request.tracked_positions.insert("999".into(), "900".into());
+    let report = rpc.audit_cash_history(request).await.unwrap();
+    assert_eq!(report.balance, "71.5");
+    assert_eq!(report.orders.len(), 1);
+    assert_eq!(report.orders[0].settled_shares, "56");
+    assert_eq!(report.orders[0].settled_cash_delta, "-28.5");
+    assert_eq!(report.orders[0].status, "matched_nonzero");
+    assert!(!report.authorizes_baseline);
+    assert!(!report.authorizes_release);
+    assert!(!report.venue_checked);
+}
