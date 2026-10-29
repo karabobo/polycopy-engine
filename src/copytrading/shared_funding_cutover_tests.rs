@@ -42,3 +42,22 @@ async fn cash_cutover_installs_atomically_and_replay_preserves_retained_cash() {
     apply_reconciliation_evidence(&pool,&resumed).await.unwrap();
     assert_eq!(state(&pool).await.available,d("80"));
 }
+
+#[tokio::test]
+async fn cash_cutover_late_fact_cannot_be_erased_by_a_stale_coverage_watermark() {
+    let pool=cutover_seed().await;
+    let candidate=proof(capture_cash_cutover(&pool,1).await.unwrap(),"100").fixture_cutover(members());
+    apply_reconciliation_evidence(&pool,&candidate).await.unwrap();
+    let receipt=OrderReceipt::from_fak_buy_budget(d("40"),d("35"),d("70")).unwrap().with_executed_principal(d("35")).unwrap();
+    let mut tx=pool.begin().await.unwrap();
+    apply_receipt_with_conn(&mut tx,1,1,&receipt).await.unwrap();tx.commit().await.unwrap();
+    assert!(!admission_open(&pool,1).await.unwrap());
+    recover_after_restart(&pool).await.unwrap();
+    let request=capture_reconciliation(&pool,1).await.unwrap();
+    assert_eq!(request.obligations.len(),2);
+    let stale=proof(request,"100").fixture_cutover(members());
+    assert!(apply_reconciliation_evidence(&pool,&stale).await.is_err(),"cannot reopen over an uncovered late fact");
+    assert!(!admission_open(&pool,1).await.unwrap());
+    let dirty:i64=sqlx::query_scalar("SELECT dirty FROM funding_cash_members WHERE attempt_id=1").fetch_one(&pool).await.unwrap();
+    assert_eq!(dirty,1);
+}
