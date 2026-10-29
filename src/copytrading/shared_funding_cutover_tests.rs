@@ -300,3 +300,16 @@ async fn cash_cutover_cannot_reopen_with_a_hold_below_a_late_cash_fact() {
     let candidate=proof(capture_reconciliation(&pool,1).await.unwrap(),"100").fixture_cutover(vec![members().remove(1)]);
     assert!(apply_reconciliation_evidence(&pool,&candidate).await.is_err(),"a retained 20 cannot cover a newly observed 25");
 }
+
+#[tokio::test]
+async fn cash_cutover_periodic_refresh_does_not_close_a_healthy_busy_account() {
+    use crate::copytrading::funding_activation::{refresh_cash_once_with,ActivationOutcome};
+    let pool=cutover_seed().await;
+    let candidate=proof(capture_cash_cutover(&pool,1).await.unwrap(),"100").fixture_cutover(members());
+    apply_reconciliation_evidence(&pool,&candidate).await.unwrap();
+    sqlx::query("UPDATE shared_funding_epochs SET proof_json=json_set(proof_json,'$.verified_at_ms',?)")
+        .bind(chrono::Utc::now().timestamp_millis()-61_000).execute(&pool).await.unwrap();
+    sqlx::raw_sql("UPDATE order_attempts SET status='accepted' WHERE id=2; UPDATE copy_intents SET status='in_progress' WHERE id=2;").execute(&pool).await.unwrap();
+    assert_eq!(refresh_cash_once_with(&pool,1,&CutoverProver).await.unwrap(),ActivationOutcome::AlreadyOpen);
+    assert!(admission_open(&pool,1).await.unwrap());
+}
