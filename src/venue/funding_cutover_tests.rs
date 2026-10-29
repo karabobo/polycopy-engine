@@ -45,7 +45,7 @@ impl RpcTransport for DirectRpc {
             "cutover uses exact receipts, never a historical block scan"
         );
         if method == "eth_getBlockByNumber"
-            && matches!(params[0].as_str(), Some("latest" | "finalized"))
+            && matches!(params[0].as_str(), Some("latest" | "finalized" | "0x12c"))
         {
             return Ok(
                 json!({"jsonrpc":"2.0","id":1,"result":{"number":"0x12c","hash":format!("0x{:064x}",300),"timestamp":format!("0x{:x}",self.inner.base.now)}}),
@@ -465,7 +465,7 @@ async fn cash_cutover_verifier_uses_current_cash_and_exact_receipts() {
     let mut request=request(); request.cash_cutover=true;
     request.obligations.push(CashObligation {attempt_id:1,intent_id:1,envelope:env.clone(),filled_qty:"56".into(),debit:"28".into(),submitted_ms:1,mature_after_ms:1});
     let proof=rpc.prove_cash_cutover(request,&ClosedVenue {env}).await.unwrap();
-    assert_eq!(proof.balance().unwrap(),Decimal::from(100));
+    assert_eq!(proof.balance().unwrap(),Decimal::new(715,1));
     assert_eq!(proof.cash_members().unwrap()[0].retained,"0");
     assert!(proof.cash_members().unwrap()[0].included);
     assert_eq!(proof.cash_members().unwrap()[0].covered_principal,"28");

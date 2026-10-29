@@ -20,6 +20,7 @@ mod history;
 mod cash_audit;
 mod cutover;
 mod cutover_allocation;
+mod cutover_proof;
 pub use cutover_allocation::{allocate_cutover_cash, CutoverOrder, CutoverTreatment, CutoverCashAllocation, CutoverOrderAllocation};
 pub use cutover::{CashOrderObservation, CashOrderReader, VerifiedClosedOrderCash};
 pub use cash_audit::{CashHistoryAudit, CashOrderAudit};
