@@ -288,3 +288,15 @@ async fn cash_cutover_sql_failure_and_database_reopen_preserve_exact_cash() {
         0
     );
 }
+
+#[tokio::test]
+async fn cash_cutover_cannot_reopen_with_a_hold_below_a_late_cash_fact() {
+    let pool=cutover_seed().await;
+    let candidate=proof(capture_cash_cutover(&pool,1).await.unwrap(),"100").fixture_cutover(members());
+    apply_reconciliation_evidence(&pool,&candidate).await.unwrap();
+    let receipt=OrderReceipt::from_fak_buy_budget(d("30"),d("25"),d("50")).unwrap().with_executed_principal(d("25")).unwrap();
+    let mut tx=pool.begin().await.unwrap();
+    apply_receipt_with_conn(&mut tx,2,2,&receipt).await.unwrap();tx.commit().await.unwrap();
+    let candidate=proof(capture_reconciliation(&pool,1).await.unwrap(),"100").fixture_cutover(vec![members().remove(1)]);
+    assert!(apply_reconciliation_evidence(&pool,&candidate).await.is_err(),"a retained 20 cannot cover a newly observed 25");
+}
