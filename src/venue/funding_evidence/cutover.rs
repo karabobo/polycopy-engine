@@ -47,12 +47,13 @@ fn closure(binding:&FundingBinding, env:&PreparedOrderEnvelope, observed:CashOrd
     let signed = verify_envelope_binding(env,binding)?;
     let o = observed.order;
     let status = o.status.to_string().to_ascii_lowercase();
+    let expiry = env.expires_at.as_deref().map(|raw| chrono::DateTime::parse_from_rfc3339(raw).map(|t|t.timestamp())).transpose().map_err(|_|"invalid signed expiry")?.unwrap_or(0);
     let terminal = matches!(status.as_str(),"canceled"|"cancelled"|"expired")
         || (matches!(status.as_str(),"matched"|"filled") && (env.order_type == "FAK" || o.size_matched == o.original_size));
     if !terminal || !o.id.eq_ignore_ascii_case(&env.expected_taker_order_id)
         || o.maker_address != Address::from_str(&binding.holder).map_err(|_|"invalid holder")?
         || o.asset_id.to_string() != env.token_id || o.side.to_string() != env.side
-        || o.order_type.to_string() != env.order_type || o.size_matched <= Decimal::ZERO
+        || o.order_type.to_string() != env.order_type || o.expiration.timestamp()!=expiry || o.price!=amount(&env.price)? || o.size_matched <= Decimal::ZERO
         || o.original_size != signed.shares || o.size_matched > o.original_size
     { return Err("order is not an exact closed positive-fill order".into()); }
     let ids:BTreeSet<_> = o.associate_trades.iter().cloned().collect();
@@ -77,7 +78,7 @@ fn closure(binding:&FundingBinding, env:&PreparedOrderEnvelope, observed:CashOrd
             trade.size
         } else {
             let members:Vec<_> = trade.maker_orders.iter().filter(|m| m.order_id.eq_ignore_ascii_case(&o.id)).collect();
-            if trade.trader_side != polymarket_client_sdk_v2::clob::types::TraderSide::Maker || members.len()!=1 || members[0].asset_id != o.asset_id || members[0].side != o.side {
+            if trade.trader_side != polymarket_client_sdk_v2::clob::types::TraderSide::Maker || members.len()!=1 || members[0].maker_address != o.maker_address || members[0].asset_id != o.asset_id || members[0].side != o.side {
                 return Err("maker trade identity differs".into());
             }
             members[0].matched_amount

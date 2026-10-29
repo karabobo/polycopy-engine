@@ -76,3 +76,47 @@ async fn cutover_rejects_order_expiry_different_from_signed_envelope() {
     let anchor=Anchor{number:102,hash:format!("0x{:064x}",102),timestamp_ms:(now-5)*1000};
     assert!(direct_rpc(&env,now).prove_closed_order_cash(&binding(),&env,&anchor,&ChangedVenue{base:ClosedVenue{env:env.clone()},failure:"expiry"}).await.is_err());
 }
+
+#[tokio::test]
+async fn cutover_pending_failed_zero_and_incomplete_trades_cannot_release_cash() {
+    let now=chrono::Utc::now().timestamp();let env=envelope("BUY");
+    let anchor=Anchor{number:102,hash:format!("0x{:064x}",102),timestamp_ms:(now-5)*1000};
+    for failure in ["pending","failed","missing","unrelated","open","zero","conflict"] {
+        let result=direct_rpc(&env,now).prove_closed_order_cash(&binding(),&env,&anchor,&ChangedVenue{base:ClosedVenue{env:env.clone()},failure}).await;
+        assert!(result.is_err(),"{failure}");
+    }
+    let proof=direct_rpc(&env,now).prove_closed_order_cash(&binding(),&env,&anchor,&ChangedVenue{base:ClosedVenue{env:env.clone()},failure:"duplicate"}).await.unwrap();
+    assert_eq!(proof.shares(),Decimal::from(56));
+    assert_eq!(proof.cash_delta(),Decimal::new(-285,1));
+}
+struct BrokenReceiptRpc { base:DirectRpc,failure:&'static str }
+#[async_trait::async_trait]
+impl RpcTransport for BrokenReceiptRpc {
+    async fn call(&self,url:&str,method:&str,params:Value)->Result<Value,String> {
+        if self.failure=="outage" && url.ends_with('b') { return Err("injected RPC outage".into()); }
+        let mut v=self.base.call(url,method,params).await?;
+        if method=="eth_getTransactionReceipt" {
+            let r=&mut v["result"];
+            match self.failure {
+                "failed"=>r["status"]=json!("0x0"),
+                "wrong_tx"=>r["transactionHash"]=json!(format!("0x{:064x}",501)),
+                "fork"=>r["blockHash"]=json!(format!("0x{:064x}",999)),
+                "late"=>r["blockNumber"]=json!("0x100"),
+                "duplicate"=>{let x=r["logs"][0].clone();r["logs"].as_array_mut().unwrap().push(x);},
+                "missing_fill"=>{r["logs"].as_array_mut().unwrap().remove(0);},
+                "removed"=>r["logs"][0]["removed"]=json!(true),
+                _=>{}
+            }
+        }
+        Ok(v)
+    }
+}
+#[tokio::test]
+async fn cutover_receipt_failure_fork_late_or_missing_cash_cannot_be_covered() {
+    let now=chrono::Utc::now().timestamp();let env=envelope("BUY");
+    let anchor=Anchor{number:102,hash:format!("0x{:064x}",102),timestamp_ms:(now-5)*1000};
+    for failure in ["outage","failed","wrong_tx","fork","late","duplicate","missing_fill","removed","bad_cash","wrong_exchange"] {
+        let rpc=Rpc{transport:Arc::new(BrokenReceiptRpc{base:DirectRpc{inner:SettlementRpc{base:FakeRpc{failure:"",now},env:env.clone(),bad_transfer:failure=="bad_cash",wrong_exchange:failure=="wrong_exchange",fill_amounts:None}},failure}),endpoints:vec!["https://synthetic-a".into(),"https://synthetic-b".into()]};
+        assert!(rpc.prove_closed_order_cash(&binding(),&env,&anchor,&ClosedVenue{env:env.clone()}).await.is_err(),"{failure}");
+    }
+}
