@@ -805,3 +805,20 @@ Clippy passed. The first full run hit a pre-existing loopback retry-test socket
 commits precede implementation; the coordinator additionally reproduced acceptance
 of a changed final trade at unchanged quantity and fixed it. Actual-account
 rehearsal results are separate from these local gates.
+
+The isolated rehearsal executable can be cross-built locally on macOS ARM64 with
+`cargo-zigbuild` and the Rust `x86_64-unknown-linux-gnu` target. The verified build
+used cargo-zigbuild 0.24.0 / Zig 0.17.0, `--target x86_64-unknown-linux-gnu.2.28`,
+`--all-features --locked`, and the dev profile with debug information and
+incremental compilation disabled. The source is an archive of the reviewed
+commit plus the separate private rehearsal harness; neither credentials nor an
+account database are build inputs. Check the resulting ELF architecture, file
+checksum and target shared-library compatibility before running in a disposable
+rehearsal directory. This does not replace the production release or authorize
+trading startup. Cross-build logs and private-account results remain outside Git.
+
+The zero-fill fallback also uses the same request-local fixed-read scope. A
+regression checks that repeated historical boundary reads are reused while chain
+head reads remain fresh and unproven obligations retain their cash. Final anchor
+audits still bypass the scope. The additional regression passed with the full
+896-test suite and strict Clippy; this is not an account activation result.
