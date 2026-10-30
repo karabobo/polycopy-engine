@@ -526,6 +526,15 @@ membership, 128 confirmations, and a final observation/anchor recheck. This
 changes cash coverage only, not historical position lots or zero-fill evidence.
 Zero or pending/failed fills cannot produce this positive-fill proof.
 
+The chain-evidence HTTP client retries HTTP 429 at most twice after the initial
+request, with one- and two-second backoff. A numeric `Retry-After` up to ten
+seconds is honored when longer; unsupported or longer delays return an error
+rather than retrying early. Other HTTP failures, transport errors, malformed
+responses and JSON-RPC errors remain errors. Diagnostics retain HTTP status
+without endpoint credentials or response bodies. This applies to read-only chain
+evidence, outside the BUY submission path; it neither retries order submissions
+nor treats exhausted retries as zero-fill evidence.
+
 `allocate_cutover_cash` uses these proofs to exclude already-included cash from
 new reservations and retains the full signed BUY principal plus a supplied fee
 ceiling for unresolved orders. Fee ceilings are rounded up; absent ceilings
