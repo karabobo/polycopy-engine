@@ -60,6 +60,11 @@ in [PR #10](https://github.com/karabobo/polycopy-engine/pull/10).
 ## FUND-06 current-cash activation unblock (2026-10-30)
 
 Owner: Codex; branch `codex/fund06-current-cash`, base reviewed main `fc977c4`.
+Implementation verified locally: historical-detail 404 and missing-fee refusal
+were reproduced in separate failing-test commits before fixes. Full gate: 884
+tests passed; strict Clippy passed. The BUY no-balance-call acceptance covers
+FAK fill, FAK-to-GTD fallback and direct post-only. Isolated account rehearsal
+is in progress; no deployment, activation or production write.
 Reuse the existing current-balance baseline, reservations and replay guards.
 Remove historical order-detail availability as a prerequisite when authenticated
 trade evidence and exact mature receipts establish covered cash. Do not infer
