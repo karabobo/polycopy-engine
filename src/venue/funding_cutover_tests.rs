@@ -595,3 +595,61 @@ async fn cash_cutover_share_target_fak_accounts_actual_better_price_fills() {
         assert_eq!(proof.principal(),Decimal::from(28));
     }
 }
+
+#[derive(Default)]
+struct ProgressRecorder(std::sync::Mutex<Vec<crate::venue::funding_progress::FundingProgressEvent>>);
+impl crate::venue::funding_progress::FundingProgressObserver for ProgressRecorder {
+    fn record(&self, event: crate::venue::funding_progress::FundingProgressEvent) {
+        self.0.lock().unwrap().push(event);
+    }
+}
+
+#[tokio::test]
+async fn cash_cutover_progress_locates_stalled_venue_without_producing_proof() {
+    use crate::venue::funding_progress::{observe_funding, FundingPhase, FundingStage};
+    struct StalledVenue;
+    #[async_trait::async_trait]
+    impl FundingVenueAudit for StalledVenue {
+        async fn audit_quiescent(&self, _: &ReconciliationRequest) -> Result<(Decimal, Decimal), String> {
+            std::future::pending().await
+        }
+    }
+    #[async_trait::async_trait]
+    impl CashOrderReader for StalledVenue {
+        async fn cash_order(&self, _: &FundingBinding, _: &PreparedOrderEnvelope) -> Result<CashOrderObservation, String> {
+            panic!("stalled audit must not proceed to orders")
+        }
+    }
+    let recorder=Arc::new(ProgressRecorder::default());
+    let env=envelope("BUY");
+    let rpc=direct_rpc(&env,chrono::Utc::now().timestamp());
+    let mut r=request(); r.cash_cutover=true;
+    let outcome=tokio::time::timeout(std::time::Duration::from_millis(20),
+        observe_funding(recorder.clone(), rpc.prove_cash_cutover(r,&StalledVenue))).await;
+    assert!(outcome.is_err(),"timeout must not return a partial proof");
+    let events=recorder.0.lock().unwrap();
+    assert!(events.iter().any(|e|e.stage==FundingStage::VenueAuditInitial && e.phase==FundingPhase::Started));
+    assert!(events.iter().any(|e|e.stage==FundingStage::VenueAuditInitial && e.phase==FundingPhase::Cancelled));
+    assert!(!events.iter().any(|e|e.stage==FundingStage::Cutover && e.phase==FundingPhase::Completed));
+}
+
+#[tokio::test]
+async fn cash_cutover_progress_reports_order_rpc_and_final_stages_without_identifiers() {
+    use crate::venue::funding_progress::{observe_funding, FundingPhase, FundingStage};
+    let recorder=Arc::new(ProgressRecorder::default());
+    let now=chrono::Utc::now().timestamp();let env=envelope("BUY");let rpc=direct_rpc(&env,now);
+    let mut r=request();r.cash_cutover=true;
+    r.obligations.push(CashObligation {attempt_id:1,intent_id:1,envelope:env.clone(),filled_qty:"56".into(),debit:"28".into(),submitted_ms:1,mature_after_ms:1});
+    let proof=observe_funding(recorder.clone(),rpc.prove_cash_cutover(r,&ClosedVenue {env:env.clone()})).await.unwrap();
+    assert_eq!(proof.cash_members().unwrap().len(),1);
+    let events=recorder.0.lock().unwrap();
+    for stage in [FundingStage::VenueAuditInitial,FundingStage::InitialAnchor,FundingStage::Obligation,FundingStage::ClosedCash,FundingStage::VenueOrder,FundingStage::FreshAnchor,FundingStage::BalanceAndAllowance,FundingStage::VenueAuditFinal,FundingStage::Cutover] {
+        assert!(events.iter().any(|e|e.stage==stage && e.phase==FundingPhase::Completed),"missing {stage:?}");
+    }
+    assert!(events.iter().any(|e|e.stage==FundingStage::Rpc && e.provider_index==Some(1) && e.method==Some("eth_getTransactionReceipt") && e.obligation_index==Some(1) && e.obligations_total==Some(1)));
+    assert!(events.windows(2).all(|pair|pair[0].sequence<pair[1].sequence && pair[0].run_elapsed_ms<=pair[1].run_elapsed_ms));
+    let serialized=serde_json::to_string(&*events).unwrap();
+    for sensitive in [&env.expected_taker_order_id,&binding().holder,&env.token_id,"https://synthetic-a"] {
+        assert!(!serialized.contains(sensitive),"progress must omit identities and endpoints");
+    }
+}
