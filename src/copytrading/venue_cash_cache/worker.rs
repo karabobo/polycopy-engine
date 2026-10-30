@@ -188,6 +188,7 @@ pub fn evaluate_trade_confirmation(
     let mut members = 0usize;
     let mut pending = false;
     let mut failed = false;
+    let mut seen = std::collections::BTreeSet::new();
     for trade in trades {
         // Taker side: this account's own order id.
         let taker_match = trade.taker_order_id == expected_order_id
@@ -207,6 +208,13 @@ pub fn evaluate_trade_confirmation(
         if !taker_match && !maker_match {
             // A foreign trade, or one whose member breakdown does not prove
             // that this exact order is involved.
+            continue;
+        }
+        if trade.trade_id.is_empty() {
+            return TradeConfirmation::NotFound;
+        }
+        // Pagination/reconnect overlap must not multiply settlement evidence.
+        if !seen.insert(&trade.trade_id) {
             continue;
         }
         match trade.status {
@@ -309,12 +317,12 @@ where
             // an empty history: it confirms nothing.
             Ok(Err(_)) | Err(_) => continue,
         };
-        let confirmed = match evaluate_trade_confirmation(&observed, &order_id, side) {
-            TradeConfirmation::Confirmed { principal, members } if members > 0 => principal,
+        let (confirmed, members) = match evaluate_trade_confirmation(&observed, &order_id, side) {
+            TradeConfirmation::Confirmed { principal, members } if members > 0 => (principal, members),
             _ => continue,
         };
         let mut conn = pool
-            .acquire()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|error| format!("venue cash cache database: {error}"))?;
         let recorded = record_confirmation_with_conn(
@@ -322,37 +330,15 @@ where
             account_id,
             attempt_id,
             confirmed,
-            members_of(&observed, &order_id, side) as i64,
+            members as i64,
         )
         .await;
-        drop(conn);
         recorded?;
+        conn.commit().await.map_err(|error| format!("venue cash cache database: {error}"))?;
         confirmed_count += 1;
         let _ = id;
     }
     Ok(confirmed_count)
-}
-
-/// The number of confirmed members of one exact order.
-fn members_of(trades: &[AccountTrade], expected_order_id: &str, side: AccountTradeSide) -> usize {
-    let mut members = 0usize;
-    for trade in trades {
-        let taker_match = trade.taker_order_id == expected_order_id
-            && trade.role == AccountTradeRole::Taker
-            && trade.side == side;
-        let maker_match = trade.role == AccountTradeRole::Maker
-            && trade.side == side
-            && trade
-                .maker_orders
-                .iter()
-                .filter(|fill| fill.order_id == expected_order_id)
-                .count()
-                == 1;
-        if (taker_match || maker_match) && trade.status == AccountTradeStatus::Confirmed {
-            members += 1;
-        }
-    }
-    members
 }
 
 /// The trade-history window of one attempt: from just before the attempt was

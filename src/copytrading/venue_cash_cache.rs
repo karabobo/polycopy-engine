@@ -274,6 +274,8 @@ pub async fn issue_snapshot_request(
         "INSERT INTO venue_cash_cache_state (account_id, process_session, last_issued_seq, last_applied_seq) \
          VALUES (?, ?, ?, 0) \
          ON CONFLICT (account_id) DO UPDATE SET process_session = excluded.process_session, \
+         observed_balance = CASE WHEN venue_cash_cache_state.process_session = excluded.process_session THEN observed_balance ELSE NULL END, \
+         observed_allowance = CASE WHEN venue_cash_cache_state.process_session = excluded.process_session THEN observed_allowance ELSE NULL END, \
          last_issued_seq = excluded.last_issued_seq",
     )
     .bind(account_id)
@@ -453,7 +455,8 @@ pub async fn admission_with_conn(
     }
     let settings = resolve_settings(refresh, max_age)?;
 
-    let row: Option<(String, i64, Option<String>, Option<String>, i64)> = sqlx::query_as(
+    type ObservationRow = (String, i64, Option<String>, Option<String>, i64);
+    let row: Option<ObservationRow> = sqlx::query_as(
         "SELECT process_session, last_applied_seq, observed_balance, observed_allowance, \
          observed_issued_at_ms FROM venue_cash_cache_state WHERE account_id = ?",
     )
@@ -485,6 +488,19 @@ pub async fn admission_with_conn(
     })))
 }
 
+/// Recheck a prepared BUY inside the submit-marker transaction. Existing
+/// accepted/uncertain orders keep their query-only recovery paths.
+pub async fn ensure_submit_with_conn(conn: &mut SqliteConnection, intent_id: i64) -> Result<(), String> {
+    let (account, side): (i64, String) = sqlx::query_as("SELECT account_id,side FROM copy_intents WHERE id=?")
+        .bind(intent_id).fetch_one(&mut *conn).await.map_err(db)?;
+    if side != "BUY" { return Ok(()); }
+    match admission_with_conn(conn, account, None, chrono::Utc::now().timestamp_millis()).await? {
+        None => Ok(()),
+        Some(CacheAdmission::Ready(view)) if view.snapshot_min >= view.held => Ok(()),
+        _ => Err(super::shared_funding::ADMISSION_CLOSED.to_owned()),
+    }
+}
+
 /// The outstanding responsibilities of one account.
 ///
 /// For every BUY intent the contribution is, while the intent is still
@@ -502,7 +518,9 @@ async fn held_amount_with_conn(
     type ReservationRow = (i64, String, Option<String>, Option<String>, Option<String>);
     let reservations: Vec<ReservationRow> = sqlx::query_as(
         "SELECT id, reserved_qty, planned_price, planned_notional_usdc, planned_fee_usdc \
-         FROM copy_intents WHERE account_id = ? AND side = 'BUY' AND status = 'in_progress' \
+         FROM copy_intents WHERE account_id = ? AND side = 'BUY' \
+         AND (status IN ('in_progress','needs_reconcile') OR EXISTS (SELECT 1 FROM order_attempts a \
+         WHERE a.intent_id=copy_intents.id AND a.status IN ('prepared','submitting','uncertain','accepted'))) \
          AND id IS NOT (?2)",
     )
     .bind(account_id)
@@ -772,7 +790,7 @@ pub async fn bootstrap(pool: &SqlitePool, account_id: i64, now_ms: i64) -> Resul
 /// before it may admit anything.
 pub async fn invalidate_after_restart(pool: &SqlitePool, account_id: i64) -> Result<(), String> {
     sqlx::query(
-        "UPDATE venue_cash_cache_state SET process_session = '' WHERE account_id = ?",
+        "UPDATE venue_cash_cache_state SET process_session = '', observed_balance = NULL, observed_allowance = NULL, last_applied_seq = last_issued_seq WHERE account_id = ?",
     )
     .bind(account_id)
     .execute(pool)
@@ -817,7 +835,8 @@ pub async fn diagnostics(
     let Some(settings) = settings else {
         return Ok(None);
     };
-    let row: Option<(String, i64, i64, Option<String>, Option<String>, i64, String, i64, i64)> =
+    type DiagnosticRow = (String, i64, i64, Option<String>, Option<String>, i64, String, i64, i64);
+    let row: Option<DiagnosticRow> =
         sqlx::query_as(
             "SELECT process_session, last_issued_seq, last_applied_seq, observed_balance, \
              observed_allowance, observed_issued_at_ms, last_failure_reason, last_failure_at_ms, \
@@ -1008,8 +1027,25 @@ pub async fn record_receipt_spend_with_conn(
             .transpose()?
             .unwrap_or(Decimal::ZERO),
     };
-    let (principal_delta, fee_delta) =
-        receipt_money_delta(principal_total, fee_total, filled, accounted_filled_qty);
+    // Persist cumulative money separately from quantities. A different average
+    // execution price or a late fee cannot be allocated by the share delta.
+    let prior: Option<(String, String)> = sqlx::query_as(
+        "SELECT principal, fee FROM venue_cash_receipt_watermarks WHERE attempt_id=?",
+    ).bind(attempt_id).fetch_optional(&mut *conn).await.map_err(db)?;
+    let (previous_principal, previous_fee) = match prior {
+        Some((principal, fee)) => (parse_decimal(&principal)?, parse_decimal(&fee)?),
+        None if accounted_filled_qty >= filled => (principal_total, fee_total),
+        // A legacy receipt lacks a cash watermark. If new shares arrive, keep
+        // their entire observed cash responsibility rather than guessing the
+        // old execution price. Identical legacy replay above adds no debit.
+        None => (Decimal::ZERO, Decimal::ZERO),
+    };
+    let principal_delta = (principal_total - previous_principal).max(Decimal::ZERO);
+    let fee_delta = (fee_total - previous_fee).max(Decimal::ZERO);
+    sqlx::query("INSERT INTO venue_cash_receipt_watermarks(attempt_id, principal, fee) VALUES(?,?,?) \
+        ON CONFLICT(attempt_id) DO UPDATE SET principal=excluded.principal, fee=excluded.fee")
+        .bind(attempt_id).bind(previous_principal.max(principal_total).to_string())
+        .bind(previous_fee.max(fee_total).to_string()).execute(&mut *conn).await.map_err(db)?;
     record_spend_with_conn(
         conn,
         account_id,

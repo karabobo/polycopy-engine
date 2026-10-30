@@ -192,6 +192,7 @@ pub async fn mark_attempt_submitting(
 ) -> Result<(), ReconcileError> {
     let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
     // Admission freshness must be sampled after acquiring the write lock.
+    super::venue_cash_cache::ensure_submit_with_conn(&mut tx,intent_id).await.map_err(ReconcileError::Database)?;
     super::shared_funding::mark_submitting_with_conn(&mut tx,intent_id,attempt_id,Utc::now().timestamp_millis())
         .await.map_err(ReconcileError::Database)?;
     let result = sqlx::query(

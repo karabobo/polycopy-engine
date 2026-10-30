@@ -1484,7 +1484,7 @@ async fn reverify_admission(
             // that crosses the maximum snapshot age refuses the order
             // instead of admitting it against an expired observation.
             match super::venue_cash_cache::admission_with_conn(
-                &mut **conn,
+                conn,
                 claimed.account_id,
                 Some(claimed.intent_id),
                 chrono::Utc::now().timestamp_millis(),

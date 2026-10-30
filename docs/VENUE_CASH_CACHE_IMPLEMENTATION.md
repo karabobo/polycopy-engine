@@ -264,3 +264,34 @@ Future POST instrumentation is a separate small task: measure only observable
 build/sign/send-call-to-headers/body stages; reqwest execute timing alone cannot
 separate pool queue/DNS/TCP/TLS/request-send/TTFB. No fake stage attribution and no
 vendor semantic changes in FUND-10.
+
+## Final review corrections (2026-10-31)
+
+The review branch is `codex/venue-cash-cache-final-review`, based on the
+implementation commit `e05f138`. This is local code, not a deployed feature.
+Migration 0037 adds per-attempt cumulative principal/fee watermarks. Receipt
+watermarks, pending cash changes and normal accounting share one transaction.
+Repeated receipts do not debit twice; a higher cumulative principal or fee
+adds only its positive difference, including unchanged-quantity fee updates.
+Retired spend rows and receipt watermarks survive restart. For an old attempt
+without a cash watermark, an already-accounted identical receipt establishes
+its watermark without a debit. A new increased fact with no historical cash
+watermark retains the entire newly observed cumulative cash amount rather than
+inferring the old execution price; this can conservatively hold extra cash.
+
+Restart clears the old observation as well as its authority. Merely issuing
+HTTP does not restore it. Prepared BUY recovery rechecks freshness and total
+held cash inside both submit-marker transactions, before a network request.
+Accepted and uncertain orders continue their existing query-only recovery.
+`needs_reconcile` intents and prepared/submitting/uncertain/accepted attempts
+retain their fee-inclusive cash reservation, even if intent status changes.
+Authenticated trade pagination overlap is deduplicated by trade identity;
+confirmation updates are serialized with snapshot issuance/adoption.
+
+Remaining limits: the venue freshness trust boundary in ADR 0003 still applies.
+The current trade-history response exposes principal but no exact fee field;
+fee amounts without matching evidence stay held rather than being released
+because of elapsed time. This review does not establish live fee-retirement
+coverage or measured latency savings. Direct maker replacement still requires
+existing shared-funding enrollment; this work does not enable it under venue
+cash authority. No production activation is implied by passing local tests.

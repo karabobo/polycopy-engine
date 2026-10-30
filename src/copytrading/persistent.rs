@@ -751,6 +751,8 @@ pub async fn reserve_budget_and_mark_submitting(
 
         // Recheck the live lease after the write lock and budget reads;
         // the caller timestamp may predate a contended lock.
+        super::venue_cash_cache::ensure_submit_with_conn(&mut conn,intent_id).await
+            .map_err(|message| if message == super::shared_funding::ADMISSION_CLOSED { PersistentError::AdmissionClosed } else { PersistentError::Database(message) })?;
         super::shared_funding::mark_submitting_with_conn(&mut conn,intent_id,attempt_id,Utc::now().timestamp_millis())
             .await.map_err(|message|if message==super::shared_funding::ADMISSION_CLOSED {PersistentError::AdmissionClosed} else {PersistentError::Database(message)})?;
         let update = sqlx::query(
