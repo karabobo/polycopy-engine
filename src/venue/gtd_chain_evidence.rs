@@ -143,7 +143,7 @@ impl RpcTransport for HttpTransport {
     async fn call(&self, url: &str, method: &str, params: Value) -> Result<Value, String> {
         let response = self.0.post(url).json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
             .send().await.map_err(|_| invalid(format!("{method} transport failure")))?;
-        if !response.status().is_success() { return Err(invalid(format!("{method} HTTP error"))); }
+        if !response.status().is_success() { return Err(invalid(format!("{method} HTTP {}", response.status().as_u16()))); }
         response.json().await.map_err(|_| invalid(format!("{method} malformed JSON")))
     }
 }
