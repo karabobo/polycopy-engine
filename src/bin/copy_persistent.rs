@@ -17,7 +17,7 @@ mod live {
 
     use polycopy_engine::{
         copytrading::{
-            assert_persistent_startup_clear, ensure_fuse_clear, ingest::{
+            ingest::{
                 spawn_supervised_ingest_with_prefetch, AddressResolver, IngestSupervisor,
             },
             gate::SupervisorGate,
@@ -105,10 +105,7 @@ mod live {
         verify_single_allowed_leader_scope(&pool, &config.allowed_leader_ids)
             .await
             .map_err(RunnerError::Persistent)?;
-        ensure_fuse_clear(&pool, config.account_id)
-            .await
-            .map_err(RunnerError::Persistent)?;
-        assert_persistent_startup_clear(&pool, config.account_id)
+        polycopy_engine::copytrading::venue_cash_cache::startup::check(&pool, config.account_id)
             .await
             .map_err(RunnerError::Persistent)?;
 
@@ -281,42 +278,12 @@ mod live {
         // process's cached observation -- every pending amount and every
         // watermark survives -- and the background worker takes a fresh
         // snapshot off the hot path before anything may be admitted.
-        let _venue_cash_worker = match polycopy_engine::copytrading::venue_cash_cache::load_settings(
-            &pool,
-            config.account_id,
-        )
-        .await
-        .map_err(RunnerError::Other)?
-        {
-            Some(settings) => {
-                polycopy_engine::copytrading::venue_cash_cache::invalidate_after_restart(
-                    &pool,
-                    config.account_id,
-                )
-                .await
-                .map_err(RunnerError::Other)?;
-                polycopy_engine::copytrading::venue_cash_cache::bootstrap(
-                    &pool,
-                    config.account_id,
-                    chrono::Utc::now().timestamp_millis(),
-                )
-                .await
-                .map_err(RunnerError::Other)?;
-                eprintln!(
-                    "venue cash cache enabled for account {}: refresh {} ms, maximum age {} ms",
-                    config.account_id, settings.refresh_interval_ms, settings.max_age_ms
-                );
-                Some(
-                    polycopy_engine::copytrading::venue_cash_cache::worker::spawn_venue_cash_worker(
-                        pool.clone(),
-                        config.account_id,
-                        Arc::new(adapter.read_adapter().clone()),
-                        settings,
-                    ),
-                )
-            }
-            None => None,
-        };
+        let _venue_cash_worker =
+            polycopy_engine::copytrading::venue_cash_cache::startup::start(
+                &pool, config.account_id, Arc::new(adapter.read_adapter().clone()),
+            )
+            .await
+            .map_err(RunnerError::Other)?;
         let resolver = Arc::new(AddressResolver::new());        resolver
             .reload_from_db(&pool)
             .await

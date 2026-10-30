@@ -1360,3 +1360,33 @@ impl StrictTradeHistoryReader for FixedVenue {
         Ok(Vec::new())
     }
 }
+
+/// Drive the process startup boundary, not only a worker spawned in isolation.
+#[tokio::test]
+async fn paused_startup_warms_cache_but_never_reaches_execution_before_resume() {
+    let pool = temp_pool("paused-startup").await;
+    seed(&pool, true).await;
+    sqlx::query("UPDATE accounts SET venue_cash_cache_refresh_interval_ms=25")
+        .execute(&pool).await.unwrap();
+    polycopy_engine::copytrading::pause_persistent_fuse(&pool,1,"operator pause","test").await.unwrap();
+    venue_cash_cache::startup::check(&pool,1).await.expect("paused cache startup must be allowed");
+    let venue = Arc::new(FixedVenue::new("100","100"));
+    let mut startup = Box::pin(venue_cash_cache::startup::start(&pool,1,venue.clone()));
+    let deadline = tokio::time::sleep(std::time::Duration::from_secs(5));
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            result = &mut startup => panic!("startup must wait for explicit resume: {}", result.is_ok()),
+            _ = &mut deadline => panic!("cache did not warm"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
+                if matches!(admission(&pool,1,None,chrono::Utc::now().timestamp_millis()).await,
+                    Some(CacheAdmission::Ready(_))) { break; }
+            }
+        }
+    }
+    assert!(polycopy_engine::copytrading::ensure_fuse_clear(&pool,1).await.is_err());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM order_attempts").fetch_one(&pool).await.unwrap(),0);
+    polycopy_engine::copytrading::resume_persistent_fuse(&pool,1,"explicit test resume").await.unwrap();
+    let worker = tokio::time::timeout(std::time::Duration::from_secs(3),startup).await.unwrap().unwrap().unwrap();
+    assert!(!worker.is_finished());
+}
