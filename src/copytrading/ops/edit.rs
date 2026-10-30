@@ -41,12 +41,13 @@ use crate::copytrading::{
     LeaderPolicyInput, TradingConfig,
 };
 
-const ACCOUNT_KEYS: [&str; 5] = [
+const ACCOUNT_KEYS: [&str; 6] = [
     "label",
     "signature_type",
     "funder_address",
     "execution_strategy",
     "max_inflight_orders",
+    "venue_cash_cache",
 ];
 const RUNTIME_KEYS: [&str; 5] = [
     "max_order_notional_usdc",
@@ -163,6 +164,11 @@ pub fn parse_unified(text: &str) -> Result<UnifiedConfig, String> {
     // the JSON parser refused it -- so only zero is left to refuse here.
     crate::copytrading::setup::validate_max_inflight_orders(config.account.max_inflight_orders)
         .map_err(|error| format!("account:{error}"))?;
+    // The venue cash cache's freshness bounds are refused here too, so an
+    // invalid block never reaches the database.
+    if let Some(cache) = &config.account.venue_cash_cache {
+        cache.resolve().map_err(|error| format!("account:{error}"))?;
+    }
     for leader in &config.leaders {
         crate::copytrading::setup::validate_maker_floor(&leader.policy).map_err(|error| error.to_string())?;
         crate::copytrading::setup::validate_min_price(&leader.policy.min_price).map_err(|error| error.to_string())?;

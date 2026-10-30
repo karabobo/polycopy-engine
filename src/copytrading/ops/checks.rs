@@ -363,6 +363,7 @@ mod tests {
     fn live() -> LiveConfig {
         LiveConfig {
             accounts: vec![LiveAccount {
+                venue_cash_cache: None,
                 execution_strategy: None,
                 max_inflight_orders: None,
                 id: 1,

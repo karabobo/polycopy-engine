@@ -99,6 +99,56 @@ pub struct AccountConfigInput {
     /// this type -- the JSON parser refuses them first.
     #[serde(default)]
     pub max_inflight_orders: Option<u32>,
+    /// Optional venue-authoritative cash cache (FUND-10).
+    ///
+    /// Absent means the mode is off, and off preserves the current behaviour
+    /// exactly: BUY sizing still reads the venue's collateral balance and
+    /// allowance synchronously.
+    ///
+    /// When present, `enabled` turns the mode on for this account. The two
+    /// freshness settings are optional and default to the documented values;
+    /// they are *freshness* settings, not financial limits, and they never
+    /// change the per-order cap, the rolling budgets or the fuse.
+    ///
+    /// The mode is mutually exclusive with the shared (chain-funded) ledger:
+    /// enabling it for an account that is already enrolled in shared funding
+    /// is refused without writing anything, and an enrolled account is never
+    /// silently migrated.
+    #[serde(default)]
+    pub venue_cash_cache: Option<VenueCashCacheConfig>,
+}
+
+/// The venue cash cache's own configuration block.
+///
+/// The two cadences are expressed in whole seconds because that is the unit
+/// an operator reasons about; they are persisted in milliseconds.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VenueCashCacheConfig {
+    /// Whether the mode is on for this account.
+    #[serde(default)]
+    pub enabled: bool,
+    /// How often the background worker asks the venue for a fresh snapshot.
+    #[serde(default)]
+    pub refresh_interval_seconds: Option<i64>,
+    /// How long an adopted snapshot may still be used for admission.
+    #[serde(default)]
+    pub max_snapshot_age_seconds: Option<i64>,
+}
+
+impl VenueCashCacheConfig {
+    /// Resolves the persisted millisecond settings, applying the documented
+    /// defaults for the fields the operator left out.
+    pub fn resolve(&self) -> Result<(i64, i64), String> {
+        let settings = super::venue_cash_cache::resolve_settings(
+            self.refresh_interval_seconds.map(|value| value.saturating_mul(1000)),
+            self.max_snapshot_age_seconds.map(|value| value.saturating_mul(1000)),
+        )?;
+        Ok((
+            settings.refresh_interval_ms,
+            settings.max_age_ms,
+        ))
+    }
 }
 
 /// The hot-operation capacity must be a positive integer when it is set.
@@ -272,6 +322,16 @@ pub async fn apply_trading_config(
     validate_max_inflight_orders(config.account.max_inflight_orders).map_err(|_| {
         ConfigError::InvalidMaxInflightOrders(config.account.max_inflight_orders.unwrap_or_default())
     })?;
+    // The venue cash cache's freshness bounds are refused before the
+    // transaction opens, so an invalid value writes nothing at all.
+    let venue_cash_cache = match &config.account.venue_cash_cache {
+        None => None,
+        Some(block) => {
+            let (refresh_ms, max_age_ms) =
+                block.resolve().map_err(ConfigError::InvalidVenueCashCache)?;
+            Some((block.enabled, refresh_ms, max_age_ms))
+        }
+    };
     if config.leaders.is_empty() {
         return Err(ConfigError::NoLeaders);
     }
@@ -362,6 +422,45 @@ pub async fn apply_trading_config(
     let strategy=config.account.execution_strategy.map(|v|v.as_str());
     let changed=sqlx::query("UPDATE accounts SET execution_strategy=? WHERE id=? AND execution_strategy IS NOT ?")
         .bind(strategy).bind(account_id).bind(strategy).execute(&mut *tx).await.map_err(ConfigError::Database)?.rows_affected();
+    if changed>0 && account_change==ChangeKind::Unchanged {account_change=ChangeKind::Updated;}
+
+    // The venue cash cache is a second funding authority, so it may not be
+    // enabled for an account that already holds the shared (chain-funded)
+    // one. The check happens here, inside the transaction that would write
+    // it, and refuses before anything is committed: an enrolled account is
+    // never silently migrated or deregistered.
+    if let Some((enabled, _, _)) = venue_cash_cache {
+        if enabled {
+            let enrolled: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM shared_funding_accounts WHERE account_id=?)",
+            )
+            .bind(account_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(ConfigError::Database)?;
+            if enrolled != 0 {
+                return Err(ConfigError::VenueCashCacheConflictsWithSharedFunding);
+            }
+        }
+    }
+    // The opt-in switch and its two freshness settings are account-level
+    // runtime policy, applied and exported again with the rest of the
+    // account. An absent block clears them, which keeps the declarative
+    // contract of ADR 0001: the file describes the intended state exactly.
+    let (cache_enabled, cache_refresh_ms, cache_max_age_ms) = match venue_cash_cache {
+        Some((enabled, refresh_ms, max_age_ms)) => {
+            (Some(if enabled { 1i64 } else { 0i64 }), Some(refresh_ms), Some(max_age_ms))
+        }
+        None => (None, None, None),
+    };
+    let changed=sqlx::query("UPDATE accounts SET venue_cash_cache_enabled=?, \
+         venue_cash_cache_refresh_interval_ms=?, venue_cash_cache_max_age_ms=? \
+         WHERE id=? AND (venue_cash_cache_enabled IS NOT ? OR venue_cash_cache_refresh_interval_ms IS NOT ? \
+         OR venue_cash_cache_max_age_ms IS NOT ?)")
+        .bind(cache_enabled).bind(cache_refresh_ms).bind(cache_max_age_ms)
+        .bind(account_id)
+        .bind(cache_enabled).bind(cache_refresh_ms).bind(cache_max_age_ms)
+        .execute(&mut *tx).await.map_err(ConfigError::Database)?.rows_affected();
     if changed>0 && account_change==ChangeKind::Unchanged {account_change=ChangeKind::Updated;}
 
     // The hot-operation capacity is account-level runtime policy, like the
@@ -985,6 +1084,13 @@ pub enum ConfigError {
     /// The hot-operation capacity was set to zero. A capacity of zero is a
     /// stop, not a capacity, and is refused before anything is written.
     InvalidMaxInflightOrders(u32),
+    /// The venue cash cache settings were rejected. The reason is shown to
+    /// the operator verbatim.
+    InvalidVenueCashCache(String),
+    /// The venue cash cache was requested for an account that already holds
+    /// shared (chain-funded) authority. Two funding authorities for one
+    /// account are refused; the enrolled account is never migrated.
+    VenueCashCacheConflictsWithSharedFunding,
 }
 
 impl fmt::Display for ConfigError {
@@ -1021,6 +1127,15 @@ impl fmt::Display for ConfigError {
             Self::InvalidMaxInflightOrders(value) => write!(
                 formatter,
                 "max_inflight_orders must be a positive integer (at least 1), got {value}"
+            ),
+            Self::InvalidVenueCashCache(reason) => {
+                write!(formatter, "invalid venue_cash_cache settings: {reason}")
+            }
+            Self::VenueCashCacheConflictsWithSharedFunding => write!(
+                formatter,
+                "venue_cash_cache cannot be enabled for an account that is enrolled in shared \
+                 funding: an account has exactly one funding authority. Convert the account \
+                 explicitly, or leave the venue cash cache off"
             ),
         }
     }
@@ -1103,6 +1218,7 @@ mod tests {
     fn config_with_one_leader(max_order_notional: &str) -> TradingConfig {
         TradingConfig {
             account: AccountConfigInput {
+                venue_cash_cache: None,
                 execution_strategy: None,
                 max_inflight_orders: None,
                 label: "test-account".to_owned(),
