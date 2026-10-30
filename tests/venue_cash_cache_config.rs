@@ -446,3 +446,185 @@ async fn a12_the_panel_preview_explains_the_cache_change() {
         "the preview must not claim that nothing changed"
     );
 }
+
+// ---------------------------------------------------------------------
+// Closing the cache must be refused by the program while money is held.
+// ---------------------------------------------------------------------
+
+/// The same configuration as [`trading_config_with_cache`] but with the
+/// cache switched off (`block = Some(false)`) or the block removed
+/// (`block = None`).
+fn trading_config_closed(block: Option<bool>) -> TradingConfig {
+    let mut account = serde_json::json!({
+        "label": "primary",
+        "signature_type": "gnosis_safe",
+        "funder_address": "0x2222222222222222222222222222222222222222",
+    });
+    if let Some(enabled) = block {
+        account["venue_cash_cache"] = serde_json::json!({
+            "enabled": enabled,
+            "refresh_interval_seconds": 2,
+            "max_snapshot_age_seconds": 10
+        });
+    }
+    let value = serde_json::json!({
+        "account": account,
+        "leaders": [{
+            "label": "leader-a",
+            "enabled": true,
+            "addresses": ["0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+            "policy": {
+                "max_signal_age_seconds": 300,
+                "decision_window_seconds": 300,
+                "price_tolerance_bps": 100,
+                "tick_size": "0.01",
+                "min_price": "0.01",
+                "max_price": "0.99",
+                "max_order_notional": "1",
+                "min_leader_trade_size": "1"
+            }
+        }]
+    });
+    serde_json::from_value(value).expect("the configuration must deserialize")
+}
+
+async fn apply(pool: &sqlx::SqlitePool, config: &TradingConfig) -> Result<(), String> {
+    apply_trading_config(pool, config, SIGNING_ADDRESS, &ConfigApplyOptions::default())
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// One finished BUY attempt with a recorded, not yet retired spend of
+/// 20 USDC (principal 19, fee 1) on the account `apply` created.
+async fn seed_uncovered_spend(pool: &sqlx::SqlitePool) -> (i64, i64) {
+    use polycopy_engine::copytrading::venue_cash_cache;
+    let event_id: i64 = sqlx::query_scalar(
+        "INSERT INTO leader_events (leader_id, canonical_event_key, condition_id, token_id, \
+         outcome_index, side, size, price, occurred_at, observed_at) \
+         VALUES (1, 'synthetic-close-key', '0xcond', '900001', 0, 'BUY', '40', '0.5', \
+         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z') RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("event");
+    let intent_id: i64 = sqlx::query_scalar(
+        "INSERT INTO copy_intents (event_id, account_id, leader_id, token_id, side, \
+         config_snapshot_json, config_snapshot_hash, shard_scheme_version, lane_count, shard_id, \
+         status, decision_deadline_at) \
+         VALUES (?, 1, 1, '900001', 'BUY', '{}', 'hash', 1, 1, 0, 'completed', '2099-01-01T00:00:00Z') \
+         RETURNING id",
+    )
+    .bind(event_id)
+    .fetch_one(pool)
+    .await
+    .expect("intent");
+    let attempt_id: i64 = sqlx::query_scalar(
+        "INSERT INTO order_attempts (intent_id, attempt_number, envelope_json, status, \
+         requested_qty, venue_order_id, created_at) \
+         VALUES (?, 1, '{}', 'finalized', '40', 'synthetic-order-close', '2026-01-01T00:00:00.000Z') \
+         RETURNING id",
+    )
+    .bind(intent_id)
+    .fetch_one(pool)
+    .await
+    .expect("attempt");
+    let mut conn = pool.acquire().await.expect("connection");
+    venue_cash_cache::record_spend_with_conn(
+        &mut conn,
+        1,
+        attempt_id,
+        intent_id,
+        Some("synthetic-order-close"),
+        "19".parse().unwrap(),
+        "1".parse().unwrap(),
+    )
+    .await
+    .expect("spend");
+    (intent_id, attempt_id)
+}
+
+/// Closing the cache (explicit `enabled: false` or a removed block) while an
+/// uncovered pending spend exists must be refused by the program, and the
+/// stored opt-in must stay exactly as it was.
+#[tokio::test]
+async fn close_is_refused_while_an_uncovered_spend_is_held() {
+    for block in [Some(false), None] {
+        let pool = temp_pool("close-held").await;
+        apply(&pool, &trading_config_with_cache(2, 10)).await.expect("enable");
+        seed_uncovered_spend(&pool).await;
+
+        let outcome = apply(&pool, &trading_config_closed(block)).await;
+        assert!(
+            outcome.is_err(),
+            "closing the cache ({block:?}) with an uncovered pending spend must be refused"
+        );
+        assert_eq!(
+            stored_cache(&pool).await,
+            (Some(1), Some(2000), Some(10000)),
+            "a refused close must leave the stored opt-in untouched ({block:?})"
+        );
+    }
+}
+
+/// With nothing held, closing is an ordinary configuration change.
+#[tokio::test]
+async fn close_is_allowed_when_nothing_is_held() {
+    let pool = temp_pool("close-clear").await;
+    apply(&pool, &trading_config_with_cache(2, 10)).await.expect("enable");
+    apply(&pool, &trading_config_closed(Some(false)))
+        .await
+        .expect("closing with nothing held must succeed");
+    assert_eq!(stored_cache(&pool).await.0, Some(0));
+}
+
+/// A spend that confirmation and a later snapshot have fully retired holds
+/// nothing, so it no longer blocks the close.
+#[tokio::test]
+async fn close_is_allowed_once_the_spend_is_confirmed_and_retired() {
+    use polycopy_engine::copytrading::venue_cash_cache;
+    let pool = temp_pool("close-retired").await;
+    apply(&pool, &trading_config_with_cache(2, 10)).await.expect("enable");
+    let (_, attempt_id) = seed_uncovered_spend(&pool).await;
+    {
+        let mut conn = pool.acquire().await.expect("connection");
+        venue_cash_cache::record_confirmation_with_conn(
+            &mut conn, 1, attempt_id, "20".parse().unwrap(), 1,
+        )
+        .await
+        .expect("confirm");
+    }
+    let request = venue_cash_cache::issue_snapshot_request(&pool, 1).await.expect("issue");
+    venue_cash_cache::adopt_snapshot(
+        &pool, 1, &request, "100".parse().unwrap(), "100".parse().unwrap(),
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    .expect("adopt");
+
+    apply(&pool, &trading_config_closed(Some(false)))
+        .await
+        .expect("a fully retired spend must not block the close");
+}
+
+/// An active BUY reservation also holds money and blocks the close.
+#[tokio::test]
+async fn close_is_refused_while_a_buy_is_in_flight() {
+    let pool = temp_pool("close-inflight").await;
+    apply(&pool, &trading_config_with_cache(2, 10)).await.expect("enable");
+    let (intent_id, _) = seed_uncovered_spend(&pool).await;
+    sqlx::query(
+        "UPDATE copy_intents SET status='in_progress', reserved_qty='10', planned_price='0.5', \
+         planned_notional_usdc='5', planned_fee_usdc='0.1' WHERE id=?",
+    )
+    .bind(intent_id)
+    .execute(&pool)
+    .await
+    .expect("in flight");
+    // Remove the spend so the reservation is the only hold.
+    sqlx::query("DELETE FROM venue_cash_pending_spends").execute(&pool).await.expect("clear");
+    assert!(
+        apply(&pool, &trading_config_closed(Some(false))).await.is_err(),
+        "an in-flight BUY holds money and must block the close"
+    );
+}
