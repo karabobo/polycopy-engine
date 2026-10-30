@@ -67,7 +67,11 @@ fn closure(
     binding: &FundingBinding,
     env: &PreparedOrderEnvelope,
     observed: CashOrderObservation,
+    anchor: &Anchor,
 ) -> Result<Closure, String> {
+    if observed.order.is_none() {
+        return historical_closure(binding, env, observed.trades, anchor);
+    }
     let signed = verify_envelope_binding(env, binding)?;
     let o = observed.order.ok_or("historical order needs trade closure evidence")?;
     let status = o.status.to_string().to_ascii_lowercase();
@@ -156,6 +160,73 @@ fn closure(
         status,
     })
 }
+// An unavailable detail resource does not erase authenticated settled trades.
+// This only covers positive, mature cash; it never proves zero fill or changes lots.
+fn historical_closure(
+    binding: &FundingBinding,
+    env: &PreparedOrderEnvelope,
+    trades: Vec<TradeResponse>,
+    anchor: &Anchor,
+) -> Result<Closure, String> {
+    use polymarket_client_sdk_v2::clob::types::TraderSide;
+    let signed = verify_envelope_binding(env, binding)?;
+    let margin = crate::copytrading::persistent::GTD_SETTLEMENT_MARGIN_MINUTES * 60_000;
+    match env.order_type.as_str() {
+        "FAK" => {} // Immediate-or-cancel cannot leave a resting remainder.
+        "GTD" => {
+            let expiry = chrono::DateTime::parse_from_rfc3339(
+                env.expires_at.as_deref().ok_or("missing historical expiry")?
+            ).map_err(|_| "invalid historical expiry")?.timestamp_millis();
+            if expiry.checked_add(margin).is_none_or(|t| t > anchor.timestamp_ms) {
+                return Err("historical GTD may still have unsettled obligations".into());
+            }
+        }
+        _ => return Err("unsupported historical order type".into()),
+    }
+    let mut seen = BTreeMap::new();
+    let mut transactions = BTreeSet::new();
+    let mut shares = Decimal::ZERO;
+    let holder = Address::from_str(&binding.holder).map_err(|_| "invalid holder")?;
+    for trade in trades {
+        if trade.id.is_empty() || trade.status.to_string() != "CONFIRMED" || trade.transaction_hash.is_zero() {
+            return Err("historical trade is not confirmed".into());
+        }
+        // Keep recent fills reserved even if an index already reports confirmed.
+        let last = trade.match_time.max(trade.last_update).timestamp_millis();
+        if last <= 0 || last.checked_add(margin).is_none_or(|t| t > anchor.timestamp_ms) {
+            return Err("historical trade is not mature".into());
+        }
+        if let Some(old) = seen.get(&trade.id) {
+            if old != &trade { return Err("contradictory historical trade".into()); }
+            continue;
+        }
+        let qty = if trade.taker_order_id.eq_ignore_ascii_case(&env.expected_taker_order_id) {
+            if trade.trader_side != TraderSide::Taker || trade.asset_id.to_string() != env.token_id
+                || trade.side.to_string() != env.side {
+                return Err("historical taker identity differs".into());
+            }
+            trade.size
+        } else {
+            let members: Vec<_> = trade.maker_orders.iter()
+                .filter(|m| m.order_id.eq_ignore_ascii_case(&env.expected_taker_order_id)).collect();
+            if trade.trader_side != TraderSide::Maker || members.len() != 1
+                || members[0].maker_address != holder || members[0].asset_id.to_string() != env.token_id
+                || members[0].side.to_string() != env.side {
+                return Err("historical maker identity differs".into());
+            }
+            members[0].matched_amount
+        };
+        if qty <= Decimal::ZERO { return Err("invalid historical shares".into()); }
+        shares = shares.checked_add(qty).ok_or("historical shares overflow")?;
+        transactions.insert(format!("{:#x}", trade.transaction_hash));
+        seen.insert(trade.id.clone(), trade);
+    }
+    if shares <= Decimal::ZERO || shares > signed.shares {
+        return Err("historical trades do not establish covered positive cash".into());
+    }
+    Ok(Closure { shares, transactions, trade_ids: seen.into_keys().collect(), status: "mature_trade_history".into() })
+}
+
 impl Rpc {
     pub async fn prove_closed_order_cash<V: CashOrderReader>(
         &self,
@@ -168,7 +239,7 @@ impl Rpc {
             return Err("invalid cutover chain/anchor".into());
         }
         let signed = verify_envelope_binding(env, binding)?;
-        let expected = closure(binding, env, venue.cash_order(binding, env).await?)?;
+        let expected = closure(binding, env, venue.cash_order(binding, env).await?, anchor)?;
         if self.agreed_funding_anchor(anchor.number).await? != *anchor {
             return Err("cutover anchor changed".into());
         }
@@ -329,7 +400,7 @@ impl Rpc {
         if shares != expected.shares {
             return Err("chain fills do not cover closed order".into());
         }
-        if closure(binding, env, venue.cash_order(binding, env).await?)? != expected {
+        if closure(binding, env, venue.cash_order(binding, env).await?, anchor)? != expected {
             return Err("closed order changed during proof".into());
         }
         if self.agreed_funding_anchor(anchor.number).await? != *anchor {
