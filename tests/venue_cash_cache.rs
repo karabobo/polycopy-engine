@@ -946,59 +946,20 @@ async fn a09_the_cutover_separates_a_replay_from_a_later_increase() {
     .expect("cutover");
     assert!(cutover > 0, "the cutover must be durable");
 
-    // A replayed receipt of an attempt that was already accounted for adds
-    // nothing.
-    let (principal, fee) =
-        venue_cash_cache::receipt_money_delta(d("20"), d("1"), d("40"), d("40"));
-    assert_eq!((principal, fee), (d("0"), d("0")));
-    let mut conn = pool.acquire().await.expect("connection");
-    venue_cash_cache::record_spend_with_conn(
-        &mut conn,
-        1,
-        attempt_id,
-        intent_id,
-        Some("order-a09"),
-        principal,
-        fee,
-    )
-    .await
-    .expect("spend");
-    drop(conn);
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM venue_cash_pending_spends")
-            .fetch_one(&pool)
-            .await
-            .expect("count");
-    assert_eq!(count, 0, "a replayed receipt must not create a deduction");
-
-    // A genuinely increased late fact is a new fact.
-    let (principal, fee) =
-        venue_cash_cache::receipt_money_delta(d("30"), d("1"), d("60"), d("40"));
-    assert_eq!(principal, d("10"));
-    assert_eq!(
-        fee,
-        d("0.333334"),
-        "the fee is allocated by share count and rounded up to the ledger's six decimals"
-    );
-    let mut conn = pool.acquire().await.expect("connection");
-    venue_cash_cache::record_spend_with_conn(
-        &mut conn,
-        1,
-        attempt_id,
-        intent_id,
-        Some("order-a09"),
-        principal,
-        fee,
-    )
-    .await
-    .expect("spend");
-    drop(conn);
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM venue_cash_pending_spends")
-            .fetch_one(&pool)
-            .await
-            .expect("count");
-    assert_eq!(count, 1, "an increased late fact must not be discarded");
+    sqlx::query("UPDATE copy_intents SET planned_fee_usdc='1' WHERE id=?").bind(intent_id).execute(&pool).await.unwrap();
+    for (qty, principal, accounted) in [("40","20","40"),("60","30","40"),("60","30","60")] {
+        let receipt=polycopy_engine::venue::OrderReceipt::new(d("60"),d("60"),d(qty),d("0")).unwrap().with_executed_principal(d(principal)).unwrap();
+        let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        venue_cash_cache::record_receipt_spend_with_conn(&mut tx,intent_id,attempt_id,&receipt,d(accounted)).await.unwrap();
+        tx.commit().await.unwrap();
+        if qty == "40" {
+            let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM venue_cash_pending_spends").fetch_one(&pool).await.unwrap();
+            assert_eq!(count,0,"pre-cutover replay creates no debit");
+        }
+    }
+    let (principal,fee):(String,String)=sqlx::query_as("SELECT principal_usdc,fee_usdc FROM venue_cash_pending_spends WHERE attempt_id=?")
+        .bind(attempt_id).fetch_one(&pool).await.unwrap();
+    assert_eq!((d(&principal),d(&fee)),(d("10"),d("0")),"only the new cumulative cash delta is recorded");
 }
 
 /// A10: a stale cache refuses admission instead of falling back to a venue
@@ -1281,6 +1242,12 @@ async fn fix_maker_receipt_uses_its_signed_attempt_price() {
     venue_cash_cache::record_receipt_spend_with_conn(&mut tx,intent,attempt,&receipt,d("0")).await.unwrap();tx.commit().await.unwrap();
     let principal:String=sqlx::query_scalar("SELECT principal_usdc FROM venue_cash_pending_spends WHERE attempt_id=?").bind(attempt).fetch_one(&pool).await.unwrap();
     assert_eq!(d(&principal),d("19.2"));
+    let maker_trade=AccountTrade {role:AccountTradeRole::Maker,side:AccountTradeSide::Sell,
+        maker_orders:vec![AccountTradeMakerFill {order_id:"maker-signed".into(),asset_id:OutcomeTokenId::from_str("900001").unwrap(),side:AccountTradeSide::Buy,price:d("0.48"),matched_amount:d("40")}],
+        ..review_trade("counterparty-order","0.48","40")};
+    venue_cash_cache::worker::confirm_outstanding_once(&pool,1,&ReviewHistory(vec![maker_trade])).await.unwrap();
+    let confirmed:String=sqlx::query_scalar("SELECT confirmed_usdc FROM venue_cash_pending_spends WHERE attempt_id=?").bind(attempt).fetch_one(&pool).await.unwrap();
+    assert_eq!(d(&confirmed),d("19.2"),"maker confirmation uses the member side, not the taker aggregate side");
 }
 #[tokio::test]
 async fn fix_confirmed_fak_fee_retires_only_with_later_snapshot() {
@@ -1306,4 +1273,44 @@ async fn fix_confirmed_fak_fee_retires_only_with_later_snapshot() {
     let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
     venue_cash_cache::record_receipt_spend_with_conn(&mut tx,intent,attempt,&receipt,d("40")).await.unwrap();tx.commit().await.unwrap();
     let Some(CacheAdmission::Ready(view))=admission(&pool,1,None,chrono::Utc::now().timestamp_millis()).await else {panic!("ready")};assert_eq!(view.available,d("79"));
+}
+
+#[tokio::test]
+async fn fee_confirmation_is_partial_idempotent_and_atomic() {
+    let pool=temp_pool("partial-fee").await;
+    let intent=seed(&pool,true).await;
+    let attempt=seed_attempt(&pool,intent,"partial-fee").await;
+    sqlx::query("UPDATE copy_intents SET taker_fee_rate='0.1',taker_fee_exponent=1 WHERE id=?").bind(intent).execute(&pool).await.unwrap();
+    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    venue_cash_cache::record_spend_with_conn(&mut tx,1,attempt,intent,Some("partial-fee"),d("20"),d("1")).await.unwrap();tx.commit().await.unwrap();
+    let first=review_trade("partial-fee","0.5","20");
+    let second=AccountTrade {trade_id:"partial-second".into(),status:AccountTradeStatus::Matched,..first.clone()};
+    let partial=ReviewHistory(vec![first.clone(),first.clone(),second.clone()]);
+    venue_cash_cache::worker::confirm_outstanding_once(&pool,1,&partial).await.unwrap();
+    let confirmed:String=sqlx::query_scalar("SELECT confirmed_usdc FROM venue_cash_pending_spends WHERE attempt_id=?").bind(attempt).fetch_one(&pool).await.unwrap();
+    assert_eq!(d(&confirmed),d("10.5"),"duplicates and unconfirmed members cannot contribute fees");
+    let complete=ReviewHistory(vec![first,AccountTrade{status:AccountTradeStatus::Confirmed,..second}]);
+    sqlx::query("CREATE TRIGGER fail_fee_confirmation BEFORE UPDATE OF confirmed_usdc ON venue_cash_pending_spends BEGIN SELECT RAISE(ABORT,'injected fee confirmation failure'); END").execute(&pool).await.unwrap();
+    assert!(venue_cash_cache::worker::confirm_outstanding_once(&pool,1,&complete).await.is_err());
+    let state:(String,String)=sqlx::query_as("SELECT confirmed_usdc,covered_usdc FROM venue_cash_pending_spends WHERE attempt_id=?").bind(attempt).fetch_one(&pool).await.unwrap();
+    assert_eq!((d(&state.0),d(&state.1)),(d("10.5"),d("0")));
+    sqlx::query("DROP TRIGGER fail_fee_confirmation").execute(&pool).await.unwrap();
+    venue_cash_cache::worker::confirm_outstanding_once(&pool,1,&complete).await.unwrap();
+    let confirmed:String=sqlx::query_scalar("SELECT confirmed_usdc FROM venue_cash_pending_spends WHERE attempt_id=?").bind(attempt).fetch_one(&pool).await.unwrap();assert_eq!(d(&confirmed),d("21"));
+}
+
+#[tokio::test]
+async fn unknown_fee_policy_never_retires_the_fee_ceiling() {
+    let pool=temp_pool("unknown-fee").await;
+    let intent=seed(&pool,true).await;
+    let attempt=seed_attempt(&pool,intent,"unknown-fee").await;
+    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    venue_cash_cache::record_spend_with_conn(&mut tx,1,attempt,intent,Some("unknown-fee"),d("20"),d("2")).await.unwrap();tx.commit().await.unwrap();
+    let history=ReviewHistory(vec![review_trade("unknown-fee","0.5","40")]);
+    venue_cash_cache::worker::confirm_outstanding_once(&pool,1,&history).await.unwrap();
+    let request=venue_cash_cache::issue_snapshot_request(&pool,1).await.unwrap();
+    venue_cash_cache::adopt_snapshot(&pool,1,&request,d("79"),d("79"),chrono::Utc::now().timestamp_millis()).await.unwrap();
+    let Some(CacheAdmission::Ready(view))=admission(&pool,1,None,chrono::Utc::now().timestamp_millis()).await else {panic!("ready")};
+    assert_eq!(view.held,d("2"));
+    assert_eq!(view.available,d("77"));
 }
