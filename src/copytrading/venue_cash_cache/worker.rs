@@ -188,7 +188,7 @@ pub fn evaluate_trade_confirmation(
     let mut members = 0usize;
     let mut pending = false;
     let mut failed = false;
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeMap::new();
     for trade in trades {
         // Taker side: this account's own order id.
         let taker_match = trade.taker_order_id == expected_order_id
@@ -214,7 +214,12 @@ pub fn evaluate_trade_confirmation(
             return TradeConfirmation::NotFound;
         }
         // Pagination/reconnect overlap must not multiply settlement evidence.
-        if !seen.insert(&trade.trade_id) {
+        let evidence = (trade.status, trade.size, trade.price,
+            maker_members.first().map(|fill| (fill.matched_amount, fill.price)));
+        if let Some(previous) = seen.insert(&trade.trade_id, evidence) {
+            if previous != evidence {
+                return TradeConfirmation::NotFound;
+            }
             continue;
         }
         match trade.status {
