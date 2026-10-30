@@ -67,8 +67,13 @@ FAK fill, FAK-to-GTD fallback and direct post-only. Isolated account rehearsal p
 an RPC HTTP error; no baseline was applied. Follow-up reproduced ZAN HTTP 429
 with an explicit per-second CU rate-limit response; the same receipt succeeded
 three times with pacing. Bounded read-only HTTP 429 backoff is implemented after
-a failing regression; actual-account apply/replay/reopen verification is being
-rerun. No deployment, activation or production write.
+a failing regression; 888 tests and strict Clippy pass. The isolated full run
+passed venue audit but reached its 1,200-second bound before producing a complete
+proof. No baseline was applied; actual-account apply/replay/reopen remains
+unverified. Per-obligation progress was not recorded, so the timeout cannot yet
+be attributed to a particular stage. Next: add bounded rehearsal progress/timing
+to locate repeated work before another full run; do not widen history governance.
+No deployment, activation or production write.
 Reuse the existing current-balance baseline, reservations and replay guards.
 Remove historical order-detail availability as a prerequisite when authenticated
 trade evidence and exact mature receipts establish covered cash. Do not infer
