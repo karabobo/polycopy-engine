@@ -326,3 +326,14 @@ include later mcode panel changes. No merge, deployment or activation is implied
   independently queried on-chain fee proof. No RPC dependency was added.
 - Removed `receipt_money_delta`; cutover/replay tests now call the production
   receipt recording function, preserving cumulative cash watermarks.
+
+### Paused process startup
+
+The process startup boundary permits an enabled venue cash cache to refresh
+while the persistent fuse is paused. It retains engine-lock, account-identity,
+configuration, schedule and recovery checks. Ingestion and execution are not
+started until explicit fuse resume; recovery checks run again at that boundary.
+The cache-ready state alone never enables trading. Cancellation stops the worker
+without releasing obligations. A disabled cache keeps the previous fuse-open
+startup rejection. This does not change an already-running runner's fuse-stop
+behavior or enable PERF-03.

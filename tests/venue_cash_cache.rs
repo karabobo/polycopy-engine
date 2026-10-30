@@ -1390,3 +1390,72 @@ async fn paused_startup_warms_cache_but_never_reaches_execution_before_resume() 
     let worker = tokio::time::timeout(std::time::Duration::from_secs(3),startup).await.unwrap().unwrap().unwrap();
     assert!(!worker.is_finished());
 }
+
+#[tokio::test]
+async fn paused_startup_without_cache_keeps_original_rejection() {
+    let pool = temp_pool("paused-no-cache").await;
+    seed(&pool,false).await;
+    polycopy_engine::copytrading::pause_persistent_fuse(&pool,1,"pause","test").await.unwrap();
+    let venue = Arc::new(FixedVenue::new("100","100"));
+    let result = venue_cash_cache::startup::start(&pool,1,venue.clone()).await;
+    assert!(result.is_err());
+    assert_eq!(venue.calls.load(Ordering::SeqCst),0);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM venue_cash_cache_state").fetch_one(&pool).await.unwrap(),0);
+}
+
+#[tokio::test]
+async fn paused_startup_preserves_uncertain_and_submitting_recovery_gates() {
+    for state in ["uncertain","submitting"] {
+        let pool = temp_pool(state).await;
+        let intent = seed(&pool,true).await;
+        let attempt = seed_attempt(&pool,intent,"synthetic-startup").await;
+        sqlx::query("UPDATE order_attempts SET status=? WHERE id=?").bind(state).bind(attempt).execute(&pool).await.unwrap();
+        polycopy_engine::copytrading::pause_persistent_fuse(&pool,1,"pause","test").await.unwrap();
+        let venue = Arc::new(FixedVenue::new("100","100"));
+        let error = venue_cash_cache::startup::start(&pool,1,venue.clone()).await.err().expect("must reject");
+        assert!(error.contains("unresolved"));
+        assert_eq!(venue.calls.load(Ordering::SeqCst),0);
+        assert!(polycopy_engine::copytrading::ensure_fuse_clear(&pool,1).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn paused_startup_preserves_open_case_gate() {
+    let pool = temp_pool("paused-case").await;
+    seed(&pool,true).await;
+    sqlx::query("INSERT INTO reconciliation_cases(account_id,token_id,case_type) VALUES(1,'900001','other')")
+        .execute(&pool).await.unwrap();
+    polycopy_engine::copytrading::pause_persistent_fuse(&pool,1,"pause","test").await.unwrap();
+    let venue = Arc::new(FixedVenue::new("100","100"));
+    assert!(venue_cash_cache::startup::start(&pool,1,venue.clone()).await.is_err());
+    assert_eq!(venue.calls.load(Ordering::SeqCst),0);
+}
+
+#[tokio::test]
+async fn cancelling_paused_startup_stops_worker_and_retains_obligations() {
+    let pool = temp_pool("cancel-paused").await;
+    let intent = seed(&pool,true).await;
+    let attempt = seed_attempt(&pool,intent,"synthetic-cancel-startup").await;
+    let mut conn=pool.acquire().await.unwrap();
+    venue_cash_cache::record_spend_with_conn(&mut conn,1,attempt,intent,Some("synthetic-cancel-startup"),d("20"),d("1")).await.unwrap();
+    drop(conn);
+    sqlx::query("UPDATE accounts SET venue_cash_cache_refresh_interval_ms=25").execute(&pool).await.unwrap();
+    polycopy_engine::copytrading::pause_persistent_fuse(&pool,1,"pause","test").await.unwrap();
+    let venue = Arc::new(FixedVenue::new("100","100"));
+    let task_pool=pool.clone();let task_venue=venue.clone();
+    let task=tokio::spawn(async move {venue_cash_cache::startup::start(&task_pool,1,task_venue).await});
+    tokio::time::timeout(std::time::Duration::from_secs(5),async {
+        loop {
+            if matches!(admission(&pool,1,None,chrono::Utc::now().timestamp_millis()).await,Some(CacheAdmission::Ready(_))) {break;}
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    task.abort();assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+    tokio::task::yield_now().await;
+    let calls=venue.calls.load(Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(venue.calls.load(Ordering::SeqCst),calls);
+    let Some(CacheAdmission::Ready(view))=admission(&pool,1,None,chrono::Utc::now().timestamp_millis()).await else {panic!("cache")};
+    assert_eq!(view.held,d("21"));
+    assert!(polycopy_engine::copytrading::ensure_fuse_clear(&pool,1).await.is_err());
+}
