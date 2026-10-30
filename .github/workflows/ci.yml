@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, master]
   pull_request:
-    branches: [main, master, codex/shared-funding]
+    branches: [main, master, codex/shared-funding, codex/funding-cash-cutover]
 
 env:
   CARGO_TERM_COLOR: always
