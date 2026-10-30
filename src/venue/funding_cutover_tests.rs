@@ -682,7 +682,7 @@ impl CashOrderReader for BatchVenue {
     async fn cash_trade_snapshot(&self, b: &FundingBinding) -> Result<Option<Vec<polymarket_client_sdk_v2::clob::types::response::TradeResponse>>,String> {
         let n=self.snapshots.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
         let mut trades=self.base.cash_order(b,&self.base.env).await?.trades;
-        if self.change_final && n>0 { trades[0].size += Decimal::ONE; }
+        if self.change_final && n>0 { trades[0].price += Decimal::ONE; }
         Ok(Some(trades))
     }
 }
