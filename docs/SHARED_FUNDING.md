@@ -508,12 +508,20 @@ original price limits, fixed shares and fee coverage.
 
 Exact-order cash evidence and allocation are now implemented as library APIs;
 they are now connected to the opt-in cash cutover command and atomic apply path.
-`Rpc::prove_closed_order_cash` reads the authenticated exact order and each
-associated trade, then verifies successful canonical transaction receipts with
-both providers at a common anchor. It never requests `eth_getLogs`. Confirmed
-association coverage, maker/taker identity, signed limits, collateral transfers,
-receipt membership, 128 confirmations and a final closure/anchor recheck are
-required. Zero or pending/failed fills cannot produce this positive-fill proof.
+`Rpc::prove_closed_order_cash` reads the authenticated exact order and its
+associated trades when available. An HTTP 404 instead reads every page of
+asset-filtered authenticated trade history and selects exact order members;
+other HTTP errors are not treated as missing history. Missing detail is never
+fabricated into a terminal order. Positive history must be confirmed, internally
+consistent, within the signed size/price bounds and older than the settlement
+margin at the balance anchor. GTD additionally requires signed expiry plus that
+margin; FAK has no resting remainder. Empty, pending, failed, conflicting or
+immature history cannot release cash. Existing authenticated no-open-order
+checks bracket cutover. Both paths verify successful canonical transaction
+receipts with both RPCs, actual collateral cash flow and exact account/order/token
+membership, 128 confirmations, and a final observation/anchor recheck. This
+changes cash coverage only, not historical position lots or zero-fill evidence.
+Zero or pending/failed fills cannot produce this positive-fill proof.
 
 `allocate_cutover_cash` uses these proofs to exclude already-included cash from
 new reservations and retains the full signed BUY principal plus a supplied fee

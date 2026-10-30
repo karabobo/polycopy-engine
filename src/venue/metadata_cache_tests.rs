@@ -267,6 +267,18 @@ async fn gtd_settlement_authenticated_poll_consumes_all_unfiltered_pages_and_kee
 
 #[tokio::test]
 async fn cash_cutover_reader_uses_paginated_trades_when_old_order_detail_is_gone() {
+    cash_history_read_scenario("404 Not Found", false).await;
+}
+
+#[tokio::test]
+async fn cash_cutover_reader_preserves_http_errors_and_rejects_cursor_loops() {
+    for status in ["401 Unauthorized", "500 Internal Server Error"] {
+        cash_history_read_scenario(status, false).await;
+    }
+    cash_history_read_scenario("404 Not Found", true).await;
+}
+
+async fn cash_history_read_scenario(detail_status: &'static str, broken_cursor: bool) {
     use crate::venue::funding_evidence::{CashOrderReader, FundingBinding};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -292,12 +304,12 @@ async fn cash_cutover_reader_uses_paginated_trades_when_old_order_detail_is_gone
             let (status, body) = if req.starts_with("GET /version ") {
                 ("200 OK", serde_json::json!({"version":2}))
             } else if req.starts_with("GET /data/order/") {
-                ("404 Not Found", serde_json::json!({"error":"Unable to find requested resource"}))
+                (detail_status, serde_json::json!({"error":"Unable to find requested resource"}))
             } else if req.starts_with("GET /data/trades?") {
                 assert!(req.contains("asset_id=900001"));
                 let page = count.fetch_add(1, Ordering::SeqCst);
                 if page == 1 { assert!(req.contains("next_cursor=second")); }
-                ("200 OK", serde_json::json!({"data":[],"next_cursor":if page==0 {"second"} else {"LTE="},"limit":100,"count":0}))
+                ("200 OK", serde_json::json!({"data":[],"next_cursor":if page==0 || broken_cursor {"second"} else {"LTE="},"limit":100,"count":0}))
             } else { panic!("unexpected local request: {}",req.lines().next().unwrap()); };
             let body=body.to_string();
             write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
@@ -311,6 +323,11 @@ async fn cash_cutover_reader_uses_paginated_trades_when_old_order_detail_is_gone
     let env=PreparedOrderEnvelope {token_id:"900001".into(),side:"BUY".into(),price:"0.5".into(),size:"10".into(),buy_budget_usdc:Some("5".into()),buy_shares_exact:true,salt:1,order_type:"FAK".into(),expires_at:None,post_only:false,expected_taker_order_id:format!("0x{:064x}",17),signed_order_json:"{}".into()};
     let result=adapter.cash_order(&binding,&env).await;
     done.store(true,Ordering::SeqCst); server.join().unwrap();
-    assert!(result.is_ok(),"historical detail is optional; complete empty history is an observation, not no-fill proof: {:?}",result.err());
-    assert_eq!(pages.load(Ordering::SeqCst),2,"all authenticated history pages must be read");
+    if detail_status == "404 Not Found" && !broken_cursor {
+        assert!(result.is_ok(),"historical detail is optional; empty history is not no-fill proof: {:?}",result.err());
+        assert_eq!(pages.load(Ordering::SeqCst),2);
+    } else {
+        assert!(result.is_err());
+        assert_eq!(pages.load(Ordering::SeqCst),if broken_cursor {2} else {0});
+    }
 }

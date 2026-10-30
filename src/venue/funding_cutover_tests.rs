@@ -498,6 +498,8 @@ struct HistoricalVenue {
 impl CashOrderReader for HistoricalVenue {
     async fn cash_order(&self, b: &FundingBinding, e: &PreparedOrderEnvelope) -> Result<CashOrderObservation, String> {
         let mut v = ChangedVenue { base: ClosedVenue {env:self.base.env.clone()}, failure:self.failure }.cash_order(b,e).await?;
+        if self.failure == "history-unrelated" { v.trades[0].taker_order_id = "unrelated".into(); }
+        if self.failure == "history-recent" { v.trades[0].last_update = chrono::Utc::now(); }
         v.order = None;
         Ok(v)
     }
@@ -520,4 +522,39 @@ async fn cash_cutover_current_balance_accepts_settled_history_without_order_deta
     assert!(proof.cash_members().unwrap()[0].included);
     assert_eq!(proof.cash_members().unwrap()[0].retained,"0");
     assert_eq!(proof.cash_members().unwrap()[0].covered_qty,"56");
+}
+
+
+#[tokio::test]
+async fn cash_cutover_history_pending_failed_missing_and_conflicting_keep_cash_reserved() {
+    let now=chrono::Utc::now().timestamp();
+    let env=envelope("BUY");
+    for failure in ["pending","failed","missing","conflict","history-unrelated","history-recent"] {
+        let mut r=request(); r.cash_cutover=true;
+        r.obligations.push(CashObligation {attempt_id:1,intent_id:1,envelope:env.clone(),filled_qty:"56".into(),debit:"28".into(),submitted_ms:1,mature_after_ms:1});
+        r.cutover_fees.insert(1,("0.1".into(),1,"0.01".into()));
+        let proof=direct_rpc(&env,now).prove_cash_cutover(r,&HistoricalVenue {base:ClosedVenue {env:env.clone()},failure}).await.unwrap();
+        let m=&proof.cash_members().unwrap()[0];
+        assert!(!m.included,"{failure}");
+        assert_eq!(m.retained.parse::<Decimal>().unwrap(),Decimal::new(30772,3),"{failure}");
+        assert!(proof.settlements().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn cash_cutover_history_accepts_expired_partial_gtd_but_not_unexpired_gtd() {
+    let now=chrono::Utc::now().timestamp();
+    for expired in [true,false] {
+        let expiry=if expired {1700000300} else {now+3600};
+        let mut env=envelope("BUY");env.order_type="GTD".into();env.post_only=true;
+        env.expires_at=Some(chrono::DateTime::from_timestamp(expiry,0).unwrap().to_rfc3339());
+        let mut raw:Value=serde_json::from_str(&env.signed_order_json).unwrap();
+        raw["orderType"]=json!("GTD");raw["postOnly"]=json!(true);raw["order"]["expiration"]=json!(expiry.to_string());rehash_envelope(&mut env,raw);
+        let rpc=Rpc {transport:Arc::new(DirectRpc {inner:SettlementRpc {base:FakeRpc {failure:"",now},env:env.clone(),bad_transfer:false,wrong_exchange:false,fill_amounts:Some((14_000_000,7_000_000))}}),endpoints:vec!["https://synthetic-a".into(),"https://synthetic-b".into()]};
+        let mut r=request();r.cash_cutover=true;
+        r.obligations.push(CashObligation {attempt_id:1,intent_id:1,envelope:env.clone(),filled_qty:"28".into(),debit:"14".into(),submitted_ms:1,mature_after_ms:1});
+        let proof=rpc.prove_cash_cutover(r,&HistoricalVenue {base:ClosedVenue {env},failure:"partial-maker"}).await.unwrap();
+        assert_eq!(proof.cash_members().unwrap()[0].included,expired);
+        assert_eq!(proof.cash_members().unwrap()[0].retained,if expired {"0"} else {"28"});
+    }
 }
