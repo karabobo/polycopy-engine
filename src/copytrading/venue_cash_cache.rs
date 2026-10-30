@@ -489,6 +489,7 @@ pub async fn admission_with_conn(
 
 /// Recheck a prepared BUY inside the submit-marker transaction. Existing
 /// accepted/uncertain orders keep their query-only recovery paths.
+#[cfg(feature = "execute")]
 pub async fn ensure_submit_with_conn(conn: &mut SqliteConnection, intent_id: i64) -> Result<(), String> {
     let (account, side): (i64, String) = sqlx::query_as("SELECT account_id,side FROM copy_intents WHERE id=?")
         .bind(intent_id).fetch_one(&mut *conn).await.map_err(db)?;
