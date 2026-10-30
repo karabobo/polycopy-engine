@@ -1165,7 +1165,7 @@ async fn review_restart_issued_request_does_not_reauthorize_old_balance() {
 
 #[tokio::test]
 async fn review_receipt_cumulative_money_survives_replay_and_fee_increase() {
-    let pool = temp_pool("review-money").await;
+    let mut pool = temp_pool("review-money").await;
     let intent = seed(&pool, true).await;
     let attempt = seed_attempt(&pool, intent, "review-order").await;
     sqlx::query("UPDATE copy_intents SET planned_price='0.6', planned_fee_usdc='1' WHERE id=?")
@@ -1178,12 +1178,21 @@ async fn review_receipt_cumulative_money_survives_replay_and_fee_increase() {
     }
     let (principal, fee):(String,String) = sqlx::query_as("SELECT principal_usdc,fee_usdc FROM venue_cash_pending_spends WHERE attempt_id=?").bind(attempt).fetch_one(&pool).await.unwrap();
     assert_eq!((d(&principal),d(&fee)), (d("10"),d("1")), "cash uses cumulative money, not share-proportional deltas");
+    let path: String = sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name='main'").fetch_one(&pool).await.unwrap();
+    pool.close().await;
+    pool = open_and_migrate(path).await.unwrap();
+    venue_cash_cache::invalidate_after_restart(&pool, 1).await.unwrap();
     sqlx::query("UPDATE copy_intents SET planned_fee_usdc='2' WHERE id=?").bind(intent).execute(&pool).await.unwrap();
     let receipt = polycopy_engine::venue::OrderReceipt::new(d("20"),d("20"),d("20"),d("0")).unwrap().with_executed_principal(d("10")).unwrap();
     for rollback in [true, false, false] {
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
         venue_cash_cache::record_receipt_spend_with_conn(&mut tx,intent,attempt,&receipt,d("20")).await.unwrap();
-        if rollback { tx.rollback().await.unwrap(); } else { tx.commit().await.unwrap(); }
+        if rollback {
+            tx.rollback().await.unwrap();
+            let fee: String = sqlx::query_scalar("SELECT fee FROM venue_cash_receipt_watermarks WHERE attempt_id=?")
+                .bind(attempt).fetch_one(&pool).await.unwrap();
+            assert_eq!(d(&fee), d("1"), "rollback must restore the replay watermark too");
+        } else { tx.commit().await.unwrap(); }
     }
     let fee:String = sqlx::query_scalar("SELECT fee_usdc FROM venue_cash_pending_spends WHERE attempt_id=?").bind(attempt).fetch_one(&pool).await.unwrap();
     assert_eq!(d(&fee),d("2"));
@@ -1194,4 +1203,19 @@ fn review_duplicate_trade_members_are_not_double_confirmation() {
     let trade = AccountTrade { trade_id:"review-trade".into(), taker_order_id:"review-order".into(), token_id:OutcomeTokenId::from_str("900001").unwrap(), side:AccountTradeSide::Buy, price:d("0.5"),size:d("10"),match_time:chrono::Utc::now(),role:AccountTradeRole::Taker,status:AccountTradeStatus::Confirmed,maker_orders:vec![] };
     let result = venue_cash_cache::worker::evaluate_trade_confirmation(&[trade.clone(),trade],"review-order",AccountTradeSide::Buy);
     assert_eq!(result,venue_cash_cache::worker::TradeConfirmation::Confirmed{principal:d("5"),members:1});
+}
+
+#[tokio::test]
+async fn review_uncertain_attempt_keeps_cash_when_intent_needs_reconcile() {
+    let pool = temp_pool("review-uncertain").await;
+    let intent = seed(&pool, true).await;
+    let attempt = seed_attempt(&pool, intent, "uncertain-review-order").await;
+    sqlx::query("UPDATE copy_intents SET status='needs_reconcile', reserved_qty='40', planned_price='0.5', planned_notional_usdc='20', planned_fee_usdc='1' WHERE id=?")
+        .bind(intent).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE order_attempts SET status='uncertain' WHERE id=?")
+        .bind(attempt).execute(&pool).await.unwrap();
+    let request = venue_cash_cache::issue_snapshot_request(&pool,1).await.unwrap();
+    venue_cash_cache::adopt_snapshot(&pool,1,&request,d("100"),d("100"),request.issued_at_ms).await.unwrap();
+    let Some(CacheAdmission::Ready(view)) = admission(&pool,1,None,request.issued_at_ms).await else {panic!("ready")};
+    assert_eq!(view.available,d("79"),"uncertain submission is still a fee-inclusive cash obligation");
 }
