@@ -1314,3 +1314,49 @@ async fn unknown_fee_policy_never_retires_the_fee_ceiling() {
     assert_eq!(view.held,d("2"));
     assert_eq!(view.available,d("77"));
 }
+
+/// The background refresh must keep running while the fuse is paused, so an
+/// owner can start the engine with the fuse paused and see a healthy cache
+/// before resuming trading. The worker never consults the fuse.
+#[tokio::test]
+async fn worker_keeps_refreshing_while_the_fuse_is_paused() {
+    let pool = temp_pool("fuse-paused").await;
+    seed(&pool, true).await;
+    polycopy_engine::copytrading::pause_persistent_fuse(&pool, 1, "paused for test", "test")
+        .await
+        .expect("pause");
+    let venue = Arc::new(FixedVenue::new("100", "100"));
+    let settings = venue_cash_cache::resolve_settings(Some(50), Some(10_000)).expect("settings");
+    let worker = venue_cash_cache::worker::spawn_venue_cash_worker(
+        pool.clone(),
+        1,
+        venue.clone(),
+        settings,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let adopted = loop {
+        let now = chrono::Utc::now().timestamp_millis();
+        if let Some(CacheAdmission::Ready(view)) = admission(&pool, 1, None, now).await {
+            break Some(view.available);
+        }
+        if std::time::Instant::now() > deadline {
+            break None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
+    worker.abort();
+    assert_eq!(adopted, Some(d("100")), "the paused fuse must not stop the refresh");
+    assert!(venue.calls.load(Ordering::SeqCst) >= 2);
+}
+
+#[async_trait::async_trait]
+impl StrictTradeHistoryReader for FixedVenue {
+    async fn trades_for_token_between(
+        &self,
+        _token_id: &OutcomeTokenId,
+        _after: chrono::DateTime<chrono::Utc>,
+        _before: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<AccountTrade>, StrictTradeHistoryError> {
+        Ok(Vec::new())
+    }
+}
