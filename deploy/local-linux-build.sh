@@ -62,7 +62,7 @@ for bin in "${bins[@]}"; do
     # Only canary_probe carries the build provenance string (src/canary.rs);
     # the other binaries are tied to the commit by the archive build and by
     # the checksum manifest. Require the exact commit in that carrier.
-    if [[ "$bin" == "canary_probe" ]] && ! strings -a "$path" | grep -q -F "$commit"; then
+    if [[ "$bin" == "canary_probe" ]] && ! LC_ALL=C grep -aqF "$commit" "$path"; then
         echo "canary_probe does not embed commit $commit" >&2
         exit 6
     fi
