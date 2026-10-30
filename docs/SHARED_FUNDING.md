@@ -535,6 +535,17 @@ without endpoint credentials or response bodies. This applies to read-only chain
 evidence, outside the BUY submission path; it neither retries order submissions
 nor treats exhausted retries as zero-fill evidence.
 
+For bounded isolated rehearsals, `observe_funding` installs a task-scoped
+`FundingProgressObserver`; normal execution remains silent. Events report
+start/completed/error/cancelled, monotonic elapsed times, obligation ordinal and
+total, RPC provider index/method, and rate-limit backoff attempt/delay. They omit
+account, token, order, transaction, endpoint and error-body data. A flushed JSONL
+observer preserves completed stages and the last started operation if the process
+is killed; cancelling the future emits explicit cancelled stages. These are
+progress diagnostics, never resumable proof checkpoints or authorization to
+release cash. Use `measure_funding_stage` around isolated capture/apply/replay/
+reopen/restart operations to distinguish proof time from lifecycle checks.
+
 `allocate_cutover_cash` uses these proofs to exclude already-included cash from
 new reservations and retains the full signed BUY principal plus a supplied fee
 ceiling for unresolved orders. Fee ceilings are rounded up; absent ceilings

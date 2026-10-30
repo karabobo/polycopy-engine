@@ -1,5 +1,6 @@
 //! Exact-order evidence for cash cutover. This is not baseline authority.
 use super::*;
+use crate::venue::funding_progress::{measure_funding_stage as measured, FundingStage};
 use polymarket_client_sdk_v2::clob::types::response::{OpenOrderResponse, TradeResponse};
 
 pub struct CashOrderObservation {
@@ -240,7 +241,8 @@ impl Rpc {
             return Err("invalid cutover chain/anchor".into());
         }
         let signed = verify_envelope_binding(env, binding)?;
-        let expected = closure(binding, env, venue.cash_order(binding, env).await?, anchor)?;
+        let observation = measured(FundingStage::VenueOrder, venue.cash_order(binding, env)).await?;
+        let expected = closure(binding, env, observation, anchor)?;
         if self.agreed_funding_anchor(anchor.number).await? != *anchor {
             return Err("cutover anchor changed".into());
         }

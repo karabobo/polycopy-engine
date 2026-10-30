@@ -156,7 +156,7 @@ impl RpcTransport for HttpTransport {
                     },
                 };
                 drop(response);
-                tokio::time::sleep(Duration::from_secs(delay)).await;
+                super::funding_progress::backoff(attempt + 1, delay).await;
                 continue;
             }
             if !status.is_success() {
@@ -185,12 +185,15 @@ impl Rpc {
         Ok(Self { transport: Arc::new(HttpTransport(client)), endpoints })
     }
     pub(super) async fn call(&self, url: &str, method: &str, params: Value) -> Result<Value, String> {
+        let provider = self.endpoints.iter().position(|endpoint| endpoint == url).unwrap_or(self.endpoints.len());
+        super::funding_progress::rpc(provider, method, async {
         let value = self.transport.call(url, method, params).await?;
         if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || value.get("id") != Some(&json!(1))
             || value.get("error").is_some_and(|v| !v.is_null()) || value.get("result").is_none_or(Value::is_null) {
             return Err(invalid(format!("{method} RPC error or missing result")));
         }
         Ok(value["result"].clone())
+        }).await
     }
     async fn block(&self, url: &str, number: u64) -> Result<(String,u64),String> {
         let block = self.call(url,"eth_getBlockByNumber",json!([format!("0x{number:x}"),false])).await?;

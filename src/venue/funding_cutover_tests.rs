@@ -653,3 +653,18 @@ async fn cash_cutover_progress_reports_order_rpc_and_final_stages_without_identi
         assert!(!serialized.contains(sensitive),"progress must omit identities and endpoints");
     }
 }
+
+#[tokio::test]
+async fn cash_cutover_progress_reports_error_without_logging_error_payload() {
+    use crate::venue::funding_progress::{observe_funding, FundingPhase, FundingStage};
+    let recorder=Arc::new(ProgressRecorder::default());
+    let env=envelope("BUY");let rpc=direct_rpc(&env,chrono::Utc::now().timestamp());
+    let result=observe_funding(recorder.clone(),rpc.prove_cash_cutover(request(),&ClosedVenue {env})).await;
+    assert!(result.is_err());
+    let events=recorder.0.lock().unwrap();
+    assert_eq!(events.len(),2);
+    assert_eq!(events[0].stage,FundingStage::Cutover);
+    assert_eq!(events[0].phase,FundingPhase::Started);
+    assert_eq!(events[1].phase,FundingPhase::Error);
+    assert!(!serde_json::to_string(&*events).unwrap().contains("cash-only capture"));
+}

@@ -1,6 +1,7 @@
 //! Cash-only reconciliation: a fresh balance, exact closed receipts, retained
 //! responsibilities and existing independent zero-fill proofs. No lot adoption.
 use super::*;
+use crate::venue::funding_progress::{self, measure_funding_stage as measured, FundingStage};
 
 impl Rpc {
     async fn cutover_anchor(&self, binding: &FundingBinding) -> Result<Anchor, String> {
@@ -33,11 +34,30 @@ impl Rpc {
         request: ReconciliationRequest,
         venue: &V,
     ) -> Result<VerifiedReconciliation, String> {
+        measured(
+            FundingStage::Cutover,
+            self.prove_cash_cutover_inner(request, venue),
+        )
+        .await
+    }
+    async fn prove_cash_cutover_inner<V: FundingVenueAudit + CashOrderReader>(
+        &self,
+        request: ReconciliationRequest,
+        venue: &V,
+    ) -> Result<VerifiedReconciliation, String> {
         if !request.cash_cutover || !request.tracked_positions.is_empty() {
             return Err("cash cutover requires a cash-only capture".into());
         }
-        venue.audit_quiescent(&request).await?;
-        let anchor = self.cutover_anchor(&request.binding).await?;
+        measured(
+            FundingStage::VenueAuditInitial,
+            venue.audit_quiescent(&request),
+        )
+        .await?;
+        let anchor = measured(
+            FundingStage::InitialAnchor,
+            self.cutover_anchor(&request.binding),
+        )
+        .await?;
         if let Some(previous) = &request.previous_anchor {
             if previous.number > anchor.number
                 || self.agreed_funding_anchor(previous.number).await? != *previous
@@ -49,7 +69,8 @@ impl Rpc {
         let mut owners = BTreeMap::<String, (&CashObligation, usize)>::new();
         let mut settlements = Vec::new();
         let mut zero_fill_attempts = Vec::new();
-        for obligation in &request.obligations {
+        for (index, obligation) in request.obligations.iter().enumerate() {
+            funding_progress::obligation(index + 1, request.obligations.len(), async {
             let env = &obligation.envelope;
             let signed = verify_envelope_binding(env, &request.binding)?;
             let hash = env.expected_taker_order_id.to_ascii_lowercase();
@@ -66,7 +87,7 @@ impl Rpc {
                     covered_qty: owner.covered_qty.clone(),
                     covered_principal: owner.covered_principal.clone(),
                 });
-                continue;
+                return Ok(());
             }
             owners.insert(hash, (obligation, members.len()));
             let mut member = CashCutoverMember {
@@ -77,9 +98,8 @@ impl Rpc {
                 covered_qty: "0".into(),
                 covered_principal: "0".into(),
             };
-            let closed_cash = self
-                .prove_closed_order_cash(&request.binding, env, &anchor, venue)
-                .await;
+            let closed_cash = measured(FundingStage::ClosedCash,
+                self.prove_closed_order_cash(&request.binding, env, &anchor, venue)).await;
             if let Ok(proof) = &closed_cash {
                 member.included = true;
                 member.covered_qty = proof.shares().to_string();
@@ -89,14 +109,14 @@ impl Rpc {
                     settlements.push(settlement);
                 }
             } else if amount(&obligation.filled_qty)? == Decimal::ZERO
-                && self
-                    .cutover_zero(&request.binding, obligation, &anchor)
+                && measured(FundingStage::ZeroFill, self.cutover_zero(&request.binding, obligation, &anchor))
                     .await
                     .is_ok()
             {
                 member.included = true;
                 zero_fill_attempts.push(obligation.attempt_id);
             } else if env.side == "BUY" {
+                measured(FundingStage::RetainedCash, async {
                 // Use the same persisted fee curve as admission. Missing old
                 // metadata cannot be silently interpreted as a zero taker fee.
                 let fee = if env.post_only && env.order_type == "GTD" {
@@ -122,75 +142,91 @@ impl Rpc {
                     .checked_add(fee)
                     .ok_or("retained cash overflow")?
                     .to_string();
+                Ok::<(), String>(())
+                }).await?;
             }
             members.push(member);
+            Ok::<(), String>(())
+            }).await?;
         }
         // Long initial inventories must not force an old balance into a fresh
         // lease. Previously proven receipts stay included in this later anchor.
-        let fresh = self.cutover_anchor(&request.binding).await?;
+        let fresh = measured(
+            FundingStage::FreshAnchor,
+            self.cutover_anchor(&request.binding),
+        )
+        .await?;
         if fresh.number < anchor.number
             || self.agreed_funding_anchor(anchor.number).await? != anchor
         {
             return Err("cash proof anchor changed".into());
         }
-        let mut balance = None;
-        for url in &self.endpoints {
-            let current = self.funding_balance(url, &request.binding, &fresh).await?;
-            if balance.is_some_and(|prior| prior != current) {
-                return Err("cash providers disagree".into());
-            }
-            balance = Some(current);
-            if hex(&self
-                .funding_call(
-                    url,
-                    &request.binding.collateral,
-                    &selector("decimals()"),
-                    &fresh,
-                )
-                .await?)?
-                != 6
-            {
-                return Err("unsupported collateral decimals".into());
-            }
-            for exchange in EXCHANGES {
-                if self
-                    .funding_call(url, exchange, &selector("getCollateral()"), &fresh)
-                    .await?
-                    .as_str()
-                    != Some(address_topic(&request.binding.collateral)?.as_str())
+        let balance = measured(FundingStage::BalanceAndAllowance, async {
+            let mut balance = None;
+            for url in &self.endpoints {
+                let current = self.funding_balance(url, &request.binding, &fresh).await?;
+                if balance.is_some_and(|prior| prior != current) {
+                    return Err("cash providers disagree".into());
+                }
+                balance = Some(current);
+                if hex(&self
+                    .funding_call(
+                        url,
+                        &request.binding.collateral,
+                        &selector("decimals()"),
+                        &fresh,
+                    )
+                    .await?)?
+                    != 6
                 {
-                    return Err("collateral binding mismatch".into());
+                    return Err("unsupported collateral decimals".into());
                 }
-                let input = format!(
-                    "{}{}{}",
-                    selector("allowance(address,address)"),
-                    &address_topic(&request.binding.holder)?[2..],
-                    &address_topic(exchange)?[2..]
-                );
-                let raw = self
-                    .funding_call(url, &request.binding.collateral, &input, &fresh)
-                    .await?;
-                let allowance = U256::from_str_radix(
-                    raw.as_str()
-                        .and_then(|s| s.strip_prefix("0x"))
-                        .ok_or("missing allowance")?,
-                    16,
-                )
-                .map_err(|_| "invalid allowance")?;
-                let needed =
-                    U256::from_str(&(current * Decimal::from(1_000_000)).normalize().to_string())
-                        .map_err(|_| "invalid cash units")?;
-                if allowance < needed {
-                    return Err("insufficient pinned allowance".into());
+                for exchange in EXCHANGES {
+                    if self
+                        .funding_call(url, exchange, &selector("getCollateral()"), &fresh)
+                        .await?
+                        .as_str()
+                        != Some(address_topic(&request.binding.collateral)?.as_str())
+                    {
+                        return Err("collateral binding mismatch".into());
+                    }
+                    let input = format!(
+                        "{}{}{}",
+                        selector("allowance(address,address)"),
+                        &address_topic(&request.binding.holder)?[2..],
+                        &address_topic(exchange)?[2..]
+                    );
+                    let raw = self
+                        .funding_call(url, &request.binding.collateral, &input, &fresh)
+                        .await?;
+                    let allowance = U256::from_str_radix(
+                        raw.as_str()
+                            .and_then(|s| s.strip_prefix("0x"))
+                            .ok_or("missing allowance")?,
+                        16,
+                    )
+                    .map_err(|_| "invalid allowance")?;
+                    let needed = U256::from_str(
+                        &(current * Decimal::from(1_000_000)).normalize().to_string(),
+                    )
+                    .map_err(|_| "invalid cash units")?;
+                    if allowance < needed {
+                        return Err("insufficient pinned allowance".into());
+                    }
+                }
+                let head = self.funding_anchor(url, json!("latest")).await?;
+                if self.funding_balance(url, &request.binding, &head).await? != current {
+                    return Err("cash changed after cutover anchor".into());
                 }
             }
-            let head = self.funding_anchor(url, json!("latest")).await?;
-            if self.funding_balance(url, &request.binding, &head).await? != current {
-                return Err("cash changed after cutover anchor".into());
-            }
-        }
-        let balance = balance.ok_or("no cash providers")?;
-        let (venue_cash, allowance) = venue.audit_quiescent(&request).await?;
+            balance.ok_or("no cash providers".to_owned())
+        })
+        .await?;
+        let (venue_cash, allowance) = measured(
+            FundingStage::VenueAuditFinal,
+            venue.audit_quiescent(&request),
+        )
+        .await?;
         if venue_cash < balance || allowance < balance {
             return Err("venue vetoed cash cutover".into());
         }
