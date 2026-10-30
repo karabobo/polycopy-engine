@@ -321,11 +321,23 @@ async fn cash_history_read_scenario(detail_status: &'static str, broken_cursor: 
     let binding=FundingBinding {chain_id:137,signer:format!("{:#x}",signer.address()),holder:format!("{:#x}",signer.address()),signature_type:"eoa".into(),collateral:format!("0x{:040x}",99),history_start_block:1};
     let adapter=IntlClobCopyAdapter {read:IntlClobReadAdapter::new(client.clone()),client,signer,funder:None,signature_type:SignatureType::Eoa,markets:Default::default()};
     let env=PreparedOrderEnvelope {token_id:"900001".into(),side:"BUY".into(),price:"0.5".into(),size:"10".into(),buy_budget_usdc:Some("5".into()),buy_shares_exact:true,salt:1,order_type:"FAK".into(),expires_at:None,post_only:false,expected_taker_order_id:format!("0x{:064x}",17),signed_order_json:"{}".into()};
-    let result=adapter.cash_order(&binding,&env).await;
+    #[derive(Default)]
+    struct Progress(std::sync::Mutex<Vec<crate::venue::funding_progress::FundingProgressEvent>>);
+    impl crate::venue::funding_progress::FundingProgressObserver for Progress {
+        fn record(&self,event:crate::venue::funding_progress::FundingProgressEvent) {self.0.lock().unwrap().push(event);}
+    }
+    let progress=Arc::new(Progress::default());
+    let result=crate::venue::funding_progress::observe_funding(progress.clone(),adapter.cash_order(&binding,&env)).await;
     done.store(true,Ordering::SeqCst); server.join().unwrap();
     if detail_status == "404 Not Found" && !broken_cursor {
         assert!(result.is_ok(),"historical detail is optional; empty history is not no-fill proof: {:?}",result.err());
         assert_eq!(pages.load(Ordering::SeqCst),2);
+        let events=progress.0.lock().unwrap();
+        let encoded=serde_json::to_value(&*events).unwrap();
+        let rows=encoded.as_array().unwrap();
+        assert!(rows.iter().any(|e|e["stage"]=="venue_order_detail" && e["phase"]=="error"));
+        let page_ordinals:Vec<_>=rows.iter().filter(|e|e["stage"]=="venue_trade_page" && e["phase"]=="completed").map(|e|e["page_index"].as_u64().unwrap()).collect();
+        assert_eq!(page_ordinals,vec![1,2],"all fallback pages need independent elapsed time and ordinal");
     } else {
         assert!(result.is_err());
         assert_eq!(pages.load(Ordering::SeqCst),if broken_cursor {2} else {0});
