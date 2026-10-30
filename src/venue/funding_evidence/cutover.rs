@@ -10,6 +10,10 @@ pub struct CashOrderObservation {
 }
 #[async_trait::async_trait]
 pub trait CashOrderReader: Send + Sync {
+    /// Complete authenticated account history. None keeps the single-order path.
+    /// Each call must fetch a fresh snapshot; failures never mean empty history.
+    async fn cash_trade_snapshot(&self, _: &FundingBinding) -> Result<Option<Vec<TradeResponse>>, String> { Ok(None) }
+
     async fn cash_order(
         &self,
         binding: &FundingBinding,
@@ -58,7 +62,7 @@ impl VerifiedClosedOrderCash {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Closure {
+pub(super) struct Closure {
     shares: Decimal,
     transactions: BTreeSet<String>,
     trade_ids: BTreeSet<String>,
@@ -163,7 +167,7 @@ fn closure(
 }
 // An unavailable detail resource does not erase authenticated settled trades.
 // This only covers positive, mature cash; it never proves zero fill or changes lots.
-fn historical_closure(
+pub(super) fn historical_closure(
     binding: &FundingBinding,
     env: &PreparedOrderEnvelope,
     trades: Vec<TradeResponse>,
@@ -427,6 +431,28 @@ impl Rpc {
 
 #[async_trait::async_trait]
 impl CashOrderReader for super::super::intl_clob_exec::IntlClobCopyAdapter {
+    async fn cash_trade_snapshot(&self, binding: &FundingBinding) -> Result<Option<Vec<TradeResponse>>, String> {
+        use polymarket_client_sdk_v2::clob::types::request::TradesRequest;
+        let identity=self.authenticated_identity().map_err(str::to_owned)?;
+        if !identity.signer.eq_ignore_ascii_case(&binding.signer)
+            || !identity.funder.as_deref().unwrap_or(&identity.signer).eq_ignore_ascii_case(&binding.holder)
+            || identity.signature_type != binding.signature_type {return Err("authenticated cutover identity mismatch".into());}
+        let request=TradesRequest::builder().build();
+        let mut cursor=None;
+        let mut seen=BTreeSet::new();
+        let mut trades=Vec::new();
+        for page_index in 1..=1000 {
+            let page=funding_progress::trade_page(page_index,self.client().trades(&request,cursor.clone())).await
+                .map_err(|_|"cutover batch history lookup failed")?;
+            trades.extend(page.data);
+            if trades.len()>100_000 {return Err("cutover batch history result limit reached".into());}
+            if page.next_cursor=="LTE=" {return Ok(Some(trades));}
+            if page.next_cursor.is_empty() || !seen.insert(page.next_cursor.clone()) {return Err("incomplete cutover batch pagination".into());}
+            cursor=Some(page.next_cursor);
+        }
+        Err("cutover batch pagination limit reached".into())
+    }
+
     async fn cash_order(
         &self,
         binding: &FundingBinding,

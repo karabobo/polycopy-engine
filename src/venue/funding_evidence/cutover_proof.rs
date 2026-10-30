@@ -65,6 +65,12 @@ impl Rpc {
                 return Err("previous cash boundary changed".into());
             }
         }
+        let indexed = super::cutover_batch::IndexedReader {
+            venue,
+            index: venue.cash_trade_snapshot(&request.binding).await?.map(super::cutover_batch::TradeIndex::new).transpose()?,
+            anchor: &anchor,
+        };
+        let scoped = self.cash_proof_scope();
         let mut members = Vec::<CashCutoverMember>::new();
         let mut owners = BTreeMap::<String, (&CashObligation, usize)>::new();
         let mut settlements = Vec::new();
@@ -99,7 +105,7 @@ impl Rpc {
                 covered_principal: "0".into(),
             };
             let closed_cash = measured(FundingStage::ClosedCash,
-                self.prove_closed_order_cash(&request.binding, env, &anchor, venue)).await;
+                scoped.prove_closed_order_cash(&request.binding, env, &anchor, &indexed)).await;
             if let Ok(proof) = &closed_cash {
                 member.included = true;
                 member.covered_qty = proof.shares().to_string();
@@ -148,6 +154,11 @@ impl Rpc {
             members.push(member);
             Ok::<(), String>(())
             }).await?;
+        }
+        if indexed.index.is_some() {
+            let final_index = venue.cash_trade_snapshot(&request.binding).await?
+                .ok_or("missing final batch history")?;
+            indexed.recheck(&super::cutover_batch::TradeIndex::new(final_index)?, &request, &members)?;
         }
         // Long initial inventories must not force an old balance into a fresh
         // lease. Previously proven receipts stay included in this later anchor.
