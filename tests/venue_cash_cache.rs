@@ -1146,3 +1146,52 @@ async fn a04_a_failing_trade_history_confirms_nothing() {
     .expect("held");
     assert_eq!(held, 1, "the money stays held without a confirmation");
 }
+
+
+#[tokio::test]
+async fn review_restart_issued_request_does_not_reauthorize_old_balance() {
+    let pool = temp_pool("review-restart").await;
+    seed(&pool, true).await;
+    let old = venue_cash_cache::issue_snapshot_request(&pool, 1).await.unwrap();
+    venue_cash_cache::adopt_snapshot(&pool, 1, &old, d("100"), d("100"), old.issued_at_ms).await.unwrap();
+    venue_cash_cache::invalidate_after_restart(&pool, 1).await.unwrap();
+    let fresh = venue_cash_cache::issue_snapshot_request(&pool, 1).await.unwrap();
+    assert!(matches!(admission(&pool, 1, None, fresh.issued_at_ms).await,
+        Some(CacheAdmission::NotReady(_))), "issuing HTTP is not a fresh balance");
+    assert!(matches!(venue_cash_cache::adopt_snapshot(&pool, 1, &old, d("100"), d("100"), fresh.issued_at_ms).await.unwrap(), Adoption::Rejected(_)));
+    venue_cash_cache::adopt_snapshot(&pool, 1, &fresh, d("80"), d("80"), fresh.issued_at_ms).await.unwrap();
+    assert!(matches!(admission(&pool, 1, None, fresh.issued_at_ms).await, Some(CacheAdmission::Ready(_))));
+}
+
+#[tokio::test]
+async fn review_receipt_cumulative_money_survives_replay_and_fee_increase() {
+    let pool = temp_pool("review-money").await;
+    let intent = seed(&pool, true).await;
+    let attempt = seed_attempt(&pool, intent, "review-order").await;
+    sqlx::query("UPDATE copy_intents SET planned_price='0.6', planned_fee_usdc='1' WHERE id=?")
+        .bind(intent).execute(&pool).await.unwrap();
+    for (qty, principal, accounted) in [("10", "4", "0"), ("20", "10", "10"), ("20", "10", "20")] {
+        let receipt = polycopy_engine::venue::OrderReceipt::new(d("20"),d("20"),d(qty),d("0")).unwrap().with_executed_principal(d(principal)).unwrap();
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        venue_cash_cache::record_receipt_spend_with_conn(&mut tx, intent, attempt, &receipt, d(accounted)).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    let (principal, fee):(String,String) = sqlx::query_as("SELECT principal_usdc,fee_usdc FROM venue_cash_pending_spends WHERE attempt_id=?").bind(attempt).fetch_one(&pool).await.unwrap();
+    assert_eq!((d(&principal),d(&fee)), (d("10"),d("1")), "cash uses cumulative money, not share-proportional deltas");
+    sqlx::query("UPDATE copy_intents SET planned_fee_usdc='2' WHERE id=?").bind(intent).execute(&pool).await.unwrap();
+    let receipt = polycopy_engine::venue::OrderReceipt::new(d("20"),d("20"),d("20"),d("0")).unwrap().with_executed_principal(d("10")).unwrap();
+    for rollback in [true, false, false] {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        venue_cash_cache::record_receipt_spend_with_conn(&mut tx,intent,attempt,&receipt,d("20")).await.unwrap();
+        if rollback { tx.rollback().await.unwrap(); } else { tx.commit().await.unwrap(); }
+    }
+    let fee:String = sqlx::query_scalar("SELECT fee_usdc FROM venue_cash_pending_spends WHERE attempt_id=?").bind(attempt).fetch_one(&pool).await.unwrap();
+    assert_eq!(d(&fee),d("2"));
+}
+
+#[test]
+fn review_duplicate_trade_members_are_not_double_confirmation() {
+    let trade = AccountTrade { trade_id:"review-trade".into(), taker_order_id:"review-order".into(), token_id:OutcomeTokenId::from_str("900001").unwrap(), side:AccountTradeSide::Buy, price:d("0.5"),size:d("10"),match_time:chrono::Utc::now(),role:AccountTradeRole::Taker,status:AccountTradeStatus::Confirmed,maker_orders:vec![] };
+    let result = venue_cash_cache::worker::evaluate_trade_confirmation(&[trade.clone(),trade],"review-order",AccountTradeSide::Buy);
+    assert_eq!(result,venue_cash_cache::worker::TradeConfirmation::Confirmed{principal:d("5"),members:1});
+}
