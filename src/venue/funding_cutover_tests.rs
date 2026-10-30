@@ -488,3 +488,36 @@ async fn cash_cutover_unproven_order_retains_fee_inclusive_cash_once() {
     assert_eq!(members[1].owner_attempt_id,1);assert_eq!(members[1].retained,"0");
     assert!(proof.settlements().is_empty());
 }
+
+
+struct HistoricalVenue {
+    base: ClosedVenue,
+    failure: &'static str,
+}
+#[async_trait::async_trait]
+impl CashOrderReader for HistoricalVenue {
+    async fn cash_order(&self, b: &FundingBinding, e: &PreparedOrderEnvelope) -> Result<CashOrderObservation, String> {
+        let mut v = ChangedVenue { base: ClosedVenue {env:self.base.env.clone()}, failure:self.failure }.cash_order(b,e).await?;
+        v.order = None;
+        Ok(v)
+    }
+}
+#[async_trait::async_trait]
+impl FundingVenueAudit for HistoricalVenue {
+    async fn audit_quiescent(&self,r:&ReconciliationRequest)->Result<(Decimal,Decimal),String> {
+        self.base.audit_quiescent(r).await
+    }
+}
+#[tokio::test]
+async fn cash_cutover_current_balance_accepts_settled_history_without_order_detail() {
+    let now=chrono::Utc::now().timestamp();
+    let env=envelope("BUY");
+    let mut r=request(); r.cash_cutover=true;
+    r.obligations.push(CashObligation {attempt_id:1,intent_id:1,envelope:env.clone(),filled_qty:"56".into(),debit:"28".into(),submitted_ms:1,mature_after_ms:1});
+    let proof=direct_rpc(&env,now).prove_cash_cutover(r,&HistoricalVenue {base:ClosedVenue {env},failure:""}).await
+        .expect("confirmed settled historical cash must not require order detail or a historic fee ceiling");
+    assert_eq!(proof.balance().unwrap(),Decimal::new(715,1),"baseline is current cash, not replayed historic spend");
+    assert!(proof.cash_members().unwrap()[0].included);
+    assert_eq!(proof.cash_members().unwrap()[0].retained,"0");
+    assert_eq!(proof.cash_members().unwrap()[0].covered_qty,"56");
+}
