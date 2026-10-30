@@ -1,0 +1,1129 @@
+//! FUND-10 venue cash cache acceptance regressions
+//! (`tests/venue_cash_cache.rs`).
+//!
+//! These tests drive the durable venue cash ledger itself: the request
+//! sequencing, the pending-spend ledger, the atomic snapshot adoption and
+//! the restart behaviour. Every amount is a decimal string computed in Rust;
+//! every identifier is synthetic; no test can reach a network.
+//!
+//! The acceptance identifiers (A01..A14) refer to the table in
+//! `docs/VENUE_CASH_CACHE_IMPLEMENTATION.md`.
+
+#![cfg(feature = "execute")]
+
+use std::str::FromStr as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use polycopy_engine::copytrading::venue_cash_cache::{
+    self, Adoption, CacheAdmission, CacheNotReady,
+};
+use polycopy_engine::copytrading::open_and_migrate;
+use polycopy_engine::venue::intl_clob::{
+    AccountTrade, AccountTradeMakerFill, AccountTradeRole, AccountTradeSide, AccountTradeStatus,
+    OutcomeTokenId, StrictAccountBalanceReader, StrictCollateralError, StrictPositionError,
+    StrictTokenBalanceReader, StrictTradeHistoryError, StrictTradeHistoryReader,
+};
+use rust_decimal::Decimal;
+use sqlx::{Row as _, SqlitePool};
+
+fn d(value: &str) -> Decimal {
+    value.parse().expect("decimal")
+}
+
+static NEXT_DB: AtomicU64 = AtomicU64::new(0);
+
+async fn temp_pool(tag: &str) -> SqlitePool {
+    let path = std::env::temp_dir().join(format!(
+        "polycopy-venue-cash-{tag}-{}-{}.sqlite",
+        std::process::id(),
+        NEXT_DB.fetch_add(1, Ordering::Relaxed)
+    ));
+    open_and_migrate(path).await.expect("migrations must apply")
+}
+
+/// An account with the venue cash cache enabled, one leader, one BUY event
+/// and one pending intent.
+async fn seed(pool: &SqlitePool, enabled: bool) -> i64 {
+    sqlx::query(
+        "INSERT INTO accounts (id, label, signing_address, signature_type, \
+         venue_cash_cache_enabled, venue_cash_cache_refresh_interval_ms, \
+         venue_cash_cache_max_age_ms) \
+         VALUES (1, 'primary', '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'eoa', ?, 2000, 10000)",
+    )
+    .bind(if enabled { 1i64 } else { 0i64 })
+    .execute(pool)
+    .await
+    .expect("account");
+    sqlx::query("INSERT INTO leader_config (id, label, enabled) VALUES (1, 'leader-one', 1)")
+        .execute(pool)
+        .await
+        .expect("leader");
+    let event_id: i64 = sqlx::query_scalar(
+        "INSERT INTO leader_events (leader_id, canonical_event_key, condition_id, token_id, \
+         outcome_index, side, size, price, occurred_at, observed_at) \
+         VALUES (1, 'synthetic-cash-key', '0xcond', '900001', 0, 'BUY', '40', '0.5', \
+         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z') RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("event");
+    let policy = serde_json::json!({
+        "max_signal_age_seconds": 3600,
+        "decision_window_seconds": 300,
+        "price_tolerance_bps": 0,
+        "tick_size": "0.01",
+        "min_price": "0.01",
+        "max_price": "0.99",
+        "max_order_notional": "1000",
+        "min_leader_trade_size": "0",
+    });
+    sqlx::query(
+        "INSERT INTO copy_intents (event_id, account_id, leader_id, token_id, side, \
+         config_snapshot_json, config_snapshot_hash, shard_scheme_version, lane_count, shard_id, \
+         status, decision_deadline_at) \
+         VALUES (?, 1, 1, '900001', 'BUY', ?, 'hash', 1, 1, 0, 'pending', '2099-01-01T00:00:00Z') \
+         RETURNING id",
+    )
+    .bind(event_id)
+    .bind(policy.to_string())
+    .fetch_one(pool)
+    .await
+    .expect("intent")
+    .get("id")
+}
+
+/// An attempt for the seeded intent, already terminal so it holds no
+/// reservation.
+async fn seed_attempt(pool: &SqlitePool, intent_id: i64, venue_order_id: &str) -> i64 {
+    let attempt_id: i64 = sqlx::query_scalar(
+        "INSERT INTO order_attempts (intent_id, attempt_number, envelope_json, status, \
+         requested_qty, venue_order_id, created_at) \
+         VALUES (?, 1, ?, 'finalized', '40', ?, '2026-01-01T00:00:00.000Z') RETURNING id",
+    )
+    .bind(intent_id)
+    .bind(serde_json::json!({"order_type": "FAK", "size": "40", "buy_budget_usdc": "20"}).to_string())
+    .bind(venue_order_id)
+    .fetch_one(pool)
+    .await
+    .expect("attempt");
+    sqlx::query("UPDATE copy_intents SET status = 'completed' WHERE id = ?")
+        .bind(intent_id)
+        .execute(pool)
+        .await
+        .expect("intent status");
+    attempt_id
+}
+
+async fn admission(
+    pool: &SqlitePool,
+    account_id: i64,
+    exclude_intent: Option<i64>,
+    now_ms: i64,
+) -> Option<CacheAdmission> {
+    let mut conn = pool.acquire().await.expect("connection");
+    let outcome = venue_cash_cache::admission_with_conn(
+        &mut conn,
+        account_id,
+        exclude_intent,
+        now_ms,
+    )
+    .await
+    .expect("admission");
+    drop(conn);
+    outcome
+}
+
+/// A venue reader that answers with fixed figures and counts its calls.
+struct FixedVenue {
+    balance: Decimal,
+    allowance: Decimal,
+    calls: std::sync::atomic::AtomicU64,
+}
+
+impl FixedVenue {
+    fn new(balance: &str, allowance: &str) -> Self {
+        Self {
+            balance: d(balance),
+            allowance: d(allowance),
+            calls: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl StrictTokenBalanceReader for FixedVenue {
+    async fn position_for_token_strict(
+        &self,
+        _token_id: &OutcomeTokenId,
+    ) -> Result<Decimal, StrictPositionError> {
+        Ok(Decimal::ZERO)
+    }
+}
+
+#[async_trait::async_trait]
+impl StrictAccountBalanceReader for FixedVenue {
+    async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.balance)
+    }
+
+    async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.allowance)
+    }
+}
+
+/// A01: the mode is opt-in, and an account that never enabled it keeps the
+/// previous behaviour exactly: the cache reports nothing and the caller
+/// falls back to the venue read.
+#[tokio::test]
+async fn a01_the_mode_is_opt_in_and_absent_means_absent() {
+    let pool = temp_pool("opt-in").await;
+    seed(&pool, false).await;
+
+    assert!(
+        venue_cash_cache::load_settings(&pool, 1)
+            .await
+            .expect("settings")
+            .is_none(),
+        "a disabled account must report no venue cash settings at all"
+    );
+    let outcome = admission(&pool, 1, None, chrono::Utc::now().timestamp_millis()).await;
+    assert!(
+        outcome.is_none(),
+        "a disabled account must leave the admission path to the venue read"
+    );
+}
+
+/// A01/A12: an enabled account with a fresh observation admits from the
+/// snapshot, and no venue request is needed for it.
+#[tokio::test]
+async fn a01_an_enabled_account_admits_from_the_cached_snapshot() {
+    let pool = temp_pool("enabled").await;
+    seed(&pool, true).await;
+    let settings = venue_cash_cache::load_settings(&pool, 1)
+        .await
+        .expect("settings")
+        .expect("enabled");
+    assert_eq!(settings.refresh_interval_ms, 2000);
+    assert_eq!(settings.max_age_ms, 10000);
+
+    let request = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
+    let now = chrono::Utc::now().timestamp_millis();
+    let adopted = venue_cash_cache::adopt_snapshot(&pool, 1, &request, d("100"), d("100"), now)
+        .await
+        .expect("adopt");
+    assert!(matches!(adopted, Adoption::Applied { .. }));
+
+    match admission(&pool, 1, None, now).await.expect("admission") {
+        CacheAdmission::Ready(view) => {
+            assert_eq!(view.snapshot_min, d("100"));
+            assert_eq!(view.available, d("100"));
+        }
+        other => panic!("unexpected admission: {other:?}"),
+    }
+}
+
+/// A02: the issued sequence, not the applied one, is the floor.
+///
+/// A request that was issued before a spend was recorded must never retire
+/// that spend, even when its response arrives afterwards.
+#[tokio::test]
+async fn a02_an_in_flight_request_cannot_retire_a_newer_spend() {
+    let pool = temp_pool("issued-vs-applied").await;
+    let intent_id = seed(&pool, true).await;
+    let attempt_id = seed_attempt(&pool, intent_id, "order-one").await;
+
+    // Sequence 1 is issued and stays in flight.
+    let first = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
+
+    // While it is in flight, the spend is recorded and confirmed.
+    let mut conn = pool.acquire().await.expect("connection");
+    venue_cash_cache::record_spend_with_conn(
+        &mut conn,
+        1,
+        attempt_id,
+        intent_id,
+        Some("order-one"),
+        d("20"),
+        d("0"),
+    )
+    .await
+    .expect("spend");
+    venue_cash_cache::record_confirmation_with_conn(&mut conn, 1, attempt_id, d("20"), 1)
+        .await
+        .expect("confirmation");
+    drop(conn);
+
+    let floor: i64 = sqlx::query_scalar(
+        "SELECT retire_seq_floor FROM venue_cash_pending_spends WHERE attempt_id = ?",
+    )
+    .bind(attempt_id)
+    .fetch_one(&pool)
+    .await
+    .expect("floor");
+    assert!(
+        floor >= first.seq,
+        "the spend must record the highest issued sequence as its floor: {floor} vs {}",
+        first.seq
+    );
+
+    // The in-flight response now arrives. It was issued before the spend was
+    // recorded, so it must not retire it.
+    let now = chrono::Utc::now().timestamp_millis();
+    venue_cash_cache::adopt_snapshot(&pool, 1, &first, d("80"), d("80"), now)
+        .await
+        .expect("adopt");
+    let covered: String = sqlx::query_scalar(
+        "SELECT covered_usdc FROM venue_cash_pending_spends WHERE attempt_id = ?",
+    )
+    .bind(attempt_id)
+    .fetch_one(&pool)
+    .await
+    .expect("covered");
+    assert_eq!(
+        covered, "0",
+        "a snapshot issued before the spend cannot retire it"
+    );
+
+    // A newer request, issued after the confirmation, may retire it.
+    let second = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
+    let adopted = venue_cash_cache::adopt_snapshot(&pool, 1, &second, d("80"), d("80"), now)
+        .await
+        .expect("adopt");
+    assert!(
+        matches!(adopted, Adoption::Applied { retired_usdc } if retired_usdc == d("20")),
+        "a later snapshot must retire exactly the confirmed amount"
+    );
+    let covered: String = sqlx::query_scalar(
+        "SELECT covered_usdc FROM venue_cash_pending_spends WHERE attempt_id = ?",
+    )
+    .bind(attempt_id)
+    .fetch_one(&pool)
+    .await
+    .expect("covered");
+    assert_eq!(covered, "20");
+}
+
+/// A02: an older response must never replace a newer observation, and it must
+/// never resurrect authority.
+#[tokio::test]
+async fn a02_an_older_response_cannot_replace_a_newer_observation() {
+    let pool = temp_pool("out-of-order").await;
+    seed(&pool, true).await;
+    let earlier = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
+    let later = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
+    let now = chrono::Utc::now().timestamp_millis();
+    venue_cash_cache::adopt_snapshot(&pool, 1, &later, d("90"), d("90"), now)
+        .await
+        .expect("adopt");
+
+    let outcome = venue_cash_cache::adopt_snapshot(&pool, 1, &earlier, d("10"), d("10"), now)
+        .await
+        .expect("adopt");
+    assert!(
+        matches!(outcome, Adoption::Rejected(_)),
+        "an older response must be refused, not applied"
+    );
+    match admission(&pool, 1, None, now).await.expect("admission") {
+        CacheAdmission::Ready(view) => {
+            assert_eq!(
+                view.snapshot_min,
+                d("90"),
+                "the newer observation must survive an older reply"
+            );
+        }
+        other => panic!("unexpected admission: {other:?}"),
+    }
+}
+
+/// A03: the pending amount protects the request-overlap window, and an
+/// eligible post-confirmation snapshot retires exactly the confirmed 20.
+#[tokio::test]
+async fn a03_a_confirmed_spend_is_held_then_retired_by_an_eligible_snapshot() {
+    let pool = temp_pool("a03").await;
+    let intent_id = seed(&pool, true).await;
+    let attempt_id = seed_attempt(&pool, intent_id, "order-a03").await;
+
+    let request = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
+    let now = chrono::Utc::now().timestamp_millis();
+    venue_cash_cache::adopt_snapshot(&pool, 1, &request, d("100"), d("100"), now)
+        .await
+        .expect("adopt");
+
+    // A confirmed BUY of 20 is recorded and confirmed.
+    let mut conn = pool.acquire().await.expect("connection");
+    venue_cash_cache::record_spend_with_conn(
+        &mut conn,
+        1,
+        attempt_id,
+        intent_id,
+        Some("order-a03"),
+        d("20"),
+        d("0"),
+    )
+    .await
+    .expect("spend");
+    venue_cash_cache::record_confirmation_with_conn(&mut conn, 1, attempt_id, d("20"), 1)
+        .await
+        .expect("confirmation");
+    drop(conn);
+
+    // The snapshot that is already adopted was issued before the
+    // confirmation, so the 20 stays held.
+    match admission(&pool, 1, None, now).await.expect("admission") {
+        CacheAdmission::Ready(view) => {
+            assert_eq!(view.available, d("80"), "the pending 20 must be held");
+        }
+        other => panic!("unexpected admission: {other:?}"),
+    }
+
+    // An eligible snapshot shows 80 and retires the covered 20.
+    let next = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
+    venue_cash_cache::adopt_snapshot(&pool, 1, &next, d("80"), d("80"), now)
+        .await
+        .expect("adopt");
+    match admission(&pool, 1, None, now).await.expect("admission") {
+        CacheAdmission::Ready(view) => {
+            assert_eq!(
+                view.available,
+                d("80"),
+                "the covered 20 must be retired exactly once, leaving 80 and not 100 or 60"
+            );
+        }
+        other => panic!("unexpected admission: {other:?}"),
+    }
+
+    // Repeating the adoption and the receipt changes nothing.
+    venue_cash_cache::adopt_snapshot(&pool, 1, &next, d("80"), d("80"), now)
+        .await
+        .expect("repeat adopt");
+    let mut conn = pool.acquire().await.expect("connection");
+    venue_cash_cache::record_spend_with_conn(
+        &mut conn,
+        1,
+        attempt_id,
+        intent_id,
+        Some("order-a03"),
+        d("0"),
+        d("0"),
+    )
+    .await
+    .expect("repeat spend");
+    venue_cash_cache::record_confirmation_with_conn(&mut conn, 1, attempt_id, d("20"), 1)
+        .await
+        .expect("repeat confirmation");
+    drop(conn);
+    match admission(&pool, 1, None, now).await.expect("admission") {
+        CacheAdmission::Ready(view) => assert_eq!(view.available, d("80")),
+        other => panic!("unexpected admission: {other:?}"),
+    }
+}
+
+/// A04: only an authenticated, exact-order, CONFIRMED trade confirms a
+/// deduction. Every other status, and every foreign or missing trade, leaves
+/// the money held.
+#[tokio::test]
+async fn a04_only_a_confirmed_exact_order_trade_confirms_a_deduction() {
+    let pool = temp_pool("a04").await;
+    let intent_id = seed(&pool, true).await;
+    let attempt_id = seed_attempt(&pool, intent_id, "order-a04").await;
+    let request = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
+    let now = chrono::Utc::now().timestamp_millis();
+    venue_cash_cache::adopt_snapshot(&pool, 1, &request, d("100"), d("100"), now)
+        .await
+        .expect("adopt");
+
+    let mut conn = pool.acquire().await.expect("connection");
+    venue_cash_cache::record_spend_with_conn(
+        &mut conn,
+        1,
+        attempt_id,
+        intent_id,
+        Some("order-a04"),
+        d("20"),
+        d("0"),
+    )
+    .await
+    .expect("spend");
+    drop(conn);
+
+    let token = OutcomeTokenId::from_str("900001").expect("token");
+    let taker_trade = |status| AccountTrade {
+        trade_id: "trade-1".into(),
+        taker_order_id: "order-a04".into(),
+        token_id: token.clone(),
+        side: AccountTradeSide::Buy,
+        price: d("0.5"),
+        size: d("40"),
+        match_time: chrono::Utc::now(),
+        role: AccountTradeRole::Taker,
+        status,
+        maker_orders: Vec::new(),
+    };
+
+    for status in [
+        AccountTradeStatus::Matched,
+        AccountTradeStatus::Mined,
+        AccountTradeStatus::Retrying,
+        AccountTradeStatus::Failed,
+        AccountTradeStatus::Unknown,
+    ] {
+        let evaluated = venue_cash_cache::worker::evaluate_trade_confirmation(
+            &[taker_trade(status.clone())],
+            "order-a04",
+            AccountTradeSide::Buy,
+        );
+        assert!(
+            !matches!(
+                evaluated,
+                venue_cash_cache::worker::TradeConfirmation::Confirmed { .. }
+            ),
+            "{status:?} must not confirm a deduction"
+        );
+    }
+
+    // A foreign trade (another order) and a missing trade confirm nothing.
+    let foreign = AccountTrade {
+        taker_order_id: "someone-else".into(),
+        ..taker_trade(AccountTradeStatus::Confirmed)
+    };
+    assert!(!matches!(
+        venue_cash_cache::worker::evaluate_trade_confirmation(
+            &[foreign],
+            "order-a04",
+            AccountTradeSide::Buy
+        ),
+        venue_cash_cache::worker::TradeConfirmation::Confirmed { .. }
+    ));
+    assert!(!matches!(
+        venue_cash_cache::worker::evaluate_trade_confirmation(
+            &[],
+            "order-a04",
+            AccountTradeSide::Buy
+        ),
+        venue_cash_cache::worker::TradeConfirmation::Confirmed { .. }
+    ));
+
+    // A confirmed exact-order trade does confirm.
+    let confirmed = venue_cash_cache::worker::evaluate_trade_confirmation(
+        &[taker_trade(AccountTradeStatus::Confirmed)],
+        "order-a04",
+        AccountTradeSide::Buy,
+    );
+    let venue_cash_cache::worker::TradeConfirmation::Confirmed { principal, members } = confirmed
+    else {
+        panic!("a confirmed exact-order trade must confirm");
+    };
+    assert_eq!(members, 1);
+    assert_eq!(principal, d("20"));
+
+    // The confirmation still needs an eligible snapshot before the money is
+    // released.
+    match admission(&pool, 1, None, now).await.expect("admission") {
+        CacheAdmission::Ready(view) => assert_eq!(view.available, d("80")),
+        other => panic!("unexpected admission: {other:?}"),
+    }
+}
+
+/// A04: several confirmed members of one order must cover the whole order
+/// before the deduction is fully confirmed.
+#[tokio::test]
+async fn a04_several_confirmed_members_must_cover_the_whole_order() {
+    let pool = temp_pool("a04-members").await;
+    let intent_id = seed(&pool, true).await;
+    let attempt_id = seed_attempt(&pool, intent_id, "maker-a04").await;
+    let token = OutcomeTokenId::from_str("900001").expect("token");
+    let maker_trade = |id: &str, qty: &str| AccountTrade {
+        trade_id: id.into(),
+        taker_order_id: "other-taker".into(),
+        token_id: token.clone(),
+        side: AccountTradeSide::Buy,
+        price: d("0.5"),
+        size: d("40"),
+        match_time: chrono::Utc::now(),
+        role: AccountTradeRole::Maker,
+        status: AccountTradeStatus::Confirmed,
+        maker_orders: vec![AccountTradeMakerFill {
+            order_id: "maker-a04".into(),
+            asset_id: token.clone(),
+            matched_amount: d(qty),
+            price: d("0.5"),
+            side: AccountTradeSide::Buy,
+        }],
+    };
+
+    let mut conn = pool.acquire().await.expect("connection");
+    venue_cash_cache::record_spend_with_conn(
+        &mut conn,
+        1,
+        attempt_id,
+        intent_id,
+        Some("maker-a04"),
+        d("40"),
+        d("0"),
+    )
+    .await
+    .expect("spend");
+    drop(conn);
+
+    let evaluated = venue_cash_cache::worker::evaluate_trade_confirmation(
+        &[maker_trade("t1", "40"), maker_trade("t2", "40")],
+        "maker-a04",
+        AccountTradeSide::Buy,
+    );
+    let venue_cash_cache::worker::TradeConfirmation::Confirmed { principal, members } = evaluated
+    else {
+        panic!("confirmed members must confirm");
+    };
+    assert_eq!(members, 2);
+    assert_eq!(
+        principal,
+        d("40"),
+        "two confirmed members of 40 shares each cover 40 USDC at 0.5"
+    );
+}
+
+/// A05: a partial cumulative spend is retired in parts. An older callback is
+/// a no-op and a later increase stays held.
+#[tokio::test]
+async fn a05_a_partial_cumulative_spend_is_retired_in_parts() {
+    let pool = temp_pool("a05").await;
+    let intent_id = seed(&pool, true).await;
+    let attempt_id = seed_attempt(&pool, intent_id, "order-a05").await;
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let first = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
+    venue_cash_cache::adopt_snapshot(&pool, 1, &first, d("100"), d("100"), now)
+        .await
+        .expect("adopt");
+
+    // The first 10 is recorded and confirmed.
+    let mut conn = pool.acquire().await.expect("connection");
+    venue_cash_cache::record_spend_with_conn(
+        &mut conn,
+        1,
+        attempt_id,
+        intent_id,
+        Some("order-a05"),
+        d("10"),
+        d("0"),
+    )
+    .await
+    .expect("spend");
+    venue_cash_cache::record_confirmation_with_conn(&mut conn, 1, attempt_id, d("10"), 1)
+        .await
+        .expect("confirmation");
+    drop(conn);
+
+    let second = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
+    venue_cash_cache::adopt_snapshot(&pool, 1, &second, d("90"), d("90"), now)
+        .await
+        .expect("adopt");
+    let covered: String = sqlx::query_scalar(
+        "SELECT covered_usdc FROM venue_cash_pending_spends WHERE attempt_id = ?",
+    )
+    .bind(attempt_id)
+    .fetch_one(&pool)
+    .await
+    .expect("covered");
+    assert_eq!(covered, "10", "only the confirmed 10 may be retired");
+
+    // The cumulative spend grows to 20, but the new 10 is not confirmed
+    // yet. An older confirmation is a no-op: it must not lower the confirmed
+    // amount and it must not retire the new 10 either.
+    let mut conn = pool.acquire().await.expect("connection");
+    venue_cash_cache::record_spend_with_conn(
+        &mut conn,
+        1,
+        attempt_id,
+        intent_id,
+        Some("order-a05"),
+        d("10"),
+        d("0"),
+    )
+    .await
+        .expect("spend");
+    venue_cash_cache::record_confirmation_with_conn(&mut conn, 1, attempt_id, d("10"), 1)
+        .await
+        .expect("stale confirmation");
+    drop(conn);
+    let confirmed: String = sqlx::query_scalar(
+        "SELECT confirmed_usdc FROM venue_cash_pending_spends WHERE attempt_id = ?",
+    )
+    .bind(attempt_id)
+    .fetch_one(&pool)
+    .await
+    .expect("confirmed");
+    assert_eq!(confirmed, "10", "an older confirmation must not lower the amount");
+
+    // A later snapshot cannot retire the unconfirmed 10.
+    let third = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
+    venue_cash_cache::adopt_snapshot(&pool, 1, &third, d("80"), d("80"), now)
+        .await
+        .expect("adopt");
+    let covered: String = sqlx::query_scalar(
+        "SELECT covered_usdc FROM venue_cash_pending_spends WHERE attempt_id = ?",
+    )
+    .bind(attempt_id)
+    .fetch_one(&pool)
+    .await
+    .expect("covered");
+    assert_eq!(covered, "10", "the later 10 must remain held");
+
+    // Only the new confirmation, followed by a snapshot issued after it,
+    // releases the rest.
+    let mut conn = pool.acquire().await.expect("connection");
+    venue_cash_cache::record_confirmation_with_conn(&mut conn, 1, attempt_id, d("20"), 2)
+        .await
+        .expect("confirmation");
+    drop(conn);
+    let fourth = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
+    venue_cash_cache::adopt_snapshot(&pool, 1, &fourth, d("80"), d("80"), now)
+        .await
+        .expect("adopt");
+    let covered: String = sqlx::query_scalar(
+        "SELECT covered_usdc FROM venue_cash_pending_spends WHERE attempt_id = ?",
+    )
+    .bind(attempt_id)
+    .fetch_one(&pool)
+    .await
+        .expect("covered");
+    assert_eq!(covered, "20", "the confirmed remainder may now be retired");
+}
+
+/// A06: two intents of one account hold their money together; the combined
+/// claim can never exceed what the snapshot allows.
+#[tokio::test]
+async fn a06_two_intents_never_claim_more_than_the_account_has() {
+    let pool = temp_pool("a06").await;
+    let intent_id = seed(&pool, true).await;
+    let attempt_id = seed_attempt(&pool, intent_id, "order-a06").await;
+
+    // A second, still active intent of the same account, on its own token.
+    let second_event: i64 = sqlx::query_scalar(
+        "INSERT INTO leader_events (leader_id, canonical_event_key, condition_id, token_id, \
+         outcome_index, side, size, price, occurred_at, observed_at) \
+         VALUES (1, 'synthetic-cash-key-2', '0xcond', '900002', 0, 'BUY', '10', '0.5', \
+         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("second event");
+    sqlx::query(
+        "INSERT INTO copy_intents (event_id, account_id, leader_id, token_id, side, \
+         config_snapshot_json, config_snapshot_hash, shard_scheme_version, lane_count, shard_id, \
+         status, decision_deadline_at, planned_qty, planned_price, planned_notional_usdc, \
+         planned_fee_usdc, reserved_qty) \
+         SELECT ?, account_id, leader_id, '900002', 'BUY', config_snapshot_json, \
+         config_snapshot_hash, shard_scheme_version, lane_count, shard_id, 'in_progress', \
+         '2099-01-01T00:00:00Z', '10', '0.5', '5', '0', '10' FROM copy_intents WHERE id = ?",
+    )
+    .bind(second_event)
+    .bind(intent_id)
+    .execute(&pool)
+    .await
+    .expect("second intent");
+
+    let request = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
+    let now = chrono::Utc::now().timestamp_millis();
+    venue_cash_cache::adopt_snapshot(&pool, 1, &request, d("30"), d("30"), now)
+        .await
+        .expect("adopt");
+
+    let mut conn = pool.acquire().await.expect("connection");
+    venue_cash_cache::record_spend_with_conn(
+        &mut conn,
+        1,
+        attempt_id,
+        intent_id,
+        Some("order-a06"),
+        d("20"),
+        d("0"),
+    )
+    .await
+    .expect("spend");
+    drop(conn);
+
+    match admission(&pool, 1, None, now).await.expect("admission") {
+        CacheAdmission::Ready(view) => {
+            // The active intent holds 5 (its reservation) and the terminal
+            // attempt holds its 20 of uncovered spend. 30 - 25 = 5.
+            assert_eq!(view.held, d("25"));
+            assert_eq!(view.available, d("5"));
+        }
+        other => panic!("unexpected admission: {other:?}"),
+    }
+}
+
+/// A07: a failure between the observation write and the commit changes
+/// neither the observation nor the pending amounts.
+#[tokio::test]
+async fn a07_a_failed_adoption_changes_neither_the_snapshot_nor_the_spends() {
+    let pool = temp_pool("a07").await;
+    let intent_id = seed(&pool, true).await;
+    let attempt_id = seed_attempt(&pool, intent_id, "order-a07").await;
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let first = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
+    venue_cash_cache::adopt_snapshot(&pool, 1, &first, d("100"), d("100"), now)
+        .await
+        .expect("adopt");
+
+    let mut conn = pool.acquire().await.expect("connection");
+    venue_cash_cache::record_spend_with_conn(
+        &mut conn,
+        1,
+        attempt_id,
+        intent_id,
+        Some("order-a07"),
+        d("20"),
+        d("0"),
+    )
+    .await
+    .expect("spend");
+    venue_cash_cache::record_confirmation_with_conn(&mut conn, 1, attempt_id, d("20"), 1)
+        .await
+        .expect("confirmation");
+    drop(conn);
+
+    // An observation that is refused because it is too old leaves everything
+    // as it was.
+    let stale = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
+    let outcome = venue_cash_cache::adopt_snapshot(
+        &pool,
+        1,
+        &stale,
+        d("80"),
+        d("80"),
+        now + 60_000,
+    )
+    .await
+    .expect("adopt");
+    assert!(
+        matches!(outcome, Adoption::Rejected(_)),
+        "an observation older than the maximum age must be refused"
+    );
+    let balance: String = sqlx::query_scalar(
+        "SELECT observed_balance FROM venue_cash_cache_state WHERE account_id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("balance");
+    assert_eq!(balance, "100", "the old observation must survive");
+    let covered: String = sqlx::query_scalar(
+        "SELECT covered_usdc FROM venue_cash_pending_spends WHERE attempt_id = ?",
+    )
+    .bind(attempt_id)
+    .fetch_one(&pool)
+    .await
+    .expect("covered");
+    assert_eq!(covered, "0", "the pending spend must survive");
+}
+
+/// A08: a restart invalidates the previous process's cached observation while
+/// every pending amount and watermark survives.
+#[tokio::test]
+async fn a08_a_restart_invalidates_the_cache_but_keeps_every_hold() {
+    let pool = temp_pool("a08").await;
+    let intent_id = seed(&pool, true).await;
+    let attempt_id = seed_attempt(&pool, intent_id, "order-a08").await;
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let request = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
+    venue_cash_cache::adopt_snapshot(&pool, 1, &request, d("100"), d("100"), now)
+        .await
+        .expect("adopt");
+    let mut conn = pool.acquire().await.expect("connection");
+    venue_cash_cache::record_spend_with_conn(
+        &mut conn,
+        1,
+        attempt_id,
+        intent_id,
+        Some("order-a08"),
+        d("20"),
+        d("0"),
+    )
+    .await
+    .expect("spend");
+    drop(conn);
+
+    // The restart.
+    venue_cash_cache::invalidate_after_restart(&pool, 1)
+        .await
+        .expect("invalidate");
+
+    match admission(&pool, 1, None, now).await.expect("admission") {
+        CacheAdmission::NotReady(CacheNotReady::ProcessChanged) => {}
+        other => panic!("a restart must invalidate the previous observation: {other:?}"),
+    }
+    let pending: String = sqlx::query_scalar(
+        "SELECT principal_usdc FROM venue_cash_pending_spends WHERE attempt_id = ?",
+    )
+    .bind(attempt_id)
+    .fetch_one(&pool)
+    .await
+    .expect("pending");
+    assert_eq!(pending, "20", "the pending amount must survive the restart");
+    let issued: i64 = sqlx::query_scalar(
+        "SELECT last_issued_seq FROM venue_cash_cache_state WHERE account_id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("issued");
+    assert!(issued > 0, "the request sequence must survive the restart");
+}
+
+/// A09: the durable cutover separates a replayed pre-mode receipt from a
+/// genuinely increased late fact.
+#[tokio::test]
+async fn a09_the_cutover_separates_a_replay_from_a_later_increase() {
+    let pool = temp_pool("a09").await;
+    let intent_id = seed(&pool, true).await;
+    let attempt_id = seed_attempt(&pool, intent_id, "order-a09").await;
+
+    // The mode is enabled now: the cutover is stamped.
+    venue_cash_cache::bootstrap(&pool, 1, chrono::Utc::now().timestamp_millis())
+        .await
+        .expect("bootstrap");
+    let cutover: i64 = sqlx::query_scalar(
+        "SELECT cutover_at_ms FROM venue_cash_cache_state WHERE account_id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("cutover");
+    assert!(cutover > 0, "the cutover must be durable");
+
+    // A replayed receipt of an attempt that was already accounted for adds
+    // nothing.
+    let (principal, fee) =
+        venue_cash_cache::receipt_money_delta(d("20"), d("1"), d("40"), d("40"));
+    assert_eq!((principal, fee), (d("0"), d("0")));
+    let mut conn = pool.acquire().await.expect("connection");
+    venue_cash_cache::record_spend_with_conn(
+        &mut conn,
+        1,
+        attempt_id,
+        intent_id,
+        Some("order-a09"),
+        principal,
+        fee,
+    )
+    .await
+    .expect("spend");
+    drop(conn);
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM venue_cash_pending_spends")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(count, 0, "a replayed receipt must not create a deduction");
+
+    // A genuinely increased late fact is a new fact.
+    let (principal, fee) =
+        venue_cash_cache::receipt_money_delta(d("30"), d("1"), d("60"), d("40"));
+    assert_eq!(principal, d("10"));
+    assert_eq!(
+        fee,
+        d("0.333334"),
+        "the fee is allocated by share count and rounded up to the ledger's six decimals"
+    );
+    let mut conn = pool.acquire().await.expect("connection");
+    venue_cash_cache::record_spend_with_conn(
+        &mut conn,
+        1,
+        attempt_id,
+        intent_id,
+        Some("order-a09"),
+        principal,
+        fee,
+    )
+    .await
+    .expect("spend");
+    drop(conn);
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM venue_cash_pending_spends")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(count, 1, "an increased late fact must not be discarded");
+}
+
+/// A10: a stale cache refuses admission instead of falling back to a venue
+/// request, and it says why.
+#[tokio::test]
+async fn a10_a_stale_cache_refuses_and_never_falls_back_to_the_venue() {
+    let pool = temp_pool("a10").await;
+    seed(&pool, true).await;
+    let request = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
+    let now = chrono::Utc::now().timestamp_millis();
+    venue_cash_cache::adopt_snapshot(&pool, 1, &request, d("100"), d("100"), now)
+        .await
+        .expect("adopt");
+
+    // Still fresh.
+    assert!(matches!(
+        admission(&pool, 1, None, now).await.expect("admission"),
+        CacheAdmission::Ready(_)
+    ));
+    // Past the maximum age.
+    match admission(&pool, 1, None, now + 60_000).await.expect("admission") {
+        CacheAdmission::NotReady(CacheNotReady::Stale) => {}
+        other => panic!("a stale cache must refuse: {other:?}"),
+    }
+}
+
+/// A11: a manual withdrawal lowers the future availability through the
+/// snapshot alone, and a deposit is credited exactly once.
+#[tokio::test]
+async fn a11_manual_activity_is_reflected_by_the_snapshot_alone() {
+    let pool = temp_pool("a11").await;
+    seed(&pool, true).await;
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let first = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
+    venue_cash_cache::adopt_snapshot(&pool, 1, &first, d("100"), d("100"), now)
+        .await
+        .expect("adopt");
+
+    // A manual withdrawal of 30 shows up in the next snapshot.
+    let second = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
+    venue_cash_cache::adopt_snapshot(&pool, 1, &second, d("70"), d("70"), now)
+        .await
+        .expect("adopt");
+    match admission(&pool, 1, None, now).await.expect("admission") {
+        CacheAdmission::Ready(view) => assert_eq!(view.available, d("70")),
+        other => panic!("unexpected admission: {other:?}"),
+    }
+
+    // A deposit is credited once, through the snapshot, and never on top of
+    // a local credit.
+    let third = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
+    venue_cash_cache::adopt_snapshot(&pool, 1, &third, d("120"), d("120"), now)
+        .await
+        .expect("adopt");
+    match admission(&pool, 1, None, now).await.expect("admission") {
+        CacheAdmission::Ready(view) => assert_eq!(view.available, d("120")),
+        other => panic!("unexpected admission: {other:?}"),
+    }
+}
+
+/// A14: one background refresh makes exactly one venue request and adopts
+/// exactly one observation. The hot path makes none.
+#[tokio::test]
+async fn a14_the_background_worker_makes_one_bounded_request_per_pass() {
+    let pool = temp_pool("a14").await;
+    seed(&pool, true).await;
+    let venue = Arc::new(FixedVenue::new("100", "100"));
+    let now = chrono::Utc::now().timestamp_millis();
+
+    venue_cash_cache::worker::refresh_once(&pool, 1, venue.as_ref())
+        .await
+        .expect("refresh");
+    assert_eq!(
+        venue.calls.load(Ordering::SeqCst),
+        2,
+        "one snapshot is one balance read and one allowance read"
+    );
+    match admission(&pool, 1, None, now).await.expect("admission") {
+        CacheAdmission::Ready(view) => assert_eq!(view.available, d("100")),
+        other => panic!("unexpected admission: {other:?}"),
+    }
+}
+
+/// A04: a trade-history read that fails is not an empty history and confirms
+/// nothing.
+struct FailingHistory;
+
+#[async_trait::async_trait]
+impl StrictTradeHistoryReader for FailingHistory {
+    async fn trades_for_token_between(
+        &self,
+        _token_id: &OutcomeTokenId,
+        _after: chrono::DateTime<chrono::Utc>,
+        _before: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<AccountTrade>, StrictTradeHistoryError> {
+        Err(StrictTradeHistoryError::InvalidWindow)
+    }
+}
+
+#[tokio::test]
+async fn a04_a_failing_trade_history_confirms_nothing() {
+    let pool = temp_pool("a04-failing").await;
+    let intent_id = seed(&pool, true).await;
+    let attempt_id = seed_attempt(&pool, intent_id, "order-a04-fail").await;
+    let mut conn = pool.acquire().await.expect("connection");
+    venue_cash_cache::record_spend_with_conn(
+        &mut conn,
+        1,
+        attempt_id,
+        intent_id,
+        Some("order-a04-fail"),
+        d("20"),
+        d("0"),
+    )
+    .await
+    .expect("spend");
+    drop(conn);
+
+    let confirmed = venue_cash_cache::worker::confirm_outstanding_once(&pool, 1, &FailingHistory)
+        .await
+        .expect("confirmation pass");
+    assert_eq!(confirmed, 0, "a failed history read confirms nothing");
+    let confirmed_amount: String = sqlx::query_scalar(
+        "SELECT confirmed_usdc FROM venue_cash_pending_spends WHERE attempt_id = ?",
+    )
+    .bind(attempt_id)
+    .fetch_one(&pool)
+    .await
+    .expect("confirmed");
+    assert_eq!(confirmed_amount, "0");
+    let held: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM venue_cash_pending_spends WHERE covered_usdc = '0'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("held");
+    assert_eq!(held, 1, "the money stays held without a confirmation");
+}
