@@ -15,7 +15,7 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 
 | ID | Task / completion evidence | State | Owner | Branch / PR | Relevant reference / ADR |
 |---|---|---|---|---|---|
-| FUND-06 | Remove synchronous BUY balance reads (~220 ms observed); reuse local reservations and implement a bounded cash cutover | Merged to main via PR #30 (`54cbb09`): atomic cash generations (migration 0034), covered-receipt replay guard, retained obligations, cash-cutover dry-run/apply and startup/background recovery. 852 tests passed with default scheduling; strict Clippy passed. Periodic refresh waits for idle without blocking healthy GTD work. Current-cash activation unblock assigned to Codex (`codex/fund06-current-cash`, base `fc977c4`): remove historical detail dependency using authenticated terminal trade evidence plus existing exact receipts; retain unresolved cash, test BUY balance-call count, then isolated rehearsal. Actual-account activation and measured live savings remain pending; PERF-03 subsequently merged via PR #31; not deployed or activated; production unchanged | Codex | `codex/funding-cash-cutover` / [PR #30](https://github.com/karabobo/polycopy-engine/pull/30) | [BUY latency cutover plan](docs/SHARED_FUNDING.md#buy-latency-cutover-plan-proposed-not-implemented) |
+| FUND-06 | Remove synchronous BUY balance reads (~220 ms observed); reuse local reservations and implement a bounded cash cutover | Merged to main via PR #30 (`54cbb09`): atomic cash generations (migration 0034), covered-receipt replay guard, retained obligations, cash-cutover dry-run/apply and startup/background recovery. 852 tests passed with default scheduling; strict Clippy passed. Periodic refresh waits for idle without blocking healthy GTD work. Current-cash activation unblock assigned to Codex (`codex/fund06-current-cash`, base `fc977c4`): remove historical detail dependency using authenticated terminal trade evidence plus existing exact receipts; retain unresolved cash, test BUY balance-call count, then isolated rehearsal. Timing follow-up (`codex/fund06-rehearsal-timing`) completed: the 300-second sample identifies serial repeated venue/RPC reads; bounded batch/reuse optimization remains a proposal. Actual-account activation and measured live savings remain pending; PERF-03 subsequently merged via PR #31; not deployed or activated; production unchanged | Codex | `codex/funding-cash-cutover` / [PR #30](https://github.com/karabobo/polycopy-engine/pull/30) | [BUY latency cutover plan](docs/SHARED_FUNDING.md#buy-latency-cutover-plan-proposed-not-implemented) |
 | EXEC-05 | Prevent premature GTD accounting: polling, recovery and cancel confirmation require settled fill evidence; retain unresolved obligations and restart idempotency. Historical correction is design only | Merged to main via PR #29 (6cd1172); failing regressions reproduced before fixes; complete maker settlement gates polling/recovery/cancel confirmation, retains unresolved obligations and restart idempotency. 826 tests, strict Clippy and PR CI passed; historical correction remains a proposal. Not deployed; production unchanged | Codex | `fix/gtd-settlement-accounting` / [PR #29](https://github.com/karabobo/polycopy-engine/pull/29) | [Shared funding](docs/SHARED_FUNDING.md) |
 | OPS-04 | Owner-authorized deploy and trading resume of reviewed main `e47e223`; preserve risk settings and existing venue-balance funding path | Completed: deployed `e47e223` and resumed at 14:13 CST on 2026-10-26; schema 33, single engine and feed recovery verified. Existing funding/strategy configuration preserved; no fresh-fill timing sample yet | Codex | `codex/deploy-main-20261026` | [Operations](docs/OPERATIONS.md), [releases](RELEASES.md) |
 | OPS-01 | Decide rollback procedure for migration 0023; verify binary/schema compatibility rather than assuming a symlink rollback | Owner decision needed | Owner; implementation unassigned | | [Concurrency](docs/CONCURRENT_EXECUTION.md) |
@@ -64,9 +64,19 @@ Timing follow-up implemented in `codex/fund06-rehearsal-timing` at base
 trade-page timings, and cancellation-safe records. Red tests preceded both
 implementation slices. Full gate: 892 tests passed, strict Clippy passed.
 Progress omits account/order/token/endpoint identifiers and never constructs a
-partial proof or changes cash release. The coordinator is running the isolated,
-300-second instrumented rehearsal; timeout attribution is not yet a completed
-result. No production change, activation, deployment or historical correction.
+partial proof or changes cash release. The coordinator completed a 300-second
+isolated timing run: 185 of 1,881 obligations completed and the 186th was
+cancelled cleanly. Detail/history CLOB reads consumed 54.45% of wall time;
+RPC consumed 43.32%, including only 1.00% wall time in 429 backoff. The observed
+bottleneck is serial repeated reads (about 1.6 seconds per obligation), not a
+single stuck order or primarily rate-limit backoff. No baseline was applied;
+cash mode remains off and the source snapshot is unchanged. The coordinator
+independently clean-rebuilt 892 tests and strict Clippy successfully.
+Next proposal, not implemented: batch authenticated trades indexed by order and
+reuse request-scoped pinned block/receipt/static-binding evidence, retaining all
+1,881 obligations, fresh final balance/venue checks and atomic apply. See the
+[bounded timing result](docs/SHARED_FUNDING.md#bounded-cash-initialization-timing-2026-10-30).
+No production change, activation, deployment or historical correction.
 
 Owner: Codex; branch `codex/fund06-current-cash`, base reviewed main `fc977c4`.
 Implementation verified locally: historical-detail 404 and missing-fee refusal
@@ -79,9 +89,9 @@ three times with pacing. Bounded read-only HTTP 429 backoff is implemented after
 a failing regression; 888 tests and strict Clippy pass. The isolated full run
 passed venue audit but reached its 1,200-second bound before producing a complete
 proof. No baseline was applied; actual-account apply/replay/reopen remains
-unverified. Per-obligation progress was not recorded, so the timeout cannot yet
-be attributed to a particular stage. Next: add bounded rehearsal progress/timing
-to locate repeated work before another full run; do not widen history governance.
+unverified. That earlier run had no per-obligation progress. The later
+300-second instrumented run above now attributes the dominant sampled cost to
+serial repeated venue and RPC reads; do not widen history governance.
 No deployment, activation or production write.
 Reuse the existing current-balance baseline, reservations and replay guards.
 Remove historical order-detail availability as a prerequisite when authenticated

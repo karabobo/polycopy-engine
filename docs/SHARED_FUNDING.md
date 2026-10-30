@@ -565,6 +565,51 @@ implemented by migration 0034 and the existing funding authority. This branch
 has not activated or changed production; no vendor source change or new hot-path
 network call is introduced.
 
+### Bounded cash initialization timing (2026-10-30)
+
+A coordinator-run isolated rehearsal using the timing instrumentation ended by
+graceful cancellation at 300,002 ms. It completed 185 of 1,881 obligations and
+cancelled the 186th during its final venue-order recheck. All 8,954 progress
+records parsed, no spans remained unmatched, and the observer reported no write
+failure. This was a diagnostic sample, not a successful full initialization:
+no cash members or baseline were installed, cash mode remained off with the
+copy in maintenance, database integrity passed, and the original snapshot hash
+was unchanged. Actual-account apply/replay/reopen remains unverified.
+
+| Non-overlapping measured work | Elapsed | Share of run |
+|---|---:|---:|
+| Venue order detail | 81,112 ms | 27.04% |
+| Venue trade-history pages | 82,247 ms | 27.42% |
+| RPC calls, including backoff | 129,955 ms | 43.32% |
+
+The two CLOB rows together account for 54.45% (rounding differs from the sum of
+rounded rows). RPC includes three backoffs totalling 3,003 ms, or 1.00% of wall
+time; do not add this again. Parent obligation/closed-cash stages include these
+leaf waits and must not be summed with them. RPC recorded 2,980 successful calls
+and two expected hash-pinning negative-control errors. Detail queries recorded
+371 expected historical 404 fallbacks and one cancellation; all 371 trade-page
+queries completed. Repeating detail/history reads before and after each order's
+proof contributes directly to the elapsed time.
+
+The observed window shows progress at about 1.6 seconds per obligation, with no
+single-order stall. At that sampled rate the full inventory would take roughly
+50 minutes, explaining why the earlier uninstrumented 20-minute run was too
+short; this is an extrapolation, not a measured full-run duration. Repeated
+serial reads, rather than the remaining 429 backoff, are the measured bottleneck.
+The inventory has 1,881 distinct signed orders across 1,092 assets; 323 assets
+have multiple orders, with a maximum of 15 orders for an asset.
+
+The next minimal optimization is a proposal only: fetch authenticated account
+trades in bounded complete batches and index exact order members; reuse pinned
+blocks, exact transaction receipts and static binding observations within one
+proof request. Cache keys must preserve provider and anchor identity, and errors
+must not become cached absence. Keep every captured obligation, dual-provider
+verification, fresh final balance/venue checks, replay guards and atomic apply.
+Do not change historical lots or skip unresolved obligations. The timing work
+adds no cache, batch behavior or new funding authority. Its implementation passed
+892 tests and strict Clippy; the coordinator also independently clean-rebuilt
+both gates.
+
 ### Atomic cash generations and recovery
 
 `funding_control cash-cutover <account-id>` captures an enrolled, quiescent
