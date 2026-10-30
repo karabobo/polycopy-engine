@@ -668,3 +668,38 @@ async fn cash_cutover_progress_reports_error_without_logging_error_payload() {
     assert_eq!(events[1].phase,FundingPhase::Error);
     assert!(!serde_json::to_string(&*events).unwrap().contains("cash-only capture"));
 }
+
+struct BatchVenue {
+    base: ClosedVenue,
+    snapshots: std::sync::atomic::AtomicUsize,
+    change_final: bool,
+}
+#[async_trait::async_trait]
+impl CashOrderReader for BatchVenue {
+    async fn cash_order(&self, _: &FundingBinding, _: &PreparedOrderEnvelope) -> Result<CashOrderObservation,String> {
+        panic!("mature indexed orders must not issue per-order venue reads")
+    }
+    async fn cash_trade_snapshot(&self, b: &FundingBinding) -> Result<Option<Vec<polymarket_client_sdk_v2::clob::types::response::TradeResponse>>,String> {
+        let n=self.snapshots.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+        let mut trades=self.base.cash_order(b,&self.base.env).await?.trades;
+        if self.change_final && n>0 { trades[0].size += Decimal::ONE; }
+        Ok(Some(trades))
+    }
+}
+#[async_trait::async_trait]
+impl FundingVenueAudit for BatchVenue {
+    async fn audit_quiescent(&self,r:&ReconciliationRequest)->Result<(Decimal,Decimal),String> { self.base.audit_quiescent(r).await }
+}
+#[tokio::test]
+async fn batch_cash_cutover_reads_two_independent_snapshots_and_rejects_changed_final_trade() {
+    for changed in [false,true] {
+        let env=envelope("BUY");
+        let venue=BatchVenue {base:ClosedVenue {env:env.clone()},snapshots:Default::default(),change_final:changed};
+        let mut r=request(); r.cash_cutover=true;
+        r.obligations.push(CashObligation {attempt_id:1,intent_id:1,envelope:env.clone(),filled_qty:"56".into(),debit:"28".into(),submitted_ms:1,mature_after_ms:1});
+        let result=direct_rpc(&env,chrono::Utc::now().timestamp()).prove_cash_cutover(r,&venue).await;
+        assert_eq!(venue.snapshots.load(std::sync::atomic::Ordering::SeqCst),2);
+        assert_eq!(result.is_err(),changed);
+        if let Ok(proof)=result { assert!(proof.cash_members().unwrap()[0].included); }
+    }
+}
