@@ -514,9 +514,10 @@ asset-filtered authenticated trade history and selects exact order members;
 other HTTP errors are not treated as missing history. Missing detail is never
 fabricated into a terminal order. Positive history must be confirmed, internally
 consistent, within the signed price/principal bounds and older than the settlement
-margin at the balance anchor. Share-capped orders retain their signed share
-limit; legacy budget FAK BUYs may gain shares at a better price, but total
-settled principal cannot exceed the signed budget. GTD requires signed expiry plus that
+margin at the balance anchor. GTD and SELL retain their signed share limits. FAK BUYs, including signed
+share-target orders, may gain actual shares at a better price; total settled
+principal cannot exceed the signed budget. This follows the existing receipt
+contract and does not change the persisted sizing decision. GTD requires signed expiry plus that
 margin; FAK has no resting remainder. Empty, pending, failed, conflicting or
 immature history cannot release cash. Existing authenticated no-open-order
 checks bracket cutover. Both paths verify successful canonical transaction

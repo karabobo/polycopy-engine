@@ -95,7 +95,7 @@ fn closure(
         || o.price != amount(&env.price)?
         || o.size_matched <= Decimal::ZERO
         || o.original_size != signed.shares
-        || o.size_matched > o.original_size
+        || (o.size_matched > o.original_size && !(env.side == "BUY" && env.order_type == "FAK"))
     {
         return Err("order is not an exact closed positive-fill order".into());
     }
@@ -221,8 +221,8 @@ fn historical_closure(
         transactions.insert(format!("{:#x}", trade.transaction_hash));
         seen.insert(trade.id.clone(), trade);
     }
-    let budget_buy = env.side == "BUY" && env.order_type == "FAK" && !env.buy_shares_exact;
-    if shares <= Decimal::ZERO || (!budget_buy && shares > signed.shares) {
+    let buy_fak = env.side == "BUY" && env.order_type == "FAK";
+    if shares <= Decimal::ZERO || (!buy_fak && shares > signed.shares) {
         return Err("historical trades do not establish covered positive cash".into());
     }
     Ok(Closure { shares, transactions, trade_ids: seen.into_keys().collect(), status: "mature_trade_history".into() })
