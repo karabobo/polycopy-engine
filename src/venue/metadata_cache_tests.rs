@@ -261,3 +261,53 @@ async fn gtd_settlement_authenticated_poll_consumes_all_unfiltered_pages_and_kee
         match expected {Some(evidence)=>assert_eq!(result.unwrap().gtd_settlement,evidence),None=>assert!(result.is_err())}
     }
 }
+
+
+#[tokio::test]
+async fn cash_cutover_reader_uses_paginated_trades_when_old_order_detail_is_gone() {
+    use crate::venue::funding_evidence::{CashOrderReader, FundingBinding};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = done.clone();
+    let pages = Arc::new(AtomicUsize::new(0));
+    let count = pages.clone();
+    let server = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            let (mut stream, _) = match listener.accept() {
+                Ok(v) => v,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(2)); continue;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            let req = String::from_utf8(read_request_headers(&mut stream).unwrap()).unwrap();
+            assert!(req.starts_with("GET "), "rehearsal must not submit orders");
+            let (status, body) = if req.starts_with("GET /version ") {
+                ("200 OK", serde_json::json!({"version":2}))
+            } else if req.starts_with("GET /data/order/") {
+                ("404 Not Found", serde_json::json!({"error":"Unable to find requested resource"}))
+            } else if req.starts_with("GET /data/trades?") {
+                assert!(req.contains("asset_id=900001"));
+                let page = count.fetch_add(1, Ordering::SeqCst);
+                if page == 1 { assert!(req.contains("next_cursor=second")); }
+                ("200 OK", serde_json::json!({"data":[],"next_cursor":if page==0 {"second"} else {"LTE="},"limit":100,"count":0}))
+            } else { panic!("unexpected local request: {}",req.lines().next().unwrap()); };
+            let body=body.to_string();
+            write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        }
+    });
+    let signer=PrivateKeySigner::random().with_chain_id(Some(POLYGON));
+    let credentials=Credentials::new(Default::default(),"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),"test".into());
+    let client=Client::new(&host,Config::default()).unwrap().authentication_builder(&signer).credentials(credentials).authenticate().await.unwrap();
+    let binding=FundingBinding {chain_id:137,signer:format!("{:#x}",signer.address()),holder:format!("{:#x}",signer.address()),signature_type:"eoa".into(),collateral:format!("0x{:040x}",99),history_start_block:1};
+    let adapter=IntlClobCopyAdapter {read:IntlClobReadAdapter::new(client.clone()),client,signer,funder:None,signature_type:SignatureType::Eoa,markets:Default::default()};
+    let env=PreparedOrderEnvelope {token_id:"900001".into(),side:"BUY".into(),price:"0.5".into(),size:"10".into(),buy_budget_usdc:Some("5".into()),buy_shares_exact:true,salt:1,order_type:"FAK".into(),expires_at:None,post_only:false,expected_taker_order_id:format!("0x{:064x}",17),signed_order_json:"{}".into()};
+    let result=adapter.cash_order(&binding,&env).await;
+    done.store(true,Ordering::SeqCst); server.join().unwrap();
+    assert!(result.is_ok(),"historical detail is optional; complete empty history is an observation, not no-fill proof: {:?}",result.err());
+    assert_eq!(pages.load(Ordering::SeqCst),2,"all authenticated history pages must be read");
+}
