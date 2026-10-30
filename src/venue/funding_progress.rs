@@ -20,6 +20,9 @@ pub enum FundingStage {
     Obligation,
     ClosedCash,
     VenueOrder,
+    VenueOrderRecheck,
+    VenueOrderDetail,
+    VenueTradePage,
     ZeroFill,
     RetainedCash,
     FreshAnchor,
@@ -49,6 +52,7 @@ pub struct FundingProgressEvent {
     pub run_elapsed_ms: u64,
     pub obligation_index: Option<usize>,
     pub obligations_total: Option<usize>,
+    pub page_index: Option<usize>,
     pub provider_index: Option<usize>,
     pub method: Option<&'static str>,
     pub retry_attempt: Option<u32>,
@@ -67,6 +71,7 @@ struct Context {
 tokio::task_local! {
     static CONTEXT: Arc<Context>;
     static OBLIGATION: (usize, usize);
+    static PAGE: usize;
     static RPC: (usize, &'static str);
     static RETRY: (u32, u64);
 }
@@ -108,6 +113,7 @@ impl StageGuard {
                 phase: FundingPhase::Started,
                 elapsed_ms: 0,
                 run_elapsed_ms: 0,
+                page_index: PAGE.try_with(|v| *v).ok(),
                 obligation_index: obligation.map(|v| v.0),
                 obligations_total: obligation.map(|v| v.1),
                 provider_index: rpc.map(|v| v.0),
@@ -241,4 +247,15 @@ mod tests {
             .unwrap()
             .contains("sensitive"));
     }
+}
+
+pub(super) async fn trade_page<T, E, F: Future<Output = Result<T, E>>>(
+    index: usize,
+    future: F,
+) -> Result<T, E> {
+    PAGE.scope(
+        index,
+        measure_funding_stage(FundingStage::VenueTradePage, future),
+    )
+    .await
 }

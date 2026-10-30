@@ -1,6 +1,6 @@
 //! Exact-order evidence for cash cutover. This is not baseline authority.
 use super::*;
-use crate::venue::funding_progress::{measure_funding_stage as measured, FundingStage};
+use crate::venue::funding_progress::{self, measure_funding_stage as measured, FundingStage};
 use polymarket_client_sdk_v2::clob::types::response::{OpenOrderResponse, TradeResponse};
 
 pub struct CashOrderObservation {
@@ -406,7 +406,7 @@ impl Rpc {
         if shares != expected.shares {
             return Err("chain fills do not cover closed order".into());
         }
-        if closure(binding, env, venue.cash_order(binding, env).await?, anchor)? != expected {
+        if closure(binding, env, measured(FundingStage::VenueOrderRecheck, venue.cash_order(binding, env)).await?, anchor)? != expected {
             return Err("closed order changed during proof".into());
         }
         if self.agreed_funding_anchor(anchor.number).await? != *anchor {
@@ -444,7 +444,7 @@ impl CashOrderReader for super::super::intl_clob_exec::IntlClobCopyAdapter {
         {
             return Err("authenticated cutover identity mismatch".into());
         }
-        let order = match self.client().order(&env.expected_taker_order_id).await {
+        let order = match measured(FundingStage::VenueOrderDetail, self.client().order(&env.expected_taker_order_id)).await {
             Ok(order) => order,
             Err(error) if error.downcast_ref::<polymarket_client_sdk_v2::error::Status>()
                 .is_some_and(|s| s.status_code == polymarket_client_sdk_v2::error::StatusCode::NOT_FOUND) => {
@@ -455,8 +455,8 @@ impl CashOrderReader for super::super::intl_clob_exec::IntlClobCopyAdapter {
                 let mut cursor = None;
                 let mut seen = BTreeSet::new();
                 let mut trades = Vec::new();
-                for _ in 0..1000 {
-                    let page = self.client().trades(&request, cursor.clone()).await
+                for page_index in 1..=1000 {
+                    let page = funding_progress::trade_page(page_index, self.client().trades(&request, cursor.clone())).await
                         .map_err(|_| "cutover history lookup failed")?;
                     trades.extend(page.data.into_iter().filter(|t| {
                         t.taker_order_id.eq_ignore_ascii_case(&env.expected_taker_order_id)
@@ -484,10 +484,9 @@ impl CashOrderReader for super::super::intl_clob_exec::IntlClobCopyAdapter {
             let mut cursor = None;
             let mut seen = BTreeSet::new();
             let mut complete = false;
-            for _ in 0..1000 {
-                let page = self
-                    .client()
-                    .trades(&request, cursor.clone())
+            for page_index in 1..=1000 {
+                let page = funding_progress::trade_page(page_index,
+                    self.client().trades(&request, cursor.clone()))
                     .await
                     .map_err(|_| "exact cutover trade lookup failed")?;
                 if page.data.iter().any(|trade| &trade.id != id) {
