@@ -1201,8 +1201,11 @@ async fn review_receipt_cumulative_money_survives_replay_and_fee_increase() {
 #[test]
 fn review_duplicate_trade_members_are_not_double_confirmation() {
     let trade = AccountTrade { trade_id:"review-trade".into(), taker_order_id:"review-order".into(), token_id:OutcomeTokenId::from_str("900001").unwrap(), side:AccountTradeSide::Buy, price:d("0.5"),size:d("10"),match_time:chrono::Utc::now(),role:AccountTradeRole::Taker,status:AccountTradeStatus::Confirmed,maker_orders:vec![] };
-    let result = venue_cash_cache::worker::evaluate_trade_confirmation(&[trade.clone(),trade],"review-order",AccountTradeSide::Buy);
+    let result = venue_cash_cache::worker::evaluate_trade_confirmation(&[trade.clone(),trade.clone()],"review-order",AccountTradeSide::Buy);
     assert_eq!(result,venue_cash_cache::worker::TradeConfirmation::Confirmed{principal:d("5"),members:1});
+    let failed = AccountTrade { status: AccountTradeStatus::Failed, ..trade.clone() };
+    assert!(!matches!(venue_cash_cache::worker::evaluate_trade_confirmation(&[trade,failed],"review-order",AccountTradeSide::Buy),
+        venue_cash_cache::worker::TradeConfirmation::Confirmed{..}), "conflicting duplicate evidence must not retire cash");
 }
 
 #[tokio::test]
