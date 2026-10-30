@@ -141,10 +141,30 @@ struct HttpTransport(reqwest::Client);
 #[async_trait::async_trait]
 impl RpcTransport for HttpTransport {
     async fn call(&self, url: &str, method: &str, params: Value) -> Result<Value, String> {
-        let response = self.0.post(url).json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
-            .send().await.map_err(|_| invalid(format!("{method} transport failure")))?;
-        if !response.status().is_success() { return Err(invalid(format!("{method} HTTP {}", response.status().as_u16()))); }
-        response.json().await.map_err(|_| invalid(format!("{method} malformed JSON")))
+        // Evidence reads only: never replay transaction or order submissions.
+        let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        for attempt in 0..3 {
+            let response = self.0.post(url).json(&request).send().await
+                .map_err(|_| invalid(format!("{method} transport failure")))?;
+            let status = response.status();
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < 2 {
+                let delay = match response.headers().get(reqwest::header::RETRY_AFTER) {
+                    None => 1_u64 << attempt,
+                    Some(value) => match value.to_str().ok().and_then(|s| s.parse::<u64>().ok()) {
+                        Some(seconds) if seconds <= 10 => seconds.max(1_u64 << attempt),
+                        _ => return Err(invalid(format!("{method} HTTP 429; retry delay outside bounded policy"))),
+                    },
+                };
+                drop(response);
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(invalid(format!("{method} HTTP {}", status.as_u16())));
+            }
+            return response.json().await.map_err(|_| invalid(format!("{method} malformed JSON")));
+        }
+        unreachable!("the final response returns without retry")
     }
 }
 
