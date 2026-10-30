@@ -343,3 +343,73 @@ async fn cash_history_read_scenario(detail_status: &'static str, broken_cursor: 
         assert_eq!(pages.load(Ordering::SeqCst),if broken_cursor {2} else {0});
     }
 }
+
+#[tokio::test]
+async fn cash_batch_reader_paginates_and_fails_closed_on_partial_or_looped_history() {
+    for (fail,broken) in [(false,false),(true,false),(false,true)] {batch_history_read_scenario(fail,broken).await;}
+}
+async fn batch_history_read_scenario(fail_page: bool, broken_cursor: bool) {
+    use crate::venue::funding_evidence::{CashOrderReader, FundingBinding};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = done.clone();
+    let pages = Arc::new(AtomicUsize::new(0));
+    let count = pages.clone();
+    let server = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            let (mut stream, _) = match listener.accept() {
+                Ok(v) => v,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(2)); continue;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            let req = String::from_utf8(read_request_headers(&mut stream).unwrap()).unwrap();
+            assert!(req.starts_with("GET "), "rehearsal must not submit orders");
+            let (status, body) = if req.starts_with("GET /version ") {
+                ("200 OK", serde_json::json!({"version":2}))
+            } else if req.starts_with("GET /data/order/") {
+                panic!("batch must not request per-order detail")
+            } else if req.starts_with("GET /data/trades") {
+                assert!(!req.contains("asset_id="), "batch reads full authenticated account history");
+                let page = count.fetch_add(1, Ordering::SeqCst);
+                if page == 1 { assert!(req.contains("next_cursor=second")); }
+                (if fail_page && page == 1 {"500 Internal Server Error"} else {"200 OK"}, serde_json::json!({"data":[],"next_cursor":if page==0 || broken_cursor {"second"} else {"LTE="},"limit":100,"count":0}))
+            } else { panic!("unexpected local request: {}",req.lines().next().unwrap()); };
+            let body=body.to_string();
+            write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        }
+    });
+    let signer=PrivateKeySigner::random().with_chain_id(Some(POLYGON));
+    let credentials=Credentials::new(Default::default(),"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),"test".into());
+    let client=Client::new(&host,Config::default()).unwrap().authentication_builder(&signer).credentials(credentials).authenticate().await.unwrap();
+    let binding=FundingBinding {chain_id:137,signer:format!("{:#x}",signer.address()),holder:format!("{:#x}",signer.address()),signature_type:"eoa".into(),collateral:format!("0x{:040x}",99),history_start_block:1};
+    let adapter=IntlClobCopyAdapter {read:IntlClobReadAdapter::new(client.clone()),client,signer,funder:None,signature_type:SignatureType::Eoa,markets:Default::default()};
+    let _env=PreparedOrderEnvelope {token_id:"900001".into(),side:"BUY".into(),price:"0.5".into(),size:"10".into(),buy_budget_usdc:Some("5".into()),buy_shares_exact:true,salt:1,order_type:"FAK".into(),expires_at:None,post_only:false,expected_taker_order_id:format!("0x{:064x}",17),signed_order_json:"{}".into()};
+    #[derive(Default)]
+    struct Progress(std::sync::Mutex<Vec<crate::venue::funding_progress::FundingProgressEvent>>);
+    impl crate::venue::funding_progress::FundingProgressObserver for Progress {
+        fn record(&self,event:crate::venue::funding_progress::FundingProgressEvent) {self.0.lock().unwrap().push(event);}
+    }
+    let progress=Arc::new(Progress::default());
+    let result=crate::venue::funding_progress::observe_funding(progress.clone(),adapter.cash_trade_snapshot(&binding)).await;
+    done.store(true,Ordering::SeqCst); server.join().unwrap();
+    if !fail_page && !broken_cursor {
+        assert!(result.is_ok(),"historical detail is optional; empty history is not no-fill proof: {:?}",result.err());
+        assert_eq!(pages.load(Ordering::SeqCst),2);
+        let events=progress.0.lock().unwrap();
+        let encoded=serde_json::to_value(&*events).unwrap();
+        let rows=encoded.as_array().unwrap();
+
+        let page_ordinals:Vec<_>=rows.iter().filter(|e|e["stage"]=="venue_trade_page" && e["phase"]=="completed").map(|e|e["page_index"].as_u64().unwrap()).collect();
+        assert_eq!(page_ordinals,vec![1,2],"all fallback pages need independent elapsed time and ordinal");
+    } else {
+        assert!(result.is_err());
+        assert_eq!(pages.load(Ordering::SeqCst),2);
+    }
+}
