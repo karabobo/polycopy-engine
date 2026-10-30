@@ -1222,3 +1222,18 @@ async fn review_uncertain_attempt_keeps_cash_when_intent_needs_reconcile() {
     let Some(CacheAdmission::Ready(view)) = admission(&pool,1,None,request.issued_at_ms).await else {panic!("ready")};
     assert_eq!(view.available,d("79"),"uncertain submission is still a fee-inclusive cash obligation");
 }
+
+#[tokio::test]
+async fn review_legacy_older_partial_replay_cannot_lower_cash_baseline() {
+    let pool = temp_pool("review-legacy-replay").await;
+    let intent = seed(&pool,true).await;
+    let attempt = seed_attempt(&pool,intent,"review-legacy-order").await;
+    for (qty, principal) in [("10","4"),("20","10"),("20","10")] {
+        let receipt=polycopy_engine::venue::OrderReceipt::new(d("20"),d("20"),d(qty),d("0")).unwrap().with_executed_principal(d(principal)).unwrap();
+        let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        venue_cash_cache::record_receipt_spend_with_conn(&mut tx,intent,attempt,&receipt,d("20")).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM venue_cash_pending_spends").fetch_one(&pool).await.unwrap();
+    assert_eq!(count,0,"legacy partial then full replay must not recreate covered cash");
+}
