@@ -1089,6 +1089,20 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
     }
 
     let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(|e|ExecuteError::Database(e.to_string()))?;
+    // Preflight may predate another reservation, withdrawal or cache expiry.
+    // Re-read under the writer lock before changing this fixed-share budget.
+    match super::venue_cash_cache::admission_with_conn(&mut tx, claimed.account_id,
+        Some(claimed.intent_id), chrono::Utc::now().timestamp_millis()).await.map_err(ExecuteError::Database)? {
+        Some(super::venue_cash_cache::CacheAdmission::NotReady(reason)) => {
+            tx.rollback().await.map_err(|e|ExecuteError::Database(e.to_string()))?;
+            return Ok(SizingOutcome::CashCacheNotReady(reason.as_str()));
+        }
+        Some(super::venue_cash_cache::CacheAdmission::Ready(view)) if budget > view.available => {
+            tx.rollback().await.map_err(|e|ExecuteError::Database(e.to_string()))?;
+            return Ok(SizingOutcome::Rejected("fresh-book sweep fixed-share buy exceeds available collateral"));
+        }
+        _ => {}
+    }
     if let Err(message) = super::shared_funding::reserve_decision_with_conn(&mut tx,claimed.intent_id,budget,chrono::Utc::now().timestamp_millis()).await {
         tx.rollback().await.map_err(|e|ExecuteError::Database(e.to_string()))?;
         if message == super::shared_funding::ADMISSION_CLOSED {

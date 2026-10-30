@@ -203,8 +203,8 @@ pub fn evaluate_trade_confirmation(
             .collect();
         let maker_match = !maker_members.is_empty()
             && trade.role == AccountTradeRole::Maker
-            && trade.side == side
-            && maker_members.len() == 1;
+            && maker_members.len() == 1
+            && maker_members[0].side == side;
         if !taker_match && !maker_match {
             // A foreign trade, or one whose member breakdown does not prove
             // that this exact order is involved.
@@ -282,17 +282,25 @@ where
     T: StrictTradeHistoryReader,
 {
     type Row = (i64, i64, i64, Option<String>, String, String);
+    // Claim the next cyclic batch before network I/O. Errors, timeouts and
+    // cancellation therefore cannot keep the oldest rows at the queue head.
+    let mut claim = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
+    sqlx::query("INSERT OR IGNORE INTO venue_cash_cache_state(account_id) VALUES(?)")
+        .bind(account_id).execute(&mut *claim).await.map_err(db)?;
+    let cursor: i64 = sqlx::query_scalar("SELECT confirmation_cursor FROM venue_cash_cache_state WHERE account_id=?")
+        .bind(account_id).fetch_one(&mut *claim).await.map_err(db)?;
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT s.id, s.attempt_id, s.intent_id, s.venue_order_id, i.token_id, i.side \
          FROM venue_cash_pending_spends s JOIN copy_intents i ON i.id = s.intent_id \
          WHERE s.account_id = ? AND s.fully_confirmed = 0 AND s.venue_order_id IS NOT NULL \
-         ORDER BY s.id LIMIT ?",
-    )
-    .bind(account_id)
-    .bind(CONFIRMATION_BATCH_SIZE as i64)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| format!("venue cash cache database: {error}"))?;
+         ORDER BY CASE WHEN s.id > ? THEN 0 ELSE 1 END, s.id LIMIT ?",
+    ).bind(account_id).bind(cursor).bind(CONFIRMATION_BATCH_SIZE as i64)
+        .fetch_all(&mut *claim).await.map_err(db)?;
+    if let Some(last) = rows.last() {
+        sqlx::query("UPDATE venue_cash_cache_state SET confirmation_cursor=? WHERE account_id=?")
+            .bind(last.0).bind(account_id).execute(&mut *claim).await.map_err(db)?;
+    }
+    claim.commit().await.map_err(db)?;
     if rows.is_empty() {
         return Ok(0);
     }
@@ -330,11 +338,21 @@ where
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|error| format!("venue cash cache database: {error}"))?;
+        // Fees follow the same exact confirmed trade members and the pinned
+        // fee formula. A reservation ceiling or absent policy is not evidence.
+        let policy: (Option<String>, Option<i64>, String, String) = sqlx::query_as(
+            "SELECT i.taker_fee_rate,i.taker_fee_exponent, \
+             COALESCE(json_extract(a.envelope_json,'$.order_type'),''),s.fee_usdc \
+             FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id \
+             JOIN venue_cash_pending_spends s ON s.attempt_id=a.id AND s.account_id=i.account_id WHERE a.id=?")
+            .bind(attempt_id).fetch_one(&mut *conn).await.map_err(db)?;
+        let fee = confirmed_taker_fee(&observed, &order_id, side, &policy.0, policy.1, &policy.2)
+            .unwrap_or(Decimal::ZERO).min(super::parse_decimal(&policy.3)?);
         let recorded = record_confirmation_with_conn(
             &mut conn,
             account_id,
             attempt_id,
-            confirmed,
+            confirmed.checked_add(fee).ok_or("confirmed cash overflow")?,
             members as i64,
         )
         .await;
@@ -364,4 +382,30 @@ async fn trade_window(
         .map(|value| value.with_timezone(&chrono::Utc) - chrono::Duration::minutes(5))
         .unwrap_or_else(|| chrono::Utc::now() - chrono::Duration::hours(1));
     Ok((after, chrono::Utc::now()))
+}
+
+fn db(error: sqlx::Error) -> String { format!("venue cash cache database: {error}") }
+
+/// Only computed fees for authenticated CONFIRMED taker members qualify.
+/// Missing/invalid policy retains the fee; principal confirmation can progress.
+fn confirmed_taker_fee(
+    trades: &[AccountTrade], order: &str, side: AccountTradeSide,
+    rate: &Option<String>, exponent: Option<i64>, order_type: &str,
+) -> Option<Decimal> {
+    if order_type != "FAK" { return None; }
+    let fees = crate::venue::fees::TakerFees {
+        rate: rate.as_deref()?.parse().ok()?,
+        exponent: exponent?.try_into().ok()?,
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = Decimal::ZERO;
+    for trade in trades {
+        if trade.taker_order_id == order && trade.role == AccountTradeRole::Taker
+            && trade.side == side && trade.status == AccountTradeStatus::Confirmed
+            && seen.insert(&trade.trade_id)
+        {
+            total = total.checked_add(fees.fee(trade.size, trade.price).ok()?)?;
+        }
+    }
+    Some(total)
 }

@@ -289,9 +289,40 @@ Authenticated trade pagination overlap is deduplicated by trade identity;
 confirmation updates are serialized with snapshot issuance/adoption.
 
 Remaining limits: the venue freshness trust boundary in ADR 0003 still applies.
-The current trade-history response exposes principal but no exact fee field;
-fee amounts without matching evidence stay held rather than being released
-because of elapsed time. This review does not establish live fee-retirement
-coverage or measured latency savings. Direct maker replacement still requires
+Trade-history responses do not carry an exact paid-fee field. Known FAK fees
+are computed from the authenticated confirmed members using the intent's pinned
+fee rate and exponent, as detailed below. Unknown fee evidence remains held.
+This review does not establish measured live latency savings. Direct maker replacement still requires
 existing shared-funding enrollment; this work does not enable it under venue
 cash authority. No production activation is implied by passing local tests.
+
+## Confirmation follow-up (2026-10-31)
+
+Branch `codex/venue-cash-confirmation-fixes` starts at `93a4fc7` and does not
+include later mcode panel changes. No merge, deployment or activation is implied.
+
+- Migration 0038 adds an account-local durable confirmation cursor. Each pass
+  claims at most 16 eligible rows in cyclic ID order and persists its last ID
+  before network I/O. Missing history, failed calls, cancellation or unknown fees
+  do not starve later IDs. Cursor movement never changes money or releases holds.
+- GTD receipts without explicit executed principal use that attempt's immutable
+  signed envelope price; neither the original tolerance ceiling nor a newer
+  attempt's price is used. A missing signed GTD price is an error. Confirmed
+  maker history uses the exact maker member's side, quantity and price.
+- FAK fallback rechecks cached cash and request-start freshness inside
+  `BEGIN IMMEDIATE`, before reservation changes. Refusal leaves the original
+  fixed shares and reservation untouched and does not call the venue.
+- Fee retirement uses only deduplicated CONFIRMED exact-order taker members and
+  the persisted rate/exponent, via the existing fee formula. The verified fee is
+  capped by the recorded fee responsibility. The reservation ceiling is never
+  promoted to a paid fee merely because principal matched. Partial confirmation
+  covers only its own members; missing/invalid policy confirms principal only.
+  Unverified residuals remain held and participate in fair polling.
+- Confirmed principal plus verified fee advances the confirmation watermark in
+  one writer transaction. A snapshot must be issued strictly after that fact to
+  retire it; already-issued snapshots, failed transactions and replay do not
+  release it. A late fee increase remains subject to new confirmation and a
+  later snapshot. This is the venue-authority trust model in ADR 0003, not an
+  independently queried on-chain fee proof. No RPC dependency was added.
+- Removed `receipt_money_delta`; cutover/replay tests now call the production
+  receipt recording function, preserving cumulative cash watermarks.

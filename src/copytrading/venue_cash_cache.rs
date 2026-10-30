@@ -49,7 +49,6 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use rust_decimal::Decimal;
-use rust_decimal::RoundingStrategy;
 use sqlx::{SqliteConnection, SqlitePool};
 
 /// The bounded background worker and the authenticated exact-trade
@@ -933,8 +932,8 @@ pub async fn diagnostics(
 /// pending-spend ledger.
 ///
 /// The money is the receipt's confirmed principal plus its fee. When the
-/// receipt carries no executed principal (a maker GTD), the intent's
-/// persisted maker price times the filled shares is used: a maker order
+/// receipt carries no executed principal (a maker GTD), the attempt's
+/// immutable signed maker price times the filled shares is used: a maker order
 /// fills at its own limit, and for a taker order without a principal the
 /// limit is a conservative ceiling. A fee that cannot be computed exactly
 /// keeps the intent's recorded fee ceiling -- a missing fee is never
@@ -985,8 +984,8 @@ pub async fn record_receipt_spend_with_conn(
     if enabled.unwrap_or(0) == 0 {
         return Ok(());
     }
-    let attempt: Option<(Option<String>, String)> = sqlx::query_as(
-        "SELECT venue_order_id, COALESCE(json_extract(envelope_json, '$.order_type'), '') \
+    let attempt: Option<(Option<String>, String, Option<String>)> = sqlx::query_as(
+        "SELECT venue_order_id, COALESCE(json_extract(envelope_json, '$.order_type'), ''), json_extract(envelope_json, '$.price') \
          FROM order_attempts WHERE id = ? AND intent_id = ?",
     )
     .bind(attempt_id)
@@ -994,7 +993,7 @@ pub async fn record_receipt_spend_with_conn(
     .fetch_optional(&mut *conn)
     .await
     .map_err(db)?;
-    let (venue_order_id, order_type) = attempt.unwrap_or((None, String::new()));
+    let (venue_order_id, order_type, signed_price) = attempt.ok_or("receipt attempt is missing")?;
 
     let filled = receipt.filled_qty();
     if filled <= Decimal::ZERO {
@@ -1003,8 +1002,10 @@ pub async fn record_receipt_spend_with_conn(
     let principal_total = match receipt.executed_principal() {
         Some(principal) => principal,
         None => {
-            let price = planned_price
-                .as_deref()
+            let price_source = if order_type == "GTD" {
+                Some(signed_price.as_deref().ok_or("GTD receipt requires its signed attempt price")?)
+            } else { planned_price.as_deref() };
+            let price = price_source
                 .map(parse_decimal)
                 .transpose()?
                 .unwrap_or(Decimal::ZERO);
@@ -1059,39 +1060,6 @@ pub async fn record_receipt_spend_with_conn(
         fee_delta,
     )
     .await
-}
-
-/// Splits a receipt's confirmed money into the part that is new relative to
-/// what this attempt has already accounted for.
-///
-/// A repeated receipt adds nothing, so it never creates a second debit, and
-/// a genuinely increased receipt adds exactly the increase. The split is
-/// proportional to the newly filled quantity: a BUY may fill more shares
-/// than the budget it asked for, so the money is allocated by share count
-/// rather than copied wholesale.
-pub fn receipt_money_delta(
-    receipt_principal: Decimal,
-    receipt_fee: Decimal,
-    receipt_filled_qty: Decimal,
-    accounted_filled_qty: Decimal,
-) -> (Decimal, Decimal) {
-    if receipt_filled_qty <= Decimal::ZERO {
-        return (Decimal::ZERO, Decimal::ZERO);
-    }
-    let delta_qty = (receipt_filled_qty - accounted_filled_qty).max(Decimal::ZERO);
-    if delta_qty <= Decimal::ZERO {
-        return (Decimal::ZERO, Decimal::ZERO);
-    }
-    // The money is allocated by the share count, not copied wholesale: a BUY
-    // may fill more shares than the budget it asked for, and only the newly
-    // filled shares carry new money. The result is rounded up to the ledger's
-    // six decimals, so the held amount is never smaller than the real one.
-    (
-        (receipt_principal * delta_qty / receipt_filled_qty)
-            .round_dp_with_strategy(6, RoundingStrategy::ToPositiveInfinity),
-        (receipt_fee * delta_qty / receipt_filled_qty)
-            .round_dp_with_strategy(6, RoundingStrategy::ToPositiveInfinity),
-    )
 }
 
 pub(crate) fn parse_decimal(value: &str) -> Result<Decimal, String> {
