@@ -454,8 +454,13 @@ pub fn describe_changes(
         };
         if enabled_of(previous_cache) != enabled_of(current_cache) {
             let display = |value: bool| if value { "启用" } else { "停用" };
+            let funding_path = if enabled_of(current_cache) {
+                "BUY 改为按账户级快照准入"
+            } else {
+                "BUY 恢复同步读取场地余额"
+            };
             changes.push(change(Level::Warn, format!(
-                "账户 {}：场地现金缓存 {} → {}，BUY 改为按账户级快照准入，重启后生效；\
+                "账户 {}：场地现金缓存 {} → {}，{funding_path}，重启后生效；\
                  单笔上限、滚动预算与熔断不变",
                 account.label,
                 display(enabled_of(previous_cache)),
