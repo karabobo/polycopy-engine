@@ -221,7 +221,8 @@ fn historical_closure(
         transactions.insert(format!("{:#x}", trade.transaction_hash));
         seen.insert(trade.id.clone(), trade);
     }
-    if shares <= Decimal::ZERO || shares > signed.shares {
+    let budget_buy = env.side == "BUY" && env.order_type == "FAK" && !env.buy_shares_exact;
+    if shares <= Decimal::ZERO || (!budget_buy && shares > signed.shares) {
         return Err("historical trades do not establish covered positive cash".into());
     }
     Ok(Closure { shares, transactions, trade_ids: seen.into_keys().collect(), status: "mature_trade_history".into() })
@@ -396,6 +397,9 @@ impl Rpc {
             cash = cash
                 .checked_add(Decimal::from_str(&s.cash_delta).map_err(|_| "invalid cash")?)
                 .ok_or("cash overflow")?;
+        }
+        if env.side == "BUY" && principal > signed.principal {
+            return Err("settled principal exceeds signed BUY budget".into());
         }
         if shares != expected.shares {
             return Err("chain fills do not cover closed order".into());
