@@ -487,7 +487,7 @@ async fn a04_only_a_confirmed_exact_order_trade_confirms_a_deduction() {
         AccountTradeStatus::Unknown,
     ] {
         let evaluated = venue_cash_cache::worker::evaluate_trade_confirmation(
-            &[taker_trade(status.clone())],
+            &[taker_trade(status)],
             "order-a04",
             AccountTradeSide::Buy,
         );
