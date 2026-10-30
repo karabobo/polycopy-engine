@@ -399,6 +399,22 @@ paused-fuse warmup procedure; trading resume remains a separate operation.
 A PR merge may introduce a different commit: build and record the chosen reviewed
 release commit explicitly, rather than relabelling artifacts with a new hash.
 
-As of this preparation, no Linux ELF execution probe has been run: the local
-host has no Linux runtime. The upload-time probe is ready, but requires the
-separately authorized upload; it is not a completed production verification.
+The 834ae93 release passed the upload-time Linux lock_probe check (see
+RELEASES). This is basic execution evidence, not a successful engine warmup.
+
+**Paused startup with venue cash cache:** after the engine lock, configuration,
+schedule, recovery and authenticated account checks pass, cache-enabled accounts
+can initialize the background cache while the fuse remains paused. The process
+waits before starting ingestion, metadata warmers or the execution runner. A
+ready cash snapshot does not clear the fuse or authorize an order. The existing
+explicit resume operation releases the wait; recovery state is checked again
+before the runner starts, and submit-time fuse checks remain unchanged.
+
+Without venue cash cache, the existing paused-startup rejection remains. Open
+reconciliation cases and submitting/uncertain attempts still reject startup.
+Stopping/cancelling the warmup drops its worker without releasing durable cash
+obligations. Pausing an already trading runner retains the existing drain/exit
+behavior; this change only handles a paused process startup.
+
+Release 834ae93 predates this startup fix and remains blocked before warmup (see
+RELEASES). Local regression results are not production warmup verification.

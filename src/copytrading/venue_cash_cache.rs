@@ -51,6 +51,11 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use rust_decimal::Decimal;
 use sqlx::{SqliteConnection, SqlitePool};
 
+/// Process startup and paused-fuse cache warmup.
+#[cfg(all(feature = "execute", feature = "intl_clob"))]
+#[path = "venue_cash_cache/startup.rs"]
+pub mod startup;
+
 /// The bounded background worker and the authenticated exact-trade
 /// confirmation.
 #[cfg(all(feature = "execute", feature = "intl_clob"))]
