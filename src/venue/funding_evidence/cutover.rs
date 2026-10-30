@@ -3,7 +3,8 @@ use super::*;
 use polymarket_client_sdk_v2::clob::types::response::{OpenOrderResponse, TradeResponse};
 
 pub struct CashOrderObservation {
-    pub order: OpenOrderResponse,
+    /// None means HTTP 404, never proof of terminality or zero fill.
+    pub order: Option<OpenOrderResponse>,
     pub trades: Vec<TradeResponse>,
 }
 #[async_trait::async_trait]
@@ -68,7 +69,7 @@ fn closure(
     observed: CashOrderObservation,
 ) -> Result<Closure, String> {
     let signed = verify_envelope_binding(env, binding)?;
-    let o = observed.order;
+    let o = observed.order.ok_or("historical order needs trade closure evidence")?;
     let status = o.status.to_string().to_ascii_lowercase();
     let expiry = env
         .expires_at
@@ -366,11 +367,37 @@ impl CashOrderReader for super::super::intl_clob_exec::IntlClobCopyAdapter {
         {
             return Err("authenticated cutover identity mismatch".into());
         }
-        let order = self
-            .client()
-            .order(&env.expected_taker_order_id)
-            .await
-            .map_err(|_| "exact cutover order lookup failed")?;
+        let order = match self.client().order(&env.expected_taker_order_id).await {
+            Ok(order) => order,
+            Err(error) if error.downcast_ref::<polymarket_client_sdk_v2::error::Status>()
+                .is_some_and(|s| s.status_code == polymarket_client_sdk_v2::error::StatusCode::NOT_FOUND) => {
+                // Read complete authenticated token history. A 404 or empty history
+                // does not establish closure; the evidence verifier decides that.
+                let token = U256::from_str(&env.token_id).map_err(|_| "invalid cash token")?;
+                let request = TradesRequest::builder().asset_id(token).build();
+                let mut cursor = None;
+                let mut seen = BTreeSet::new();
+                let mut trades = Vec::new();
+                for _ in 0..1000 {
+                    let page = self.client().trades(&request, cursor.clone()).await
+                        .map_err(|_| "cutover history lookup failed")?;
+                    trades.extend(page.data.into_iter().filter(|t| {
+                        t.taker_order_id.eq_ignore_ascii_case(&env.expected_taker_order_id)
+                            || t.maker_orders.iter().any(|m| m.order_id.eq_ignore_ascii_case(&env.expected_taker_order_id))
+                    }));
+                    if trades.len() > 10_000 { return Err("cutover history result limit reached".into()); }
+                    if page.next_cursor == "LTE=" {
+                        return Ok(CashOrderObservation { order: None, trades });
+                    }
+                    if page.next_cursor.is_empty() || !seen.insert(page.next_cursor.clone()) {
+                        return Err("incomplete cutover history pagination".into());
+                    }
+                    cursor = Some(page.next_cursor);
+                }
+                return Err("cutover history pagination limit reached".into());
+            }
+            Err(_) => return Err("exact cutover order lookup failed".into()),
+        };
         if order.associate_trades.len() > 1000 {
             return Err("cutover trade association limit reached".into());
         }
@@ -406,6 +433,6 @@ impl CashOrderReader for super::super::intl_clob_exec::IntlClobCopyAdapter {
                 return Err("cutover trade pagination limit reached".into());
             }
         }
-        Ok(CashOrderObservation { order, trades })
+        Ok(CashOrderObservation { order: Some(order), trades })
     }
 }

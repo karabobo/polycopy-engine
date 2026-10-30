@@ -99,6 +99,7 @@ async fn warmed_signing_client_builds_and_signs_without_network_calls() {
             // macOS may inherit O_NONBLOCK from the listener. Wait for the
             // request instead of dropping a connection whose data is in flight.
             stream.set_nonblocking(false).unwrap();
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
             let bytes = read_request_headers(&mut stream).expect("complete HTTP request headers");
             let request = String::from_utf8_lossy(&bytes);
@@ -218,7 +219,8 @@ async fn gtd_settlement_authenticated_poll_consumes_all_unfiltered_pages_and_kee
                     std::thread::sleep(std::time::Duration::from_millis(1)); continue;
                 };
                 stream.set_nonblocking(false).unwrap();
-                stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+                stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
                 let bytes = read_request_headers(&mut stream).unwrap();
                 let request = String::from_utf8_lossy(&bytes).into_owned();
                 let index = requests.len();
@@ -283,6 +285,7 @@ async fn cash_cutover_reader_uses_paginated_trades_when_old_order_detail_is_gone
                 }
                 Err(e) => panic!("{e}"),
             };
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
             let req = String::from_utf8(read_request_headers(&mut stream).unwrap()).unwrap();
             assert!(req.starts_with("GET "), "rehearsal must not submit orders");

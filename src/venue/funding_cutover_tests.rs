@@ -29,7 +29,7 @@ impl CashOrderReader for ClosedVenue {
             trade.maker_orders.push(serde_json::from_value(json!({"order_id":self.env.expected_taker_order_id,"owner":"00000000-0000-0000-0000-000000000001","maker_address":binding().holder,"matched_amount":"56","price":"0.5","fee_rate_bps":"0","asset_id":"900001","outcome":"YES","side":self.env.side})).unwrap());
         }
         Ok(CashOrderObservation {
-            order,
+            order: Some(order),
             trades: vec![trade],
         })
     }
@@ -109,21 +109,21 @@ impl CashOrderReader for ChangedVenue {
         let mut v = self.base.cash_order(b, e).await?;
         match self.failure {
             "partial-maker" => {
-                v.order.size_matched = Decimal::from(28);
-                v.order.status = serde_json::from_value(json!("CANCELED")).unwrap();
+                v.order.as_mut().unwrap().size_matched = Decimal::from(28);
+                v.order.as_mut().unwrap().status = serde_json::from_value(json!("CANCELED")).unwrap();
                 v.trades[0].maker_orders[0].matched_amount = Decimal::from(28);
             }
             "expiry" => {
-                v.order.expiration = chrono::DateTime::from_timestamp(1700000001, 0).unwrap()
+                v.order.as_mut().unwrap().expiration = chrono::DateTime::from_timestamp(1700000001, 0).unwrap()
             }
             "pending" => v.trades[0].status = serde_json::from_value(json!("MINED")).unwrap(),
             "failed" => v.trades[0].status = serde_json::from_value(json!("FAILED")).unwrap(),
             "missing" => v.trades.clear(),
-            "unrelated" => v.order.id = "unrelated".into(),
-            "open" => v.order.status = serde_json::from_value(json!("LIVE")).unwrap(),
+            "unrelated" => v.order.as_mut().unwrap().id = "unrelated".into(),
+            "open" => v.order.as_mut().unwrap().status = serde_json::from_value(json!("LIVE")).unwrap(),
             "zero" => {
-                v.order.size_matched = Decimal::ZERO;
-                v.order.associate_trades.clear();
+                v.order.as_mut().unwrap().size_matched = Decimal::ZERO;
+                v.order.as_mut().unwrap().associate_trades.clear();
                 v.trades.clear();
             }
             "duplicate" => v.trades.push(v.trades[0].clone()),
