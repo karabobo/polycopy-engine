@@ -59,6 +59,14 @@ in [PR #10](https://github.com/karabobo/polycopy-engine/pull/10).
 
 ## FUND-06 current-cash activation unblock (2026-10-30)
 
+Timing follow-up assigned to `codex/fund06-rehearsal-timing` at `424d2fe`:
+add opt-in stage/obligation/RPC timing and cancellation-safe progress, then
+rerun only the isolated rehearsal to attribute the 1,200-second timeout.
+Acceptance: partial progress survives a failed/cancelled future, includes no
+account/order/token/endpoint identifiers, never constructs a partial proof, and
+does not alter funding or trading behavior. Full tests and Clippy required.
+No production change, activation, deployment or historical correction.
+
 Owner: Codex; branch `codex/fund06-current-cash`, base reviewed main `fc977c4`.
 Implementation verified locally: historical-detail 404 and missing-fee refusal
 were reproduced in separate failing-test commits before fixes. Full gate: 888
