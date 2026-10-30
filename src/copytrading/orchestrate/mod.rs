@@ -959,6 +959,19 @@ where
             return Ok(OrchestrateOutcome::Expired);
         }
         SizingOutcome::AdmissionClosed => return Ok(OrchestrateOutcome::NotAdmitted),
+        // FUND-10: a cold or stale venue cash cache refuses this order
+        // for now. It is recoverable, it is not a fault, and the intent
+        // stays runnable. The background worker refreshes the cache; the
+        // executor never falls back to a synchronous venue read.
+        SizingOutcome::CashCacheNotReady(reason) => {
+            super::venue_cash_cache::request_refresh();
+            let intent_id = claimed.intent_id;
+            eprintln!(
+                "intent {intent_id}: venue cash cache is not ready ({reason}); no order was \
+                 prepared and no venue request was made"
+            );
+            return Ok(OrchestrateOutcome::NotAdmitted);
+        }
         SizingOutcome::Rejected(reason) => {
             reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
             return Ok(OrchestrateOutcome::Rejected);
@@ -1592,6 +1605,19 @@ async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>
             return Ok(OrchestrateOutcome::Expired);
         }
         SizingOutcome::AdmissionClosed => return Ok(OrchestrateOutcome::NotAdmitted),
+        // FUND-10: a cold or stale venue cash cache refuses this order
+        // for now. It is recoverable, it is not a fault, and the intent
+        // stays runnable. The background worker refreshes the cache; the
+        // executor never falls back to a synchronous venue read.
+        SizingOutcome::CashCacheNotReady(reason) => {
+            super::venue_cash_cache::request_refresh();
+            let intent_id = claimed.intent_id;
+            eprintln!(
+                "intent {intent_id}: venue cash cache is not ready ({reason}); no order was \
+                 prepared and no venue request was made"
+            );
+            return Ok(OrchestrateOutcome::NotAdmitted);
+        }
         SizingOutcome::Rejected(reason) => {
             reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
             return Ok(OrchestrateOutcome::Rejected);
@@ -1695,6 +1721,17 @@ where
             return Ok(RetryPreparation::Expired);
         }
         SizingOutcome::AdmissionClosed => return Ok(RetryPreparation::NotAdmitted),
+        // FUND-10: see the fresh-path arm above. A cold or stale venue
+        // cash cache defers this retry; it never becomes a venue request.
+        SizingOutcome::CashCacheNotReady(reason) => {
+            super::venue_cash_cache::request_refresh();
+            let intent_id = claimed.intent_id;
+            eprintln!(
+                "intent {intent_id}: venue cash cache is not ready ({reason}); the retry stays \
+                 unprepared and no venue request was made"
+            );
+            return Ok(RetryPreparation::NotAdmitted);
+        }
         SizingOutcome::Rejected(reason) => {
             reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
             return Ok(RetryPreparation::Rejected);

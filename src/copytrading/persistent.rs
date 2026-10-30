@@ -751,6 +751,8 @@ pub async fn reserve_budget_and_mark_submitting(
 
         // Recheck the live lease after the write lock and budget reads;
         // the caller timestamp may predate a contended lock.
+        super::venue_cash_cache::ensure_submit_with_conn(&mut conn,intent_id).await
+            .map_err(|message| if message == super::shared_funding::ADMISSION_CLOSED { PersistentError::AdmissionClosed } else { PersistentError::Database(message) })?;
         super::shared_funding::mark_submitting_with_conn(&mut conn,intent_id,attempt_id,Utc::now().timestamp_millis())
             .await.map_err(|message|if message==super::shared_funding::ADMISSION_CLOSED {PersistentError::AdmissionClosed} else {PersistentError::Database(message)})?;
         let update = sqlx::query(
@@ -3014,6 +3016,24 @@ mod tests {
             .expect("status");
         assert_eq!(count, 0);
         assert_eq!(status, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn venue_cash_restart_cannot_submit_a_prepared_order_before_refresh() {
+        let db = TestDb::new().await;
+        seed_base(&db).await;
+        sqlx::query("UPDATE accounts SET venue_cash_cache_enabled=1 WHERE id=1")
+            .execute(&db.pool).await.unwrap();
+        let now = Utc::now();
+        let (intent, attempt) = seed_attempt(&db, "cash-restart", "1", now + chrono::Duration::seconds(60)).await;
+        assert_eq!(reserve_budget_and_mark_submitting(&db, &cfg(), intent, attempt, now).await,
+            Err(PersistentError::AdmissionClosed));
+        let status:String = sqlx::query_scalar("SELECT status FROM order_attempts WHERE id=?")
+            .bind(attempt).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(status, "prepared");
+        let count:i64 = sqlx::query_scalar("SELECT COUNT(*) FROM persistent_budget_reservations")
+            .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(count, 0);
     }
 
     #[tokio::test]

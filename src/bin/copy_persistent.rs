@@ -273,8 +273,51 @@ mod live {
             }
             let _activation_retry = activation_retry;
         }
-        let resolver = Arc::new(AddressResolver::new());
-        resolver
+        // FUND-10: the opt-in venue-authoritative cash cache.
+        //
+        // The mode is off unless the unified trading configuration enabled
+        // it for this account, and it is mutually exclusive with shared
+        // (chain-funded) authority. A restart invalidates the previous
+        // process's cached observation -- every pending amount and every
+        // watermark survives -- and the background worker takes a fresh
+        // snapshot off the hot path before anything may be admitted.
+        let _venue_cash_worker = match polycopy_engine::copytrading::venue_cash_cache::load_settings(
+            &pool,
+            config.account_id,
+        )
+        .await
+        .map_err(RunnerError::Other)?
+        {
+            Some(settings) => {
+                polycopy_engine::copytrading::venue_cash_cache::invalidate_after_restart(
+                    &pool,
+                    config.account_id,
+                )
+                .await
+                .map_err(RunnerError::Other)?;
+                polycopy_engine::copytrading::venue_cash_cache::bootstrap(
+                    &pool,
+                    config.account_id,
+                    chrono::Utc::now().timestamp_millis(),
+                )
+                .await
+                .map_err(RunnerError::Other)?;
+                eprintln!(
+                    "venue cash cache enabled for account {}: refresh {} ms, maximum age {} ms",
+                    config.account_id, settings.refresh_interval_ms, settings.max_age_ms
+                );
+                Some(
+                    polycopy_engine::copytrading::venue_cash_cache::worker::spawn_venue_cash_worker(
+                        pool.clone(),
+                        config.account_id,
+                        Arc::new(adapter.read_adapter().clone()),
+                        settings,
+                    ),
+                )
+            }
+            None => None,
+        };
+        let resolver = Arc::new(AddressResolver::new());        resolver
             .reload_from_db(&pool)
             .await
             .map_err(|error| RunnerError::Other(error.to_string()))?;

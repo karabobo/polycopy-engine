@@ -56,6 +56,13 @@ pub mod funds;
 #[cfg(feature = "execute")]
 pub mod shared_funding;
 
+/// The opt-in venue-authoritative cash cache (FUND-10).
+///
+/// It is gated on `db` alone because its settings and validation are part of
+/// the unified trading configuration, which the `db`-only build also owns.
+#[cfg(feature = "db")]
+pub mod venue_cash_cache;
+
 #[cfg(all(feature = "execute", feature = "intl_clob"))]
 pub mod funding_health;
 
@@ -87,7 +94,7 @@ pub use plan::{
 pub use setup::{
     apply_trading_config, AccountConfigInput, ChangeKind, ConfigApplyOptions, ConfigApplySummary,
     ConfigError, LeaderApplySummary, LeaderConfigInput, LeaderPolicyInput, TradingConfig,
-    CONFIG_APPLIED_PREFIX,
+    VenueCashCacheConfig, CONFIG_APPLIED_PREFIX,
 };
 
 #[cfg(feature = "dashboard")]

@@ -22,11 +22,22 @@ pub struct LiveAccount {
     /// The persisted hot-operation capacity. `None` is the legacy lane
     /// scheduling.
     pub max_inflight_orders: Option<u32>,
+    /// The persisted venue cash cache opt-in. `None` means the operator
+    /// never named it, which behaves exactly like `enabled: false`.
+    pub venue_cash_cache: Option<LiveVenueCashCache>,
     pub id: i64,
     pub label: String,
     pub signing_address: String,
     pub funder_address: Option<String>,
     pub signature_type: String,
+}
+
+/// The account's venue cash cache block, exactly as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveVenueCashCache {
+    pub enabled: bool,
+    pub refresh_interval_seconds: Option<i64>,
+    pub max_snapshot_age_seconds: Option<i64>,
 }
 
 /// Every `leader_policy` column that `apply_trading_config` owns, exactly as
@@ -115,9 +126,10 @@ impl LiveConfig {
 }
 
 pub async fn load_live_config(pool: &SqlitePool) -> Result<LiveConfig, sqlx::Error> {
-    type AccountRow=(i64, String, String, Option<String>, String,Option<String>,Option<i64>);
+    type AccountRow=(i64, String, String, Option<String>, String,Option<String>,Option<i64>,Option<i64>,Option<i64>,Option<i64>);
     let accounts: Vec<AccountRow> = sqlx::query_as(
-        "SELECT id, label, signing_address, funder_address, signature_type,execution_strategy,max_inflight_orders \
+        "SELECT id, label, signing_address, funder_address, signature_type,execution_strategy,max_inflight_orders, \
+         venue_cash_cache_enabled, venue_cash_cache_refresh_interval_ms, venue_cash_cache_max_age_ms \
          FROM accounts ORDER BY id",
     )
     .fetch_all(pool)
@@ -125,12 +137,17 @@ pub async fn load_live_config(pool: &SqlitePool) -> Result<LiveConfig, sqlx::Err
     let accounts = accounts
         .into_iter()
         .map(
-            |(id, label, signing_address, funder_address, signature_type,execution_strategy,max_inflight_orders)| Ok(LiveAccount {
+            |(id, label, signing_address, funder_address, signature_type,execution_strategy,max_inflight_orders, cache_enabled, cache_refresh_ms, cache_max_age_ms)| Ok(LiveAccount {
                 execution_strategy,
                 max_inflight_orders: max_inflight_orders.map(|value| {
                     u32::try_from(value).ok().filter(|v| *v > 0).ok_or_else(||
                         sqlx::Error::Protocol("accounts.max_inflight_orders must be in 1..=4294967295".to_owned()))
                 }).transpose()?,
+                venue_cash_cache: cache_enabled.map(|enabled| LiveVenueCashCache {
+                    enabled: enabled != 0,
+                    refresh_interval_seconds: cache_refresh_ms.map(|value| value / 1000),
+                    max_snapshot_age_seconds: cache_max_age_ms.map(|value| value / 1000),
+                }),
                 id,
                 label,
                 signing_address,
@@ -209,10 +226,22 @@ struct AccountOut<'a> {
     /// mentions the capacity keeps the legacy behaviour on the round trip.
     #[serde(skip_serializing_if = "Option::is_none")]
     max_inflight_orders: Option<u32>,
+    /// Written only when the operator named the venue cash cache at all, so
+    /// a file that never mentions it keeps the previous behaviour.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    venue_cash_cache: Option<VenueCashCacheOut>,
     label: &'a str,
     signature_type: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     funder_address: Option<&'a str>,
+}
+
+/// The venue cash cache block of the unified config.
+#[derive(Debug, Serialize)]
+struct VenueCashCacheOut {
+    enabled: bool,
+    refresh_interval_seconds: i64,
+    max_snapshot_age_seconds: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -316,6 +345,28 @@ pub fn export_unified_json(
         account: AccountOut {
             execution_strategy: account.execution_strategy.as_deref(),
             max_inflight_orders: account.max_inflight_orders,
+            venue_cash_cache: account.venue_cash_cache.as_ref().map(|cache| {
+                let (refresh_interval_seconds, max_snapshot_age_seconds) =
+                    crate::copytrading::venue_cash_cache::resolve_settings(
+                        cache.refresh_interval_seconds.map(|value| value.saturating_mul(1000)),
+                        cache.max_snapshot_age_seconds.map(|value| value.saturating_mul(1000)),
+                    )
+                    .map(|settings| {
+                        (
+                            settings.refresh_interval_ms / 1000,
+                            settings.max_age_ms / 1000,
+                        )
+                    })
+                    .unwrap_or((
+                        crate::copytrading::venue_cash_cache::DEFAULT_REFRESH_INTERVAL_MS / 1000,
+                        crate::copytrading::venue_cash_cache::DEFAULT_MAX_AGE_MS / 1000,
+                    ));
+                VenueCashCacheOut {
+                    enabled: cache.enabled,
+                    refresh_interval_seconds,
+                    max_snapshot_age_seconds,
+                }
+            }),
             label: &account.label,
             signature_type: &account.signature_type,
             funder_address: account.funder_address.as_deref(),
@@ -408,6 +459,7 @@ mod tests {
         plain.price_tolerance_bps = 300;
         TradingConfig {
             account: AccountConfigInput {
+                venue_cash_cache: None,
                 execution_strategy: None,
                 max_inflight_orders: None,
                 label: "test-account".to_owned(),
