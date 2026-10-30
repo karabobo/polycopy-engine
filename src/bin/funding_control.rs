@@ -40,7 +40,7 @@ use rust_decimal::Decimal;
 use sqlx::{Row, SqlitePool};
 
 fn usage() -> &'static str {
-    "usage: funding_control status | enroll <account-id> --collateral <0x…> --history-start-block <n> | maintenance <account-id> | rebase <account-id> [--apply] | health <account-id> [--apply]"
+    "usage: funding_control status | cash-audit <account-id> | retained-plan <account-id> --observed-balance <amount> | enroll <account-id> --collateral <0x…> --history-start-block <n> | maintenance <account-id> | cash-cutover <account-id> [--apply] | rebase <account-id> [--apply] | health <account-id> [--apply]"
 }
 
 fn arg_value(args: &[String], flag: &str) -> Result<String, String> {
@@ -96,6 +96,18 @@ fn sum_decimal(values: Vec<String>) -> Result<Decimal, String> {
     Ok(total)
 }
 
+async fn cash_audit_command(args: &[String]) -> Result<(), String> {
+    if args.len() != 3 {
+        return Err("cash-audit is read-only: expected cash-audit <account-id>; no --apply or --collect".into());
+    }
+    let account = account_arg(args)?;
+    let (pool, _lock) = open_for_command(false).await?;
+    let request = capture_reconciliation_read_only(&pool, account).await?;
+    let report = rpc_from_env()?.audit_cash_history(request).await?;
+    println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
 async fn status() -> Result<(), String> {
     let db_path = std::env::var("POLYCOPY_DB_PATH")
         .map_err(|_| "missing POLYCOPY_DB_PATH".to_owned())?;
@@ -103,7 +115,7 @@ async fn status() -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?;
     let rows = sqlx::query(
-        "SELECT account_id,gate,reason,epoch,revision,baseline,health_until_ms,process_session,operator_maintenance FROM shared_funding_accounts ORDER BY account_id",
+        "SELECT account_id,gate,reason,epoch,revision,baseline,health_until_ms,process_session,operator_maintenance,cash_cutover FROM shared_funding_accounts ORDER BY account_id",
     )
     .fetch_all(&pool)
     .await
@@ -126,8 +138,10 @@ async fn status() -> Result<(), String> {
         let debit = sum_decimal(debit_rows)?;
         let held_rows: Vec<String> = sqlx::query_scalar(
             "SELECT amount FROM shared_funding_holds WHERE account_id=? AND phase NOT IN ('released','retired')
-             UNION ALL SELECT amount FROM post_only_cancel_holds WHERE account_id=? AND retired=0",
+             UNION ALL SELECT amount FROM post_only_cancel_holds WHERE account_id=? AND retired=0
+             UNION ALL SELECT retained FROM funding_cash_members WHERE account_id=? AND attempt_id=owner_attempt_id",
         )
+        .bind(account)
         .bind(account)
         .bind(account)
         .fetch_all(&pool)
@@ -136,8 +150,10 @@ async fn status() -> Result<(), String> {
         let held = sum_decimal(held_rows)?;
         let active_holds: i64 = sqlx::query_scalar(
             "SELECT (SELECT COUNT(*) FROM shared_funding_holds WHERE account_id=? AND phase NOT IN ('released','retired'))
-              + (SELECT COUNT(*) FROM post_only_cancel_holds WHERE account_id=? AND retired=0)",
+              + (SELECT COUNT(*) FROM post_only_cancel_holds WHERE account_id=? AND retired=0)
+              + (SELECT COUNT(*) FROM funding_cash_members WHERE account_id=? AND attempt_id=owner_attempt_id AND included=0)",
         )
+        .bind(account)
         .bind(account)
         .bind(account)
         .fetch_one(&pool)
@@ -172,10 +188,11 @@ async fn status() -> Result<(), String> {
         };
         let health_remaining = row.get::<i64, _>("health_until_ms") - now;
         println!(
-            "account {account}: gate={} epoch={epoch} revision={} operator_maintenance={} reason={}",
+            "account {account}: gate={} epoch={epoch} revision={} operator_maintenance={} cash_cutover={} reason={}",
             row.get::<String, _>("gate"),
             row.get::<i64, _>("revision"),
             row.get::<i64, _>("operator_maintenance"),
+            row.get::<i64, _>("cash_cutover"),
             row.get::<String, _>("reason"),
         );
         println!(
@@ -261,14 +278,30 @@ async fn open_for_command(apply: bool) -> Result<(SqlitePool, Option<EngineLock>
     Ok((pool, None))
 }
 
+async fn retained_plan_command(args: &[String]) -> Result<(), String> {
+    if args.len()!=5 || args.get(3).map(String::as_str)!=Some("--observed-balance") {
+        return Err("usage: retained-plan <account-id> --observed-balance <amount>; read-only, no apply".into());
+    }
+    let account=account_arg(args)?;
+    let balance=args[4].parse::<Decimal>().map_err(|_|"invalid observed balance")?;
+    let (pool,_)=open_for_command(false).await?;
+    let plan=polycopy_engine::copytrading::funding_retention_plan::capture(&pool,account,balance).await?;
+    println!("{}",serde_json::to_string_pretty(&plan).map_err(|_|"cannot encode retention plan")?);
+    Ok(())
+}
+
 async fn rebase_command(args: &[String]) -> Result<(), String> {
     let account = account_arg(args)?;
     let apply = apply_requested(args);
     let collect = args.iter().any(|arg| arg == "--collect");
     if apply && collect { return Err("--collect and --apply are mutually exclusive".into()); }
+    let cash_cutover = args.get(1).is_some_and(|command|command=="cash-cutover");
+    if cash_cutover && collect {return Err("cash-cutover does not use history checkpoints".into());}
     let writable = apply || collect;
     let (pool, _lock) = open_for_command(writable).await?;
-    let request = if writable {
+    let request = if cash_cutover {
+        polycopy_engine::copytrading::shared_funding::capture_cash_cutover(&pool,account).await
+    } else if writable {
         capture_reconciliation(&pool, account).await
     } else {
         capture_reconciliation_read_only(&pool, account).await
@@ -292,7 +325,8 @@ async fn rebase_command(args: &[String]) -> Result<(), String> {
     let rpc = rpc_from_env()?;
     let adapter = adapter().await?;
     let progress = polycopy_engine::copytrading::funding_history::SqliteFundingProgress::new(pool.clone(), writable);
-    let proof = rpc.prove_funding_with_progress(request, &adapter, &progress).await?;
+    let proof = if request.cash_cutover { rpc.prove_cash_cutover(request,&adapter).await? }
+        else {rpc.prove_funding_with_progress(request, &adapter, &progress).await?};
     println!(
         "proof: anchor=block {} hash {} balance={} settlements={} zero_fill_attempts={}",
         proof.anchor().number,
@@ -301,9 +335,13 @@ async fn rebase_command(args: &[String]) -> Result<(), String> {
         proof.settlements().len(),
         proof.zero_fill_attempts().len(),
     );
+    if let Some(members)=proof.cash_members() {
+        let retained=sum_decimal(members.iter().filter(|m|m.attempt_id==m.owner_attempt_id).map(|m|m.retained.clone()).collect())?;
+        println!("cash classification: members={} included={} retained_cash={retained}",members.len(),members.iter().filter(|m|m.included).count());
+    }
     if apply {
         apply_reconciliation_evidence(&pool, &proof).await?;
-        println!("applied: new baseline committed and covered obligations retired; gate is ready");
+        println!("applied: new baseline committed; covered obligations retired and unresolved cash retained; gate is ready");
     } else if collect {
         println!("collected: verified history checkpoints persisted; baseline, cash obligations and admission unchanged");
     } else {
@@ -363,9 +401,11 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let result = match args.get(1).map(String::as_str) {
         Some("status") => status().await,
+        Some("cash-audit") => cash_audit_command(&args).await,
+        Some("retained-plan") => retained_plan_command(&args).await,
         Some("enroll") => enroll_command(&args).await,
         Some("maintenance") => maintenance_command(&args).await,
-        Some("rebase") => rebase_command(&args).await,
+        Some("rebase" | "cash-cutover") => rebase_command(&args).await,
         Some("health") => health_command(&args).await,
         Some("--help") | Some("-h") | None => {
             println!("{}", usage());

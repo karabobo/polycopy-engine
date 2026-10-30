@@ -109,7 +109,7 @@ impl Rpc {
                 .ok_or("block time overflow")?,
         })
     }
-    async fn funding_call(
+    pub(super) async fn funding_call(
         &self,
         url: &str,
         to: &str,
@@ -286,6 +286,7 @@ impl Rpc {
             settlements,
             transfer_evidence,
             zero_fill_attempts,
+            cash_members: None,
             verified_at_ms: chrono::Utc::now().timestamp_millis(),
         })
     }

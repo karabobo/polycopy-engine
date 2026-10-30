@@ -22,6 +22,8 @@ fn request() -> ReconciliationRequest {
         obligations: vec![],
         tracked_positions: BTreeMap::new(),
         inventory_digest: String::new(),
+        cash_cutover: false,
+        cutover_fees: BTreeMap::new(),
     }
 }
 struct QuietVenue;
@@ -984,3 +986,14 @@ async fn malformed_checkpoint_chain_is_invalidated_without_becoming_authority() 
 
 #[path = "funding_history_tests.rs"]
 mod historical_cases;
+
+#[cfg(test)]
+#[path = "funding_cutover_tests.rs"]
+mod cutover_cases;
+
+#[async_trait::async_trait]
+impl CashOrderReader for QuietVenue {
+    async fn cash_order(&self,_:&FundingBinding,_:&PreparedOrderEnvelope)->Result<CashOrderObservation,String> {
+        Err("no exact orders in legacy quiet fixture".into())
+    }
+}

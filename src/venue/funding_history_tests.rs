@@ -354,3 +354,61 @@ async fn long_collection_extends_to_a_fresh_finalized_tail_before_adoption() {
     );
     assert!(chrono::Utc::now().timestamp_millis() - proof.anchor().timestamp_ms < 120_000);
 }
+
+#[tokio::test]
+async fn cash_history_audit_is_independent_of_positions_but_never_authorizes_release() {
+    let (rpc, mut request) = historical_fills("BUY", "");
+    request.tracked_positions.insert("999".into(), "900".into());
+    let report = rpc.audit_cash_history(request).await.unwrap();
+    assert_eq!(report.balance, "71.5");
+    assert_eq!(report.orders.len(), 1);
+    assert_eq!(report.orders[0].settled_shares, "56");
+    assert_eq!(report.orders[0].settled_cash_delta, "-28.5");
+    assert_eq!(report.orders[0].status, "matched_nonzero");
+    assert!(!report.authorizes_baseline);
+    assert!(!report.authorizes_release);
+    assert!(!report.venue_checked);
+}
+
+#[tokio::test]
+async fn cash_history_audit_reports_mismatches_without_changing_accounted_quantities() {
+    let (rpc, mut request) = historical_fills("BUY", "");
+    request.obligations[0].filled_qty = "70".into();
+    let report = rpc.audit_cash_history(request).await.unwrap();
+    assert_eq!(report.orders[0].accounted_shares, "70");
+    assert_eq!(report.orders[0].settled_shares, "56");
+    assert_eq!(report.orders[0].status, "quantity_mismatch");
+    assert!(!report.authorizes_release);
+}
+
+#[tokio::test]
+async fn cash_history_audit_refuses_missing_cash_evidence_and_provider_failures() {
+    for failure in ["missing-transfer", "duplicate", "middle-error"] {
+        let (rpc, request) = historical_fills("BUY", failure);
+        assert!(rpc.audit_cash_history(request).await.is_err(), "{failure}");
+    }
+    for failure in ["wrong-chain", "fork", "ignored-hash", "unsupported-hash", "logs-error", "missing-transfer", "allowance"] {
+        assert!(rpc(failure).audit_cash_history(request()).await.is_err(), "{failure}");
+    }
+}
+
+#[tokio::test]
+async fn cash_history_audit_zero_matches_are_not_absence_proofs() {
+    let (rpc, mut request) = historical_fills("BUY", "");
+    // A different, correctly signed synthetic order with no matching logs.
+    request.obligations[0].envelope = envelope("SELL");
+    request.obligations[0].filled_qty = "0".into();
+    let report = rpc.audit_cash_history(request).await.unwrap();
+    assert_eq!(report.orders[0].status, "absence_unproven");
+    assert_eq!(report.orders[0].settled_shares, "0");
+    assert!(!report.authorizes_release);
+}
+
+#[tokio::test]
+async fn cash_history_audit_missing_fill_is_a_mismatch_not_settlement_clearance() {
+    let (rpc, request) = historical_fills("BUY", "missing-old-fill");
+    let report = rpc.audit_cash_history(request).await.unwrap();
+    assert_eq!(report.orders[0].settled_shares, "28");
+    assert_eq!(report.orders[0].status, "quantity_mismatch");
+    assert!(!report.authorizes_release);
+}

@@ -55,7 +55,16 @@ pub async fn renew_once_with<P: HealthProver>(
     let Some(request) = capture_health(pool, account).await? else {
         return Ok(RenewalOutcome::NotEnrolled);
     };
-    let proof = prover.prove(request).await?;
+    let proof = match prover.prove(request).await {
+        Ok(proof)=>proof,
+        Err(error)=>{
+            // A cash-generation account needs a fresh boundary after a failed
+            // observation. Legacy renewal retains its existing lease semantics.
+            sqlx::query("UPDATE shared_funding_accounts SET gate='reconcile',health_until_ms=0,revision=revision+1,reason='cash health proof failed; refresh required' WHERE account_id=? AND cash_cutover=1 AND gate='ready'")
+                .bind(account).execute(pool).await.map_err(|e|e.to_string())?;
+            return Err(error);
+        }
+    };
     Ok(if apply_health(pool, &proof).await? {
         RenewalOutcome::Renewed
     } else {

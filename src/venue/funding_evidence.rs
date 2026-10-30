@@ -17,6 +17,13 @@ use std::{
 mod protocol_tests;
 mod rpc;
 mod history;
+mod cash_audit;
+mod cutover;
+mod cutover_allocation;
+mod cutover_proof;
+pub use cutover_allocation::{allocate_cutover_cash, CutoverOrder, CutoverTreatment, CutoverCashAllocation, CutoverOrderAllocation};
+pub use cutover::{CashOrderObservation, CashOrderReader, VerifiedClosedOrderCash};
+pub use cash_audit::{CashHistoryAudit, CashOrderAudit};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FundingBinding {
@@ -56,6 +63,11 @@ pub struct ReconciliationRequest {
     /// Digest of the complete ledger inventory, including retained cash holds.
     #[serde(default)]
     pub inventory_digest: String,
+    #[serde(default)]
+    pub cash_cutover: bool,
+    /// Persisted decision fee parameters, captured with the inventory.
+    #[serde(default)]
+    pub cutover_fees: BTreeMap<i64, (String, u32, String)>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CashSettlement {
@@ -68,6 +80,15 @@ pub struct CashSettlement {
     pub fee: String,
     pub cash_delta: String,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CashCutoverMember {
+    pub attempt_id: i64,
+    pub owner_attempt_id: i64,
+    pub included: bool,
+    pub retained: String,
+    pub covered_qty: String,
+    pub covered_principal: String,
+}
 /// Only a completed verifier constructs this type; no JSON import or
 /// operator boolean can manufacture a settlement proof.
 #[derive(Debug, Serialize)]
@@ -78,6 +99,7 @@ pub struct VerifiedReconciliation {
     settlements: Vec<CashSettlement>,
     transfer_evidence: Vec<Value>,
     zero_fill_attempts: Vec<i64>,
+    cash_members: Option<Vec<CashCutoverMember>>,
     verified_at_ms: i64,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -110,6 +132,11 @@ impl VerifiedHealth {
     }
 }
 impl VerifiedReconciliation {
+    pub fn cash_members(&self) -> Option<&[CashCutoverMember]> { self.cash_members.as_deref() }
+    #[cfg(test)]
+    pub(crate) fn fixture_cutover(mut self, members: Vec<CashCutoverMember>) -> Self {
+        self.cash_members = Some(members); self
+    }
     pub fn request(&self) -> &ReconciliationRequest {
         &self.request
     }
@@ -152,6 +179,7 @@ impl VerifiedReconciliation {
             settlements,
             transfer_evidence: vec![],
             zero_fill_attempts: vec![],
+            cash_members: None,
             verified_at_ms: chrono::Utc::now().timestamp_millis(),
         }
     }

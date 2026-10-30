@@ -416,3 +416,281 @@ incomplete cash proof. Keep unresolved cash held and safety gates closed; a fail
 transaction must roll back completely. Re-run the whole-history dry run and
 review the resulting invariants before any separate resume/activation decision.
 This branch contains no repair command and performs no historical correction.
+
+## Retained-history feasibility before cash activation
+
+`funding_control retained-plan <account-id> --observed-balance <amount>` is an
+explicitly non-authoritative, read-only diagnostic. It requires no enrollment,
+RPC setting, engine lock or migration and rejects `--apply`. The balance is an
+unverified observation supplied for a scenario, never a new cash baseline.
+
+The report includes every finalized, unretired historical attempt. BUY principal
+comes from the stored signed maker amount, not the accounted partial-fill
+quantity. Identical signed order identities/payloads are counted once; a
+conflicting identity, malformed BUY payload or unresolved execution prevents a
+headroom estimate. Cancelled intents are terminal but do not retire their cash
+obligations. SELL history provides no speculative credit. Existing unretired
+debits and cash holds are reported separately to avoid silently equating them
+with signed principal. Account and token fields are checked for consistency;
+this diagnostic does not verify signatures, chain settlement or fee coverage.
+
+`signed_principal_only_headroom` is the scenario balance minus historical signed
+BUY principal, floored at zero, before fees and any additional obligations.
+It is not available funding. `fees_proven=false` and
+`authorizes_baseline=false` are unconditional. The diagnostic never changes lots,
+receipt accounting, holds, reconciliation checkpoints or safety gates. No
+NautilusTrader code, dependency or builder attribution is used.
+
+The owner-approved direction separates cash readiness from historical position
+attribution while retaining all unproven cash responsibilities and restricting
+SELL for affected assets. This command implements the feasibility step only;
+it does not implement a new baseline adoption path or change SELL behavior.
+An isolated historical-copy scenario found retained BUY principal greater than
+the separately observed cash balance, even before fees. Retain-everything
+activation would therefore provide no spendable capacity. Further work must
+prove the relevant historical cash settlements before removing their holds;
+no missing-position cleanup or balance decrease alone grants that release.
+Current strict reconciliation and startup behavior remain unchanged. Future
+cash-only adoption and asset isolation require their own regressions and proof
+binding before they can be enabled. No production activation is authorized by
+this report.
+
+
+### Independent cash-history diagnostic
+
+`funding_control cash-audit <account-id>` captures the existing enrolled ledger
+inventory read-only and scans its entire requested cash history through an agreed
+finalized anchor. It can be run on an enrolled isolated rehearsal copy without
+production enrollment. It does not instantiate the authenticated venue adapter,
+so a historical position discrepancy cannot prevent the chain audit from starting.
+Account/binding and quiescence checks at inventory capture remain in force.
+
+The scan reuses the existing two-provider canonical anchors, hash-pinned state
+negative control, exchange/collateral binding, complete transfer/balance checks,
+successful receipt checks, signed-order binding and segmented cash collection.
+Every segment boundary is rechecked after collection. Errors produce no report;
+no checkpoint, quantity, receipt, hold, epoch, lease or safety gate is written.
+The command rejects both `--apply` and `--collect` and takes no engine lock or
+migration. It needs the configured `POLYCOPY_FUNDING_RPC_URLS` but no signing key.
+
+The separate `CashHistoryAudit` type cannot be supplied to reconciliation apply.
+Each order is classified as `matched_nonzero`, `quantity_mismatch`, or
+`absence_unproven`. Zero matching events are never an independent no-fill proof.
+A matching quantity does not establish final order closure or permission to
+release cash. The output always has `venue_checked=false`,
+`authorizes_baseline=false` and `authorizes_release=false`; it is not a new
+spendable balance. It does not extend its anchor to current state or prove a
+manual-operation-free window. Existing activation and SELL behavior are unchanged.
+
+A bounded provider preflight on 2026-10-29 found Alchemy accepted a 10-block
+historical log request but refused the 100-block range used by the current
+scanner. The configured public dRPC endpoint returned HTTP 403 from both local
+and server probes. This is a time-specific access observation, not proof of
+missing chain data. The inspected inventory spans approximately 2.74 million
+blocks: four log filters require about 110,000 requests per provider at 100
+blocks, or about 1.1 million at 10 blocks, before receipt and state queries.
+Do not silently shrink the history or treat errors as empty results. Full
+cash-history success has not been established; usable independent providers and
+a practical complete-scan budget are still prerequisites.
+
+
+<a id="buy-latency-cutover-plan-proposed-not-implemented"></a>
+
+## BUY latency cash cutover (implemented, not activated)
+
+Objective: remove the synchronous collateral balance/allowance request from
+normal BUY admission. The dated 40-BUY sample had a 219.78 ms mean balance
+stage (218 ms median). That is a target saving, not a promise about end-to-end
+percentiles. Both FAK-first, including GTD fallback, and direct post-only retain
+original price limits, fixed shares and fee coverage.
+
+### First implementation slice
+
+Exact-order cash evidence and allocation are now implemented as library APIs;
+they are now connected to the opt-in cash cutover command and atomic apply path.
+`Rpc::prove_closed_order_cash` reads the authenticated exact order and each
+associated trade, then verifies successful canonical transaction receipts with
+both providers at a common anchor. It never requests `eth_getLogs`. Confirmed
+association coverage, maker/taker identity, signed limits, collateral transfers,
+receipt membership, 128 confirmations and a final closure/anchor recheck are
+required. Zero or pending/failed fills cannot produce this positive-fill proof.
+
+`allocate_cutover_cash` uses these proofs to exclude already-included cash from
+new reservations and retains the full signed BUY principal plus a supplied fee
+ceiling for unresolved orders. Fee ceilings are rounded up; absent ceilings
+withhold an available-cash estimate. Exact signed-envelope aliases share one
+liability owner; unsettled SELL proceeds grant no credit. The input cash and fee
+ceilings still need independent verification before adoption: allocation is not
+an authorizing proof and cannot be passed to existing reconciliation apply.
+
+Regression coverage includes both BUY routes and FAK fallback with a collateral
+reader that fails on any balance/allowance call. They submit successfully using
+the existing local ledger path. This establishes the available hot-path behavior,
+not successful cutover of the live account or measured live latency improvement.
+Atomic initialization, replay protection and startup/background integration are
+implemented by migration 0034 and the existing funding authority. This branch
+has not activated or changed production; no vendor source change or new hot-path
+network call is introduced.
+
+### Atomic cash generations and recovery
+
+`funding_control cash-cutover <account-id>` captures an enrolled, quiescent
+account through a read-only connection and proves a fresh pinned cash balance.
+`--apply` takes the engine lock and adopts the sealed evidence atomically.
+Positive fills use exact receipts; zero-fill release still needs the existing
+independent mature exact-hash absence proof. A failed/missing positive proof is
+retained, never treated as zero. Unresolved BUYs retain signed principal plus the
+persisted admission fee curve's conservative ceiling (rounded up to six decimals);
+post-only GTD has no taker fee. Missing taker fee metadata blocks adoption if the
+order cannot otherwise be covered. Unsettled SELLs create no spendable credit.
+The account open-order audit still requires no external or engine open orders.
+
+Migration 0034 stores a cash-mode marker and per-attempt members, canonical
+liability owners, retained amounts, covered watermarks and later observations.
+Only explicitly classified attempts replace their former debit/hold representation;
+unrelated holds remain. Current cash, generation, settlement identities, members
+and session/health are installed in one writer transaction. Capture/revision and
+freshness are rechecked after acquiring the lock and freshness again before commit.
+A failed transaction leaves the previous generation intact. Position lots are not
+changed by cutover; strict execution-side SELL checks remain.
+
+Identical or older covered receipts are cash no-ops. A larger receipt fact is
+persisted, closes admission and returns the attempt to the next proof inventory.
+A proof below that new observed watermark cannot reopen it as covered. Retained
+cash is never released merely because a callback arrived. After database reopen,
+restart invalidates the session/health as before. The startup prover selects cash
+verification for opted-in accounts and queries only uncovered/retained attempts;
+it does not repeat the global historical cash/position bootstrap.
+
+The off-path health loop attempts a short admission boundary after 60 seconds
+since the last cash proof only when the account is already quiescent. A healthy
+busy account keeps trading and renewing health. After lease expiry or a health
+veto, admission closes and existing work drains through the runner;
+non-quiescence or unavailable evidence defers reopening. Explicit
+operator maintenance remains closed. Cash-mode health checks include retained
+responsibilities in the expected cash floor; a failed check closes admission and
+requests a new boundary. Deposits/SELL credits become spendable only through a
+new verified baseline. This is periodic observation, not instant detection of
+manual activity. Legacy funding accounts retain their existing verifier and
+renewal behavior until an explicit cash cutover. The measured live latency gain
+and actual-account cutover rehearsal remain separate validation steps.
+
+### Local verification
+
+The completed FUND-06 slice passes `cargo test --all-features --locked`
+(852 tests with default test scheduling) and strict all-target/all-feature Clippy.
+Regressions cover transaction rollback, stale inventory, covered/late receipts,
+retained cash, read-only capture, database reopen, session recovery, external-cash
+health vetoes, canonical-anchor continuity and non-blocking periodic refresh.
+New API tests were committed failing before implementation; late-watermark,
+retention, health-floor and busy-refresh failures were reproduced at runtime.
+No actual-account cutover, live latency measurement or production write was made.
+
+### Reuse and actual gap
+
+`execute.rs` already selects shared local funds instead of the venue balance
+reader, including FAK fallback. `shared_funding.rs` already provides transactional
+account-wide reservations, idempotent receipt debits and process/health gates.
+These paths are reused. The legacy bootstrap imports every finalized unretired
+historical attempt and checks tracked positions before collecting cash history;
+the opt-in cash path replaces that bootstrap and subsequent baseline maintenance.
+
+The opt-in cutover separates cash state from historical lot attribution.
+It does not activate accounts automatically; this branch still requires review
+before integration and deployment. Full-history scanning and redemption/lot cleanup are removed from the
+latency project's critical path; the existing diagnostics remain optional.
+No new order form or third-party adapter is required.
+
+### Classify cash against one cutover anchor
+
+Inventory all engine attempts plus authenticated external open orders. Inventory
+is complete, but evidence retrieval targets individual relevant orders rather
+than scanning every intervening chain block. A timestamp or a database finalized
+flag alone does not establish that cash has already settled.
+
+| Order condition | Cash treatment at cutover | Evidence needed |
+|---|---|---|
+| Never submitted | No external debit; expire/discard old unsent work through existing lifecycle, or retain its local reservation | Durable submission boundary and existing atomic unsent cleanup |
+| Closed, all executions successfully settled at/before the balance anchor | Already included in opening cash; do not debit again | Exact-order closure plus complete settled executions, successful canonical receipts and fee/cash binding to the same account; compare settlement blocks with the balance anchor |
+| Resting or partially filled | Drain before the first cutover where practical; otherwise retain the remaining maximum cash responsibility including fees | Fresh exact-order state, confirmed settled portion and authenticated open-order inventory; do not subtract a settled portion twice |
+| Matched/mined but not confirmed, failed/retrying settlement, uncertain submission, or incomplete closure evidence | Retain an upper bound on cash that might still leave the anchor balance; query/recover before release | Exact order/settlement evidence; missing data never makes this zero |
+| Confirmed zero fill | No cash debit only after the existing independent no-fill requirements are met | Existing independent chain evidence; empty venue history is insufficient |
+| Historical lot mismatch with closed and fully settled cash | Leave position attribution unchanged; it does not recreate cash spending | Cash closure is independent; retain strict SELL checks and any existing safety gates |
+
+For the first cutover prefer an empty open-order set and no active submission.
+Do not add automatic cancellation just to satisfy this preference. If a bounded
+historical responsibility cannot be explained, retain it rather than replacing
+it with an arbitrary zero. If retained responsibilities consume all cash, report
+that specific inventory; do not silently fall back to assuming all history is
+settled. A confirmed settled partial fill alone does not prove the remaining
+order cannot execute.
+
+Opening available cash is anchored actual cash minus obligations that can still
+debit that cash. Venue allowance remains a separate spending ceiling. Historical
+settled debits are included in the opening cash already; never subtract all past
+signed BUY principal. For example, with anchor cash 100, an already-settled BUY
+of 30 and a still-pending maximum responsibility of 20, available cash is 80,
+not 50. If the pending 20 later settles, convert its hold into a debit so available
+cash remains 80 until a subsequent baseline incorporates that settlement.
+
+### Minimal implementation sequence
+
+1. **Cutover classification and evidence binding.** Add a read-only cutover
+   preview over the existing inventory/evidence interfaces, not another global
+   chain scanner. Bind each decision to exact attempt/order, settled cash and
+   fees, remaining responsibility and the common cash anchor. Report unresolved
+   cases individually. Keep existing no-fill and independent safety gates.
+2. **Atomic initialization and replay boundary.** Persist the cutover generation,
+   included settlement identities/accounted high-water marks and retained holds
+   together with the new baseline, using an additive migration if needed.
+   Recheck inventory/revision and evidence freshness after taking the writer
+   lock. Never use a blanket retirement UPDATE to implement partial coverage.
+   An identical old receipt is a no-op; genuinely new old-order facts trigger
+   recovery and cannot be discarded solely because their attempt predates the
+   cutover. Failure rolls back all initialization writes. Retry/restart preserves
+   the classification and does not charge old settled money again.
+3. **Background synchronization and recovery.** Reuse the health loop and local
+   admission branches. Observations may veto/reduce admission but cannot replace
+   the baseline while settlement inclusion is ambiguous. Initially refresh the
+   baseline at a short no-new-order boundary after draining in-flight work;
+   verify only responsibilities since the last cutover plus explicitly retained
+   older ones. Do not require a new historical bootstrap on each restart. Restart
+   still closes admission until the persisted boundary, pending work and fresh
+   account state have been checked. SELL credits and deposits become spendable
+   when incorporated in the refreshed baseline, not merely when observed.
+
+Manual transfers/trading use the same brief refresh boundary. Unexpected balance
+reductions restrict new BUY admission; a rising balance does not erase local
+pending debits. This is background synchronization, not a hidden synchronous
+balance query on each BUY. External activity can occur between observations,
+so this does not claim instantaneous detection. An insufficient-funds rejection
+requests background refresh; an uncertain network result follows existing lookup
+and recovery rules rather than an automatic resubmit.
+
+### Regression and acceptance cases
+
+| Case | Expected result |
+|---|---|
+| Two lanes each request 60 from 100 | Only one reservation succeeds |
+| Anchor 100, old settled spend 30, pending hold 20 | Available 80; old spend is not charged again |
+| Pending 20 becomes confirmed debit 20 | Hold-to-debit conversion leaves available 80 |
+| New anchor 80 includes that debit | Retire only the covered debit; available stays 80 |
+| Partial fill, late fill, fee enrichment, FAK fallback, retained cancel obligation | Each cash responsibility counted once; no early release or quantity/price expansion |
+| Old receipt replay before/after restart | No repeated debit, no position change introduced by cash bootstrap |
+| Transaction failure or inventory change during capture/apply | No partially installed baseline or lost hold; fresh retry required |
+| Deposit/withdrawal overlaps a local fill | No balance-based guess that the fill was included; use the refresh boundary |
+| Invalid/expired health or ambiguous submission | Existing closure/recovery behavior; no silent synchronous balance fallback |
+| Both BUY strategies and FAK fallback with an instrumented balance reader | Zero balance/allowance network calls from successful local admission paths |
+
+Implement failing regressions first through existing execution, reconciliation
+and CLI seams. Then run all-feature locked tests and strict Clippy, rehearse on
+an isolated ledger, and review before any separately authorized deployment or
+activation. Compare same-strategy first-execution samples before/after: balance
+request count and duration, local reservation cost, total excluding tick_wait,
+and tick_wait separately. Do not count skipped orders as latency wins or add
+queue twice. Acceptance is removal of the roughly 220 ms balance stage without
+new hot-path network waits; actual total and queue benefits are measured later.
+
+This plan changes no production data and authorizes no historical position
+correction. Full-history RPC capacity is not itself the deliverable. Baseline adoption is available through the reviewed transactional tool path in
+this branch; production use still requires separate deployment/activation approval.
