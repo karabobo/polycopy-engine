@@ -772,3 +772,36 @@ new hot-path network waits; actual total and queue benefits are measured later.
 This plan changes no production data and authorizes no historical position
 correction. Full-history RPC capacity is not itself the deliverable. Baseline adoption is available through the reviewed transactional tool path in
 this branch; production use still requires separate deployment/activation approval.
+
+
+### Request-scoped initialization acceleration
+
+The cash-cutover path can fetch a complete authenticated account trade inventory
+once, index it by exact maker/taker order identity, and reuse positive mature
+closure evidence during the request. Orders without such evidence keep the
+existing order-detail/retained-obligation and independent zero-fill paths. An
+empty history never proves zero fill. Pagination failures, cursor loops and
+conflicting trade IDs reject the snapshot. The account binding is checked before
+fetching it.
+
+After processing all obligations the verifier fetches a second independent full
+trade inventory. Every included order that used the index must retain identical
+trade content and closure. Equal shares alone are insufficient. Only then does
+it perform the existing fresh anchor, balance, allowance and authenticated venue
+audit and return evidence for atomic installation. No partial index or progress
+record can release cash.
+
+The RPC transport cache belongs to one proof invocation and distinguishes provider,
+method and complete parameters. It reuses successful non-null receipts, fixed
+block-number responses and canonical hash-pinned calls. It does not cache errors,
+nulls, latest/finalized tags or chain IDs. The final anchor continuity and current
+balance audits use the original uncached transport. Another proof/restart gets a
+new cache. This changes initialization cost, not the BUY hot path, financial
+obligations, schema or execution policy.
+
+Local gate for `12c3acc`: 895 all-feature locked Rust tests and strict all-target
+Clippy passed. The first full run hit a pre-existing loopback retry-test socket
+`WouldBlock`; an unchanged full rerun with default scheduling passed. Regression
+commits precede implementation; the coordinator additionally reproduced acceptance
+of a changed final trade at unchanged quantity and fixed it. Actual-account
+rehearsal results are separate from these local gates.
