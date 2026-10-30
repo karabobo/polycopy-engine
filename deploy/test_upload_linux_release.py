@@ -66,6 +66,12 @@ class UploadTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.module.prepare(self.build)
 
+    def test_check_only_has_no_remote_side_effects(self):
+        result = subprocess.run(['python3', str(SCRIPT), str(self.build), '--check-only'], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b'Linux execution not tested', result.stdout)
+        self.assertFalse((self.root / 'releases').exists())
+
     def test_failed_probe_never_reports_ready(self):
         p = self.rel / 'lock_probe'
         p.write_text('#!/bin/sh\nexit 1\n')

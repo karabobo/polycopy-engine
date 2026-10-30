@@ -362,3 +362,43 @@ Migration 0034 is additive but changes the authority used by the new binary.
 Do not run an older binary against an activated cash-mode database: it does not
 understand retained members. Rollback requires the pre-activation backup and the
 existing financial reconciliation/rollback procedure, not just a binary switch.
+
+## Local Linux artifact upload (FUND-10)
+
+Build with `deploy/local-linux-build.sh <reviewed-full-commit> <absolute-output-dir>`.
+The build checks ELF architecture, required glibc symbol versions and the commit
+carrier. These are static checks, not proof that the binaries have run on Linux.
+Review dynamic dependencies against the target host separately.
+
+Before any authorized upload, validate the exact artifact bundle locally:
+
+```sh
+python3 deploy/upload-linux-release.py <absolute-output-dir> --check-only
+```
+
+After separate deployment authorization, omit `--check-only` to upload to the
+fixed execution host. The uploader saves `COMMIT` and `SHA256SUMS` at the release
+root and the 13 binaries under `target/release`. It atomically creates a new
+`releases/<full-commit>` directory and refuses an existing directory (including
+an incomplete prior upload). It never overwrites/deletes a release, switches
+`current`, starts services, changes configuration or touches the database.
+Failed uploads remain for diagnosis; do not bypass the existing-directory check.
+
+The remote check verifies all checksums and invokes **only `lock_probe` with no
+arguments**, in an empty environment. Its reviewed entry point prints
+`usage: lock_probe <lock-path>` and exits 2 before accessing any lock or database.
+This checks Linux loader/basic execution compatibility of that probe; it does
+not prove engine startup, venue access or trading behavior. Do not use generic
+`--help` probes on trading binaries: some entry points do not implement them.
+`probe.log` remains in the version directory. Local script tests use synthetic
+executables and do not count as Linux ELF execution evidence.
+
+Only after successful upload/checks may an authorized operator atomically switch
+`current` to that exact version. Then follow the migration/configuration and
+paused-fuse warmup procedure; trading resume remains a separate operation.
+A PR merge may introduce a different commit: build and record the chosen reviewed
+release commit explicitly, rather than relabelling artifacts with a new hash.
+
+As of this preparation, no Linux ELF execution probe has been run: the local
+host has no Linux runtime. The upload-time probe is ready, but requires the
+separately authorized upload; it is not a completed production verification.
