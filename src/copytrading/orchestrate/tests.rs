@@ -6732,6 +6732,8 @@ async fn cutover_goal_both_buy_routes_and_fak_fallback_use_no_balance_rpc() {
         sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.execution_strategy',?) WHERE id=?")
             .bind(strategy).bind(id).execute(&db.pool).await.unwrap();
         fallback_pricing_enroll(&db,"100").await;
+        sqlx::query("UPDATE shared_funding_accounts SET cash_cutover=1 WHERE account_id=1")
+            .execute(&db.pool).await.unwrap();
         let venue=if mode=="fak-fallback" {FakeVenue::no_fak_then_fill(Decimal::ZERO)} else if mode=="fak-fill" {FakeVenue::succeeding(Decimal::from(5))} else {FakeVenue::succeeding(Decimal::ZERO)};
         *venue.best_ask_override.lock().unwrap()=Some(Ok(Decimal::new(49,2)));
         let result=execute_one_intent(&db,&NoHotPathCollateral,&venue,&venue,&EmptyHistory,id,Utc::now()).await.unwrap();
