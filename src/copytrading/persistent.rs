@@ -3017,6 +3017,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn venue_cash_restart_cannot_submit_a_prepared_order_before_refresh() {
+        let db = TestDb::new().await;
+        seed_base(&db).await;
+        sqlx::query("UPDATE accounts SET venue_cash_cache_enabled=1 WHERE id=1")
+            .execute(&db.pool).await.unwrap();
+        let now = Utc::now();
+        let (intent, attempt) = seed_attempt(&db, "cash-restart", "1", now + chrono::Duration::seconds(60)).await;
+        assert_eq!(reserve_budget_and_mark_submitting(&db, &cfg(), intent, attempt, now).await,
+            Err(PersistentError::AdmissionClosed));
+        let status:String = sqlx::query_scalar("SELECT status FROM order_attempts WHERE id=?")
+            .bind(attempt).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(status, "prepared");
+        let count:i64 = sqlx::query_scalar("SELECT COUNT(*) FROM persistent_budget_reservations")
+            .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
     async fn fuse_opened_before_the_marker_prevents_budget_reservation_and_submit_transition() {
         let db = TestDb::new().await;
         seed_base(&db).await;
