@@ -499,6 +499,7 @@ impl CashOrderReader for HistoricalVenue {
     async fn cash_order(&self, b: &FundingBinding, e: &PreparedOrderEnvelope) -> Result<CashOrderObservation, String> {
         let mut v = ChangedVenue { base: ClosedVenue {env:self.base.env.clone()}, failure:self.failure }.cash_order(b,e).await?;
         if self.failure == "history-unrelated" { v.trades[0].taker_order_id = "unrelated".into(); }
+        if self.failure == "budget-improvement" { v.trades[0].size = Decimal::from(10); }
         if self.failure == "history-recent" { v.trades[0].last_update = chrono::Utc::now(); }
         v.order = None;
         Ok(v)
@@ -556,5 +557,19 @@ async fn cash_cutover_history_accepts_expired_partial_gtd_but_not_unexpired_gtd(
         let proof=rpc.prove_cash_cutover(r,&HistoricalVenue {base:ClosedVenue {env},failure:"partial-maker"}).await.unwrap();
         assert_eq!(proof.cash_members().unwrap()[0].included,expired);
         assert_eq!(proof.cash_members().unwrap()[0].retained,if expired {"0"} else {"28"});
+    }
+}
+
+
+#[tokio::test]
+async fn cash_cutover_legacy_budget_buy_allows_price_improvement_but_not_budget_overrun() {
+    let now=chrono::Utc::now().timestamp();
+    let env=budget_fak("10");
+    for overrun in [false,true] {
+        let rpc=Rpc {transport:Arc::new(DirectRpc {inner:SettlementRpc {base:FakeRpc {failure:"",now},env:env.clone(),bad_transfer:false,wrong_exchange:false,fill_amounts:Some((5_000_000,if overrun {2_750_000} else {2_500_000}))}}),endpoints:vec!["https://synthetic-a".into(),"https://synthetic-b".into()]};
+        let anchor=Anchor {number:102,hash:format!("0x{:064x}",102),timestamp_ms:(now-5)*1000};
+        let result=rpc.prove_closed_order_cash(&binding(),&env,&anchor,&HistoricalVenue {base:ClosedVenue {env:env.clone()},failure:"budget-improvement"}).await;
+        if overrun {assert!(result.is_err(),"a better price never permits spending above the signed budget");}
+        else {let p=result.expect("budget BUY may acquire more shares at a better price"); assert_eq!(p.shares(),Decimal::from(10));assert_eq!(p.principal(),Decimal::from(5));}
     }
 }
