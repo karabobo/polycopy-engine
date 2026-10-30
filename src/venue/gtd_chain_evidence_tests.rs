@@ -243,12 +243,55 @@ async fn rpc_http_failure_retains_status_without_exposing_endpoint_or_body() {
         let (mut socket, _) = listener.accept().unwrap();
         let mut request = [0; 4096];
         let _ = socket.read(&mut request).unwrap();
-        socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 11\r\nConnection: close\r\n\r\nsecret-body").unwrap();
+        socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 11\r\nConnection: close\r\n\r\nsecret-body").unwrap();
     });
     let transport = HttpTransport(reqwest::Client::new());
     let error = transport.call(&url, "eth_getTransactionReceipt", json!([])).await.unwrap_err();
     server.join().unwrap();
-    assert!(error.contains("HTTP 429"), "{error}");
+    assert!(error.contains("HTTP 403"), "{error}");
     assert!(!error.contains("private-key"));
     assert!(!error.contains("secret-body"));
+}
+
+#[tokio::test]
+async fn rpc_read_retries_rate_limit_but_remains_bounded() {
+    use std::io::{Read, Write};
+    for succeeds in [true, false] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let server = std::thread::spawn(move || {
+            let mut count = 0;
+            while !server_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut request = [0; 4096];
+                let _ = socket.read(&mut request).unwrap();
+                count += 1;
+                let (status, body) = if succeeds && count == 2 {
+                    ("200 OK", r#"{"jsonrpc":"2.0","id":1,"result":{"status":"0x1"}}"#)
+                } else { ("429 Too Many Requests", "{}") };
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+            count
+        });
+        let transport = HttpTransport(reqwest::Client::new());
+        let started = std::time::Instant::now();
+        let result = transport.call(&url, "eth_getTransactionReceipt", json!([])).await;
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let count = server.join().unwrap();
+        if succeeds {
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(count, 2);
+            assert!(started.elapsed() >= Duration::from_secs(1));
+        } else {
+            assert!(result.unwrap_err().contains("HTTP 429"));
+            assert_eq!(count, 3);
+        }
+    }
 }
