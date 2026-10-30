@@ -337,3 +337,19 @@ The cache-ready state alone never enables trading. Cancellation stops the worker
 without releasing obligations. A disabled cache keeps the previous fuse-open
 startup rejection. This does not change an already-running runner's fuse-stop
 behavior or enable PERF-03.
+
+### Real-process paused-startup acceptance
+
+`tests/paused_startup_process.rs` launches the actual `copy_persistent` child
+binary, with a temporary SQLite ledger, a pending synthetic BUY, synthetic
+credentials and a loopback HTTP CLOB fixture. It requires at least three observed
+balance requests and adopted snapshots while the child stays alive; the fuse
+and pending intent remain unchanged and no order attempt or non-balance CLOB
+request is allowed. Forced child termination must release the engine lock.
+
+This is a native debug-build process test, not a production or cross-built Linux
+release execution claim. `POLYCOPY_DEBUG_CLOB_HOST` is compiled only into debug
+builds and accepts only HTTP IP-loopback origins with explicit ports. Release
+builds do not read it and retain the fixed production CLOB host. No signing,
+identity, startup or fuse check is bypassed by the fixture. The test clears the
+child environment and never uses real credentials or production data.

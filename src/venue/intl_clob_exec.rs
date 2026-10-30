@@ -28,6 +28,29 @@ use crate::venue::{
 };
 
 const CLOB_HOST: &str = "https://clob.polymarket.com";
+// Test-only routing for debug binaries. Release builds never read this override.
+#[cfg(debug_assertions)]
+fn debug_clob_host(raw: &str) -> Result<&str, CopyAdapterError> {
+    let invalid = || CopyAdapterError::ClientInitialization(
+        polymarket_client_sdk_v2::error::Error::validation(
+            "debug CLOB endpoint must be HTTP loopback with an explicit port",
+        ),
+    );
+    let url = reqwest::Url::parse(raw).map_err(|_| invalid())?;
+    if url.scheme() != "http"
+        || !matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
+        || url.port().is_none_or(|port| port == 0)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(raw)
+}
+
 const PRIVATE_KEY_ENV: &str = "POLYCOPY_CLOB_PRIVATE_KEY";
 const API_KEY_ENV: &str = "POLYCOPY_CLOB_L2_API_KEY";
 const API_SECRET_ENV: &str = "POLYCOPY_CLOB_L2_API_SECRET";
@@ -60,6 +83,15 @@ pub(crate) struct AuthenticatedIdentity {
 
 impl IntlClobCopyAdapter {
     pub async fn from_env() -> Result<Self, CopyAdapterError> {
+        #[cfg(debug_assertions)]
+        let debug_host = std::env::var("POLYCOPY_DEBUG_CLOB_HOST").ok();
+        #[cfg(debug_assertions)]
+        let host = match debug_host.as_deref() {
+            Some(raw) => debug_clob_host(raw)?,
+            None => CLOB_HOST,
+        };
+        #[cfg(not(debug_assertions))]
+        let host = CLOB_HOST;
         let systemd_secrets = load_systemd_secret_credential()?;
         let lookup = |name: &str| match &systemd_secrets {
             // When started by systemd, secret material must come exclusively
@@ -73,7 +105,7 @@ impl IntlClobCopyAdapter {
             .map_err(|_| CopyAdapterError::InvalidPrivateKey)?
             .with_chain_id(Some(POLYGON));
 
-        let unauthenticated = Client::new(CLOB_HOST, Config::default())
+        let unauthenticated = Client::new(host, Config::default())
             .map_err(CopyAdapterError::ClientInitialization)?;
         let credentials = match credential_source_from_lookup(&lookup)? {
             CredentialSource::Existing {
@@ -857,5 +889,23 @@ mod tests {
             error,
             CopyAdapterError::DuplicateSystemdCredentialName { .. }
         ));
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod debug_endpoint_tests {
+    use super::debug_clob_host;
+
+    #[test]
+    fn debug_endpoint_only_accepts_explicit_http_loopback() {
+        for allowed in ["http://127.0.0.1:12345", "http://[::1]:12345/"] {
+            assert!(debug_clob_host(allowed).is_ok());
+        }
+        for denied in ["https://example.invalid", "http://example.invalid:12345",
+            "http://127.0.0.1:0", "http://127.0.0.1", "http://127.0.0.1:12345/path",
+            "http://user@127.0.0.1:12345", "http://127.0.0.1:12345/?q=1",
+            "https://127.0.0.1:12345", "http://127.0.0.1:12345/#fragment"] {
+            assert!(debug_clob_host(denied).is_err(), "accepted {denied}");
+        }
     }
 }
