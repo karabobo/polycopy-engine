@@ -269,6 +269,8 @@ async fn rpc_read_retries_rate_limit_but_remains_bounded() {
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 };
+                // Accepted sockets can inherit the listener nonblocking mode on macOS.
+                socket.set_nonblocking(false).unwrap();
                 socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 let mut request = [0; 4096];
                 let _ = socket.read(&mut request).unwrap();
