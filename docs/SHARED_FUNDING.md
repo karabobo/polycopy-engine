@@ -538,7 +538,9 @@ nor treats exhausted retries as zero-fill evidence.
 For bounded isolated rehearsals, `observe_funding` installs a task-scoped
 `FundingProgressObserver`; normal execution remains silent. Events report
 start/completed/error/cancelled, monotonic elapsed times, obligation ordinal and
-total, RPC provider index/method, and rate-limit backoff attempt/delay. They omit
+total, RPC provider index/method, order-detail and trade-page ordinal/timing, and
+rate-limit backoff attempt/delay. Parent stage durations include child work: do
+not add obligation/closed-cash/RPC times together, or add backoff to RPC time. They omit
 account, token, order, transaction, endpoint and error-body data. A flushed JSONL
 observer preserves completed stages and the last started operation if the process
 is killed; cancelling the future emits explicit cancelled stages. These are

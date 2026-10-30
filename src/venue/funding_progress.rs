@@ -211,6 +211,17 @@ pub(super) async fn backoff(attempt: u32, seconds: u64) {
         .await;
 }
 
+pub(super) async fn trade_page<T, E, F: Future<Output = Result<T, E>>>(
+    index: usize,
+    future: F,
+) -> Result<T, E> {
+    PAGE.scope(
+        index,
+        measure_funding_stage(FundingStage::VenueTradePage, future),
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,15 +258,4 @@ mod tests {
             .unwrap()
             .contains("sensitive"));
     }
-}
-
-pub(super) async fn trade_page<T, E, F: Future<Output = Result<T, E>>>(
-    index: usize,
-    future: F,
-) -> Result<T, E> {
-    PAGE.scope(
-        index,
-        measure_funding_stage(FundingStage::VenueTradePage, future),
-    )
-    .await
 }
