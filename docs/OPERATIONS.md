@@ -399,6 +399,11 @@ paused-fuse warmup procedure; trading resume remains a separate operation.
 A PR merge may introduce a different commit: build and record the chosen reviewed
 release commit explicitly, rather than relabelling artifacts with a new hash.
 
-As of this preparation, no Linux ELF execution probe has been run: the local
-host has no Linux runtime. The upload-time probe is ready, but requires the
-separately authorized upload; it is not a completed production verification.
+The 834ae93 release passed the upload-time Linux lock_probe check (see
+RELEASES). This is basic execution evidence, not a successful engine warmup.
+
+**Current paused-startup limitation:** copy_persistent checks ensure_fuse_clear
+before initializing the venue cash worker. With an operator-paused fuse it
+exits rather than warming the cache. Do not clear the fuse just to make warmup
+succeed; the worker-level paused-refresh test does not cover this startup path.
+The controlled activation workflow remains blocked on this startup integration.

@@ -11,6 +11,33 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 834ae93 — 2026-10-31 03:25 CST (FUND-10 staged; trading remains paused)
+
+- Owner approved controlled deployment/cache validation without trading resume.
+  Built reviewed main `834ae93a202c685f4db9bc213914f730c996cf2c` locally with
+  locked all-feature Linux x86_64/glibc 2.35 settings; no server compilation.
+- Uploaded all 13 binaries with retained COMMIT/SHA256SUMS; server checksums and
+  the no-argument lock_probe execution passed. Atomically switched current.
+- Pre-migration backup: `polycopy-20261030T192232Z-pre-fund10-0038.sqlite`,
+  schema 33, integrity ok. Rehearsed config apply on an isolated copy first:
+  no differences in original table columns. Applied additive migrations
+  0034–0038 and enabled venue cash cache (2s refresh, 10s maximum age) using
+  copy_config_apply with the engine lock. Original leaders, policies, runtime
+  limits and fuse retained. No shared-funding enrollment or RPC activation.
+- **Startup validation blocked:** the existing `ensure_fuse_clear` call in
+  copy_persistent precedes cache worker initialization. Starting with the
+  operator fuse paused exits before creating any cache state. The worker-level
+  paused-fuse test does not validate this startup path. No fuse was cleared.
+- Persistent service remains stopped; notifier and book sampler were not
+  started. Cache is configured but not initialized, healthy or operational.
+  No trading was resumed and no latency benefit was measured. Next work is a
+  separately reviewed startup path that permits cache warmup while admission
+  remains paused, not removal of the financial safety gate.
+- Local protected preparation files and apply logs remain in the server's
+  `fund10-preflight-20261031` directory under the ledger directory. No credentials
+  or order artifacts were added to Git. Do not restore the old schema backup
+  over subsequent trading; no database rollback was performed here.
+
 ## e47e223 — 2026-10-26 14:13 (`main` through PR #28; trading resumed)
 
 - **Authorization and source:** owner explicitly authorized deployment and
