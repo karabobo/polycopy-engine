@@ -61,10 +61,14 @@ in [PR #10](https://github.com/karabobo/polycopy-engine/pull/10).
 
 Owner: Codex; branch `codex/fund06-current-cash`, base reviewed main `fc977c4`.
 Implementation verified locally: historical-detail 404 and missing-fee refusal
-were reproduced in separate failing-test commits before fixes. Full gate: 885
+were reproduced in separate failing-test commits before fixes. Full gate: 886
 tests passed; strict Clippy passed. The BUY no-balance-call acceptance covers
-FAK fill, FAK-to-GTD fallback and direct post-only. Isolated account rehearsal
-is in progress; no deployment, activation or production write.
+FAK fill, FAK-to-GTD fallback and direct post-only. Isolated account rehearsal passed the venue audit but full proof stopped on
+an `eth_getTransactionReceipt HTTP error`; no baseline was applied. Actual-account
+apply/replay/reopen verification remains incomplete. This generic error does not
+establish rate limiting or missing historical coverage. Next: verify the failing
+RPC request in isolation and rerun the bounded rehearsal, without expanding into
+historical position reconstruction. No deployment, activation or production write.
 Reuse the existing current-balance baseline, reservations and replay guards.
 Remove historical order-detail availability as a prerequisite when authenticated
 trade evidence and exact mature receipts establish covered cash. Do not infer
