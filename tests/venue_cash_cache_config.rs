@@ -404,3 +404,45 @@ async fn a12_the_block_does_not_mutate_the_persisted_schedule() {
     assert_eq!(algorithm, "hash_mod_lane_count");
     assert_eq!(lanes, 3, "the venue cash cache must not change the lane schedule");
 }
+
+/// A12: the panel preview explains the change, and it explains it as the
+/// change it is: where BUY admission money comes from.
+#[tokio::test]
+async fn a12_the_panel_preview_explains_the_cache_change() {
+    use polycopy_engine::copytrading::ops::edit::describe_changes;
+    let pool = temp_pool("preview").await;
+    let old = parse_unified(&unified_json("")).expect("an old config file must still parse");
+    let new = parse_unified(&unified_json(
+        r#", "venue_cash_cache": {"enabled": true, "refresh_interval_seconds": 2, "max_snapshot_age_seconds": 10}"#,
+    ))
+    .expect("a valid block must be accepted");
+    apply_trading_config(
+        &pool,
+        &old.trading_config(),
+        SIGNING_ADDRESS,
+        &ConfigApplyOptions::default(),
+    )
+    .await
+    .expect("apply");
+    let before = load_live_config(&pool).await.expect("live config");
+    apply_trading_config(
+        &pool,
+        &new.trading_config(),
+        SIGNING_ADDRESS,
+        &ConfigApplyOptions::default(),
+    )
+    .await
+    .expect("apply");
+    let after = load_live_config(&pool).await.expect("live config");
+    let changes = describe_changes(&before, &after, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
+    assert!(
+        changes
+            .iter()
+            .any(|change| change.text.contains("场地现金缓存") && change.text.contains("启用")),
+        "the preview must explain the opt-in: {changes:?}"
+    );
+    assert!(
+        !changes.iter().any(|change| change.text.contains("没有任何改动")),
+        "the preview must not claim that nothing changed"
+    );
+}

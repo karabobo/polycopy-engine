@@ -694,3 +694,13 @@ new hot-path network waits; actual total and queue benefits are measured later.
 This plan changes no production data and authorizes no historical position
 correction. Full-history RPC capacity is not itself the deliverable. Baseline adoption is available through the reviewed transactional tool path in
 this branch; production use still requires separate deployment/activation approval.
+
+## FUND-10 venue cash alternative
+
+[Venue cash cache](VENUE_CASH_CACHE_IMPLEMENTATION.md) and
+[ADR 0003](adr/0003-venue-cash-authority-for-latency.md) define the opt-in
+venue-authoritative alternative. It removes synchronous BUY collateral reads
+without requiring RPC history proofs. An account cannot enable it while enrolled
+in shared funding; there is no automatic conversion. Additive migrations
+0036–0038 install configuration, receipt watermarks and confirmation progress,
+but do not enable the mode. Deployment and activation remain separate operations.

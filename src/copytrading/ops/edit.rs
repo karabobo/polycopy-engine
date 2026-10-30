@@ -28,7 +28,7 @@ use super::{
     checks::{Level, FUNDER_ENV, SIGNATURE_TYPE_ENV},
     env_file::EnvFile,
     labels::{duration_zh, leader_field_rows, short_address},
-    live_config::{load_live_config, LiveAccount, LiveConfig},
+    live_config::{load_live_config, LiveAccount, LiveConfig, LiveVenueCashCache},
 };
 use crate::copytrading::{
     apply_trading_config,
@@ -443,6 +443,37 @@ pub fn describe_changes(
                 "账户 {}：并发在途上限 {} → {}，重启后生效；分片规则不变",
                 account.label, display(previous), display(account.max_inflight_orders)
             )));
+        }
+        // The venue cash cache changes where BUY admission money comes
+        // from, so the preview says so explicitly.
+        let previous_cache = before.accounts.iter().find(|old| old.id == account.id)
+            .and_then(|old| old.venue_cash_cache.as_ref());
+        let current_cache = account.venue_cash_cache.as_ref();
+        let enabled_of = |cache: Option<&LiveVenueCashCache>| {
+            cache.map(|value| value.enabled).unwrap_or(false)
+        };
+        if enabled_of(previous_cache) != enabled_of(current_cache) {
+            let display = |value: bool| if value { "启用" } else { "停用" };
+            changes.push(change(Level::Warn, format!(
+                "账户 {}：场地现金缓存 {} → {}，BUY 改为按账户级快照准入，重启后生效；\
+                 单笔上限、滚动预算与熔断不变",
+                account.label,
+                display(enabled_of(previous_cache)),
+                display(enabled_of(current_cache)),
+            )));
+        } else if let (Some(previous_cache), Some(current_cache)) = (previous_cache, current_cache) {
+            if previous_cache.refresh_interval_seconds != current_cache.refresh_interval_seconds
+                || previous_cache.max_snapshot_age_seconds != current_cache.max_snapshot_age_seconds
+            {
+                changes.push(change(Level::Warn, format!(
+                    "账户 {}：场地现金缓存刷新 {}s/{}s → {}s/{}s（刷新间隔/最大快照年龄）",
+                    account.label,
+                    previous_cache.refresh_interval_seconds.unwrap_or(2),
+                    previous_cache.max_snapshot_age_seconds.unwrap_or(10),
+                    current_cache.refresh_interval_seconds.unwrap_or(2),
+                    current_cache.max_snapshot_age_seconds.unwrap_or(10),
+                )));
+            }
         }
     }
     for leader in &after.leaders {

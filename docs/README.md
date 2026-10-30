@@ -13,7 +13,7 @@ production state. Operations still require the authorization in AGENTS.
 | Vocabulary | [CONTEXT](../CONTEXT.md) | Shared domain terms |
 | Implementation intent | [Blueprint](COPY_ENGINE_BLUEPRINT.md) | Execution intent and financial correctness; phase labels organize the design |
 | Execution lanes | [Concurrency](CONCURRENT_EXECUTION.md) | Runner design and residual risks; old shadow-funding reviews are historical |
-| BUY collateral latency work | [Venue cash cache plan](VENUE_CASH_CACHE_IMPLEMENTATION.md), [ADR 0003](adr/0003-venue-cash-authority-for-latency.md) | Opt-in venue snapshots/pending spend; replaces RPC activation as latency prerequisite; implementation pending |
+| BUY collateral latency work | [Venue cash cache plan](VENUE_CASH_CACHE_IMPLEMENTATION.md), [ADR 0003](adr/0003-venue-cash-authority-for-latency.md) | Opt-in venue snapshots/pending spend; replaces RPC activation as latency prerequisite; implemented, integration review; not deployed or activated |
 | Shared funds and strategy versions | [Shared funding](SHARED_FUNDING.md) | Module contract, evidence requirements and deferred activation |
 | Signal ingestion | [Dual activity](DUAL_ACTIVITY_EXECUTION.md) | WS/REST groups, receipt members, execution claims and durable planning |
 | Pending signal research | [Pending-first study](PENDING_SIGNAL_DESIGN.md), [target-window results and ambiguity reduction](PENDING_SIGNAL_LONG_REPORT.md) | Proposed decoding/dedup/failure boundaries, complete-group association and read-only evidence; not executable policy |

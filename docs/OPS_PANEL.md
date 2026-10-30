@@ -101,3 +101,14 @@ shows the stored value. Changes apply at the next engine start and do not alter
 shard mapping. Migration 0035 is additive; deployment is not funding activation.
 The option has effect only with shared funding. Existing cash limits and gates
 remain authoritative. This branch has not been deployed.
+
+## FUND-10 venue cash configuration
+
+The optional `account.venue_cash_cache` block round-trips through the unified
+configuration and its change preview. `enabled` defaults to false; refresh
+interval defaults to 2 seconds and maximum snapshot age to 10 seconds. Enabling
+requires a separate owner-authorized configuration/restart operation; merging
+or migrating this code does not enable it. Existing caps, budgets and fuse
+remain unchanged. Runtime cache diagnostics in the separate panel process are
+not included in this release; local process identity must not be interpreted
+as the engine's health.
