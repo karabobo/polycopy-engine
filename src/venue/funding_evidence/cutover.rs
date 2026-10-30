@@ -170,7 +170,7 @@ fn historical_closure(
 ) -> Result<Closure, String> {
     use polymarket_client_sdk_v2::clob::types::TraderSide;
     let signed = verify_envelope_binding(env, binding)?;
-    let margin = crate::copytrading::persistent::GTD_SETTLEMENT_MARGIN_MINUTES * 60_000;
+    let margin = crate::venue::execution_contract::GTD_SETTLEMENT_MARGIN_MINUTES * 60_000;
     match env.order_type.as_str() {
         "FAK" => {} // Immediate-or-cancel cannot leave a resting remainder.
         "GTD" => {

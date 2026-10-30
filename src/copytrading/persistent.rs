@@ -1513,7 +1513,7 @@ pub async fn resolve_operator_confirmed_no_fill(
 
 /// The settlement margin a GTD must clear before any recovery path may treat
 /// its history as final.
-pub const GTD_SETTLEMENT_MARGIN_MINUTES: i64 = 30;
+pub use crate::venue::execution_contract::GTD_SETTLEMENT_MARGIN_MINUTES;
 
 fn parse_gtd_time(raw: &str) -> Result<DateTime<Utc>, PersistentError> {
     DateTime::parse_from_rfc3339(raw)

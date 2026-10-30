@@ -31,6 +31,9 @@
 //! these names, so existing call sites continue to compile unchanged.
 //! The canonical definitions live here.
 
+/// Settlement maturity shared by recovery and cash-baseline evidence.
+pub const GTD_SETTLEMENT_MARGIN_MINUTES: i64 = 30;
+
 use std::fmt;
 
 use rust_decimal::Decimal;
