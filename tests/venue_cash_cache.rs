@@ -1237,3 +1237,73 @@ async fn review_legacy_older_partial_replay_cannot_lower_cash_baseline() {
     let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM venue_cash_pending_spends").fetch_one(&pool).await.unwrap();
     assert_eq!(count,0,"legacy partial then full replay must not recreate covered cash");
 }
+
+
+struct ReviewHistory(Vec<AccountTrade>);
+#[async_trait::async_trait]
+impl StrictTradeHistoryReader for ReviewHistory {
+    async fn trades_for_token_between(&self, _: &OutcomeTokenId, _: chrono::DateTime<chrono::Utc>, _: chrono::DateTime<chrono::Utc>) -> Result<Vec<AccountTrade>, StrictTradeHistoryError> { Ok(self.0.clone()) }
+}
+fn review_trade(order: &str, price: &str, qty: &str) -> AccountTrade {
+    AccountTrade { trade_id:format!("trade-{order}"),taker_order_id:order.into(),token_id:OutcomeTokenId::from_str("900001").unwrap(),side:AccountTradeSide::Buy,price:d(price),size:d(qty),match_time:chrono::Utc::now(),role:AccountTradeRole::Taker,status:AccountTradeStatus::Confirmed,maker_orders:vec![] }
+}
+#[tokio::test]
+async fn fix_confirmation_queue_rotates_past_sixteen_unresolved_orders_after_reopen() {
+    let mut pool=temp_pool("fair-queue").await;
+    let intent=seed(&pool,true).await;
+    venue_cash_cache::bootstrap(&pool,1,chrono::Utc::now().timestamp_millis()).await.unwrap();
+    for i in 1..=17 {
+        let id:i64=sqlx::query_scalar("INSERT INTO order_attempts(intent_id,attempt_number,envelope_json,status,requested_qty,venue_order_id) VALUES(?,?,'{}','finalized','40',?) RETURNING id")
+            .bind(intent).bind(i).bind(format!("queue-{i}")).fetch_one(&pool).await.unwrap();
+        let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        venue_cash_cache::record_spend_with_conn(&mut tx,1,id,intent,Some(&format!("queue-{i}")),d("20"),d("1")).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    let history=ReviewHistory(vec![review_trade("queue-17","0.5","40")]);
+    venue_cash_cache::worker::confirm_outstanding_once(&pool,1,&history).await.unwrap();
+    let path:String=sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name='main'").fetch_one(&pool).await.unwrap();
+    pool.close().await; pool=open_and_migrate(path).await.unwrap();
+    venue_cash_cache::worker::confirm_outstanding_once(&pool,1,&history).await.unwrap();
+    let value:String=sqlx::query_scalar("SELECT confirmed_usdc FROM venue_cash_pending_spends WHERE venue_order_id='queue-17'").fetch_one(&pool).await.unwrap();
+    assert_eq!(d(&value),d("20"),"unknown fees and missing history must not starve later orders");
+    let held:i64=sqlx::query_scalar("SELECT COUNT(*) FROM venue_cash_pending_spends WHERE covered_usdc='0'").fetch_one(&pool).await.unwrap();
+    assert_eq!(held,17,"rotating the queue releases no cash");
+}
+#[tokio::test]
+async fn fix_maker_receipt_uses_its_signed_attempt_price() {
+    let pool=temp_pool("maker-signed").await;
+    let intent=seed(&pool,true).await;
+    let attempt=seed_attempt(&pool,intent,"maker-signed").await;
+    sqlx::query("UPDATE copy_intents SET planned_price='0.51',execution_price_usdc='0.49',planned_fee_usdc='0' WHERE id=?").bind(intent).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE order_attempts SET envelope_json=? WHERE id=?").bind(r#"{"order_type":"GTD","price":"0.48"}"#).bind(attempt).execute(&pool).await.unwrap();
+    let receipt=polycopy_engine::venue::OrderReceipt::new(d("40"),d("40"),d("40"),d("0")).unwrap();
+    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    venue_cash_cache::record_receipt_spend_with_conn(&mut tx,intent,attempt,&receipt,d("0")).await.unwrap();tx.commit().await.unwrap();
+    let principal:String=sqlx::query_scalar("SELECT principal_usdc FROM venue_cash_pending_spends WHERE attempt_id=?").bind(attempt).fetch_one(&pool).await.unwrap();
+    assert_eq!(d(&principal),d("19.2"));
+}
+#[tokio::test]
+async fn fix_confirmed_fak_fee_retires_only_with_later_snapshot() {
+    let pool=temp_pool("confirmed-fee").await;
+    let intent=seed(&pool,true).await;
+    let attempt=seed_attempt(&pool,intent,"fee-order").await;
+    sqlx::query("UPDATE copy_intents SET planned_price='0.5', planned_fee_usdc='2',taker_fee_rate='0.1',taker_fee_exponent=1 WHERE id=?").bind(intent).execute(&pool).await.unwrap();
+    let receipt=polycopy_engine::venue::OrderReceipt::new(d("40"),d("40"),d("40"),d("0")).unwrap().with_executed_principal(d("20")).unwrap();
+    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    venue_cash_cache::record_receipt_spend_with_conn(&mut tx,intent,attempt,&receipt,d("0")).await.unwrap();tx.commit().await.unwrap();
+    let before=venue_cash_cache::issue_snapshot_request(&pool,1).await.unwrap();
+    let history=ReviewHistory(vec![review_trade("fee-order","0.5","40")]);
+    venue_cash_cache::worker::confirm_outstanding_once(&pool,1,&history).await.unwrap();
+    let (fee,confirmed):(String,String)=sqlx::query_as("SELECT fee_usdc,confirmed_usdc FROM venue_cash_pending_spends WHERE attempt_id=?").bind(attempt).fetch_one(&pool).await.unwrap();
+    assert_eq!(d(&fee),d("1"),"actual computed fee, not the reservation ceiling");
+    assert_eq!(d(&confirmed),d("21"),"confirmed exact fills cover principal plus computed fee");
+    venue_cash_cache::adopt_snapshot(&pool,1,&before,d("79"),d("79"),chrono::Utc::now().timestamp_millis()).await.unwrap();
+    let covered:String=sqlx::query_scalar("SELECT covered_usdc FROM venue_cash_pending_spends WHERE attempt_id=?").bind(attempt).fetch_one(&pool).await.unwrap();assert_eq!(d(&covered),d("0"));
+    let after=venue_cash_cache::issue_snapshot_request(&pool,1).await.unwrap();
+    venue_cash_cache::adopt_snapshot(&pool,1,&after,d("79"),d("79"),chrono::Utc::now().timestamp_millis()).await.unwrap();
+    let Some(CacheAdmission::Ready(view))=admission(&pool,1,None,chrono::Utc::now().timestamp_millis()).await else {panic!("ready")};assert_eq!(view.available,d("79"));
+    venue_cash_cache::worker::confirm_outstanding_once(&pool,1,&history).await.unwrap();
+    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    venue_cash_cache::record_receipt_spend_with_conn(&mut tx,intent,attempt,&receipt,d("40")).await.unwrap();tx.commit().await.unwrap();
+    let Some(CacheAdmission::Ready(view))=admission(&pool,1,None,chrono::Utc::now().timestamp_millis()).await else {panic!("ready")};assert_eq!(view.available,d("79"));
+}
