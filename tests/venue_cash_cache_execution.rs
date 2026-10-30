@@ -524,7 +524,9 @@ async fn fallback_after_locked_cash_change(stale: bool) {
         .bind(id).execute(&pool).await.unwrap();
     warm_cache(&pool,"100","100").await;
     let mut c=claimed(id);c.existing_decision=Some((d("40"),d("0.5"),d("20")));
-    let mut lock=pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let path:String=sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name='main'").fetch_one(&pool).await.unwrap();
+    let writer=open_and_migrate(path).await.unwrap();
+    let mut lock=writer.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let task_pool=pool.clone();
     let task=tokio::spawn(async move {
         polycopy_engine::copytrading::execute::reprice_fixed_share_buy_after_no_fak(&task_pool,&NoCollateralReader::new(Duration::ZERO),&c,d("0.48")).await
