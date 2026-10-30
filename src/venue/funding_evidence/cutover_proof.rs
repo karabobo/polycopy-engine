@@ -77,10 +77,10 @@ impl Rpc {
                 covered_qty: "0".into(),
                 covered_principal: "0".into(),
             };
-            if let Ok(proof) = self
+            let closed_cash = self
                 .prove_closed_order_cash(&request.binding, env, &anchor, venue)
-                .await
-            {
+                .await;
+            if let Ok(proof) = &closed_cash {
                 member.included = true;
                 member.covered_qty = proof.shares().to_string();
                 member.covered_principal = proof.principal().to_string();
@@ -106,7 +106,10 @@ impl Rpc {
                         request
                             .cutover_fees
                             .get(&obligation.attempt_id)
-                            .ok_or("unresolved BUY lacks a persisted fee ceiling")?;
+                            .ok_or_else(|| format!(
+                                "unresolved BUY lacks a persisted fee ceiling; cash evidence: {}",
+                                closed_cash.as_ref().err().map(String::as_str).unwrap_or("unavailable")
+                            ))?;
                     crate::venue::fees::TakerFees {
                         rate: amount(rate)?,
                         exponent: *exponent,
