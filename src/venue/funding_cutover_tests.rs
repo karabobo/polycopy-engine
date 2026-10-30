@@ -108,6 +108,10 @@ impl CashOrderReader for ChangedVenue {
     ) -> Result<CashOrderObservation, String> {
         let mut v = self.base.cash_order(b, e).await?;
         match self.failure {
+            "better-price" => {
+                v.order.as_mut().unwrap().size_matched = Decimal::from(70);
+                v.trades[0].size = Decimal::from(70);
+            }
             "partial-maker" => {
                 v.order.as_mut().unwrap().size_matched = Decimal::from(28);
                 v.order.as_mut().unwrap().status = serde_json::from_value(json!("CANCELED")).unwrap();
@@ -571,5 +575,23 @@ async fn cash_cutover_legacy_budget_buy_allows_price_improvement_but_not_budget_
         let result=rpc.prove_closed_order_cash(&binding(),&env,&anchor,&HistoricalVenue {base:ClosedVenue {env:env.clone()},failure:"budget-improvement"}).await;
         if overrun {assert!(result.is_err(),"a better price never permits spending above the signed budget");}
         else {let p=result.expect("budget BUY may acquire more shares at a better price"); assert_eq!(p.shares(),Decimal::from(10));assert_eq!(p.principal(),Decimal::from(5));}
+    }
+}
+
+
+#[tokio::test]
+async fn cash_cutover_share_target_fak_accounts_actual_better_price_fills() {
+    let now=chrono::Utc::now().timestamp();let env=envelope("BUY");
+    assert!(env.buy_shares_exact);
+    for detail_present in [true,false] {
+        let rpc=Rpc {transport:Arc::new(DirectRpc {inner:SettlementRpc {base:FakeRpc {failure:"",now},env:env.clone(),bad_transfer:false,wrong_exchange:false,fill_amounts:Some((35_000_000,14_000_000))}}),endpoints:vec!["https://synthetic-a".into(),"https://synthetic-b".into()]};
+        let anchor=Anchor {number:102,hash:format!("0x{:064x}",102),timestamp_ms:(now-5)*1000};
+        let proof=if detail_present {
+            rpc.prove_closed_order_cash(&binding(),&env,&anchor,&ChangedVenue {base:ClosedVenue {env:env.clone()},failure:"better-price"}).await
+        } else {
+            rpc.prove_closed_order_cash(&binding(),&env,&anchor,&HistoricalVenue {base:ClosedVenue {env:env.clone()},failure:"better-price"}).await
+        }.expect("a FAK BUY share target is not a bound on actual fills below its limit price");
+        assert_eq!(proof.shares(),Decimal::from(70));
+        assert_eq!(proof.principal(),Decimal::from(28));
     }
 }
