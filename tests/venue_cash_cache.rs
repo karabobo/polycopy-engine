@@ -701,6 +701,25 @@ async fn a05_a_partial_cumulative_spend_is_retired_in_parts() {
         .await
         .expect("confirmation");
     drop(conn);
+
+    // An older callback arriving afterwards is still a no-op: it must never
+    // lower the confirmed amount.
+    let mut conn = pool.acquire().await.expect("connection");
+    venue_cash_cache::record_confirmation_with_conn(&mut conn, 1, attempt_id, d("10"), 1)
+        .await
+        .expect("late stale confirmation");
+    drop(conn);
+    let confirmed: String = sqlx::query_scalar(
+        "SELECT confirmed_usdc FROM venue_cash_pending_spends WHERE attempt_id = ?",
+    )
+    .bind(attempt_id)
+    .fetch_one(&pool)
+    .await
+    .expect("confirmed");
+    assert_eq!(
+        confirmed, "20",
+        "an older confirmation must not lower the confirmed amount"
+    );
     let fourth = venue_cash_cache::issue_snapshot_request(&pool, 1)
         .await
         .expect("issue");

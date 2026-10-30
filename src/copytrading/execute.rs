@@ -80,6 +80,12 @@ where
             return Ok(Some(ExecutionOutcome::Expired));
         }
         SizingOutcome::AdmissionClosed => return Ok(None),
+        SizingOutcome::CashCacheNotReady(_) => {
+            // The venue cash cache is cold or stale. The intent stays
+            // runnable; the background worker refreshes it. This is not a
+            // rejection and it must not become a fuse.
+            return Ok(None);
+        }
         SizingOutcome::Rejected(reason) => {
             reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
             return Ok(Some(ExecutionOutcome::Rejected(reason)));
@@ -249,6 +255,14 @@ pub enum SizingOutcome {
     /// persisted and the intent stays runnable for a later round. Callers
     /// must return `NotAdmitted`, never a reason to latch the fuse.
     AdmissionClosed,
+    /// The opt-in venue cash cache could not admit this order right now
+    /// (cold, stale, or owned by a previous process generation).
+    ///
+    /// This is recoverable and it is *not* a fault: the background worker
+    /// refreshes the cache, and the caller must wake it. The executor must
+    /// never fall back to a synchronous venue read here, and the runner must
+    /// not latch the fuse for an ordinary cache staleness.
+    CashCacheNotReady(&'static str),
     Rejected(&'static str),
     RejectedDetail(String),
 }
@@ -546,6 +560,26 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                 Err(message) => return Err(ExecuteError::Database(message)),
             };
             let available_collateral = if let Some(view) = local_funds { view.available } else {
+            // FUND-10: the opt-in venue cash cache replaces the synchronous
+            // collateral read. A cold, stale or errored cache is a
+            // recoverable not-admitted outcome: the executor never falls
+            // back to a venue request on this path.
+            let mut cash_conn = pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?;
+            let cash_admission = super::venue_cash_cache::admission_with_conn(
+                &mut cash_conn,
+                claimed.account_id,
+                Some(claimed.intent_id),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .map_err(ExecuteError::Database)?;
+            drop(cash_conn);
+            match cash_admission {
+                Some(super::venue_cash_cache::CacheAdmission::Ready(view)) => view.available,
+                Some(super::venue_cash_cache::CacheAdmission::NotReady(reason)) => {
+                    return Ok(SizingOutcome::CashCacheNotReady(reason.as_str()));
+                }
+                None => {
             let balance_span = super::timing::span(super::timing::Stage::Balance);
             let strict_collateral = match balance_reader.collateral_balance_strict().await {
                 Ok(balance) => balance,
@@ -582,6 +616,8 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             )
             .await?;
             candidate_collateral.available
+                }
+            }
             };
             available_for_fees = available_collateral;
             // A marketable BUY is denominated by the CLOB maker-side USDC
@@ -817,6 +853,13 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             drop(admission_span);
             return Ok(SizingOutcome::AdmissionClosed);
         }
+        AdmissionReverification::CashCacheNotReady(reason) => {
+            tx.rollback()
+                .await
+                .map_err(|error| ExecuteError::Database(error.to_string()))?;
+            drop(admission_span);
+            return Ok(SizingOutcome::CashCacheNotReady(reason));
+        }
         AdmissionReverification::Refused(reason) => {
             tx.rollback()
                 .await
@@ -991,6 +1034,26 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
         Err(message) => return Err(ExecuteError::Database(message)),
     };
     let available = if let Some(view)=local_funds {view.available} else {
+    // FUND-10: the no-FAK maker fallback uses the same venue cash cache as
+    // the first sizing pass, so it also makes no collateral request. A cold
+    // or stale cache refuses the fallback instead of falling back to a
+    // synchronous venue read.
+    let mut cash_conn = pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?;
+    let cash_admission = super::venue_cash_cache::admission_with_conn(
+        &mut cash_conn,
+        claimed.account_id,
+        Some(claimed.intent_id),
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    .map_err(ExecuteError::Database)?;
+    drop(cash_conn);
+    match cash_admission {
+        Some(super::venue_cash_cache::CacheAdmission::Ready(view)) => view.available,
+        Some(super::venue_cash_cache::CacheAdmission::NotReady(reason)) => {
+            return Ok(SizingOutcome::CashCacheNotReady(reason.as_str()));
+        }
+        None => {
     let balance_span = super::timing::span(super::timing::Stage::Balance);
     let collateral = match balance_reader.collateral_balance_strict().await {
         Ok(value) => value,
@@ -1016,6 +1079,8 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
     )
     .await?;
     (collateral.min(allowance) - other_reserved).max(Decimal::ZERO)
+        }
+    }
     };
     if budget > available {
         return Ok(SizingOutcome::Rejected(
@@ -1381,6 +1446,10 @@ enum AdmissionReverification {
     Admitted,
     Refused(&'static str),
     AdmissionClosed,
+    /// FUND-10: the venue cash cache could not admit right now. Nothing was
+    /// written and the intent stays runnable; the background worker
+    /// refreshes the cache. It is not a fault and must not latch the fuse.
+    CashCacheNotReady(&'static str),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1409,6 +1478,29 @@ async fn reverify_admission(
             let state = if let Some(view) = local {
                 super::funds::CollateralState {snapshot_min:view.baseline-view.debit,reserved_by_others:view.held,available:view.available}
             } else {
+            // FUND-10: the venue cash cache is re-derived *here*, inside the
+            // very transaction that persists the decision. Its freshness is
+            // re-checked after the write lock was acquired, so a lock wait
+            // that crosses the maximum snapshot age refuses the order
+            // instead of admitting it against an expired observation.
+            match super::venue_cash_cache::admission_with_conn(
+                &mut **conn,
+                claimed.account_id,
+                Some(claimed.intent_id),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .map_err(ExecuteError::Database)?
+            {
+                Some(super::venue_cash_cache::CacheAdmission::Ready(view)) => super::funds::CollateralState {
+                    snapshot_min: view.snapshot_min,
+                    reserved_by_others: view.held,
+                    available: view.available,
+                },
+                Some(super::venue_cash_cache::CacheAdmission::NotReady(reason)) => {
+                    return Ok(AdmissionReverification::CashCacheNotReady(reason.as_str()));
+                }
+                None => {
             let Some((balance, allowance, read_sequence)) = collateral_read else {
                 return Err(ExecuteError::Database(
                     "a BUY admission must carry its venue collateral read".to_owned(),
@@ -1423,6 +1515,8 @@ async fn reverify_admission(
                 read_sequence,
             )
             .await?
+                }
+            }
             };
             let required = planned_principal + planned_fee;
             if required > state.available {
@@ -2130,6 +2224,21 @@ pub(crate) async fn finalize_receipt_with_conn(
 
     let delta = (receipt.filled_qty() - accounted_so_far).max(Decimal::ZERO);
     let new_accounted = accounted_so_far + delta;
+
+    // FUND-10: the durable pending spend of this receipt is written in the
+    // very same transaction as the receipt accounting and the reservation
+    // transition. A repeated receipt adds nothing, so it creates no second
+    // debit, and the amount stays held until an authenticated exact-trade
+    // confirmation and a later venue snapshot retire it.
+    super::venue_cash_cache::record_receipt_spend_with_conn(
+        conn,
+        intent_id,
+        attempt_id,
+        receipt,
+        accounted_so_far,
+    )
+    .await
+    .map_err(ExecuteError::Database)?;
 
     if delta > Decimal::ZERO {
         let lot_delta = match side {
