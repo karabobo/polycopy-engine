@@ -729,3 +729,57 @@ async fn cutover_rpc_cache_is_scoped_provider_bound_and_excludes_volatile_null_r
     base.cash_proof_scope().call(&base.endpoints[0],"eth_getBlockByNumber",json!(["0x10",false])).await.unwrap();
     assert_eq!(transport.0.lock().unwrap().len(),12,"fresh final audit and next request bypass old cache");
 }
+
+#[tokio::test]
+async fn cash_cutover_zero_fallback_reuses_fixed_blocks_without_releasing_unproven_cash() {
+    struct ZeroBoundaryRpc {
+        inner: Rpc,
+        fixed_reads: std::sync::atomic::AtomicUsize,
+        head_reads: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl RpcTransport for ZeroBoundaryRpc {
+        async fn call(&self, url: &str, method: &str, params: Value) -> Result<Value, String> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if method == "eth_blockNumber" {
+                self.head_reads.fetch_add(1, SeqCst);
+                return Ok(json!({"jsonrpc":"2.0","id":1,"result":"0x200"}));
+            }
+            if method == "eth_getBlockByNumber" && params[0] == "0x180" {
+                self.fixed_reads.fetch_add(1, SeqCst);
+                // This historical boundary predates submission: absence is unproven.
+                return Ok(json!({"jsonrpc":"2.0","id":1,"result":{
+                    "number":"0x180","hash":format!("0x{:064x}",384),"timestamp":"0x0"
+                }}));
+            }
+            self.inner.transport.call(url, method, params).await
+        }
+    }
+    let env = envelope("BUY");
+    let transport = Arc::new(ZeroBoundaryRpc {
+        inner: direct_rpc(&env, chrono::Utc::now().timestamp()),
+        fixed_reads: Default::default(), head_reads: Default::default(),
+    });
+    let rpc = Rpc { transport: transport.clone(), endpoints: transport.inner.endpoints.clone() };
+    let mut r = request();
+    r.cash_cutover = true;
+    for id in 1..=2 {
+        let mut order = env.clone();
+        let mut raw: Value = serde_json::from_str(&order.signed_order_json).unwrap();
+        raw["order"]["salt"] = json!(100 + id);
+        rehash_envelope(&mut order, raw);
+        r.obligations.push(CashObligation {
+            attempt_id: id, intent_id: id, envelope: order,
+            filled_qty: "0".into(), debit: "0".into(), submitted_ms: 1000, mature_after_ms: 2000,
+        });
+        r.cutover_fees.insert(id, ("0.1".into(), 1, "0.01".into()));
+    }
+    let proof = rpc.prove_cash_cutover(r, &ClosedVenue { env }).await.unwrap();
+    for member in proof.cash_members().unwrap() {
+        assert!(!member.included);
+        assert!(member.retained.parse::<Decimal>().unwrap() >= Decimal::from(28));
+    }
+    use std::sync::atomic::Ordering::SeqCst;
+    assert_eq!(transport.head_reads.load(SeqCst), 2, "volatile heads stay fresh");
+    assert_eq!(transport.fixed_reads.load(SeqCst), 1, "one fixed boundary read per proof scope");
+}
