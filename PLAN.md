@@ -15,7 +15,7 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 
 | ID | Task / completion evidence | State | Owner | Branch / PR | Relevant reference / ADR |
 |---|---|---|---|---|---|
-| FUND-06 | Remove synchronous BUY balance reads (~220 ms observed); reuse local reservations and implement a bounded cash cutover | Merged to main via PR #30 (`54cbb09`): atomic cash generations (migration 0034), covered-receipt replay guard, retained obligations, cash-cutover dry-run/apply and startup/background recovery. 852 tests passed with default scheduling; strict Clippy passed. Periodic refresh waits for idle without blocking healthy GTD work. Actual-account rehearsal/activation and measured live savings remain pending; PERF-03 subsequently merged via PR #31; not deployed or activated; production unchanged | Codex | `codex/funding-cash-cutover` / [PR #30](https://github.com/karabobo/polycopy-engine/pull/30) | [BUY latency cutover plan](docs/SHARED_FUNDING.md#buy-latency-cutover-plan-proposed-not-implemented) |
+| FUND-06 | Remove synchronous BUY balance reads (~220 ms observed); reuse local reservations and implement a bounded cash cutover | Merged to main via PR #30 (`54cbb09`): atomic cash generations (migration 0034), covered-receipt replay guard, retained obligations, cash-cutover dry-run/apply and startup/background recovery. 852 tests passed with default scheduling; strict Clippy passed. Periodic refresh waits for idle without blocking healthy GTD work. Current-cash activation unblock assigned to Codex (`codex/fund06-current-cash`, base `fc977c4`): remove historical detail dependency using authenticated terminal trade evidence plus existing exact receipts; retain unresolved cash, test BUY balance-call count, then isolated rehearsal. Actual-account activation and measured live savings remain pending; PERF-03 subsequently merged via PR #31; not deployed or activated; production unchanged | Codex | `codex/funding-cash-cutover` / [PR #30](https://github.com/karabobo/polycopy-engine/pull/30) | [BUY latency cutover plan](docs/SHARED_FUNDING.md#buy-latency-cutover-plan-proposed-not-implemented) |
 | EXEC-05 | Prevent premature GTD accounting: polling, recovery and cancel confirmation require settled fill evidence; retain unresolved obligations and restart idempotency. Historical correction is design only | Merged to main via PR #29 (6cd1172); failing regressions reproduced before fixes; complete maker settlement gates polling/recovery/cancel confirmation, retains unresolved obligations and restart idempotency. 826 tests, strict Clippy and PR CI passed; historical correction remains a proposal. Not deployed; production unchanged | Codex | `fix/gtd-settlement-accounting` / [PR #29](https://github.com/karabobo/polycopy-engine/pull/29) | [Shared funding](docs/SHARED_FUNDING.md) |
 | OPS-04 | Owner-authorized deploy and trading resume of reviewed main `e47e223`; preserve risk settings and existing venue-balance funding path | Completed: deployed `e47e223` and resumed at 14:13 CST on 2026-10-26; schema 33, single engine and feed recovery verified. Existing funding/strategy configuration preserved; no fresh-fill timing sample yet | Codex | `codex/deploy-main-20261026` | [Operations](docs/OPERATIONS.md), [releases](RELEASES.md) |
 | OPS-01 | Decide rollback procedure for migration 0023; verify binary/schema compatibility rather than assuming a symlink rollback | Owner decision needed | Owner; implementation unassigned | | [Concurrency](docs/CONCURRENT_EXECUTION.md) |
@@ -56,6 +56,23 @@ other former status text remains in Git history at `4f714e5:docs/STATUS.md`.
 RESEARCH-01 includes the old small-trade analysis before changing minimum trade
 size. Archived setting requests require current verification. DOC-01 was merged
 in [PR #10](https://github.com/karabobo/polycopy-engine/pull/10).
+
+## FUND-06 current-cash activation unblock (2026-10-30)
+
+Owner: Codex; branch `codex/fund06-current-cash`, base reviewed main `fc977c4`.
+Reuse the existing current-balance baseline, reservations and replay guards.
+Remove historical order-detail availability as a prerequisite when authenticated
+trade evidence and exact mature receipts establish covered cash. Do not infer
+zero fill from missing history, retire unresolved obligations, alter lots, or
+change runtime risk limits. No deployment or production changes.
+
+Acceptance: first reproduce historical-detail 404 with available paginated
+trades; verify incomplete/pending/conflicting evidence retains obligations;
+cover FAK and expired GTD, old-receipt replay and restart; demonstrate zero
+synchronous collateral reads in both BUY strategies with shared funding active.
+Run full tests and strict Clippy, then repeat isolated account cutover/apply/
+reopen verification. Live latency savings remain unmeasured until authorized
+activation. Do not expand this work into historical position reconstruction.
 
 ## BUY latency implementation sequence
 
