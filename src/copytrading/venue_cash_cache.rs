@@ -1034,7 +1034,10 @@ pub async fn record_receipt_spend_with_conn(
     ).bind(attempt_id).fetch_optional(&mut *conn).await.map_err(db)?;
     let (previous_principal, previous_fee) = match prior {
         Some((principal, fee)) => (parse_decimal(&principal)?, parse_decimal(&fee)?),
-        None if accounted_filled_qty >= filled => (principal_total, fee_total),
+        // An older partial replay must not establish a smaller legacy cash
+        // baseline that a later identical full replay could debit again.
+        None if accounted_filled_qty > filled => return Ok(()),
+        None if accounted_filled_qty == filled => (principal_total, fee_total),
         // A legacy receipt lacks a cash watermark. If new shares arrive, keep
         // their entire observed cash responsibility rather than guessing the
         // old execution price. Identical legacy replay above adds no debit.
