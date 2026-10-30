@@ -115,7 +115,7 @@ impl Rpc {
                     settlements.push(settlement);
                 }
             } else if amount(&obligation.filled_qty)? == Decimal::ZERO
-                && measured(FundingStage::ZeroFill, self.cutover_zero(&request.binding, obligation, &anchor))
+                && measured(FundingStage::ZeroFill, scoped.cutover_zero(&request.binding, obligation, &anchor))
                     .await
                     .is_ok()
             {
