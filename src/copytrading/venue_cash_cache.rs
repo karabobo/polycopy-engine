@@ -584,6 +584,22 @@ async fn held_amount_with_conn(
     Ok(total)
 }
 
+/// The money this account's cache still holds, when it is non-zero.
+///
+/// Turning the cache off hands BUY admission back to the synchronous venue
+/// read, which knows nothing about pending spends or in-flight
+/// reservations. Closing is therefore only allowed when nothing is held;
+/// the caller refuses the change otherwise. A hold clears when its order is
+/// terminal and a snapshot issued after its confirmation has covered it --
+/// never on a timer and never by a manual number.
+pub async fn held_before_close_with_conn(
+    conn: &mut SqliteConnection,
+    account_id: i64,
+) -> Result<Option<Decimal>, String> {
+    let held = held_amount_with_conn(conn, account_id, None).await?;
+    Ok(if held > Decimal::ZERO { Some(held) } else { None })
+}
+
 /// Records a new confirmed spending fact for one attempt.
 ///
 /// `principal_delta` and `fee_delta` are the *new* money this fact adds.

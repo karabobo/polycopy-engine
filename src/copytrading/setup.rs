@@ -443,6 +443,24 @@ pub async fn apply_trading_config(
             }
         }
     }
+    // Closing the cache is checked by the program, not left to the runbook:
+    // the synchronous path it hands control back to ignores pending spends.
+    let currently_enabled: Option<i64> =
+        sqlx::query_scalar("SELECT venue_cash_cache_enabled FROM accounts WHERE id=?")
+            .bind(account_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(ConfigError::Database)?;
+    let will_be_enabled = matches!(venue_cash_cache, Some((true, _, _)));
+    if currently_enabled == Some(1) && !will_be_enabled {
+        if let Some(held) =
+            super::venue_cash_cache::held_before_close_with_conn(&mut tx, account_id)
+                .await
+                .map_err(|reason| ConfigError::Database(sqlx::Error::Protocol(reason)))?
+        {
+            return Err(ConfigError::VenueCashCacheCloseBlocked(held.normalize().to_string()));
+        }
+    }
     // The opt-in switch and its two freshness settings are account-level
     // runtime policy, applied and exported again with the rest of the
     // account. An absent block clears them, which keeps the declarative
@@ -1091,6 +1109,8 @@ pub enum ConfigError {
     /// shared (chain-funded) authority. Two funding authorities for one
     /// account are refused; the enrolled account is never migrated.
     VenueCashCacheConflictsWithSharedFunding,
+    /// The cache still holds money, so it may not be closed yet.
+    VenueCashCacheCloseBlocked(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -1131,6 +1151,12 @@ impl fmt::Display for ConfigError {
             Self::InvalidVenueCashCache(reason) => {
                 write!(formatter, "invalid venue_cash_cache settings: {reason}")
             }
+            Self::VenueCashCacheCloseBlocked(held) => write!(
+                formatter,
+                "venue_cash_cache cannot be turned off while it still holds {held} USDC \
+                 (pending spends or in-flight BUY reservations). Drain open work and wait \
+                 until a venue snapshot has covered every confirmed spend, then retry"
+            ),
             Self::VenueCashCacheConflictsWithSharedFunding => write!(
                 formatter,
                 "venue_cash_cache cannot be enabled for an account that is enrolled in shared \
