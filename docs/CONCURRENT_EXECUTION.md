@@ -322,6 +322,32 @@ guards the ledger invariant rather than a driver bug.
 
 `execution_schedule.lane_count` is the switch. Startup already refuses to run
 when the schedule changed while non-terminal work exists, so the change has
-to be made while the account is drained, and the engine restarted. There is
-no runtime knob: changing the lane count mid-flight would strand the
-shard assignment of in-flight intents.
+to be made while the account is drained, and the engine restarted. Lane count
+cannot change mid-flight because that would strand shard assignments. The
+PERF-03 account option below bounds active work separately, without resharing
+existing intents; it is also read only at startup.
+
+## PERF-03 opt-in bounded independent work
+
+`account.max_inflight_orders` in Trading Config is an optional positive integer
+(up to u32::MAX), persisted by additive migration 0035. Missing/null clears the
+option and restores legacy scheduling at the next start. Apply/export/panel
+preview include it; the engine reads it only at startup. It is separate from
+persisted lane count and never changes existing shard identities. Enhanced
+scheduling requires a shared-funding account; unenrolled accounts retain the
+legacy scheduler. Configuration does not enroll or activate funding.
+
+Enhanced dispatch counts active hot operations, not busy shard IDs. It selects
+the oldest eligible ID per token, orders independent heads by deadline and skips
+contended token/market guards without spawning lock waiters. Guards transfer to
+the worker and remain through accounting. The same guards protect polling.
+Due GTD lookup tasks retain their independent bound (`max_gtd_queries`, currently
+2 in the binary); they are not charged against hot-operation capacity. A hot
+operation can internally overlap metadata/book requests, so the configured
+number is an operation bound, not a global HTTP semaphore. FAK fallback and
+post-only replacement remain sequential within an intent.
+
+Skipped dependency/capacity contention appears in ready_wait/tick_wait, not in
+worker token_wait. No extra venue request is introduced by scheduling. Tests
+use synthetic venues; live queueing benefit and venue request peaks remain
+unmeasured. Deployment and activation require separate authorization.

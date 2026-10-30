@@ -98,6 +98,28 @@ pub fn allowed_leaders() -> BTreeSet<i64> {
     BTreeSet::from([1])
 }
 
+/// Enrolls an account in the shared-funding ledger with a ready gate, a live
+/// health lease and the current process session.
+///
+/// With the account enrolled, the shared ledger -- not the venue balance --
+/// is the authority for collateral, which is what makes several independent
+/// operations fundable at the same time. `baseline` is the synthetic
+/// spendable amount the account starts with.
+pub async fn enroll_shared_funding(pool: &SqlitePool, account_id: i64, baseline: &str) {
+    sqlx::query(
+        "INSERT INTO shared_funding_accounts \
+         (account_id, epoch, gate, reason, binding_json, baseline, health_until_ms, process_session) \
+         VALUES (?, 1, 'ready', 'synthetic test baseline', '{}', ?, ?, ?)",
+    )
+    .bind(account_id)
+    .bind(baseline)
+    .bind(chrono::Utc::now().timestamp_millis() + 3_600_000)
+    .bind(polycopy_engine::copytrading::shared_funding::process_session())
+    .execute(pool)
+    .await
+    .expect("shared funding enrollment");
+}
+
 /// Inserts one canonical leader event and plans it into a copy intent.
 /// Returns the intent id.
 /// Seeds one intent in the engine's default synthetic market.
@@ -184,6 +206,104 @@ pub async fn set_allow_repeated_market_direction(pool: &SqlitePool) {
     .execute(pool)
     .await
     .expect("policy update");
+}
+
+/// Adds a second enabled leader that mirrors the first one's policy.
+///
+/// Two leaders let a test ask what happens when two *different* leaders want
+/// the same token: the token guard is keyed by the token, not by the leader,
+/// so their work must still serialize.
+pub async fn add_second_leader(pool: &SqlitePool) {
+    sqlx::query(
+        "INSERT INTO leader_config (id, label, enabled, activation_at) \
+         VALUES (2, 'leader-two', 1, '2020-01-01T00:00:00Z')",
+    )
+    .execute(pool)
+    .await
+    .expect("second leader row");
+    sqlx::query(
+        "INSERT INTO leader_wallet_aliases (leader_id, address, enabled) VALUES (2, '0xleader-two', 1)",
+    )
+    .execute(pool)
+    .await
+    .expect("second leader alias row");
+    sqlx::query(
+        "INSERT INTO leader_policy \
+         (leader_id, max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
+          tick_size, max_order_notional, min_leader_trade_size, allow_repeated_market_direction) \
+         VALUES (2, 315360000, 300, 100, '0.01', '100', '1', 1)",
+    )
+    .execute(pool)
+    .await
+    .expect("second leader policy row");
+}
+
+/// Inserts one canonical leader event for an explicit leader and plans it.
+///
+/// Unlike [`seed_intent_in_condition`] this names the leader, so a test can
+/// give two leaders the same token.
+pub async fn seed_intent_for_leader(
+    pool: &SqlitePool,
+    token_id: &str,
+    side: Side,
+    size: &str,
+    price: &str,
+    event_key: &str,
+    identity: (&str, i64),
+) -> i64 {
+    let (condition_id, leader_id) = identity;
+    let side = match side {
+        Side::Buy => "BUY",
+        Side::Sell => "SELL",
+    };
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO leader_events \
+         (leader_id, canonical_event_key, condition_id, token_id, outcome_index, side, size, \
+          price, occurred_at, observed_at) \
+         VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
+    )
+    .bind(leader_id)
+    .bind(event_key)
+    .bind(condition_id)
+    .bind(token_id)
+    .bind(side)
+    .bind(size)
+    .bind(price)
+    .bind(now.clone())
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("leader event row");
+    polycopy_engine::copytrading::plan_next_batch(pool, 1)
+        .await
+        .expect("planner must accept a synthetic event");
+    sqlx::query_scalar(
+        "SELECT ci.id FROM copy_intents ci JOIN leader_events le ON le.id = ci.event_id \
+         WHERE le.canonical_event_key = ?",
+    )
+    .bind(event_key)
+    .fetch_one(pool)
+    .await
+    .expect("planned intent row")
+}
+
+/// Installs a per-token submit gate and returns it.
+///
+/// The gate starts closed: a submit for that token waits until the test
+/// adds a permit. Unlike a delay this is deterministic, so a test can prove
+/// that one submit was still open while another one ran.
+pub fn gate_submits(
+    script: &mut VenueScript,
+    token: &str,
+) -> Arc<tokio::sync::Semaphore> {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    script
+        .submit_gates
+        .lock()
+        .expect("script lock")
+        .insert(token.to_owned(), Arc::clone(&gate));
+    gate
 }
 
 /// Turns an intent into an accepted resting post-only GTD without going near
@@ -380,6 +500,18 @@ pub struct VenueScript {
     /// a single global delay cannot express that, and without it "did the
     /// other lane finish first" is not observable.
     pub submit_delays: Mutex<std::collections::HashMap<String, Duration>>,
+    /// Per-token submit gates.
+    ///
+    /// A submit for a token that has a gate waits for a permit from that
+    /// gate's semaphore, and the permit is only added when the test releases
+    /// it. Unlike a delay this is deterministic: the submit is provably
+    /// still open, and the test decides -- not a timer -- when it closes.
+    ///
+    /// A semaphore is used rather than a notifier because a notifier can
+    /// lose a notification that arrives before the waiter registers, which
+    /// would make "release the gate" a race. Permits are counted, so the
+    /// release cannot be missed.
+    pub submit_gates: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
     /// Venue order-lookup latency, used to make a slow poll observable.
     pub lookup_delay: Duration,
     /// When set, the strict collateral read parks on this notifier until the
@@ -452,6 +584,7 @@ impl VenueScript {
             position: dec("0"),
             submit_delay: Duration::ZERO,
             submit_delays: Mutex::new(std::collections::HashMap::new()),
+            submit_gates: Mutex::new(std::collections::HashMap::new()),
             submit_started_notify: Mutex::new(None),
             lookup_delay: Duration::ZERO,
             balance_release: Mutex::new(None),
@@ -489,6 +622,13 @@ pub struct VenueLog {
     /// between two windows is what distinguishes "two lanes ran at once"
     /// from "two lanes ran one after another", which a counter cannot tell.
     pub submit_windows: Mutex<Vec<(String, Instant, Instant)>>,
+    /// `(token_id, arrived_at)` per submit, recorded the moment the request
+    /// reached the venue and *before* the venue answers.
+    ///
+    /// `submit_windows` can only describe a submit that already got its
+    /// answer, so it cannot say when a held submit reached the venue. This
+    /// list can: it is the arrival side of the same window.
+    pub submit_arrival_times: Mutex<Vec<(String, Instant)>>,
     /// Order-lookup counts keyed by token. A fairness test asserts every
     /// resting intent was queried at least once, not just the first N in
     /// insertion order.
@@ -759,6 +899,11 @@ impl CopyExecution for FakeVenue {
     ) -> Result<OrderReceipt, SubmitError> {
         self.enter_submit();
         let submitted_at = Instant::now();
+        self.log
+            .submit_arrival_times
+            .lock()
+            .expect("log lock")
+            .push((envelope.token_id.clone(), submitted_at));
         let outcome = self.submit_inner(envelope).await;
         let replied_at = Instant::now();
         self.log
@@ -801,6 +946,20 @@ impl FakeVenue {
             if !token_delay.is_zero() {
                 tokio::time::sleep(token_delay).await;
             }
+        }
+        let gate = {
+            self.script
+                .submit_gates
+                .lock()
+                .expect("script lock")
+                .get(&envelope.token_id)
+                .cloned()
+        };
+        if let Some(gate) = gate {
+            // `acquire_owned` keeps the future `Send`, which the runner's
+            // spawned task needs.
+            let permit = gate.acquire_owned().await.expect("submit gate");
+            permit.forget();
         }
         let token_delay = {
             self.script

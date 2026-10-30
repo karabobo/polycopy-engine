@@ -112,10 +112,15 @@ mod live {
             .await
             .map_err(RunnerError::Persistent)?;
 
-        // The execution ceiling is the persisted lane schedule, never a second
-        // configuration knob: two sources of truth for "how many lanes" is how
-        // a process ends up believing it owns work another lane owns.
+        // Persisted lanes define shard ownership. The independent opt-in hot
+        // capacity below changes simultaneous work, never the shard mapping.
         let lane_count = read_persisted_lane_count(&pool).await?;
+        // The hot-operation capacity is account-level runtime policy read from
+        // the account row the config apply writes. It is not a second source
+        // of truth for the lane schedule and it is not an environment
+        // variable: an absent value keeps the legacy lane scheduling.
+        let max_inflight_orders =
+            read_persisted_max_inflight_orders(&pool, config.account_id).await?;
         let settings = RunnerSettings {
             account_id: config.account_id,
             allowed_leader_ids: config.allowed_leader_ids.clone(),
@@ -123,6 +128,7 @@ mod live {
             tick: config.tick,
             lane_count,
             max_gtd_queries: 2,
+            max_inflight_orders,
             finalization_deadline: Duration::from_secs(30),
         };
 
@@ -429,6 +435,34 @@ mod live {
         Ok(lane_count as u32)
     }
 
+    async fn read_persisted_max_inflight_orders(
+        pool: &SqlitePool,
+        account_id: i64,
+    ) -> Result<Option<u32>, RunnerError> {
+        // Read the column as a nullable integer on purpose: this driver
+        // decodes a NULL column into a plain `i64` as 0, which would turn
+        // "the operator never set a capacity" into "capacity zero".
+        let stored: Option<i64> =
+            sqlx::query_scalar::<_, Option<i64>>("SELECT max_inflight_orders FROM accounts WHERE id = ?")
+                .bind(account_id)
+                .fetch_one(pool)
+                .await
+                .map_err(|error| RunnerError::Other(error.to_string()))?;
+        // The stored value is written by the config apply, which refuses
+        // zero. A row that somehow holds zero is refused here rather than
+        // silently treated as "no capacity": the operator asked for
+        // something impossible and deserves to be told.
+        match stored {
+            None => Ok(None),
+            Some(value) if value < 1 => Err(RunnerError::Other(
+                "accounts.max_inflight_orders must be at least 1".to_owned(),
+            )),
+            Some(value) => u32::try_from(value).map(Some).map_err(|_| RunnerError::Other(
+                "accounts.max_inflight_orders exceeds u32 range".to_owned(),
+            )),
+        }
+    }
+
     async fn verify_single_allowed_leader_scope(
         pool: &SqlitePool,
         allowed_leader_ids: &BTreeSet<i64>,
@@ -444,6 +478,27 @@ mod live {
         }
         Ok(())
     }
+    #[cfg(test)]
+    mod capacity_tests {
+        use super::*;
+        #[tokio::test]
+        async fn startup_capacity_load_checks_full_integer_range() {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+            sqlx::query("CREATE TABLE accounts(id INTEGER PRIMARY KEY, max_inflight_orders INTEGER)").execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO accounts VALUES(1,NULL)").execute(&pool).await.unwrap();
+            assert_eq!(read_persisted_max_inflight_orders(&pool,1).await.unwrap(), None);
+            for value in [1i64, 3, u32::MAX as i64] {
+                sqlx::query("UPDATE accounts SET max_inflight_orders=?").bind(value).execute(&pool).await.unwrap();
+                assert_eq!(read_persisted_max_inflight_orders(&pool,1).await.unwrap(), Some(value as u32));
+            }
+            for value in [-1i64, 0, 4294967296, i64::MAX] {
+                sqlx::query("UPDATE accounts SET max_inflight_orders=?").bind(value).execute(&pool).await.unwrap();
+                assert!(read_persisted_max_inflight_orders(&pool,1).await.is_err(), "invalid stored capacity {value}");
+            }
+        }
+    }
+
+
 }
 
 #[cfg(feature = "copy_run")]

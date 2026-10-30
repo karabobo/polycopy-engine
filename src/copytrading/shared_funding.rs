@@ -18,7 +18,12 @@ fn decimal(value: &str) -> Result<Decimal, String> {
     }
     Ok(value)
 }
-fn process_session() -> &'static str {
+/// The current process's funding session identity.
+///
+/// The ledger records it, so a restart or a second engine cannot keep using
+/// another process's health lease. It is synthetic (pid plus a start
+/// timestamp), never a credential.
+pub fn process_session() -> &'static str {
     static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     SESSION.get_or_init(|| {
         format!(

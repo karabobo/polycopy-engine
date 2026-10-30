@@ -15,7 +15,7 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 
 | ID | Task / completion evidence | State | Owner | Branch / PR | Relevant reference / ADR |
 |---|---|---|---|---|---|
-| FUND-06 | Remove synchronous BUY balance reads (~220 ms observed); reuse local reservations and implement a bounded cash cutover | Implemented, ready for review: atomic cash generations (migration 0034), covered-receipt replay guard, retained obligations, cash-cutover dry-run/apply and startup/background recovery. 852 tests passed with default scheduling; strict Clippy passed. Periodic refresh waits for idle without blocking healthy GTD work. Actual-account rehearsal/activation and measured live savings remain pending; PERF-03 deferred; no merge, deployment or production change | Codex | `codex/funding-cash-cutover` (base `0fd7dbb`) | [BUY latency cutover plan](docs/SHARED_FUNDING.md#buy-latency-cutover-plan-proposed-not-implemented) |
+| FUND-06 | Remove synchronous BUY balance reads (~220 ms observed); reuse local reservations and implement a bounded cash cutover | Merged to main via PR #30 (`54cbb09`): atomic cash generations (migration 0034), covered-receipt replay guard, retained obligations, cash-cutover dry-run/apply and startup/background recovery. 852 tests passed with default scheduling; strict Clippy passed. Periodic refresh waits for idle without blocking healthy GTD work. Actual-account rehearsal/activation and measured live savings remain pending; PERF-03 follows in PR #31; not deployed or activated; production unchanged | Codex | `codex/funding-cash-cutover` / [PR #30](https://github.com/karabobo/polycopy-engine/pull/30) | [BUY latency cutover plan](docs/SHARED_FUNDING.md#buy-latency-cutover-plan-proposed-not-implemented) |
 | EXEC-05 | Prevent premature GTD accounting: polling, recovery and cancel confirmation require settled fill evidence; retain unresolved obligations and restart idempotency. Historical correction is design only | Merged to main via PR #29 (6cd1172); failing regressions reproduced before fixes; complete maker settlement gates polling/recovery/cancel confirmation, retains unresolved obligations and restart idempotency. 826 tests, strict Clippy and PR CI passed; historical correction remains a proposal. Not deployed; production unchanged | Codex | `fix/gtd-settlement-accounting` / [PR #29](https://github.com/karabobo/polycopy-engine/pull/29) | [Shared funding](docs/SHARED_FUNDING.md) |
 | OPS-04 | Owner-authorized deploy and trading resume of reviewed main `e47e223`; preserve risk settings and existing venue-balance funding path | Completed: deployed `e47e223` and resumed at 14:13 CST on 2026-10-26; schema 33, single engine and feed recovery verified. Existing funding/strategy configuration preserved; no fresh-fill timing sample yet | Codex | `codex/deploy-main-20261026` | [Operations](docs/OPERATIONS.md), [releases](RELEASES.md) |
 | OPS-01 | Decide rollback procedure for migration 0023; verify binary/schema compatibility rather than assuming a symlink rollback | Owner decision needed | Owner; implementation unassigned | | [Concurrency](docs/CONCURRENT_EXECUTION.md) |
@@ -26,7 +26,7 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 | TEST-01 | Close reliability evidence gaps: real process kill/restart, end-to-end startup and operator command coverage | Backlog | Unassigned | | [Review evidence](docs/archive/concurrency-review-history.md) |
 | PERF-01 | Measure live three-lane overlap/latency and tick_wait p90/p95 when an authorized observation window exists | Blocked on observation window | Unassigned | | [Concurrency](docs/CONCURRENT_EXECUTION.md), [deployments](RELEASES.md) |
 | PERF-02 | Add immediate ingestion wakeups while other lanes are in flight and advisory execution-wait breakdown; test first, retain timer fallback, durable ownership, serialization and funding gates | Merged via PR #28 at `03e6f17` after review and green CI. Notification regression reproduced on base; 812 all-feature tests, strict Clippy and standalone ingest check passed. Timer fallback, replay/serialization/funding coverage and first-execution-only timing retained. No migration; deployed in `e47e223` on 2026-10-26; trading resumed (see RELEASES) | Codex | `codex/runner-wakeup-timing` / [PR #28](https://github.com/karabobo/polycopy-engine/pull/28) (base `74303d8`) | [Concurrency](docs/CONCURRENT_EXECUTION.md) |
-| PERF-03 | Separate ordered decisions/reservations/accounting from bounded in-flight network requests; attribute results by durable order identity | Planned follow-up after FUND-06 cutover/recovery closure; design direction recorded, implementation not started. Reduce independent orders waiting behind a slow request without changing funding or per-account/token safety | Unassigned | | [Latency implementation sequence](#buy-latency-implementation-sequence), [Concurrency](docs/CONCURRENT_EXECUTION.md) |
+| PERF-03 | Separate ordered decisions/reservations/accounting from bounded in-flight network requests; attribute results by durable order identity | Implemented and under final main integration review; coordinator fixed stored-capacity overflow, panel preview and token-ID ordering; 879 tests and strict Clippy passed. Migration 0035, opt-in account capacity; no merge/deployment/activation. Synthetic acceptance and reused lifecycle evidence documented; live latency/process-kill/HTTP peak not proven | Codex final review / mcode initial implementation | `codex/perf03-mcode-implement` / [PR #31](https://github.com/karabobo/polycopy-engine/pull/31) (FUND-06 merged first; now targets main; integrated CI required) | [Implementation and acceptance](docs/PERF_03_IMPLEMENTATION.md), [Concurrency](docs/CONCURRENT_EXECUTION.md) |
 | FUND-01 | Measure venue balance-read lag and refusal/uncertain rates; do not infer block-bound settlement consistency | Backlog | Unassigned | | [Concurrency](docs/CONCURRENT_EXECUTION.md) |
 | FUND-02 | Implement shared durable funding reservations, receipt debits, evidence-bound quiescent rebasing and recovery; retain versioned post-only GTD and FAK-first strategies | Main integration merged via PR #18. Activation integration merged via [PR #19](https://github.com/karabobo/polycopy-engine/pull/19); code deployed in `e47e223` on 2026-10-26 (see RELEASES). Branch `fix/shared-funding-activation-prereq`: review must-fixes, expired pre-submit sweep, admission-close classification, health-proof negative control, off-path health renewal, `funding_control` operator tooling, in-engine startup activation bridge (restart check preserved; engine re-proves its own session; a restart with unfinished work defers and retries after the runner recovers, with accepted-GTD and expired-intent regressions; a maintenance request from a reconcile gate is durable and blocks auto-activation), and strictly read-only dry-run semantics. FAK taker-fill `OrderFilled` layout confirmed against six existing real fills. FUND-03 is integrated; shared funding remains unenrolled. Actual-provider/account evidence and any required owner-approved canary remain prerequisites for separate activation | Codex | `fix/shared-funding-activation-prereq` | [Shared funding](docs/SHARED_FUNDING.md) |
 | FUND-03 | Extend the zero-fill FAK absence window through submission plus the existing 30-minute settlement margin; preserve fresh cash anchors, 128-confirmation boundaries, dual-RPC controls and cash-flow vetoes | Merged via PR #20; 742 Rust tests, strict Clippy and CI passed. Nonzero FAK and GTD unchanged. Code deployed in `e47e223` on 2026-10-26 (see RELEASES); shared funding remains unenrolled | Codex | `codex/funding-fak-window` | [Shared funding](docs/SHARED_FUNDING.md) |
@@ -100,6 +100,80 @@ not the venue's own response time. Compare live outcomes only in a separately
 authorized rollout/observation window; neither item authorizes deployment,
 activation or production changes. Use the short-entry/state-machine design idea
 without importing Nautilus adapter code, dependencies or builder attribution.
+
+## PERF-03 implementation slices (implementation complete; review pending)
+
+Scope agreed 2026-10-30: reduce scheduling wait behind independent network
+requests after FUND-06. Keep FUND-06 review isolated; implementation must include
+its reviewed fixes before integration. No deployment or cash activation is
+included. No new order forms, pricing changes, historical corrections or roster
+changes. Reuse existing attempt transitions and cash authority; do not build a
+second order ledger or add network calls to the signal hot path.
+
+### 1. Prove the scheduler change with failing regressions
+
+Use deterministic venue barriers, not timing sleeps: two independent token/market
+heads on the same persisted shard; hold A's response and require B to reach the
+venue before releasing A. Verify the global bound, same-token persisted ordering,
+same-market exclusion, earliest-deadline selection among eligible heads, and no
+starvation of due polls/recovery. Commit and run failures before implementation.
+Keep the current legacy scheduler behavior covered when the option is disabled.
+
+### 2. Separate lane assignment from active-work capacity
+
+Keep shard algorithm/version/lane count unchanged. Select eligible token queue
+heads beyond the first busy head on a shard. Acquire intent ownership and
+nonblocking token/market ownership in the existing total order; skip blocked
+candidates without letting waiting tasks consume all available capacity. These
+existing dependency guards remain held through execution/result application.
+
+Introduce an explicit bounded active-work capacity independent of shard count;
+wire it through unified Trading Config with validation, a compatibility default
+that retains the existing scheduler, and startup application for the first slice.
+No live concurrency resizing in this slice. Maintain a separate bounded lookup
+budget so submissions cannot starve recovery/polling; document the combined
+network bound, including each strategy's sequential fallback/retry calls.
+Do not create an unbounded queue of spawned futures or reserve cash for work
+waiting indefinitely for capacity.
+
+Enhanced overlap requires shared-funding admission for the account; keep the
+existing path for unenrolled accounts. Ordered decision/preparation/reservation
+and durable submission marking must finish before network submission, with no
+DB transaction held over HTTP. Recheck deadline, admission and health at the
+existing submission boundary. Preserve full cash obligations until the existing
+verified lifecycle authorizes their conversion/release. FAK fallback and direct
+post-only cancel/replace remain sequential within each intent.
+
+### 3. Independently apply results and recover ownership
+
+Reuse durable intent/attempt/order identities and atomic idempotent receipt
+application. In-memory completion only wakes the scheduler; it is not evidence
+that an order failed or funds can be released. Release capacity on completion
+without dropping a possibly submitted obligation. Timeout, task cancellation or
+panic after submission marking retains uncertainty and follows exact-order
+recovery; it must not cause a new envelope to be sent automatically.
+
+Add reversed-response, duplicate/late response, shared-cash contention and
+transaction-failure regressions. Reopen a real test database at preparation,
+submission-marking and post-send/pre-apply boundaries; verify single execution
+ownership and exactly-once accounting. Exercise GTD polling and cancellation
+alongside new work, including admission closure while requests are in flight.
+Existing fail-closed startup rules remain in force for uncertain submissions.
+
+### 4. Validate queueing benefit and hand off
+
+Run the full test suite and strict Clippy. Compare old/new scheduling with the
+same deterministic workload and venue delays: independent same-shard work should
+start before a slow response, total capacity must remain bounded, and dependent
+work must not overtake. Report ready_wait, capacity/dependency waits, submit RTT,
+completed/uncertain counts and cash invariants separately. Keep existing timing
+field meanings; add capacity wait observation only if it cannot be derived.
+
+Update CONCURRENT_EXECUTION and OPS_PANEL with the implemented contract, option
+and rollback behavior in the implementation PR. Do not claim venue RTT or live
+p95 improvement from simulated tests. A separately authorized rollout compares
+with FUND-06 active and the enhanced scheduler disabled first, then enables the
+scheduler, so balance-read removal and queueing gains remain distinguishable.
 
 ## Mutable leader roster
 
