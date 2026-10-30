@@ -416,5 +416,6 @@ Stopping/cancelling the warmup drops its worker without releasing durable cash
 obligations. Pausing an already trading runner retains the existing drain/exit
 behavior; this change only handles a paused process startup.
 
-Release 834ae93 predates this startup fix and remains blocked before warmup (see
-RELEASES). Local regression results are not production warmup verification.
+Release 834ae93 predates this startup fix. Release 9d39bc7 passed paused
+production warmup verification (see RELEASES); trading resume and measured
+latency improvement remain separate steps.

@@ -11,6 +11,33 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 9d39bc7 — 2026-10-31 03:53 CST (paused cache warmup verified; trading not resumed)
+
+- Owner authorized PR/CI/merge and controlled deployment while retaining the
+  paused fuse. PR #35 merged as `9d39bc759d9631cabc4accfcf7ab4b1cbef47f83`;
+  all CI gates passed, including the real child-process startup test on Linux.
+  Local validation: 935 tests, strict Clippy and release compilation passed.
+- Built the exact merge commit locally for Linux x86_64/glibc 2.35. Uploaded
+  13 binaries and retained COMMIT/SHA256SUMS; all remote checksums and safe
+  lock_probe execution passed. Release copy_persistent contains no debug-host
+  override string. No server compilation or new migration.
+- Pre-deploy backup: `polycopy-20261030T194614Z-pre-fund10-paused-startup.sqlite`,
+  schema 38, integrity ok. Cache configuration remains enabled, refresh 2s,
+  maximum age 10s. No strategy, leader, runtime-limit or fuse changes.
+- Atomically switched current and started persistent. Executable resolves to
+  this release, service active, same PID throughout checks, zero restarts.
+  Startup logs explicitly confirm cache warmup while ingestion/execution wait
+  for explicit resume.
+- Four samples from 03:52:24 through 03:52:54 CST: applied snapshot sequence
+  advanced 10 -> 15 -> 19 -> 24. Observed snapshot ages 352–1646 ms; balance and
+  allowance present, process session present, last failure empty. Fuse stayed
+  paused, intent/attempt counters unchanged, no pending spends or open cases.
+  Financial/config tables compared against backup with no row differences;
+  SQLite quick_check passed.
+- Notifier and book sampler remain stopped. No trading resume, PERF-03
+  activation or measured BUY latency benefit. Cache is operational in paused
+  warmup; the next separately authorized step is trading resume and observation.
+
 ## 834ae93 — 2026-10-31 03:25 CST (FUND-10 staged; trading remains paused)
 
 - Owner approved controlled deployment/cache validation without trading resume.
