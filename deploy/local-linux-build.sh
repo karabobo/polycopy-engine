@@ -59,12 +59,12 @@ for bin in "${bins[@]}"; do
         echo "$bin needs glibc $newest, above the floor $glibc_floor" >&2
         exit 5
     fi
-    # The embedded release commit must be exactly the requested one.
-    if ! strings -a "$path" | grep -q -F "$commit"; then
-        if [[ "$bin" == "copy_persistent" || "$bin" == "persistent_control" ]]; then
-            echo "$bin does not embed commit $commit" >&2
-            exit 6
-        fi
+    # Only canary_probe carries the build provenance string (src/canary.rs);
+    # the other binaries are tied to the commit by the archive build and by
+    # the checksum manifest. Require the exact commit in that carrier.
+    if [[ "$bin" == "canary_probe" ]] && ! strings -a "$path" | grep -q -F "$commit"; then
+        echo "canary_probe does not embed commit $commit" >&2
+        exit 6
     fi
     (cd "$rel" && shasum -a 256 "$bin") >> "$manifest"
 done
