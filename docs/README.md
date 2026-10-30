@@ -18,7 +18,7 @@ production state. Operations still require the authorization in AGENTS.
 | Pending signal research | [Pending-first study](PENDING_SIGNAL_DESIGN.md), [target-window results and ambiguity reduction](PENDING_SIGNAL_LONG_REPORT.md) | Proposed decoding/dedup/failure boundaries, complete-group association and read-only evidence; not executable policy |
 | Operations | [Operations](OPERATIONS.md), [panel](OPS_PANEL.md) | Operator commands and configuration |
 | Deployment boundary | [Server deployment](SERVER_DEPLOYMENT.md), [progression runbook](LIVE_PROGRESSION_RUNBOOK.md) | Procedures within AGENTS authorization; no automatic startup approval |
-| Next installation preparation | [WS pool rollout preparation](DEPLOYMENT_PREPARATION.md) | Read-only preflight, cumulative migrations and activation boundaries; not a deployment record |
+| Next installation preparation | [Integrated latency readiness](LATENCY_ROLLOUT_READINESS.md) | Official WS/REST/dedup, cash initialization and bounded execution candidate; local build, verification and activation sequence |
 | Venue integration | [SDK boundary](INTL_CLOB_SDK_BOUNDARY.md), [vendored dependencies](VENDORED_DEPENDENCIES.md) | Adapter/dependency constraints |
 | Read-only observations | [Book observation](BOOK_OBSERVATION.md) | Book sampling |
 | Research | [Public outcome and P&L](POLYMARKET_PUBLIC_OUTCOME_AND_PNL_RESEARCH.md) | Evidence collection method, not trading authorization |
