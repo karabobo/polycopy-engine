@@ -233,3 +233,22 @@ async fn a_single_endpoint_can_never_produce_a_fill_proof() {
     assert!(Rpc::new(vec!["https://rpc-a".into()]).is_err());
     assert!(Rpc::new(vec!["https://rpc-a".into(),"https://rpc-a".into()]).is_err());
 }
+
+#[tokio::test]
+async fn rpc_http_failure_retains_status_without_exposing_endpoint_or_body() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/private-key", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = [0; 4096];
+        let _ = socket.read(&mut request).unwrap();
+        socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 11\r\nConnection: close\r\n\r\nsecret-body").unwrap();
+    });
+    let transport = HttpTransport(reqwest::Client::new());
+    let error = transport.call(&url, "eth_getTransactionReceipt", json!([])).await.unwrap_err();
+    server.join().unwrap();
+    assert!(error.contains("HTTP 429"), "{error}");
+    assert!(!error.contains("private-key"));
+    assert!(!error.contains("secret-body"));
+}
