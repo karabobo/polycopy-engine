@@ -703,3 +703,29 @@ async fn batch_cash_cutover_reads_two_independent_snapshots_and_rejects_changed_
         if let Ok(proof)=result { assert!(proof.cash_members().unwrap()[0].included); }
     }
 }
+
+struct CountingRpc(std::sync::Mutex<Vec<(String,String,Value)>>);
+#[async_trait::async_trait]
+impl RpcTransport for CountingRpc {
+    async fn call(&self,url:&str,method:&str,params:Value)->Result<Value,String> {
+        self.0.lock().unwrap().push((url.into(),method.into(),params.clone()));
+        Ok(json!({"jsonrpc":"2.0","id":1,"result":if params[0]=="null" {Value::Null} else {json!("0x1")}}))
+    }
+}
+#[tokio::test]
+async fn cutover_rpc_cache_is_scoped_provider_bound_and_excludes_volatile_null_reads() {
+    let transport=Arc::new(CountingRpc(Default::default()));
+    let base=Rpc {transport:transport.clone(),endpoints:vec!["https://synthetic-a".into(),"https://synthetic-b".into()]};
+    let cached=base.cash_proof_scope();
+    for _ in 0..2 {
+        for url in &base.endpoints {
+            cached.call(url,"eth_getBlockByNumber",json!(["0x10",false])).await.unwrap();
+            cached.call(url,"eth_getBlockByNumber",json!(["latest",false])).await.unwrap();
+            cached.call(url,"eth_getTransactionReceipt",json!(["null"])).await.unwrap_err();
+        }
+    }
+    assert_eq!(transport.0.lock().unwrap().len(),10);
+    base.call(&base.endpoints[0],"eth_getBlockByNumber",json!(["0x10",false])).await.unwrap();
+    base.cash_proof_scope().call(&base.endpoints[0],"eth_getBlockByNumber",json!(["0x10",false])).await.unwrap();
+    assert_eq!(transport.0.lock().unwrap().len(),12,"fresh final audit and next request bypass old cache");
+}
