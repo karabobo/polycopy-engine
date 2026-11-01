@@ -3,10 +3,28 @@
 Production commands; authorization and pause handling follow
 [`@AGENTS.md` · 安全与操作权限](../AGENTS.md#安全与操作权限).
 
-The deploy scripts accept only the approved ssh alias `aliyun-8-220-180-39`.
-- Run local commands from a checkout of the release being deployed.
-- Server commands are shown as `ssh aliyun-8-220-180-39 '…'`. When already logged in to the host, run the quoted part only.
-- Login is key-only; password authentication is disabled.
+## 服务器与命令目标
+
+项目支持多服务器独立部署。对每台服务器分别核对版本、配置、账本和服务状态。
+
+| 服务器 | SSH 别名 | 最近核验状态 |
+| --- | --- | --- |
+| `47.238.228.42` | `ali-47` | `f6079a6`，引擎及通知运行，执行开启 |
+| `8.220.180.39` | `aliyun-8-220-180-39` | 服务已停止，已备份归档及清理历史构建 |
+
+核验详情见 `@RELEASES.md` — “47.238.228.42 部署状态核对 — 2026-11-02 04:27 CST”和
+`@RELEASES.md` — “8.220.180.39 停机与本地归档 — 2026-11-02 04:15 CST”。
+
+本页通用 SSH 命令使用显式选择的 `TARGET_HOST`，例如：
+
+```bash
+export TARGET_HOST=ali-47  # 选择 47.238.228.42；另一台使用 aliyun-8-220-180-39
+```
+
+已登录目标服务器时只执行引号内命令。
+`deploy/` 中的远程发布、备份、工具链及安装脚本仍固定指向
+`aliyun-8-220-180-39`，尚未适配 `ali-47`；下文这些本地脚本示例仍使用该固定目标。
+运行本地命令时使用对应版本的仓库检出。SSH 使用密钥登录。
 
 ## Layout
 
@@ -22,14 +40,14 @@ The deploy scripts accept only the approved ssh alias `aliyun-8-220-180-39`.
 **Services:**
 - `polycopy-engine-persistent`: the trading engine.
 - `polycopy-engine-notify`: Feishu alerts.
-- `polycopy-engine-book-sampler`: read-only, credential-free.
+- `polycopy-engine-book-sampler`: read-only, credential-free; installed only on `8.220.180.39` (currently stopped).
 
 All run as the `polycopy-engine` user.
 
 ## Ops panel
 
 ```bash
-ssh -t aliyun-8-220-180-39 /opt/polycopy-engine/current/target/release/ops_panel
+ssh -t "$TARGET_HOST" /opt/polycopy-engine/current/target/release/ops_panel
 ```
 
 | Page | Keys |
@@ -51,13 +69,13 @@ and writes configuration; follow `@docs/OPS_PANEL.md` — “修改配置”.
 ## Service state and logs
 
 ```bash
-ssh aliyun-8-220-180-39 'systemctl status polycopy-engine-persistent polycopy-engine-notify --no-pager'
+ssh "$TARGET_HOST" 'systemctl status polycopy-engine-persistent polycopy-engine-notify --no-pager'
 ```
 ```bash
-ssh -t aliyun-8-220-180-39 'journalctl -fu polycopy-engine-persistent'
+ssh -t "$TARGET_HOST" 'journalctl -fu polycopy-engine-persistent'
 ```
 ```bash
-ssh aliyun-8-220-180-39 systemctl restart polycopy-engine-persistent
+ssh "$TARGET_HOST" systemctl restart polycopy-engine-persistent
 ```
 
 The engine reconnects the activity websocket after 60 s without a message. The `reconnecting in 3s` lines that follow are normal.
@@ -103,13 +121,13 @@ These commands run as the service user with the production environment.
 - `pause` and `resume` require a reason; the rest of the command line is used as the reason.
 
 ```bash
-ssh aliyun-8-220-180-39 'systemd-run --wait --pipe -q -p User=polycopy-engine -p EnvironmentFile=/etc/polycopy-engine/persistent-public.env /opt/polycopy-engine/current/target/release/persistent_control status'
+ssh "$TARGET_HOST" 'systemd-run --wait --pipe -q -p User=polycopy-engine -p EnvironmentFile=/etc/polycopy-engine/persistent-public.env /opt/polycopy-engine/current/target/release/persistent_control status'
 ```
 ```bash
-ssh aliyun-8-220-180-39 'systemd-run --wait --pipe -q -p User=polycopy-engine -p EnvironmentFile=/etc/polycopy-engine/persistent-public.env /opt/polycopy-engine/current/target/release/persistent_control pause manual stop'
+ssh "$TARGET_HOST" 'systemd-run --wait --pipe -q -p User=polycopy-engine -p EnvironmentFile=/etc/polycopy-engine/persistent-public.env /opt/polycopy-engine/current/target/release/persistent_control pause manual stop'
 ```
 ```bash
-ssh aliyun-8-220-180-39 'systemd-run --wait --pipe -q -p User=polycopy-engine -p EnvironmentFile=/etc/polycopy-engine/persistent-public.env /opt/polycopy-engine/current/target/release/persistent_control resume manual resume'
+ssh "$TARGET_HOST" 'systemd-run --wait --pipe -q -p User=polycopy-engine -p EnvironmentFile=/etc/polycopy-engine/persistent-public.env /opt/polycopy-engine/current/target/release/persistent_control resume manual resume'
 ```
 
 `status` prints either `running-allowed` or `paused` with the time, actor and reason.
@@ -215,6 +233,8 @@ Activation order:
 
 ## Deploy a release
 
+本节本地部署脚本的目标仍为`8.220.180.39`。
+
 1. **Releases with a migration:** take a backup first (see [`@docs/OPERATIONS.md` · Backups](#backups)).
 2. **Build and switch `current`:** about 9–10 minutes. The script prints the release path when it finishes.
    ```bash
@@ -253,6 +273,8 @@ subsequent trades; do not overwrite newer ledger data with a pre-release backup.
 
 ## Backups
 
+下列脚本备份`8.220.180.39`，不备份 `47.238.228.42`。
+
 ```bash
 deploy/backup-db.sh pre-0023
 ```
@@ -264,18 +286,20 @@ deploy/backup-db.sh pre-0023
 ## Releases on disk
 
 ```bash
-ssh aliyun-8-220-180-39 'readlink /opt/polycopy-engine/current; ls /opt/polycopy-engine/releases/; df -h /'
+ssh "$TARGET_HOST" 'readlink /opt/polycopy-engine/current; ls /opt/polycopy-engine/releases/; df -h /'
 ```
 
-**Keep:**
-- `current`;
-- the previous release, for rollback;
-- `c0cd23d`, which the book sampler runs from.
+Keep `current` and the previous release, including their installed binaries.
+Check systemd executable paths before removing older build directories; the
+book sampler on `8.220.180.39` uses `current`, rather than a pinned `c0cd23d` release; `47.238.228.42` has no installed book-sampler service.
 
-Remove an old release by its full directory name:
+After backing up retained data and verifying the local archive, remove an old
+build directory by its full path:
 ```bash
-ssh aliyun-8-220-180-39 'rm -rf /opt/polycopy-engine/releases/<full-commit>'
+ssh "$TARGET_HOST" 'rm -rf /opt/polycopy-engine/releases/<full-commit>/target'
 ```
+Source trees and runtime data remain separate from build-directory cleanup.
+The completed cleanup is recorded in `@RELEASES.md` — “8.220.180.39 停机与本地归档 — 2026-11-02 04:15 CST”.
 
 ## ssh connection drops
 
@@ -327,7 +351,10 @@ See [`@docs/SHARED_FUNDING.md` · Independent cash-history diagnostic](SHARED_FU
 for the distinction between matched cash evidence and release authority.
 
 
-## Opt-in cash cutover (migration 0034; not yet deployed)
+## Opt-in cash cutover (migration 0034)
+
+`47.238.228.42` 已安装 `f6079a6`；账户未登记共享资金，现金切换未启用。
+详见 `@RELEASES.md` — “47.238.228.42 部署状态核对 — 2026-11-02 04:27 CST”。
 
 This is the FUND-06 alternative to a global historical cash bootstrap, with the
 same engine lock, account binding and independent safety gates. It does not
@@ -362,6 +389,8 @@ understand retained members. Rollback requires the pre-activation backup and the
 existing financial reconciliation/rollback procedure, not just a binary switch.
 
 ## Local Linux artifact upload (FUND-10)
+
+本节上传脚本的固定目标仍为`8.220.180.39`。
 
 Build with `deploy/local-linux-build.sh <reviewed-full-commit> <absolute-output-dir>`.
 The build checks ELF architecture, required glibc symbol versions and the commit

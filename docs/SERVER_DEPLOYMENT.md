@@ -2,7 +2,13 @@
 
 ## Purpose and scope
 
-Production execution runs on the designated execution server. Local development
+项目支持多服务器独立部署，每个部署使用各自的配置、账本、服务及版本目录。
+目前已核验：`47.238.228.42`（`ali-47`）正在运行；`8.220.180.39` 已停机归档。
+主机与命令目标见 `@docs/OPERATIONS.md` — “服务器与命令目标”，核验记录见
+`@RELEASES.md` — “47.238.228.42 部署状态核对 — 2026-11-02 04:27 CST”。
+本页现有 `deploy/` 远程脚本仍固定连接服务器 `8.220.180.39`。
+
+Each deployment runs on its selected execution server. Local development
 uses offline tests; read-only diagnosis and production operations follow
 [`@AGENTS.md` · 安全与操作权限](../AGENTS.md#安全与操作权限). Persistent execution starts according to its
 explicit runtime configuration.

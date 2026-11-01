@@ -2,6 +2,9 @@
 
 Newest first. Times are Asia/Shanghai (CST).
 
+项目支持多服务器独立部署，版本、服务、配置、账本和备份按服务器分别记录。
+下列 `deploy/` 远程脚本目前固定连接 `8.220.180.39`，尚未支持选择其他部署目标。
+
 **Deploy steps**, performed within the authorization defined in [`@AGENTS.md` · polycopy-engine：代理工作指南](AGENTS.md#polycopy-engine代理工作指南):
 1. `deploy/remote-release.sh <commit>` builds on the server and switches `current`.
 2. If startup is authorized and recovery gates are clear, run `systemctl restart polycopy-engine-persistent`; otherwise preserve the stopped/paused state.
@@ -10,6 +13,66 @@ Newest first. Times are Asia/Shanghai (CST).
 **Releases with a migration:** take a backup first with `deploy/backup-db.sh <label>`. The engine applies migrations at startup; `copy_config_apply` also migrates before configuration writes. The panel display connection and notifier are read-only and do not migrate.
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
+
+## 47.238.228.42 部署状态核对 — 2026-11-02 04:27 CST
+
+通过 SSH 别名 `ali-47` 在 04:25–04:27 CST 只读核对。各服务器的部署状态分别记录；`8.220.180.39` 当前已停机归档，本次未更改服务器服务、配置或数据库。
+
+| 项目 | 核对结果 |
+| --- | --- |
+| 安装版本 | `f6079a6d7f454bb471a75c065f602bc1487ca541`；`current`、COMMIT 及主进程可执行文件指向一致；13 个程序的 SHA256SUMS 全部通过 |
+| 与远端 main 的差异 | 远端为 `63dee8b`；从 `9d39bc7` 到部署版本，以及从部署版本到 main，差异均为 Markdown 文档，执行代码一致 |
+| 主引擎 | 单一进程，`active/running`；自 2026-10-31 20:02:18 CST 启动，自动重启次数 0，运行用户 `polycopy-engine` |
+| 交易配置 | 执行开关开启，无熔断暂停记录；`fak_first_v1`，启用的跟随对象 2 名 |
+| 数据库及调度 | 独立账本 `/var/lib/polycopy-engine/polycopy.sqlite`，schema 38，`quick_check` 通过；调度为 `hash_mod_lane_count`、版本 1、通道数 1 |
+| 资金缓存 | 已启用；刷新间隔 2 秒，最大有效期 10 秒；两个样本的序号从 77019 增至 77043，快照年龄为 1559／2744 毫秒，余额及授权额度快照、会话均存在，无失败时间记录 |
+| 共享资金／增强调度 | 共享资金登记数 0；`max_inflight_orders = NULL`，FUND-06 现金切换与 PERF-03 增强调度均未启用 |
+| 执行与对账 | 43 次订单尝试：`finalized` 36、`rejected` 7；89 个意图：完成 31、拒绝 53、取消 5；未关闭对账案件 0 |
+| 缓存支出记录 | 保留 31 条，其中完全确认 29、未完全确认 2；对应订单尝试均为 `finalized`，不计作未完成订单 |
+| 辅助服务 | 通知 `active/running`，自 2026-10-31 19:30:48 CST 启动，自动重启次数 0；独立的 `polycopy-pmwallets-shadow` 为 `inactive/dead` |
+| 历史备份与磁盘 | 账本备份 3 份；磁盘占用 12%，可用约 33 GiB |
+
+最近订单尝试创建于 2026-11-02 01:11:38 CST，最近更新时间为 01:13:59 CST。
+现有 `deploy/` 远程发布、备份、工具链及安装脚本仍固定连接别名
+`aliyun-8-220-180-39`；本次只更新部署状态及文档中的主机区分，未修改脚本目标。
+
+## 8.220.180.39 停机与本地归档 — 2026-11-02 04:15 CST
+
+服务器 `8.220.180.39`（`aliyun-8-220-180-39`）：按用户要求停止该服务器服务，将需要保留的数据和配置备份到本地并校验后，清理旧编译目录；暂不重新部署。
+
+- 已停止全部 6 个项目服务／定时器，无残留项目进程；`current` 仍指向 `9d39bc759d9631cabc4accfcf7ab4b1cbef47f83`。
+- 最终一致性账本备份为 `polycopy-20261101T200811Z-stopped-local-archive.sqlite`，schema 38，完整性检查通过。
+- 本地归档目录：`/Users/karabobo/Documents/server-backups/polycopy-engine/20261102-040759-CST/`，仅当前用户可访问。归档包含原始账本、全部历史备份、配置与凭证、通知状态、盘口采样、诊断资料、各版本源码及可执行程序、systemd 配置和项目日志；排除可重建的编译缓存及服务器工具链缓存。
+- 归档包 `polycopy-engine-offline.tar.gz` 为 843,144,927 字节；SHA-256 为 `8048ef91cbb81a60271af54db66e47b008d9eb3b927b4ab117832435ac4141d6`。本地逐文件校验通过：3,964 个条目、3,357 个文件；56 份 SQLite 数据库的完整性检查全部通过。
+- 校验完成后删除 9 个旧版本及 1 个历史诊断目录中的 `target/`，共释放 10,968,948,736 字节（约 10.2 GiB）。保留当前 `9d39bc7` 和前一版本 `834ae93` 的程序目录，以及全部版本源码、原始账本、配置、备份、诊断证据和服务器工具链。
+- 清理后再次校验保留的 3,229 个文件，内容未变；当前版本程序清单校验通过。磁盘占用由 81% 降至 56%，可用空间约 17 GiB；全部项目服务／定时器保持停止。
+- 服务器归档和清理记录保留在 `/var/backups/polycopy-engine/offline-20261101T200759Z/`；本地同时保存文件清单、校验报告及清理结果。后续重新部署沿用原账户、另建新账本；本轮未创建新账本。
+
+## 部署状态核对 — 2026-11-02 03:55 CST
+
+服务器 `8.220.180.39`（`aliyun-8-220-180-39`）。核对窗口为北京时间 03:53–03:55；通过服务器进程、安装清单和只读数据库查询核实。
+
+| 项目 | 当前状态 |
+| --- | --- |
+| 安装版本 | `9d39bc759d9631cabc4accfcf7ab4b1cbef47f83`；`current`、COMMIT 清单及主进程可执行文件指向一致，13 个程序的 SHA256SUMS 校验全部通过 |
+| 主服务 | `active/running`，单一引擎进程；自 2026-10-31 03:52:04 CST 启动后自动重启次数为 0 |
+| 交易状态 | 保持暂停；熔断暂停记录自 2026-10-30 02:29:49 CST 保留 |
+| 资金缓存 | 已启用，刷新间隔 2 秒，快照最大有效期 10 秒；正在暂停预热 |
+| 数据库 | schema 38；持久化执行通道数为 3 |
+| 共享资金／FUND-06 | 代码已安装；已登记共享资金的账户数为 0，现金切换未启用 |
+| PERF-03 | 代码已安装；`max_inflight_orders = NULL`，增强调度未启用 |
+| 恢复与资金预留 | 未关闭对账案件 0，资金缓存待扣支出记录 0；全部订单尝试为 `finalized` 或 `rejected` |
+| 辅助服务 | 通知与盘口采样均为 `inactive/dead` |
+
+缓存采样：03:54:39 的已应用序号为 77570、快照年龄 248 毫秒；03:55:16 的序号为
+77586、快照年龄 1032 毫秒。两次均有余额、授权额度和进程会话；序号持续推进。
+最近失败记录时间为 2026-11-01 02:20:48 CST，后续已有成功快照；该记录仍保留在诊断字段中。
+最近订单尝试创建于 2026-10-30 00:43:10 CST，早于暂停时间。保留的 1 条历史
+`partially_filled` 意图没有非终态订单尝试或未关闭对账案件。
+
+本次操作为只读核对及文档更新。
+仓库 `main` 已包含 `63dee8b` 文档提交；从部署版本到该提交的差异均为 Markdown 文档，
+服务器版本标识继续记录为 `9d39bc7`。
 
 ## 9d39bc7 — 2026-10-31 03:53 CST (paused cache warmup verified; trading not resumed)
 

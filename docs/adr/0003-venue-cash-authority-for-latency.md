@@ -1,6 +1,7 @@
 # ADR 0003: Venue-authoritative cash snapshots for BUY latency
 
-Status: owner direction accepted 2026-10-30; implementation/activation pending.
+Status: decision accepted 2026-10-30; implemented.
+部署与启用状态见 `@RELEASES.md` — “47.238.228.42 部署状态核对 — 2026-11-02 04:27 CST”。
 
 ## Decision
 
