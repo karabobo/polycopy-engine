@@ -5,9 +5,9 @@ Implementation and acceptance for the venue cash cache. Current work is in
 `@RELEASES.md` — “Production releases”. The funding decision is documented in
 `@docs/adr/0003-venue-cash-authority-for-latency.md` — “ADR 0003: Venue-authoritative cash snapshots for BUY latency”.
 
-`47.238.228.42` 运行 `f6079a6`，执行及资金缓存已开启，快照持续刷新；
+`47.238.228.42` 运行 `887b0b7`，执行及资金缓存已开启，快照持续刷新；
 `8.220.180.39` 的服务已停止归档。详见
-`@RELEASES.md` — “47.238.228.42 部署状态核对 — 2026-11-02 04:27 CST”。
+`@RELEASES.md` — “47.238.228.42 分段计时部署 — 2026-11-02 05:09 CST”。
 
 ## Goal and scope
 
@@ -457,3 +457,8 @@ FAK 拒绝后等待盘口、市场信息缓存命中／查询、GTD 准备及第
 验证：引擎全功能 938 项测试、SDK 的库及 CLOB 共 167 项测试、严格 Clippy、默认与独立 ingest
 编译通过。全仓 `cargo fmt --check` 存在改动前已有的格式差异；新模块及 SDK 修改已用 rustfmt 处理，
 未为本次观测重排无关历史代码。依赖及锁文件未变。
+
+已于 2026-11-02 05:09 CST 部署 `887b0b7`，恢复原有执行，配置哈希及 schema 38 未变。
+05:13 CST 服务与缓存复核通过；暂无新自然下单计时样本。后续只读观察每 30 分钟执行，
+两类路径取得足够分段证据后汇报并结束本轮，最晚至 2026-11-05 05:09 CST。
+部署记录见 `@RELEASES.md` — “47.238.228.42 分段计时部署 — 2026-11-02 05:09 CST”。

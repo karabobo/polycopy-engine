@@ -9,10 +9,10 @@ Production commands; authorization and pause handling follow
 
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
-| `47.238.228.42` | `ali-47` | `f6079a6`，引擎及通知运行，执行开启 |
+| `47.238.228.42` | `ali-47` | `887b0b7`，引擎及通知运行，执行开启 |
 | `8.220.180.39` | `aliyun-8-220-180-39` | 服务已停止，已备份归档及清理历史构建 |
 
-核验详情见 `@RELEASES.md` — “47.238.228.42 部署状态核对 — 2026-11-02 04:27 CST”和
+核验详情见 `@RELEASES.md` — “47.238.228.42 分段计时部署 — 2026-11-02 05:09 CST”和
 `@RELEASES.md` — “8.220.180.39 停机与本地归档 — 2026-11-02 04:15 CST”。
 
 本页通用 SSH 命令使用显式选择的 `TARGET_HOST`，例如：
@@ -353,7 +353,7 @@ for the distinction between matched cash evidence and release authority.
 
 ## Opt-in cash cutover (migration 0034)
 
-`47.238.228.42` 已安装 `f6079a6`；账户未登记共享资金，现金切换未启用。
+`47.238.228.42` 已安装 `887b0b7`；账户未登记共享资金，现金切换未启用。
 详见 `@RELEASES.md` — “47.238.228.42 部署状态核对 — 2026-11-02 04:27 CST”。
 
 This is the FUND-06 alternative to a global historical cash bootstrap, with the

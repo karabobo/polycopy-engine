@@ -14,6 +14,20 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 47.238.228.42 分段计时部署 — 2026-11-02 05:09 CST
+
+按用户要求部署分段计时，并继续观察首次提交长尾及 FAK 转 GTD 的具体耗时来源。
+
+- 部署提交：`887b0b7c7514ef81da7d325ed4a29272811ae705`，分支 `codex/latency-stage-observation`，[PR #36](https://github.com/karabobo/polycopy-engine/pull/36) 保持草稿，未合并 main。
+- 验证：938 项引擎测试、167 项 SDK 测试、5 项 Python 观测测试通过；严格 Clippy、默认及独立 ingest 编译通过；[Linux CI](https://github.com/karabobo/polycopy-engine/actions/runs/41350044507) 全部门禁通过。全仓格式检查的既有差异记录于 `@docs/VENUE_CASH_CACHE_IMPLEMENTATION.md` — “分段计时与观测部署（PERF-07）”。
+- 本地按精确提交构建 Linux x86_64／glibc 2.35 发布包；13 个程序校验和、架构、远端动态库及无参数 `lock_probe` 安全探针全部通过。发布包 SHA-256：`fa518a27e5ec0a32ed96383c251f5ff969fc88cbd6205a175cb2c49f38673adc`。
+- 部署前一致性备份：`polycopy-20261101T210314Z-pre-perf07-instrumentation.sqlite`；暂停并确认无非终态尝试、无未关闭对账案件后，再保存 `polycopy-20261101T210909Z-perf07-stopped-before-switch.sqlite`；两份均为 schema 38、完整性检查通过。
+- 05:08:53 CST 暂停准入并停止主服务；05:09:21 原子切换 `current` 至新版本；确认新进程会话的资金缓存快照就绪后恢复原执行状态，05:09:27 完成。前一版本 `f6079a6` 保留，无数据库迁移。
+- 配置文件及 `accounts`、`leader_config`、`leader_policy`、`persistent_execution_config`、`execution_schedule` 的哈希部署前后相同。保持账户、策略、通道数、执行开关和服务配置；交易、资金及重试逻辑未改，热路径未新增网络调用。
+- 05:13 CST 复核：单引擎 `active/running`，PID 2132576，自动重启 0；现金缓存序号从 77989 推进至 78078，快照年龄 492ms，无刷新失败记录；无暂停、无未关闭对账案件，订单尝试仍为已终结 36／拒绝 7。
+- 此时尚无部署后的自然下单样本，因此尚未确认两类长尾的具体来源。已开启每 30 分钟的只读观测，取得新证据时汇报，最晚观察至 2026-11-05 05:09 CST；不发送测试订单，不自动部署性能修复。
+- 服务器操作记录位于 `/var/lib/polycopy-engine/deployments/perf07-887b0b7/`；本地部署和匿名计时记录位于 `/Users/karabobo/Documents/server-observations/polycopy-engine/47.238.228.42/PERF-07/`。观测方法见 `@docs/VENUE_CASH_CACHE_IMPLEMENTATION.md` — “分段计时与观测部署（PERF-07）”。
+
 ## 47.238.228.42 部署状态核对 — 2026-11-02 04:27 CST
 
 通过 SSH 别名 `ali-47` 在 04:25–04:27 CST 只读核对。各服务器的部署状态分别记录；`8.220.180.39` 当前已停机归档，本次未更改服务器服务、配置或数据库。
