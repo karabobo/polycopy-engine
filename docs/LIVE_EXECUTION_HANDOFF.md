@@ -4,7 +4,7 @@
 > commit `7dfaf29`. It is retained for design history only. The current
 > implementation includes `IntlClobCopyAdapter` and bounded `copy_run`; the
 > current workflow and operation permissions are defined in
-> [`@AGENTS.md` · 安全与操作权限（Security / Permissions）](../AGENTS.md#安全与操作权限security--permissions), with commands in
+> [`@AGENTS.md` · 安全与操作权限](../AGENTS.md#安全与操作权限), with commands in
 > [`@docs/OPERATIONS.md` · Operations](OPERATIONS.md#operations). The missing-writer statements and owner-only
 > task assignments describe that historical handoff, not current rules.
 

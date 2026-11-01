@@ -3,22 +3,15 @@
 A Polymarket copy-execution engine that turns eligible leader trades into
 bounded orders, with a durable ledger and query-first recovery.
 
-Start with [`@AGENTS.md` · polycopy-engine：代理工作指南](AGENTS.md#polycopy-engine代理工作指南) for agent permissions and task entry,
-[`@docs/README.md` · Documentation navigation](docs/README.md#documentation-navigation) for applicability, [`@PLAN.md` · Current work](PLAN.md#current-work)
-and [`@RELEASES.md` · Production releases](RELEASES.md#production-releases). The phase descriptions below are background,
-not a current production-health report.
+Start with [`@AGENTS.md` · polycopy-engine：代理工作指南](AGENTS.md#polycopy-engine代理工作指南),
+[`@docs/README.md` · Documentation navigation](docs/README.md#documentation-navigation),
+[`@PLAN.md` · Current work](PLAN.md#current-work) and
+[`@RELEASES.md` · Production releases](RELEASES.md#production-releases).
 
-No automated copy-trading client is enabled by default. The repository contains
-both a narrow Phase 0.5 canary and a bounded copy-execution binary. Persistent
-execution is governed by its explicit runtime configuration and safety limits;
-Phase 0.5 and GHOST are optional diagnostic evidence, not startup permission.
-
-Production uses `copy_persistent` and the SQLite ledger. See
-[`@RELEASES.md` · Production releases](RELEASES.md#production-releases) for the deployed commit and authorization state,
-[`@PLAN.md` · Current work](PLAN.md#current-work) for current work, and the blueprint's runtime
-map for module ownership. The phase descriptions below are implementation
-history, not the current deployment plan. New order forms still require an
-owner-approved canary before live use.
+Persistent execution uses `copy_persistent` and the SQLite ledger, with explicit
+runtime configuration and risk limits. `copy_run` provides bounded execution;
+Phase 0.5 canary and GHOST are optional diagnostics. Module ownership is described
+in `@docs/COPY_ENGINE_BLUEPRINT.md` — “Runtime and dependency map”.
 
 ## Implementation history
 

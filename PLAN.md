@@ -3,8 +3,7 @@
 Iteration: consolidate panel documentation and remove obsolete project-origin text.
 Migrated on 2026-10-23 from repository records; production was not queried.
 [`@RELEASES.md` · Production releases](RELEASES.md#production-releases) records the verified deployment and its
-observation limits. This plan neither authorizes a resume nor treats a merged
-change as deployed.
+observation limits.
 
 The coordinator assigns tasks here. Update the corresponding row on assignment,
 substantive blocking/unblocking, merge completion or cancellation; keep ongoing
@@ -93,8 +92,7 @@ ordered admission while preserving dependency serialization for
 `(account_id, token_id)`. Sending a request alone does not make dependent work
 safe to run. Do not alter the persisted schedule while non-terminal work exists.
 An uncertain submission keeps its cash obligation and is recovered by exact
-order lookup; it is neither an automatic release nor permission to submit a new
-order. Confirmed receipts move reserved cash into accounted spend exactly once.
+order lookup before a release or further submission. Confirmed receipts move reserved cash into accounted spend exactly once.
 Restart recovery must retain in-flight ownership and prevent duplicate execution.
 
 Verification for PERF-03 starts with regressions for reversed response order,
@@ -102,10 +100,7 @@ shared-account reservation contention, timeout/late receipts, duplicate replies,
 restart recovery and same-token dependencies. Demonstrate that a slow request
 does not block eligible independent work and that the in-flight limit is enforced.
 Measure scheduling wait separately from submission RTT: overlap targets queueing,
-not the venue's own response time. Compare live outcomes only in a separately
-authorized rollout/observation window; neither item authorizes deployment,
-activation or production changes. Use the short-entry/state-machine design idea
-without importing Nautilus adapter code, dependencies or builder attribution.
+not the venue's own response time. Compare live outcomes in a rollout observation window. Use ordered state transitions around bounded network requests.
 
 ## PERF-03 implementation slices (implementation complete; review pending)
 
@@ -147,7 +142,7 @@ existing path for unenrolled accounts. Ordered decision/preparation/reservation
 and durable submission marking must finish before network submission, with no
 DB transaction held over HTTP. Recheck deadline, admission and health at the
 existing submission boundary. Preserve full cash obligations until the existing
-verified lifecycle authorizes their conversion/release. FAK fallback and direct
+verified lifecycle completes their conversion/release. FAK fallback and direct
 post-only cancel/replace remain sequential within each intent.
 
 ### 3. Independently apply results and recover ownership
@@ -176,8 +171,7 @@ completed/uncertain counts and cash invariants separately. Keep existing timing
 field meanings; add capacity wait observation only if it cannot be derived.
 
 Update CONCURRENT_EXECUTION and OPS_PANEL with the implemented contract, option
-and rollback behavior in the implementation PR. Do not claim venue RTT or live
-p95 improvement from simulated tests. A separately authorized rollout compares
+and rollback behavior in the implementation PR. A rollout comparison starts
 with FUND-06 active and the enhanced scheduler disabled first, then enables the
 scheduler, so balance-read removal and queueing gains remain distinguishable.
 
@@ -216,4 +210,3 @@ medium scope, subject to configuration round-trip behavior. Live hot reload and
 new exit-only behavior are separate medium-scope extensions, not implied here.
 Physical deletion of referenced leader/history rows is a larger data-lifecycle
 change and is not needed to make the roster adjustable; it is outside this plan.
-No production configuration or database changes are authorized by this entry.

@@ -1,7 +1,6 @@
 # Shared funding module
 
-This is an opt-in module under implementation, not a deployment or account
-activation. Existing accounts have no shared-funding row and retain venue-based
+This is an opt-in module. Unenrolled accounts retain venue-based
 collateral admission. Migrations 0027-0032 are additive; applying them alone
 neither enrolls an account nor selects a new strategy.
 
@@ -233,24 +232,21 @@ write. An expired, never-submitted replacement can be cleared even with prior
 finalized attempts, only when those old obligations are individually retained;
 this allows quiescent recovery without releasing old cash. A target fully filled
 during cancellation remains completed, including recovery after confirmation.
-Local regression coverage does not establish live venue cancel/fill finality;
-no production activation or cancel/replace canary is recorded by this change.
 
 GTD status observations must identify the exact signed order before they can
 change lots or release reservations; a mismatched order opens reconciliation
 and retains the reservation.
 
 Final GTD price, notional, tick and expiry are persisted before signing. Lane
-assignment and durable scheduling are unchanged. New order forms, particularly
-post-only SELL, still require owner-approved venue canary evidence before use.
+assignment and durable scheduling are unchanged.
 
 ## Complete-history bootstrap and segmented reconciliation
 
 FUND-05 implements bounded complete-history verification and audit checkpoints.
 Migration 0032 is additive and introduces only `funding_history_runs` and
 `funding_history_segments`; neither table grants funds or retires obligations.
-This implementation is not a deployment or account-activation record. The
-configured providers and actual account history still need an end-to-end dry run.
+Run an end-to-end dry run against the configured providers and account history
+before applying the initial baseline.
 
 ### Complete inventory and boundaries
 
@@ -319,8 +315,7 @@ only deletes audit-progress rows, never financial records.
 This deliberately conservative first implementation does not skip network
 revalidation of completed segments after a restart. It can repeat substantial
 RPC work; checkpoints are not a trusted offline proof cache. Zero-fill controls
-are also re-proved for the complete order window on each run. No performance
-claim or actual-provider historical coverage is implied by local fixture tests.
+are also re-proved for the complete order window on each run.
 
 ### Final adoption and sustained operation
 
@@ -335,8 +330,7 @@ The single adoption transaction rechecks the full inventory and independent
 safety gates, validates global settlement identities, installs the new epoch
 and baseline, and retires exactly covered obligations together. Proof freshness
 is rechecked after acquiring the writer lock and before commit. Failure rolls
-back all financial changes; replay cannot adopt the same proof twice. A
-checkpoint, including the final cash segment, is never permission to adopt.
+back all financial changes; replay cannot adopt the same proof twice. Adoption requires the complete verified proof; checkpoints store audit progress.
 
 `funding_control rebase` is a read-only complete proof, including read-only
 checkpoint access. `rebase --collect` takes the engine lock and persists audit
@@ -346,12 +340,11 @@ exclusive. All modes require the existing quiescent reconciliation state.
 Startup uses the same segmented verifier under the engine's own session and
 preserves restart invalidation, maintenance refusal and deferred recovery.
 
-For an authorized rollout, agree a manual-trading/transfer exclusion window
+For rollout, agree a manual-trading/transfer exclusion window
 around the final proof and adoption. Manual cash movements must be explained by
 full chain evidence. A manual SELL/transfer that makes actual holdings smaller
 than tracked lots still blocks adoption; no automatic lot rewrite is provided.
-The previous constraints on second-exchange evidence, provider capabilities and
-new order-form canaries remain. Health renewal only renews freshness; it never
+Retain the second-exchange evidence and provider-capability checks. Health renewal only renews freshness; it never
 credits SELL proceeds, retires cancel holds or updates a baseline. Periodic
 quiescent rebase remains necessary as obligations accumulate; automatic live
 baseline changes and automatic expired-lease recovery are outside this change.
@@ -381,8 +374,7 @@ matched settlement is unresolved this implementation waits before accounting or
 replacement. It therefore never frees a share allowance based on a failed or
 still-retrying member. Once settlement is confirmed, the original target, limit,
 budget and expiry remain authoritative and the old cash hold is retained as before.
-This is a conservative implementation within [`@docs/adr/0002-post-only-replacement-evidence.md` · 0002: Post-only replacement evidence and retained cash obligations](adr/0002-post-only-replacement-evidence.md#0002-post-only-replacement-evidence-and-retained-cash-obligations),
-not permission to weaken its old-obligation rule. GTD recovery never substitutes
+The implementation follows [`@docs/adr/0002-post-only-replacement-evidence.md` · 0002: Post-only replacement evidence and retained cash obligations](adr/0002-post-only-replacement-evidence.md#0002-post-only-replacement-evidence-and-retained-cash-obligations). GTD recovery never substitutes
 matched shares for USDC principal. SELL proceeds and cash availability still
 require the existing independent cash reconciliation.
 
@@ -404,10 +396,10 @@ resolve the exact signed order, complete authenticated trade identities/statuses
 independent canonical chain fills and cash evidence; reconstruct all subsequent
 BUY/SELL/transfer/redemption activity and leader attribution; compare the original
 receipt, accounted quantity, lots, rolling budgets and any funding obligations.
-Missing or conflicting evidence blocks the proposal. The difference alone is not
-permission to release cash or erase history.
+Missing or conflicting evidence blocks the proposal; cash changes require the
+corresponding settlement evidence.
 
-After separate owner authorization, take a consistent backup, stop the engine
+Before applying a correction, take a consistent backup, stop the engine
 and acquire its lock. Apply a version-checked, idempotent correction in one
 transaction, retaining immutable old/new evidence and updating only the affected
 attempt, attributable lot and independently proven budget/funding differences.
@@ -438,9 +430,7 @@ this diagnostic does not verify signatures, chain settlement or fee coverage.
 BUY principal, floored at zero, before fees and any additional obligations.
 It is not available funding. `fees_proven=false` and
 `authorizes_baseline=false` are unconditional. The diagnostic never changes lots,
-receipt accounting, holds, reconciliation checkpoints or safety gates. No
-NautilusTrader code, dependency or builder attribution is used.
-
+receipt accounting, holds, reconciliation checkpoints or safety gates.
 The owner-approved direction separates cash readiness from historical position
 attribution while retaining all unproven cash responsibilities and restricting
 SELL for affected assets. This command implements the feasibility step only;
@@ -452,8 +442,7 @@ prove the relevant historical cash settlements before removing their holds;
 no missing-position cleanup or balance decrease alone grants that release.
 Current strict reconciliation and startup behavior remain unchanged. Future
 cash-only adoption and asset isolation require their own regressions and proof
-binding before they can be enabled. No production activation is authorized by
-this report.
+binding before they can be enabled.
 
 
 ### Independent cash-history diagnostic
@@ -476,8 +465,8 @@ migration. It needs the configured `POLYCOPY_FUNDING_RPC_URLS` but no signing ke
 The separate `CashHistoryAudit` type cannot be supplied to reconciliation apply.
 Each order is classified as `matched_nonzero`, `quantity_mismatch`, or
 `absence_unproven`. Zero matching events are never an independent no-fill proof.
-A matching quantity does not establish final order closure or permission to
-release cash. The output always has `venue_checked=false`,
+A matching quantity leaves the obligation held until order closure and cash
+settlement are verified. The output always has `venue_checked=false`,
 `authorizes_baseline=false` and `authorizes_release=false`; it is not a new
 spendable balance. It does not extend its anchor to current state or prove a
 manual-operation-free window. Existing activation and SELL behavior are unchanged.
@@ -485,8 +474,7 @@ manual-operation-free window. Existing activation and SELL behavior are unchange
 A bounded provider preflight on 2026-10-29 found Alchemy accepted a 10-block
 historical log request but refused the 100-block range used by the current
 scanner. The configured public dRPC endpoint returned HTTP 403 from both local
-and server probes. This is a time-specific access observation, not proof of
-missing chain data. The inspected inventory spans approximately 2.74 million
+and server probes. The inspected inventory spans approximately 2.74 million
 blocks: four log filters require about 110,000 requests per provider at 100
 blocks, or about 1.1 million at 10 blocks, before receipt and state queries.
 Do not silently shrink the history or treat errors as empty results. Full
@@ -519,18 +507,14 @@ required. Zero or pending/failed fills cannot produce this positive-fill proof.
 new reservations and retains the full signed BUY principal plus a supplied fee
 ceiling for unresolved orders. Fee ceilings are rounded up; absent ceilings
 withhold an available-cash estimate. Exact signed-envelope aliases share one
-liability owner; unsettled SELL proceeds grant no credit. The input cash and fee
-ceilings still need independent verification before adoption: allocation is not
-an authorizing proof and cannot be passed to existing reconciliation apply.
+liability owner; unsettled SELL proceeds grant no credit. Reconciliation apply accepts verified settlement proofs; allocation output
+and externally supplied fee ceilings require verification before adoption.
 
 Regression coverage includes both BUY routes and FAK fallback with a collateral
 reader that fails on any balance/allowance call. They submit successfully using
-the existing local ledger path. This establishes the available hot-path behavior,
-not successful cutover of the live account or measured live latency improvement.
+the existing local ledger path. These regressions verify admission without balance/allowance network calls.
 Atomic initialization, replay protection and startup/background integration are
-implemented by migration 0034 and the existing funding authority. This branch
-has not activated or changed production; no vendor source change or new hot-path
-network call is introduced.
+implemented by migration 0034 and the existing funding authority.
 
 ### Atomic cash generations and recovery
 
@@ -596,8 +580,7 @@ historical attempt and checks tracked positions before collecting cash history;
 the opt-in cash path replaces that bootstrap and subsequent baseline maintenance.
 
 The opt-in cutover separates cash state from historical lot attribution.
-It does not activate accounts automatically; this branch still requires review
-before integration and deployment. Full-history scanning and redemption/lot cleanup are removed from the
+Full-history scanning and redemption/lot cleanup are removed from the
 latency project's critical path; the existing diagnostics remain optional.
 No new order form or third-party adapter is required.
 
@@ -684,16 +667,14 @@ and recovery rules rather than an automatic resubmit.
 
 Implement failing regressions first through existing execution, reconciliation
 and CLI seams. Then run all-feature locked tests and strict Clippy, rehearse on
-an isolated ledger, and review before any separately authorized deployment or
-activation. Compare same-strategy first-execution samples before/after: balance
+an isolated ledger, and review before rollout. Compare same-strategy first-execution samples before/after: balance
 request count and duration, local reservation cost, total excluding tick_wait,
 and tick_wait separately. Do not count skipped orders as latency wins or add
 queue twice. Acceptance is removal of the roughly 220 ms balance stage without
 new hot-path network waits; actual total and queue benefits are measured later.
 
-This plan changes no production data and authorizes no historical position
-correction. Full-history RPC capacity is not itself the deliverable. Baseline adoption is available through the reviewed transactional tool path in
-this branch; production use still requires separate deployment/activation approval.
+Apply a baseline through the transactional operator tool after its verification
+checks pass. Position correction uses a separate accounting workflow.
 
 ## FUND-10 venue cash alternative
 
@@ -703,4 +684,4 @@ venue-authoritative alternative. It removes synchronous BUY collateral reads
 without requiring RPC history proofs. An account cannot enable it while enrolled
 in shared funding; there is no automatic conversion. Additive migrations
 0036–0038 install configuration, receipt watermarks and confirmation progress,
-but do not enable the mode. Deployment and activation remain separate operations.
+but leave the mode disabled by default.

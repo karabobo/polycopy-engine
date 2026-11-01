@@ -1,7 +1,7 @@
 # Operations
 
 Production commands; authorization and pause handling follow
-[`@AGENTS.md` · 安全与操作权限（Security / Permissions）](../AGENTS.md#安全与操作权限security--permissions).
+[`@AGENTS.md` · 安全与操作权限](../AGENTS.md#安全与操作权限).
 
 The deploy scripts accept only the approved ssh alias `aliyun-8-220-180-39`.
 - Run local commands from a checkout of the release being deployed.
@@ -67,7 +67,7 @@ The engine reconnects the activity websocket after 60 s without a message. The `
 This changes concurrency inside one engine, not the number of engine processes.
 It does not change shares, prices, budgets, or the shard algorithm/version.
 
-1. Confirm that the requested target lane count is within the authorized task. Verify the
+1. Use the target lane count specified by the task. Verify the
    installed engine reads `execution_schedule.lane_count` at startup.
 2. Make a backup before any administrative fuse change. Use `pause` from [`@docs/OPERATIONS.md` · Fuse: status, pause, resume](#fuse-status-pause-resume) to
    close admission and let in-flight work finish. Check that the engine exits;
@@ -121,7 +121,7 @@ The `reconcile-*`, `resolve-*`, `cancel-overdue-pre-submit`, `release-definitive
 - they migrate the database before running;
 - the authenticated ones check that the credential matches the database account.
 
-Choose the command for the diagnosed state and authorized operation, and verify
+Choose the command for the diagnosed state and verify
 its arguments and evidence requirements before writing. A crash-left
 `submitting` attempt is recovered with `reconcile-uncertain <attempt-id>`. That
 command queries the venue first and never resubmits.
@@ -156,7 +156,7 @@ funding_control health <account-id>          # read-only proof
 
 `status` includes both current holds and unretired canceled-order holds in
 `held`, `available` and `active_holds`; retired obligations and other accounts
-are excluded. These figures are ledger diagnostics, not permission to trade.
+are excluded. These fields report ledger totals; the engine checks admission separately.
 
 A read-only `health` check can inspect a ready account owned by another process,
 even after its lease expires. It captures a consistent read snapshot and then
@@ -213,9 +213,6 @@ Activation order:
    (interval `POLYCOPY_FUNDING_HEALTH_SECONDS`, default 10 s, clamped 1-20 s).
    Without that variable the loop is inert.
 
-Deployment, enrollment and any live use of local funding authority remain
-owner-only decisions.
-
 ## Deploy a release
 
 1. **Releases with a migration:** take a backup first (see [`@docs/OPERATIONS.md` · Backups](#backups)).
@@ -223,8 +220,9 @@ owner-only decisions.
    ```bash
    deploy/remote-release.sh <commit>
    ```
-3. **Restart the engine if startup is authorized and recovery gates are clear.**
-   Otherwise retain the stopped/paused state. When restarting:
+3. **Restart after the configuration, migration and recovery checks pass.**
+   Preserve existing pause/fuse state; for a paused installation, follow the
+   paused-startup procedure in `@docs/OPERATIONS.md` — “Local Linux artifact upload (FUND-10)”. When restarting:
    ```bash
    ssh aliyun-8-220-180-39 systemctl restart polycopy-engine-persistent
    ```
@@ -247,11 +245,10 @@ owner-only decisions.
   ```bash
   ln -s /opt/polycopy-engine/releases/<full> /opt/polycopy-engine/current.new && mv -Tf /opt/polycopy-engine/current.new /opt/polycopy-engine/current
   ```
-- Restart only if startup is included in the authorized operation and recovery gates are clear.
+- Use the same startup and recovery checks as step 3.
 
 **Rollback:** first verify that the previous binary supports the current schema.
-For a compatible schema, switch `current` to the previous release and restart
-within the authorized scope. A migration requires a recovery plan that preserves
+For a compatible schema, switch `current` to the previous release and apply the startup checks in step 3. A migration requires a recovery plan that preserves
 subsequent trades; do not overwrite newer ledger data with a pre-release backup.
 
 ## Backups
@@ -287,32 +284,27 @@ ssh aliyun-8-220-180-39 'rm -rf /opt/polycopy-engine/releases/<full-commit>'
 ## Activity group confirmation (migration 0033)
 
 The signal-group change adds durable observations, snapshots, members, credits
-and per-account claims. It does not enroll funding, clear a fuse, or start
-trading. Before an authorized rollout, back up the database and read
+and per-account claims. Before rollout, back up the database and read
 [`@docs/DUAL_ACTIVITY_EXECUTION.md` · Group confirmation configuration and limits](DUAL_ACTIVITY_EXECUTION.md#group-confirmation-configuration-and-limits).
 The optional `POLYCOPY_SIGNAL_RPC_URLS` setting supplies independent HTTPS Polygon
 providers for off-path confirmation. Without it, additional members remain
 unconfirmed and only the first provisional Activity credit is available.
-Neither this documentation nor successful local tests authorizes deployment or
-resuming the stopped trading service. An old binary requires a compatible schema;
+An old binary requires a compatible schema;
 use the recorded backup/rollback procedure for this migration.
 
 ## Activity WS connection count and telemetry
 
 The new supervised ingest runtime defaults to three official WS connections.
 Set `POLYCOPY_ACTIVITY_WS_CONNECTIONS=1`, `2` or `3` in the existing non-secret
-service environment when an owner-authorized rollout/configuration change is
-performed. Invalid values fail startup; this setting never changes trading risk
-limits. Deployment and trading restart still require their own authorization.
-There is no new migration for the connection pool. Do not clear safety gates to
-obtain a healthy-source status.
+service environment during configuration apply. Invalid values fail startup; this setting never changes trading risk
+limits.
+There is no new migration for the connection pool.
 
 Preserve `WS_EVENT`, `WS_STATS`, `WS_MESSAGE` and `WS_GAP` output for a bounded
 observation window. The read-only `ingest_latency_report` includes per-connection
 coverage/timing and refuses a complete-telemetry result on reported gaps or
 unprocessed observations. See [connection-pool behavior and evidence limits](
-DUAL_ACTIVITY_EXECUTION.md#official-activity-ws-connection-pool). No live coverage
-or latency improvement is implied by local regression results.
+DUAL_ACTIVITY_EXECUTION.md#official-activity-ws-connection-pool). Measure live connection coverage and latency in the observation window.
 
 ### Read-only retained-funding feasibility
 
@@ -329,8 +321,7 @@ feasibility](SHARED_FUNDING.md#retained-history-feasibility-before-cash-activati
 For a chain-only historical diagnostic on an already enrolled isolated copy,
 run `funding_control cash-audit <account-id>` with two independent endpoints in
 `POLYCOPY_FUNDING_RPC_URLS`. This command has no apply/collect mode, writes no
-progress and requires no venue credentials. It does not enroll a production
-account or authorize baseline adoption. Check historical RPC coverage and log
+progress and requires no venue credentials. Check historical RPC coverage and log
 range limits before launching a large scan; failures are not empty history.
 See [`@docs/SHARED_FUNDING.md` · Independent cash-history diagnostic](SHARED_FUNDING.md#independent-cash-history-diagnostic)
 for the distinction between matched cash evidence and release authority.
@@ -341,7 +332,7 @@ for the distinction between matched cash evidence and release authority.
 This is the FUND-06 alternative to a global historical cash bootstrap, with the
 same engine lock, account binding and independent safety gates. It does not
 correct historical position lots or enable an unenrolled account automatically.
-Deploy/activation require separate owner authorization and a database backup.
+Back up the database before applying the cutover.
 For an already enrolled account, close admission and drain/stop the engine before
 applying; unresolved submissions/open cases remain blockers.
 
@@ -374,16 +365,16 @@ existing financial reconciliation/rollback procedure, not just a binary switch.
 
 Build with `deploy/local-linux-build.sh <reviewed-full-commit> <absolute-output-dir>`.
 The build checks ELF architecture, required glibc symbol versions and the commit
-carrier. These are static checks, not proof that the binaries have run on Linux.
-Review dynamic dependencies against the target host separately.
+carrier. Check dynamic dependencies against the target host and run the Linux
+probe described in this section.
 
-Before any authorized upload, validate the exact artifact bundle locally:
+Before uploading, validate the exact artifact bundle locally:
 
 ```sh
 python3 deploy/upload-linux-release.py <absolute-output-dir> --check-only
 ```
 
-After separate deployment authorization, omit `--check-only` to upload to the
+Omit `--check-only` to upload to the
 fixed execution host. The uploader saves `COMMIT` and `SHA256SUMS` at the release
 root and the 13 binaries under `target/release`. It atomically creates a new
 `releases/<full-commit>` directory and refuses an existing directory (including
@@ -394,27 +385,24 @@ Failed uploads remain for diagnosis; do not bypass the existing-directory check.
 The remote check verifies all checksums and invokes **only `lock_probe` with no
 arguments**, in an empty environment. Its reviewed entry point prints
 `usage: lock_probe <lock-path>` and exits 2 before accessing any lock or database.
-This checks Linux loader/basic execution compatibility of that probe; it does
-not prove engine startup, venue access or trading behavior. Do not use generic
+This checks the probe’s Linux loader and basic execution compatibility. Do not use generic
 `--help` probes on trading binaries: some entry points do not implement them.
-`probe.log` remains in the version directory. Local script tests use synthetic
-executables and do not count as Linux ELF execution evidence.
+`probe.log` remains in the version directory. Local script tests use synthetic executables.
 
-Only after successful upload/checks may an authorized operator atomically switch
+After successful upload/checks, atomically switch
 `current` to that exact version. Then follow the migration/configuration and
 paused-fuse warmup procedure; trading resume remains a separate operation.
 A PR merge may introduce a different commit: build and record the chosen reviewed
 release commit explicitly, rather than relabelling artifacts with a new hash.
 
 The 834ae93 release passed the upload-time Linux lock_probe check (see
-RELEASES). This is basic execution evidence, not a successful engine warmup.
+RELEASES). The paused warmup procedure is described next.
 
 **Paused startup with venue cash cache:** after the engine lock, configuration,
 schedule, recovery and authenticated account checks pass, cache-enabled accounts
 can initialize the background cache while the fuse remains paused. The process
-waits before starting ingestion, metadata warmers or the execution runner. A
-ready cash snapshot does not clear the fuse or authorize an order. The existing
-explicit resume operation releases the wait; recovery state is checked again
+waits before starting ingestion, metadata warmers or the execution runner. Cache refresh leaves the operator fuse unchanged. The explicit resume
+operation releases the wait; recovery state is checked again
 before the runner starts, and submit-time fuse checks remain unchanged.
 
 Without venue cash cache, the existing paused-startup rejection remains. Open

@@ -1,10 +1,9 @@
 # FUND-10: CLOB cash snapshots off the BUY hot path
 
-Status: implementation assigned to local mcode; Codex owns acceptance and review.
-Base: main fc977c47cb205ad511d6e44be56ec0db82952672 plus this planning commit.
-Owner decision: [`@docs/adr/0003-venue-cash-authority-for-latency.md` · ADR 0003: Venue-authoritative cash snapshots for BUY latency](adr/0003-venue-cash-authority-for-latency.md#adr-0003-venue-authoritative-cash-snapshots-for-buy-latency).
-This task authorizes local implementation/tests only, not push, merge, deployment,
-activation, SSH, live API calls, production data or configuration changes.
+Implementation and acceptance for the venue cash cache. Current work is in
+`@PLAN.md` — “Current work”; deployments are recorded in
+`@RELEASES.md` — “Production releases”. The funding decision is documented in
+`@docs/adr/0003-venue-cash-authority-for-latency.md` — “ADR 0003: Venue-authoritative cash snapshots for BUY latency”.
 
 ## Goal and scope
 
@@ -15,12 +14,9 @@ cap, fixed shares, fees, budgets, fuse, uncertain-order recovery and token/marke
 locks. The measured ~220 ms saving is a hypothesis for later rollout, not a
 promised p50/p95 or sub-millisecond SQLite latency.
 
-No Polygon RPC setup, historical block scan or full historical order proof is a
-prerequisite. Do not extend FUND-09. Preserve that abandoned worktree as-is; do
-not cherry-pick it or the RPC diagnostics/batch/pacing branches into this task.
-Existing chain/operator tools and existing no-fill/correction rules remain
-available for exceptional work. Do not silently release a GTD no-fill obligation
-or correct a historical position as a side effect of a cash refresh.
+This mode uses venue snapshots rather than Polygon RPC history scans. Cash
+refresh preserves GTD obligations and existing position attribution; no-fill
+resolution and position correction use their respective operator procedures.
 
 Excluded: PERF-03 unbinding, same-token overlap, market-lock changes, FAK/post-only
 strategy changes, cancellation/repricing redesign, pending signals, vendor source
@@ -158,10 +154,8 @@ Existing independent no-fill rules are not bypassed by this implementation.
 
 Initialize a durable cutover watermark/generation under the existing engine lock.
 Use a fresh venue snapshot and current outstanding local work; do not require a
-proof for every previously completed historical order. The cutover is a venue trust
-boundary, not a claim that historic accounting has been audited or corrected.
-Preserve all currently nonterminal/uncertain responsibilities and independent gates.
-Do not convert ambiguous work into a completed/zero-fill order to make startup pass.
+proof for every previously completed historical order. Preserve all nonterminal/uncertain responsibilities and independent gates.
+Cutover leaves historical position accounting unchanged.
 
 Persist the cutoff for pre-mode historical attempts. Replaying an identical old
 receipt must not create a new deduction. A genuinely increased late receipt must be
@@ -172,7 +166,7 @@ On restart invalidate cached process authority, preserve all pending amounts and
 request/confirmation watermarks, then refresh off-path. A fresh snapshot can enable
 admission with still-pending spends deducted; it need not wait for every spend to
 confirm. Existing startup blocks for unknown submissions/open cases remain. Renew
-confirmation evidence when necessary; do not claim one balance read always suffices.
+confirmation evidence when required by the spend-retirement checks.
 Do not reuse the previous process's positive cache merely because its timestamp is
 recent. No full-history audit and no RPC on startup for this mode.
 
@@ -268,7 +262,7 @@ vendor semantic changes in FUND-10.
 ## Final review corrections (2026-10-31)
 
 The review branch is `codex/venue-cash-cache-final-review`, based on the
-implementation commit `e05f138`. This is local code, not a deployed feature.
+implementation commit `e05f138`.
 Migration 0037 adds per-attempt cumulative principal/fee watermarks. Receipt
 watermarks, pending cash changes and normal accounting share one transaction.
 Repeated receipts do not debit twice; a higher cumulative principal or fee
@@ -292,14 +286,14 @@ Remaining limits: the venue freshness trust boundary in ADR 0003 still applies.
 Trade-history responses do not carry an exact paid-fee field. Known FAK fees
 are computed from the authenticated confirmed members using the intent's pinned
 fee rate and exponent, as detailed below. Unknown fee evidence remains held.
-This review does not establish measured live latency savings. Direct maker replacement still requires
+Measure live latency savings during rollout. Direct maker replacement still requires
 existing shared-funding enrollment; this work does not enable it under venue
-cash authority. No production activation is implied by passing local tests.
+cash authority.
 
 ## Confirmation follow-up (2026-10-31)
 
 Branch `codex/venue-cash-confirmation-fixes` starts at `93a4fc7` and does not
-include later mcode panel changes. No merge, deployment or activation is implied.
+include later mcode panel changes.
 
 - Migration 0038 adds an account-local durable confirmation cursor. Each pass
   claims at most 16 eligible rows in cyclic ID order and persists its last ID

@@ -86,19 +86,15 @@ interaction. An existing endpoint alone does not prove a dependency. In
 particular, `setup.rs`, `plan.rs`, and `execute.rs` issue their own SQLx queries
 against SQLite; `db.rs` initializes pools and migrations rather than implementing
 those queries. Configuration editor dry-runs apply changes to a scratch database
-copy; this is not permission to write to the operational ledger.
+copy; applying configuration uses the operator workflow.
 
 Re-evaluation evidence belongs in the PR: include the score record, the model
-revision and source revision checked, and remaining matcher limitations. A score
-against the connected repository is not proof that an unmerged branch is deployed.
+revision and source revision checked, and remaining matcher limitations.
 
 ## 1. Release Position and Non-Negotiable Invariants
 
-The engine may be built and operated when its explicit runtime safeguards are
-satisfied. Phase 0.5 canary and Phase 7 GHOST evidence are optional diagnostics,
-not prerequisites to repeat before every persistent startup. A new order form
-still requires its own owner-approved canary before live use, as required by
-`AGENTS.md`.
+The engine uses explicit runtime configuration, account admission checks and
+query-first recovery. Phase 0.5 canary and Phase 7 GHOST are optional diagnostics.
 
 1. **Leader events are durable facts.** A WebSocket, `broadcast`, or `mpsc`
    message is only a notification. The durable event ledger is the only input to
@@ -272,8 +268,7 @@ suppressed.
   `foreign_keys=true`, WAL journal mode, `busy_timeout=5000`, and
   `synchronous=FULL`.
 - The first release is a single-host, single-writer SQLite deployment. The
-  database must reside on local block storage, not NFS/SMB. SQLite is acceptable
-  for the current event rate, not a claim of multi-writer scalability.
+  database must reside on local block storage, not NFS/SMB.
 
 ### Core schema requirements
 

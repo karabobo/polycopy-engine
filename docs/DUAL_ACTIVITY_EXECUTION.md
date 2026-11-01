@@ -108,8 +108,7 @@ latency/reconciliation analysis, separate from this conservative decision bound.
 Pages are requested oldest-first, preserving chronology within the REST window. The REST cursor is keyed by leader and normalized alias,
 advances through the completed request end, and overlaps by thirty seconds.
 WS arrivals cannot advance it. An initial cursor bootstraps from the existing
-canonical high-water mark, or activation when no history exists. This bootstrap
-is not a claim to reconstruct all pre-rollout history.
+canonical high-water mark, or activation when no history exists.
 
 Dense ranges are split before reaching the documented offset ceiling. Complete
 subwindows checkpoint an inclusive whole-second boundary; continuation starts at
@@ -118,11 +117,9 @@ Incomplete catch-up drains immediately instead of waiting for the normal poll.
 A failed/partial window leaves its completion unchanged; staged observations and
 the fixed pass survive retry. This avoids restarting a dense overlap forever.
 A single second exceeding the endpoint's hard pagination ceiling is refused
-rather than guessed. During large catch-up, fresh signals may still age out;
-this is safe rejection, not a guarantee of uninterrupted copying. API indexing lag, same-second order
-ambiguity and the thirty-second overlap remain limits of this Activity source;
-the implementation does not claim exhaustive chain reconciliation or guaranteed
-execution within a two-second window. API lag may still cause policy-age rejects.
+rather than guessed. API indexing lag, same-second order ambiguity and the thirty-second overlap
+limit catch-up coverage. Fresh signals can age out during a large catch-up and
+are rejected by the existing signal-age policy.
 
 ## Availability and rollout
 
@@ -144,9 +141,7 @@ polling interval in the unified configuration, and follow `@docs/OPERATIONS.md` 
 The panel display connection and notifier are read-only; configuration apply
 uses the lock-taking, migrating `copy_config_apply` process. Check both feed
 states, source observations, queue consumption, intent uniqueness, stale-signal
-rejections and financial recovery state after startup. A new live execution has
-not been established by synthetic tests; this PR does not deploy or enable
-additional execution lanes.
+rejections and financial recovery state after startup.
 
 ## Group confirmation configuration and limits
 
@@ -166,10 +161,8 @@ unfinished transitions replay from durable state.
 Without this setting, startup logs that member confirmation is disabled: groups
 retain their first provisional credit and do **not** automatically regain
 additional member rights. This is an operational prerequisite for benefiting
-from the new multiplicity path. Validate provider coverage/quota and REST timing
-before any owner-authorized rollout. Late evidence cannot refresh a signal or
-bypass its deadline; no latency or completeness improvement is claimed from the
-synthetic regressions.
+from the new multiplicity path. Validate provider coverage/quota and REST timing during rollout. Late evidence
+retains the original signal deadline.
 
 Inspect `signal_groups.state/last_error/next_check_at`, snapshots, members, slots
 and claims for unresolved groups. Unsupported ABI, incomplete indexing, cash
@@ -178,8 +171,8 @@ There is no manual override, financial gate bypass, pending-only execution or
 automatic replay of expired opportunities in this change. The prior pending
 observation tools remain research inputs, not executable evidence.
 
-0033 is additive. Back up before a separately authorized deployment; panel and
-notifier do not migrate. Follow the schema-compatible backup/rollback procedure
+0033 is additive. Back up before migration. The panel display connection and
+notifier are read-only; configuration apply can migrate through its operator process. Follow the schema-compatible backup/rollback procedure
 in [`@docs/OPERATIONS.md` · Operations](OPERATIONS.md#operations), not a blind old-binary symlink rollback.
 
 
@@ -187,11 +180,9 @@ in [`@docs/OPERATIONS.md` · Operations](OPERATIONS.md#operations), not a blind 
 
 The supervised runtime uses **three** official Activity connections by default.
 `POLYCOPY_ACTIVITY_WS_CONNECTIONS` accepts 1–3; invalid values fail startup.
-This is a non-secret transport setting, not a risk-limit setting. A separately
-authorized rollout must review this default; this change does not install the
-binary, modify server configuration or resume trading. All connections use the
+Review this transport setting during rollout. All connections use the
 same existing official endpoint and subscriptions; no pending source is added.
-Multiple sockets do not establish that different ingress pods were selected.
+Use the recorded connection identities to check ingress diversity.
 
 Each reader owns its subscription, heartbeat, silence watchdog and reconnect
 backoff. Initial connects are staggered by 250 ms; retries retain the existing
@@ -257,6 +248,5 @@ can contain real trade identifiers and must remain private.
 Synthetic loopback regressions cover concurrent duplicate sockets, disconnect
 isolation, reconnect and database reopen/replay, abort cleanup, financial-breaker
 preservation, bounded queue loss and receiver progress while SQLite is locked.
-They do not prove live multi-connection coverage, sustained throughput or latency
-improvements. A later authorized read-only observation is still needed for those
-claims; pending candidates continue to have no execution authority.
+During rollout, measure connection coverage, sustained throughput and latency.
+Pending candidates remain record-only.

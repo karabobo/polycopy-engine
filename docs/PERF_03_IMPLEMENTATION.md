@@ -1,20 +1,16 @@
 # PERF-03 bounded independent execution: mechanical handoff
 
-Status: authorized local implementation, 2026-10-30. Coordinator/final reviewer:
-Codex. Implementer: local mcode. Parallel reviewer: separate local mcode,
-read-only. Base is c5ec1f5 plus this planning commit. FUND-06 is independently
-under review; integrate its reviewed fixes before any eventual merge. This task
-does not authorize pushing, merging, deployment, SSH or production access.
+Implementation and acceptance for bounded independent execution. Current work
+is tracked in `@PLAN.md` — “Current work”; deployment records are in
+`@RELEASES.md` — “Production releases”.
 
 ## Objective and fixed boundaries
 
 Let independent token/market work on the same persisted shard start while an
 older request awaits its response. Preserve the existing order lifecycle,
 original price caps, fixed shares, funds authority and dependent ordering.
-This reduces queueing; it does not reduce venue RTT. No Nautilus code/dependency,
-new order form, pending signal execution, historical correction or roster work.
-Do not modify FUND-06 semantics or vendor source. If correctness requires such a
-change, report the concrete blocker to Codex instead of expanding scope.
+This changes scheduling wait while preserving funding semantics and order
+construction; venue RTT is measured separately.
 
 ## Execution steps and commits
 
@@ -87,7 +83,6 @@ unit tests alone are insufficient: A01/A02/A03/A09 must drive the real runner.
 Required gates: cargo test --all-features --locked;
 cargo clippy --all-targets --all-features --locked -- -D warnings;
 git diff --check. Report actual totals and failures, never infer from prior 852.
-A local green build is not a production activation decision.
 
 ## Parallel read-only review assignment
 

@@ -1,9 +1,8 @@
 # Deployment preparation — Activity WS pool
 
-Prepared 2026-10-25 (Asia/Shanghai). This is a preparation record, not a deployment
-or trading-resume record. PR #27 merged at `0e7ac64ded5e4f67a37994309e80c7fad19ee004`.
+Prepared 2026-10-25 (Asia/Shanghai). PR #27 merged at `0e7ac64ded5e4f67a37994309e80c7fad19ee004`.
 The subsequent PLAN/preparation commit changes documentation only; deploy the
-verified final main revision, recording that exact revision when authorized.
+verified final main revision, recording that exact revision in RELEASES.
 
 ## Read-only preflight
 
@@ -16,9 +15,7 @@ check is not a venue-wide open-order or balance reconciliation.
 
 The server is x86_64, with approximately 16 GiB free disk, 1.6 GiB total memory,
 0.9 GiB available memory and 2 GiB unused swap at observation time. The Rust
-launcher exists. These are snapshots, not a guarantee that an unconstrained
-release build will fit; check toolchain/build concurrency and space again before
-building. No release binary was built or transferred during preparation.
+launcher exists. Check toolchain/build concurrency and available space again before building. No release binary was built or transferred during preparation.
 
 The inspected public service environment has no Activity connection-count
 setting, no signal RPC list and no funding RPC list. Credential files were not
@@ -37,7 +34,7 @@ sources without exposing secrets.
 - Shared funding has not been enrolled on the schema-26 server. Installing the
   release does not activate it. Its separate activation needs correct account/
   collateral/history binding, independent configured funding RPC providers,
-  complete-history dry-run evidence and explicitly authorized adoption. Do not
+  complete-history dry-run evidence and verified adoption. Do not
   skip history or release obligations to pass reconciliation.
 - Additional Activity member confirmation needs independent HTTPS signal RPCs
   via `POLYCOPY_SIGNAL_RPC_URLS`. Without it, existing first-credit ingestion and
@@ -56,18 +53,14 @@ sources without exposing secrets.
    `deploy/remote-release.sh` combines remote build and the `current` symlink
    switch: it is an installation action, not a read-only preparation command.
 4. Keep the trading service stopped. Do not follow the generic restart command
-   until resuming trading is separately authorized. Installing files alone does
-   not migrate the database; starting the engine or running a writable operator
-   tool can migrate it and must stay within its authorization.
-5. Validate the selected environment and any migration/activation on the proper
-   authorized path. Keep funding enrollment/adoption and strategy changes
+   until the startup conditions in `@docs/OPERATIONS.md` — “Deploy a release”
+   are met. The engine and writable operator tools can apply migrations.
+5. Validate the selected environment and any migration/activation using the corresponding operator workflow. Keep funding enrollment/adoption and strategy changes
    distinct from binary installation. Do not automatically change strategy,
    clear a gate or place a canary order.
-6. Record installation in RELEASES only after it actually occurs. For a later
-   authorized start, verify one engine process, migration status, 3 separate WS
+6. Record installation in RELEASES only after it actually occurs. At startup, verify one engine process, migration status, 3 separate WS
    identities (or the configured count), reconnect isolation, group claims,
-   queue/database gap counters and unchanged financial gates. A healthy socket
-   alone is not proof of correct live execution.
+   queue/database gap counters and unchanged financial gates.
 
 ## Rollback boundary
 

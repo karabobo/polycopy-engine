@@ -2,8 +2,7 @@
 
 **Purpose.** This note records a read-only, reproducible way to collect the
 public evidence needed to compare a copied account with its leaders: individual
-trades, market outcome, price path, and position-level PnL.  It is not an
-execution integration and it does not authorize a trading decision.
+trades, market outcome, price path, and position-level PnL.
 
 ## Authoritative public interfaces
 

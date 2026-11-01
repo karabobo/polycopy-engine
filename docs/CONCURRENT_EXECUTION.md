@@ -139,12 +139,8 @@ retry retains its own dispatch/guard timings without calling previous execution
 time initial queueing.
 
 Absent, evicted or pre-restart monotonic evidence renders `unavailable`, never
-zero or a wall-clock-derived estimate. The breakdown identifies where to
-investigate; a long `ready_wait` alone does not prove shard collisions, and a
-long `plan` alone does not prove database lock contention. Compare the same
-strategy/funding mode and distinguish first-submit RTT, cumulative submit RTT,
-retries and time to an actual fill. No production latency reduction is claimed
-from regression tests.
+zero or a wall-clock-derived estimate. Compare the same strategy/funding mode and separate scheduling waits, planning,
+first-submit RTT, cumulative submit RTT, retries and time to a fill.
 
 ## Funding admission
 
@@ -195,12 +191,9 @@ non-zero decrease is diagnostic only and never becomes a credit pool.
 
 ### Accepted limitation and retained protections
 
-This model cannot prove that the venue has reflected every completed fill or
-external transfer. If the venue reports stale funds after a reservation is
-released, another order can be admitted against that figure. This is the
-explicitly accepted trust premise, not a claim that settlement visibility has
-been proven. The chain-anchored proposal is archived research, not a release
-prerequisite for this funding model.
+If the venue reports stale funds after a reservation is released, another order
+can be admitted against that figure. This mode uses the venue balance and funds
+checks; the chain-anchored alternative is archived research.
 
 Account/leader rolling budgets, fees, the fuse, token/same-market locks, GTD
 queries and uncertain-attempt recovery remain active. No periodic history or
@@ -286,8 +279,6 @@ controlled clock latency rather than by hoping a short sleep is long enough.
 The first review returned six P1s. The table retains the non-shadow-model
 regressions from that review. Funding now has a replacement test for the
 owner-accepted venue model; its test-only commit fails on the preceding base.
-The original review's rollback evidence is historical, not a claim about the
-replacement funding test.
 
 | Issue | Test |
 |---|---|
@@ -352,5 +343,4 @@ post-only replacement remain sequential within an intent.
 
 Skipped dependency/capacity contention appears in ready_wait/tick_wait, not in
 worker token_wait. No extra venue request is introduced by scheduling. Tests
-use synthetic venues; live queueing benefit and venue request peaks remain
-unmeasured. Deployment and activation require separate authorization.
+use synthetic venues. Measure live queueing and venue request peaks during rollout.

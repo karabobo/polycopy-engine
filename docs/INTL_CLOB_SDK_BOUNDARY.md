@@ -10,8 +10,8 @@ ingestion; the engine features control which surfaces are compiled.
 The SDK's documented CLOB module exposes authenticated balance/allowance,
 single-order, filtered-order-list, and authenticated trade-history operations.
 The official order-management docs confirm lookup by order ID and open-order
-filters by order ID, condition ID, or outcome token. The FAK trade-history ID relationship was an initial canary question.
-Historical live observations are recorded in `@docs/PHASE_0_5_CANARY_REPORT.md` — “Result 5: authenticated trade-history exact-ID lookup”; they establish the tested construction, not an unconditional venue guarantee.
+filters by order ID, condition ID, or outcome token. FAK recovery uses the persisted precomputed order ID; lookup observations are
+listed in `@docs/INTL_CLOB_SDK_BOUNDARY.md` — “Remaining diagnostic question”.
 
 Sources:
 
@@ -60,7 +60,6 @@ reader to lock the error-versus-zero and fail-closed recovery contracts.
 
 ## Remaining diagnostic question
 
-Phase 0.5 can observe deterministic post-boundary lookup and byte-identical
-duplicate-envelope behavior with an explicitly authorized tiny canary order.
-Regardless of whether that diagnostic is run, unknown submissions must
-only query and then enter `needs_reconcile`.
+For uncertain submissions, query the persisted order identity. Unresolved
+results enter `needs_reconcile`. Historical lookup and duplicate-submission
+observations are recorded in `@docs/PHASE_0_5_CANARY_REPORT.md` — “Result 2: byte-identical duplicate submission” and “Result 5: authenticated trade-history exact-ID lookup”.

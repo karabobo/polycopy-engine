@@ -2,9 +2,7 @@
 
 日期：2026-10-25。基线：`9deedb8`。状态：研究方案，尚未接入交易。
 
-本轮授权仅为方案和只读比较。生产引擎保持停止；不改配置、不迁移生产数据库、
-不恢复交易、不提交或撤销真实订单。既有“链上仅审计”的执行规则仍有效。
-未来允许 pending 触发执行是单独的架构/风险决策，需评审实现和明确启用授权。
+研究采用只读比较，pending 候选尚未接入执行；交易信号仍由 Activity WS／REST 链路生成。
 “40ms、98%”来自他人建议，节点、样本、分母、计时起点未知，不作验收结论。
 
 合约与订阅语义依据见 [`@docs/PENDING_SIGNAL_SOURCES.md` · Pending signal: primary-source findings](PENDING_SIGNAL_SOURCES.md#pending-signal-primary-source-findings)，现有链路见

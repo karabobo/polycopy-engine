@@ -1,7 +1,7 @@
 # Persistent execution and optional live-progression runbook
 
 This runbook describes persistent execution configuration and optional
-diagnostics. Operation permissions follow [`@AGENTS.md` · 安全与操作权限（Security / Permissions）](../AGENTS.md#安全与操作权限security--permissions), and
+diagnostics. Operation permissions follow [`@AGENTS.md` · 安全与操作权限](../AGENTS.md#安全与操作权限), and
 current day-to-day commands are in [`@docs/OPERATIONS.md` · Operations](OPERATIONS.md#operations). Phase 0.5
 canary and GHOST evidence are optional diagnostics.
 
@@ -213,7 +213,7 @@ and expiry timestamps, scans both V2 contracts in 100-block pages, requires
 independent nodes to agree, checks non-hash `OrderFilled` controls, rechecks
 unfiltered authenticated CLOB history, and closes the linked cases and releases
 the reservation in one guarded transaction. A query failure or evidence
-mismatch does **not** authorize no-fill. A `strict_query_failure`-only attempt
+mismatch leaves the attempt unresolved. A `strict_query_failure`-only attempt
 must first run `reconcile-uncertain <attempt-id>` to create the required linked
 `unknown_submission` case. The command does not clear the fuse or restart the
 service. Review its result and other open cases before a separate `resume`.

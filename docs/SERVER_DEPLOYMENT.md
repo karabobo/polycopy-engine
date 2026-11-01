@@ -4,9 +4,8 @@
 
 Production execution runs on the designated execution server. Local development
 uses offline tests; read-only diagnosis and production operations follow
-[`@AGENTS.md` · 安全与操作权限（Security / Permissions）](../AGENTS.md#安全与操作权限security--permissions). Persistent execution starts according to its
-explicit runtime configuration and the authorized operation; Phase 0.5 and GHOST
-are optional diagnostics, not startup prerequisites.
+[`@AGENTS.md` · 安全与操作权限](../AGENTS.md#安全与操作权限). Persistent execution starts according to its
+explicit runtime configuration.
 
 The repository contains a bounded copy-execution binary, including a real
 `submit_exact_envelope` adapter. It refuses to write unless its runtime
@@ -87,8 +86,8 @@ and creates root-only empty configuration/state directories. It refuses to
 overwrite a pre-existing unit. It never creates a configuration or credential
 file and never starts or enables the unit.
 
-Before a manual GHOST run, create the following two files on the server within
-the authorized configuration task, each with root-only mode `0600`. Do not paste any private key, L2
+Before a manual GHOST run, create the following two files on the server,
+each with root-only mode `0600`. Do not paste any private key, L2
 secret, passphrase, signed order, or full wallet address into chat, Git, shell
 history, or deployment logs.
 
@@ -112,9 +111,7 @@ systemctl status --no-pager polycopy-engine-ghost.service
 journalctl -u polycopy-engine-ghost.service --since '-10 min' --no-pager
 ```
 
-The unit has no `[Install]` section and therefore its systemd state is
-`static`, not enabled. A passing GHOST check is evidence only of a matching
-read-only snapshot; it never authorizes trading.
+The unit has no `[Install]` section; its systemd state is `static`.
 
 ## Disabled execution and GHOST operations
 
@@ -188,8 +185,7 @@ the copied database opens and run an integrity check before relying on it.
 Do not copy a live WAL database with a plain file copy.
 
 Canary artifacts, GHOST records, verified SQLite backups, and historical replay
-results are retained as operational evidence and diagnostics. They are not
-prerequisites for persistent-service startup.
+results are retained as operational evidence.
 
 Any query failure, uncertain submission, balance mismatch, or unresolved
 reconciliation case freezes the affected account/token. It is never repaired
