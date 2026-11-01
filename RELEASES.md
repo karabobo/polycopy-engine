@@ -14,6 +14,17 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 47.238.228.42 金额分档功能部署（配置未启用） — 2026-11-02 06:24 CST
+
+- `main` 已快进合并金额分档提交 `a4204eee29dcef27c97d60ab928e206e2bc2a155`，同时纳入已部署的分段计时及相关记录；PR #36 已被 GitHub 标记为合并。
+- 验证：955 项完整 Rust 测试、严格 Clippy、默认及独立 ingest 编译通过；[main Linux CI](https://github.com/karabobo/polycopy-engine/actions/runs/41356475327) 全部门禁通过。13 个 Linux x86_64／glibc 2.35 程序的校验和、远端动态库和安全探针通过。发布包 SHA-256：`1eaa752c3507d9e64b72ee08a023f15ce704156bd46a451d3d4e288eb66c7873`。
+- 在线备份：`polycopy-20261101T221906Z-pre-tier-a4204ee.sqlite`；配置归档：`polycopy-20261101T221906Z-pre-tier-a4204ee-config.tar.gz`；暂停并停止服务后的备份：`polycopy-20261101T222444Z-tier-stopped.sqlite`。数据库备份均通过完整性检查，保存于服务器 `/var/lib/polycopy-engine/backups/`。
+- 06:24:44 暂停准入、确认无未完成订单尝试和待对账事项后停止服务；06:24:50 切换版本，启动时应用迁移 0039；新进程的资金缓存就绪后恢复原执行状态，06:24:56 完成。上一版本 `887b0b7` 保留。
+- schema 38 → 39 仅新增可空的 `leader_policy.buy_notional_tiers_json`，全部为 `NULL`，金额分档未启用。配置文件和五张配置表的原有字段哈希前后相同，账户、跟随对象、定量、策略、调度和执行配置保持原值。
+- 06:25 复核：单引擎 PID 2134153，`active/running`，自动重启 0；通知服务运行，缓存快照年龄 1520ms、无刷新失败，无暂停或未关闭对账事项。未发送测试订单，尚无自然成交验证分档行为。
+- 资金记账和调度模式不变，未登记共享资金或启用现金切换；选档不新增网络调用。与服务器原版本相比，本次无第三方源码或依赖／锁文件变更。
+- 延迟观测继续，当前版本已在观测任务中更新，期限仍为 2026-11-05 05:09 CST。服务器操作记录：`/var/lib/polycopy-engine/deployments/tier-a4204ee/`；本地校验记录：`/Users/karabobo/Documents/server-observations/polycopy-engine/47.238.228.42/CONFIG-03-a4204ee/`。
+
 ## 47.238.228.42 分段计时部署 — 2026-11-02 05:09 CST
 
 按用户要求部署分段计时，并继续观察首次提交长尾及 FAK 转 GTD 的具体耗时来源。

@@ -4,8 +4,8 @@ This is an opt-in module. Unenrolled accounts retain venue-based
 collateral admission. Migrations 0027-0032 are additive; applying them alone
 neither enrolls an account nor selects a new strategy.
 
-`47.238.228.42` 的账本为 schema 38，账户未登记共享资金，FUND-06 现金切换未启用。
-详见 `@RELEASES.md` — “47.238.228.42 部署状态核对 — 2026-11-02 04:27 CST”。
+`47.238.228.42` 的账本为 schema 39，账户未登记共享资金，FUND-06 现金切换未启用。
+详见 `@RELEASES.md` — “47.238.228.42 金额分档功能部署（配置未启用） — 2026-11-02 06:24 CST”。
 
 Migration 0029 adds `copy_intents.execution_price_usdc`. The maker-only GTD path
 persists its executed price there instead of overwriting `planned_price`:
