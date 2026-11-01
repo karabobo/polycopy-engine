@@ -52,7 +52,7 @@ pub async fn plan_next_batch_with_limit(
            SELECT id FROM (SELECT id FROM leader_events WHERE id > ? ORDER BY id LIMIT ?) \
            UNION SELECT event_id FROM (SELECT event_id FROM leader_event_execution_queue \
                WHERE account_id = ? ORDER BY event_id LIMIT ?)\
-         ) SELECT e.id, e.canonical_event_key, e.leader_id, e.condition_id, e.token_id, e.side, e.size, \
+         ) SELECT e.id, e.canonical_event_key, e.leader_id, e.condition_id, e.token_id, e.side, e.size, e.price, \
            e.occurred_at, e.observed_at, e.realtime_observed, \
            EXISTS(SELECT 1 FROM leader_event_execution_queue q \
                   WHERE q.account_id = ? AND q.event_id = e.id) AS execution_queued \
@@ -240,6 +240,7 @@ async fn advance_cursor(
 
 #[derive(Debug, FromRow)]
 struct LeaderEventRow {
+    price: String,
     id: i64,
     #[cfg(feature = "execute")]
     canonical_event_key: String,
@@ -368,7 +369,7 @@ async fn evaluate_event(
     let policy = sqlx::query_as::<_, PolicySnapshot>(
         "SELECT max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
                 tick_size, min_price, max_price, max_order_notional, max_order_shares, balance_within_market, min_leader_trade_size, \
-                price_tolerance_abs, allow_repeated_market_direction, size_ratio, maker_only, maker_floor_below_leader, maker_floor_mode, \
+                price_tolerance_abs, allow_repeated_market_direction, size_ratio, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json, \
                 (SELECT execution_strategy FROM accounts WHERE id=?2) AS execution_strategy \
          FROM leader_policy WHERE leader_id = ?1",
     )
@@ -378,7 +379,7 @@ async fn evaluate_event(
     .await
     .map_err(|error| PlanError::Database(error.to_string()))?;
 
-    let Some(policy) = policy else {
+    let Some(mut policy) = policy else {
         return Ok(reject(shard_id, "no policy configured for this leader"));
     };
 
@@ -403,6 +404,34 @@ async fn evaluate_event(
         return Ok(reject(shard_id, "leader trade size below policy minimum"));
     }
 
+    if event.side == "BUY" {
+        if let Some(raw) = &policy.buy_notional_tiers_json {
+            let tiers: Vec<super::notional_tiers::BuyNotionalTier> = serde_json::from_str(raw)
+                .map_err(|_| PlanError::InvalidDecimal("buy_notional_tiers"))?;
+            let price: rust_decimal::Decimal = event
+                .price
+                .parse()
+                .map_err(|_| PlanError::InvalidDecimal("leader_events.price"))?;
+            let notional = size
+                .checked_mul(price)
+                .ok_or(PlanError::InvalidDecimal("leader notional overflow"))?;
+            let selected = super::notional_tiers::select(&tiers, notional)
+                .map_err(PlanError::InvalidDecimal)?;
+            match &selected.sizing {
+                super::notional_tiers::TierSizing::Ratio { ratio } => {
+                    policy.size_ratio = Some(ratio.clone());
+                    policy.max_order_shares = None;
+                }
+                super::notional_tiers::TierSizing::FixedUsdc { .. } => {
+                    policy.size_ratio = None;
+                    policy.max_order_shares = None;
+                }
+                super::notional_tiers::TierSizing::Skip => {}
+            }
+            policy.selected_buy_tier = Some(selected);
+        }
+    }
+
     // The complete policy, not a subset: Phase 4 must size and price using
     // exactly what this decision was made under, immune to a later policy
     // edit (blueprint section 3's "immutable configuration snapshot").
@@ -417,7 +446,7 @@ async fn evaluate_event(
         config_snapshot_json,
         config_snapshot_hash,
         shard_id,
-        rejection_reason: None,
+        rejection_reason: if policy.selected_buy_tier.as_ref().is_some_and(|tier| matches!(tier.sizing, super::notional_tiers::TierSizing::Skip)) { Some("leader notional tier skips BUY") } else { None },
         decision_deadline_at: Some(
             decision_deadline_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         ),
@@ -449,6 +478,11 @@ fn reject(shard_id: i64, reason: &'static str) -> Decision {
 /// reads that snapshot rather than re-querying live policy.
 #[derive(Debug, Clone, FromRow, serde::Serialize, serde::Deserialize)]
 pub struct PolicySnapshot {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub buy_notional_tiers_json: Option<String>,
+    #[sqlx(skip)]
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub selected_buy_tier: Option<super::notional_tiers::SelectedBuyTier>,
     /// Account strategy version captured when the intent was planned. None
     /// retains the historical per-leader BUY-only maker setting.
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -1317,4 +1351,102 @@ mod tests {
                 .unwrap();
         assert_eq!(cursor, realtime_event_id);
     }
+    fn tier_json() -> String {
+        r#"[{"min_leader_notional_usdc":"10","sizing":{"mode":"fixed_usdc","amount_usdc":"3"}},
+            {"min_leader_notional_usdc":"100","sizing":{"mode":"ratio","ratio":"0.1"}},
+            {"min_leader_notional_usdc":"1000","sizing":{"mode":"skip"}}]"#
+            .into()
+    }
+
+    #[tokio::test]
+    async fn notional_tiers_choose_by_money_and_freeze_the_effective_buy_policy() {
+        for (size, expected_mode) in [("20", "fixed_usdc"), ("200", "ratio")] {
+            let db = TestDb::new().await;
+            seed_account_and_leader(&db).await;
+            seed_policy(&db, 3600, "0").await;
+            sqlx::query("UPDATE leader_policy SET buy_notional_tiers_json=?,max_order_shares='10' WHERE leader_id=1").bind(tier_json()).execute(&*db).await.unwrap();
+            insert_event(&db, size, &chrono::Utc::now().to_rfc3339()).await;
+            assert_eq!(plan_next_batch(&db, 1).await.unwrap().pending, 1);
+            let raw: String = sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents")
+                .fetch_one(&*db)
+                .await
+                .unwrap();
+            let p: PolicySnapshot = serde_json::from_str(&raw).unwrap();
+            let selected = p.selected_buy_tier.unwrap();
+            assert_eq!(
+                serde_json::to_value(&selected.sizing).unwrap()["mode"],
+                expected_mode
+            );
+            assert_eq!(
+                p.size_ratio.as_deref(),
+                if expected_mode == "ratio" {
+                    Some("0.1")
+                } else {
+                    None
+                }
+            );
+            assert!(p.max_order_shares.is_none());
+            sqlx::query("UPDATE leader_policy SET buy_notional_tiers_json=NULL,size_ratio='0.9' WHERE leader_id=1").execute(&*db).await.unwrap();
+            assert_eq!(plan_next_batch(&db, 1).await.unwrap().processed, 0);
+            let after: String = sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents")
+                .fetch_one(&*db)
+                .await
+                .unwrap();
+            assert_eq!(
+                after, raw,
+                "live policy changes must not reselect an already-planned tier"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn skipped_notional_tier_does_not_consume_a_direction_lock() {
+        let db = TestDb::new().await;
+        seed_account_and_leader(&db).await;
+        seed_policy(&db, 3600, "0").await;
+        sqlx::query("UPDATE leader_policy SET buy_notional_tiers_json=? WHERE leader_id=1")
+            .bind(tier_json())
+            .execute(&*db)
+            .await
+            .unwrap();
+        insert_event(&db, "19.99", &chrono::Utc::now().to_rfc3339()).await;
+        let first = plan_next_batch(&db, 1).await.unwrap();
+        assert_eq!(first.rejected, 1);
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM market_direction_order_locks")
+            .fetch_one(&*db)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        insert_event(&db, "20", &chrono::Utc::now().to_rfc3339()).await;
+        assert_eq!(plan_next_batch(&db, 1).await.unwrap().pending, 1);
+    }
+
+    #[tokio::test]
+    async fn sell_snapshots_keep_the_original_ratio_instead_of_buy_tiers() {
+        let db = TestDb::new().await;
+        seed_account_and_leader(&db).await;
+        seed_policy(&db, 3600, "0").await;
+        sqlx::query(
+            "UPDATE leader_policy SET buy_notional_tiers_json=?,size_ratio='0.2' WHERE leader_id=1",
+        )
+        .bind(tier_json())
+        .execute(&*db)
+        .await
+        .unwrap();
+        let event = insert_event(&db, "20", &chrono::Utc::now().to_rfc3339()).await;
+        sqlx::query("UPDATE leader_events SET side='SELL' WHERE id=?")
+            .bind(event)
+            .execute(&*db)
+            .await
+            .unwrap();
+        plan_next_batch(&db, 1).await.unwrap();
+        let raw: String = sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents")
+            .fetch_one(&*db)
+            .await
+            .unwrap();
+        let p: PolicySnapshot = serde_json::from_str(&raw).unwrap();
+        assert!(p.selected_buy_tier.is_none());
+        assert_eq!(p.size_ratio.as_deref(), Some("0.2"));
+    }
+
 }

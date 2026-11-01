@@ -177,6 +177,8 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct LeaderPolicyInput {
+    #[serde(default)]
+    pub buy_notional_tiers: Option<Vec<super::notional_tiers::BuyNotionalTier>>,
     pub max_signal_age_seconds: i64,
     pub decision_window_seconds: i64,
     pub price_tolerance_bps: i64,
@@ -715,8 +717,8 @@ async fn insert_policy(
          (leader_id, max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
           tick_size, min_price, max_price, max_order_notional, min_leader_trade_size, \
           rolling_budget_usdc, budget_window_seconds, max_order_shares, balance_within_market, \
-          price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(leader_id)
     .bind(policy.max_signal_age_seconds)
@@ -737,6 +739,7 @@ async fn insert_policy(
     .bind(policy.maker_only)
     .bind(&policy.maker_floor_below_leader)
     .bind(&policy.maker_floor_mode)
+    .bind(&policy.buy_notional_tiers_json)
     .execute(&mut **tx)
     .await
     .map_err(ConfigError::Database)?;
@@ -749,6 +752,7 @@ async fn insert_policy(
 /// field name at each site is worth more than the brevity was.
 #[derive(Debug, PartialEq, sqlx::FromRow)]
 struct StoredPolicy {
+    buy_notional_tiers_json: Option<String>,
     max_signal_age_seconds: i64,
     decision_window_seconds: i64,
     price_tolerance_bps: i64,
@@ -778,7 +782,7 @@ async fn update_policy_if_changed(
         "SELECT max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
          tick_size, min_price, max_price, max_order_notional, min_leader_trade_size, \
          rolling_budget_usdc, budget_window_seconds, max_order_shares, balance_within_market, \
-         price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode \
+         price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json \
          FROM leader_policy WHERE leader_id = ?",
     )
     .bind(leader_id)
@@ -787,6 +791,7 @@ async fn update_policy_if_changed(
     .map_err(ConfigError::Database)?;
 
     let desired = StoredPolicy {
+        buy_notional_tiers_json: policy.buy_notional_tiers_json.clone(),
         max_signal_age_seconds: policy.max_signal_age_seconds,
         decision_window_seconds: policy.decision_window_seconds,
         price_tolerance_bps: policy.price_tolerance_bps,
@@ -817,7 +822,7 @@ async fn update_policy_if_changed(
              max_order_notional = ?, min_leader_trade_size = ?, \
              rolling_budget_usdc = ?, budget_window_seconds = ?, max_order_shares = ?, \
              balance_within_market = ?, price_tolerance_abs = ?, \
-             size_ratio = ?, allow_repeated_market_direction = ?, maker_only = ?, maker_floor_below_leader = ?, maker_floor_mode = ?, \
+             size_ratio = ?, allow_repeated_market_direction = ?, maker_only = ?, maker_floor_below_leader = ?, maker_floor_mode = ?, buy_notional_tiers_json = ?, \
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE leader_id = ?",
         )
         .bind(policy.max_signal_age_seconds)
@@ -838,6 +843,7 @@ async fn update_policy_if_changed(
         .bind(policy.maker_only)
         .bind(&policy.maker_floor_below_leader)
         .bind(&policy.maker_floor_mode)
+        .bind(&policy.buy_notional_tiers_json)
         .bind(leader_id)
         .execute(&mut **tx)
         .await
@@ -849,6 +855,7 @@ async fn update_policy_if_changed(
 }
 
 struct NormalizedPolicy {
+    buy_notional_tiers_json: Option<String>,
     max_signal_age_seconds: i64,
     decision_window_seconds: i64,
     price_tolerance_bps: i64,
@@ -967,6 +974,22 @@ fn normalize_policy(
         Some(raw) => Some(parse_size_ratio(raw, "size_ratio")?),
     };
 
+    let buy_notional_tiers_json = policy
+        .buy_notional_tiers
+        .as_ref()
+        .map(|tiers| {
+            if policy.balance_within_market {
+                return Err(ConfigError::InvalidPolicyField(
+                    "buy_notional_tiers/balance_within_market",
+                ));
+            }
+            let normalized = super::notional_tiers::normalize(tiers, max_order_notional)
+                .map_err(ConfigError::InvalidPolicyField)?;
+            serde_json::to_string(&normalized)
+                .map_err(|_| ConfigError::InvalidPolicyField("buy_notional_tiers"))
+        })
+        .transpose()?;
+
     validate_maker_floor(policy)?;
     let maker_floor_below_leader = policy.maker_floor_below_leader.as_deref()
         .map(|raw| raw.parse::<Decimal>().expect("validated floor").normalize().to_string());
@@ -978,6 +1001,7 @@ fn normalize_policy(
     };
 
     Ok(NormalizedPolicy {
+        buy_notional_tiers_json,
         max_signal_age_seconds: policy.max_signal_age_seconds,
         decision_window_seconds: policy.decision_window_seconds,
         price_tolerance_bps: policy.price_tolerance_bps,
@@ -1220,6 +1244,7 @@ mod tests {
 
     fn policy(max_order_notional: &str) -> LeaderPolicyInput {
         LeaderPolicyInput {
+            buy_notional_tiers: None,
             max_signal_age_seconds: 3,
             decision_window_seconds: 3,
             price_tolerance_bps: 100,
@@ -2150,4 +2175,62 @@ mod tests {
         .unwrap();
         assert!(stored);
     }
+    #[tokio::test]
+    async fn notional_tiers_apply_normalize_and_clear_without_touching_other_sizing_fields() {
+        let db = TestDb::new().await;
+        let mut config = config_with_one_leader("100");
+        config.leaders[0].policy.size_ratio = Some("0.5".into());
+        config.leaders[0].policy.buy_notional_tiers=Some(serde_json::from_str(r#"[{"min_leader_notional_usdc":"10.00","sizing":{"mode":"fixed_usdc","amount_usdc":"3.00"}},{"min_leader_notional_usdc":"100","sizing":{"mode":"ratio","ratio":"0.10"}}]"#).unwrap());
+        let options = ConfigApplyOptions {
+            max_notional_ceiling: Decimal::from(100),
+        };
+        let applied = apply_trading_config(&db, &config, SIGNING_ADDRESS, &options)
+            .await
+            .unwrap();
+        let raw: String = sqlx::query_scalar("SELECT buy_notional_tiers_json FROM leader_policy")
+            .fetch_one(&*db)
+            .await
+            .unwrap();
+        assert!(raw.contains("\"amount_usdc\":\"3\""));
+        let again = apply_trading_config(&db, &config, SIGNING_ADDRESS, &options)
+            .await
+            .unwrap();
+        assert_eq!(again.leaders[0].change, ChangeKind::Unchanged);
+        assert_eq!(again.leaders[0].leader_id, applied.leaders[0].leader_id);
+        config.leaders[0].policy.buy_notional_tiers = None;
+        apply_trading_config(&db, &config, SIGNING_ADDRESS, &options)
+            .await
+            .unwrap();
+        let row: (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT buy_notional_tiers_json,size_ratio FROM leader_policy")
+                .fetch_one(&*db)
+                .await
+                .unwrap();
+        assert_eq!(row, (None, Some("0.5".into())));
+    }
+
+    #[tokio::test]
+    async fn invalid_notional_tiers_leave_the_configuration_transaction_unwritten() {
+        let db = TestDb::new().await;
+        let mut config = config_with_one_leader("2");
+        config.leaders[0].policy.buy_notional_tiers=Some(serde_json::from_str(r#"[{"min_leader_notional_usdc":"10","sizing":{"mode":"fixed_usdc","amount_usdc":"3"}}]"#).unwrap());
+        assert!(matches!(
+            apply_trading_config(
+                &db,
+                &config,
+                SIGNING_ADDRESS,
+                &ConfigApplyOptions {
+                    max_notional_ceiling: Decimal::from(2)
+                }
+            )
+            .await,
+            Err(ConfigError::InvalidPolicyField(_))
+        ));
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM accounts")
+            .fetch_one(&*db)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
 }

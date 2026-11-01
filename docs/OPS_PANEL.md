@@ -110,3 +110,10 @@ interval defaults to 2 seconds and maximum snapshot age to 10 seconds. Enable it
 remain unchanged. Runtime cache diagnostics in the separate panel process are
 not included in this release; local process identity must not be interpreted
 as the engine's health.
+
+## 按 Leader 成交金额分档
+
+每名 Leader 可通过 `policy.buy_notional_tiers` 分别配置 BUY 档位，每档选择固定 USDC 本金、
+跟随比例或跳过；面板“金额分档”字段显示区间和定量方式，修改预览会列出档位变化。
+JSON 格式、金额单位、上限及快照规则见 `@docs/LEADER_NOTIONAL_TIERS.md` — “配置格式”。
+此功能当前未部署；服务器仍沿用原配置。

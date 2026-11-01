@@ -300,6 +300,9 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     }
 
     let policy = load_policy_snapshot(pool, claimed.intent_id).await?;
+    if claimed.side == Side::Buy && policy.selected_buy_tier.as_ref().is_some_and(|tier| matches!(tier.sizing, super::notional_tiers::TierSizing::Skip)) {
+        return Ok(SizingOutcome::Rejected("leader notional tier skips BUY"));
+    }
 
     if let Some((qty, price, notional)) = claimed.existing_decision {
         return Ok(SizingOutcome::Decision(SizedDecision {
@@ -311,7 +314,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             buy_budget: (claimed.side == Side::Buy).then_some(notional),
             buy_shares_exact: claimed.side == Side::Buy
                 && (policy.execution_strategy.as_deref()==Some("post_only_gtd_v1") ||
-                    ((policy.max_order_shares.is_some() || policy.size_ratio.is_some())
+                    ((policy.max_order_shares.is_some() || policy.size_ratio.is_some() || (policy.maker_only && policy.selected_buy_tier.as_ref().and_then(|tier| tier.fixed_usdc()).is_some()))
                     && (policy.maker_only || policy.size_ratio.is_none()))),
             maker_only: super::strategy::post_only(policy.execution_strategy.as_deref(),policy.maker_only,claimed.side).map_err(ExecuteError::Database)?,
         }));
@@ -670,7 +673,20 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                     // conviction between legs. The target stays in shares
                     // for attribution and fallback; ratio FAK execution uses
                     // a cent-rounded USDC budget, never an exact-share form.
-                    if let Some(raw_ratio) = policy.size_ratio.as_deref() {
+                    if let Some(raw_budget) = policy.selected_buy_tier.as_ref().and_then(|tier| tier.fixed_usdc()) {
+                        let budget: Decimal = raw_budget.parse().map_err(|_| ExecuteError::InvalidDecimal("selected_buy_tier.amount_usdc"))?;
+                        let cap: Decimal = policy.max_order_notional.parse().map_err(|_| ExecuteError::InvalidDecimal("leader_policy.max_order_notional"))?;
+                        if budget < Decimal::ONE || round_usdc_down(budget) != budget || budget > cap {
+                            return Ok(SizingOutcome::Rejected("fixed tier amount is outside its configured principal limits"));
+                        }
+                        if budget > available_collateral {
+                            return Ok(SizingOutcome::Rejected("fixed tier buy budget exceeds available collateral"));
+                        }
+                        if policy.maker_only {
+                            pinned_shares = Some(round_order_qty_down(budget / limit_price));
+                        }
+                        budget
+                    } else if let Some(raw_ratio) = policy.size_ratio.as_deref() {
                         let ratio: Decimal = raw_ratio.parse().map_err(|_| {
                             ExecuteError::InvalidDecimal("leader_policy.size_ratio")
                         })?;
@@ -807,6 +823,9 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         None => Decimal::ZERO,
     };
     if fees.is_some() && planned_notional + planned_fee > available_for_fees {
+        if policy.selected_buy_tier.as_ref().and_then(|tier| tier.fixed_usdc()).is_some() {
+            return Ok(SizingOutcome::Rejected("fixed tier buy principal plus fee exceeds available collateral"));
+        }
         return Ok(SizingOutcome::Rejected("size_ratio buy budget exceeds available collateral"));
     }
     // The CLOB refuses a marketable BUY below one USDC. This check is against
@@ -931,7 +950,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         buy_budget,
         buy_shares_exact: claimed.side == Side::Buy
             && (policy.execution_strategy.as_deref()==Some("post_only_gtd_v1") ||
-                ((policy.max_order_shares.is_some() || policy.size_ratio.is_some())
+                ((policy.max_order_shares.is_some() || policy.size_ratio.is_some() || (policy.maker_only && policy.selected_buy_tier.as_ref().and_then(|tier| tier.fixed_usdc()).is_some()))
                 && (policy.maker_only || policy.size_ratio.is_none()))),
         maker_only: super::strategy::post_only(policy.execution_strategy.as_deref(),policy.maker_only,claimed.side).map_err(ExecuteError::Database)?,
     }))
@@ -960,7 +979,8 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
         return Ok(SizingOutcome::Rejected("no-FAK best-ask retry is BUY-only"));
     }
     let policy = load_policy_snapshot(pool, claimed.intent_id).await?;
-    if policy.size_ratio.is_none() && policy.max_order_shares.is_none() {
+    let tier_fixed = policy.selected_buy_tier.as_ref().and_then(|tier| tier.fixed_usdc()).is_some();
+    if policy.size_ratio.is_none() && policy.max_order_shares.is_none() && !tier_fixed {
         return Ok(SizingOutcome::Rejected(
             "no-FAK maker fallback requires a shares-pinned policy",
         ));
@@ -978,7 +998,7 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
     // A proportional BUY is also shares-pinned. Its original target was
     // derived from the event once and persisted; never recalculate it here or
     // compare it with the lower-priority flat-share field.
-    if policy.size_ratio.is_none() {
+    if policy.size_ratio.is_none() && !tier_fixed {
         let target_qty: Decimal = policy
             .max_order_shares
             .as_deref()
@@ -1007,12 +1027,17 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
     if let Some((shares, budget)) = original {
         let original_qty = shares.parse::<Decimal>()
             .map_err(|_| ExecuteError::InvalidDecimal("FAK envelope.size"))?;
-        if policy.size_ratio.is_none() && original_qty != qty {
+        if policy.size_ratio.is_none() && !tier_fixed && original_qty != qty {
             return Ok(SizingOutcome::NeedsReconcile("fixed-share target differs from original FAK"));
         }
         qty = original_qty;
         original_fak_budget = budget.parse()
             .map_err(|_| ExecuteError::InvalidDecimal("FAK envelope.buy_budget_usdc"))?;
+    }
+    if tier_fixed {
+        // Limit orders accept two-decimal shares; preserve the original budget
+        // while truncating the informational FAK share estimate.
+        qty = round_order_qty_down(qty);
     }
     if policy.size_ratio.is_some() {
         // Preserve the existing ratio-budget affordability rule. Fixed-share
@@ -2763,6 +2788,8 @@ mod tests {
         .expect("event must insert");
 
         let snapshot = PolicySnapshot {
+            buy_notional_tiers_json: None,
+            selected_buy_tier: None,
             execution_strategy: None,
             max_signal_age_seconds: 3600,
             decision_window_seconds: 300,
@@ -3233,6 +3260,8 @@ mod tests {
             // fixed-share policy is an absolute per-trade target, not a ratio.
             let intent = seed_pending_intent(&db, 1, "123456", "BUY", "3", price).await;
             let snapshot = PolicySnapshot {
+                buy_notional_tiers_json: None,
+                selected_buy_tier: None,
                 execution_strategy: None,
                 max_signal_age_seconds: 3600,
                 decision_window_seconds: 300,
@@ -3288,6 +3317,8 @@ mod tests {
         // Leader traded 75 outcome tokens at 0.40 -> ratio=0.2 -> 15 shares.
         let intent = seed_pending_intent(&db, 1, "123456", "BUY", "75", "0.40").await;
         let snapshot = PolicySnapshot {
+            buy_notional_tiers_json: None,
+            selected_buy_tier: None,
             execution_strategy: None,
             max_signal_age_seconds: 3600,
             decision_window_seconds: 300,
@@ -3709,6 +3740,8 @@ mod tests {
         seed_leader(&db, 1).await;
         let intent = seed_pending_intent(&db, 1, "123456", "BUY", "10", "0.50").await;
         let snapshot = PolicySnapshot {
+            buy_notional_tiers_json: None,
+            selected_buy_tier: None,
             execution_strategy: None,
             max_signal_age_seconds: 3600,
             decision_window_seconds: 300,
@@ -3751,6 +3784,8 @@ mod tests {
         seed_leader(&db, 1).await;
         let intent = seed_pending_intent(&db, 1, "123456", "BUY", "3", "0.58").await;
         let snapshot = PolicySnapshot {
+            buy_notional_tiers_json: None,
+            selected_buy_tier: None,
             execution_strategy: None,
             max_signal_age_seconds: 3600,
             decision_window_seconds: 300,
@@ -3810,6 +3845,8 @@ mod tests {
         assert_eq!(lot_qty(&db, 1, "up-token").await, Decimal::new(50, 0));
 
         let balanced_policy = PolicySnapshot {
+            buy_notional_tiers_json: None,
+            selected_buy_tier: None,
             execution_strategy: None,
             maker_floor_below_leader: None,
             maker_floor_mode: None,
@@ -4156,6 +4193,8 @@ mod tests {
         seed_leader(&db, 1).await;
         let intent = seed_pending_intent(&db, 1, "123456", "BUY", "100", "0.58").await;
         let snapshot = PolicySnapshot {
+            buy_notional_tiers_json: None,
+            selected_buy_tier: None,
             execution_strategy: None,
             max_signal_age_seconds: 3600,
             decision_window_seconds: 300,
@@ -4287,4 +4326,189 @@ mod tests {
              partial fill is not an outstanding commitment"
         );
     }
+    async fn seed_tier_fixed_intent(db: &TestDb, token: &str, amount: &str) -> i64 {
+        let intent = seed_pending_intent(db, 1, token, "BUY", "100", "0.50").await;
+        let raw: String =
+            sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE id=?")
+                .bind(intent)
+                .fetch_one(&**db)
+                .await
+                .unwrap();
+        let mut snapshot: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        snapshot["selected_buy_tier"] = serde_json::json!({"tier_index":0,"leader_notional_usdc":"50","sizing":{"mode":"fixed_usdc","amount_usdc":amount}});
+        sqlx::query("UPDATE copy_intents SET config_snapshot_json=? WHERE id=?")
+            .bind(snapshot.to_string())
+            .bind(intent)
+            .execute(&**db)
+            .await
+            .unwrap();
+        intent
+    }
+
+    #[tokio::test]
+    async fn tier_fixed_budget_is_replayed_and_preserved_in_gtd_fallback() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let intent = seed_tier_fixed_intent(&db, "123456", "3").await;
+        let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::from(100));
+        let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+        let SizingOutcome::Decision(first) =
+            size_and_reserve(&db, &reader, &claimed).await.unwrap()
+        else {
+            panic!("tier fixed amount must size")
+        };
+        assert_eq!(first.buy_budget, Some(Decimal::from(3)));
+        let resumed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+        let SizingOutcome::Decision(replayed) =
+            size_and_reserve(&db, &reader, &resumed).await.unwrap()
+        else {
+            panic!("persisted tier decision must replay")
+        };
+        assert_eq!(replayed.buy_budget, first.buy_budget);
+        assert_eq!(replayed.qty, first.qty);
+        let SizingOutcome::Decision(fallback) =
+            reprice_fixed_share_buy_after_no_fak(&db, &reader, &resumed, Decimal::new(49, 2))
+                .await
+                .unwrap()
+        else {
+            panic!("tier fixed amount supports the existing GTD fallback")
+        };
+        assert_eq!(fallback.qty, first.qty);
+        assert!(fallback.buy_budget.unwrap() <= first.buy_budget.unwrap());
+    }
+
+    #[tokio::test]
+    async fn tier_fixed_fractional_shares_use_limit_order_precision() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let intent = seed_tier_fixed_intent(&db, "123456", "3").await;
+        sqlx::query("UPDATE leader_events SET price='0.58'")
+            .execute(&*db)
+            .await
+            .unwrap();
+        let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::from(100));
+        let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+        let SizingOutcome::Decision(first) =
+            size_and_reserve(&db, &reader, &claimed).await.unwrap()
+        else {
+            panic!("fixed amount must size")
+        };
+        assert_eq!(first.qty, Decimal::new(51724, 4));
+        let resumed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+        let SizingOutcome::Decision(fallback) =
+            reprice_fixed_share_buy_after_no_fak(&db, &reader, &resumed, Decimal::new(57, 2))
+                .await
+                .unwrap()
+        else {
+            panic!("fallback must size")
+        };
+        assert_eq!(fallback.qty, Decimal::new(517, 2));
+        assert!(fallback.buy_budget.unwrap() <= Decimal::from(3));
+        assert!(fallback.buy_shares_exact);
+    }
+
+    #[tokio::test]
+    async fn tier_fixed_maker_amount_pins_valid_limit_shares() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let intent = seed_tier_fixed_intent(&db, "123456", "3").await;
+        sqlx::query("UPDATE leader_events SET price='0.58'")
+            .execute(&*db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.maker_only',json('true')) WHERE id=?").bind(intent).execute(&*db).await.unwrap();
+        let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::from(100));
+        let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+        let SizingOutcome::Decision(first) =
+            size_and_reserve(&db, &reader, &claimed).await.unwrap()
+        else {
+            panic!("maker amount must size")
+        };
+        assert_eq!(first.qty, Decimal::new(517, 2));
+        assert!(first.buy_shares_exact);
+        assert!(first.qty * first.limit_price <= Decimal::from(3));
+        let resumed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+        let SizingOutcome::Decision(replayed) =
+            size_and_reserve(&db, &reader, &resumed).await.unwrap()
+        else {
+            panic!("maker decision must replay")
+        };
+        assert_eq!(replayed.qty, first.qty);
+        assert!(replayed.buy_shares_exact);
+    }
+
+    #[tokio::test]
+    async fn tier_fixed_budget_does_not_shrink_to_an_unaffordable_balance() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let intent = seed_tier_fixed_intent(&db, "123456", "6").await;
+        let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::from(5));
+        let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+        assert!(matches!(
+            size_and_reserve(&db, &reader, &claimed).await.unwrap(),
+            SizingOutcome::Rejected(_)
+        ));
+        let planned: Option<String> =
+            sqlx::query_scalar("SELECT planned_notional_usdc FROM copy_intents WHERE id=?")
+                .bind(intent)
+                .fetch_one(&*db)
+                .await
+                .unwrap();
+        assert!(
+            planned.is_none(),
+            "failed tier admission must not persist a partial decision"
+        );
+    }
+
+    #[tokio::test]
+    async fn tier_fixed_budgets_cannot_reserve_the_same_cash_twice() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let a = seed_tier_fixed_intent(&db, "123456", "3").await;
+        let b = seed_tier_fixed_intent(&db, "654321", "3").await;
+        let ca = claim_or_resume_intent(&db, a).await.unwrap().unwrap();
+        let cb = claim_or_resume_intent(&db, b).await.unwrap().unwrap();
+        let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::from(5));
+        let (a, b) = tokio::join!(
+            size_and_reserve(&db, &reader, &ca),
+            size_and_reserve(&db, &reader, &cb)
+        );
+        let mut admitted = Vec::new();
+        for outcome in [a.unwrap(), b.unwrap()] {
+            if let SizingOutcome::Decision(d) = outcome {
+                admitted.push(d.buy_budget.unwrap());
+            }
+        }
+        assert_eq!(admitted, vec![Decimal::from(3)]);
+    }
+
+    #[tokio::test]
+    async fn tier_fixed_budget_still_requires_the_fee_buffer() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let intent = seed_tier_fixed_intent(&db, "123456", "3").await;
+        let mut reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::new(301, 2));
+        reader.fee_rate = Decimal::new(1, 1);
+        let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+        assert!(matches!(
+            size_and_reserve(&db, &reader, &claimed).await.unwrap(),
+            SizingOutcome::Rejected(
+                "fixed tier buy principal plus fee exceeds available collateral"
+            )
+        ));
+        let planned: Option<String> =
+            sqlx::query_scalar("SELECT planned_notional_usdc FROM copy_intents WHERE id=?")
+                .bind(intent)
+                .fetch_one(&*db)
+                .await
+                .unwrap();
+        assert!(planned.is_none());
+    }
+
 }

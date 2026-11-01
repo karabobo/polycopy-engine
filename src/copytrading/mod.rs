@@ -14,6 +14,7 @@ pub mod book_observation;
 #[cfg(feature = "execute")]
 pub mod book_sampler;
 pub mod plan;
+pub mod notional_tiers;
 pub mod strategy;
 pub mod setup;
 

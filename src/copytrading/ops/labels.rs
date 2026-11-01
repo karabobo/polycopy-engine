@@ -96,13 +96,16 @@ pub fn ledger_time(stored: &str) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SizingMode {
+    NotionalTiers,
     Ratio,
     FixedShares,
     Notional,
 }
 
 pub fn sizing_mode(policy: &LivePolicy) -> SizingMode {
-    if policy.size_ratio.is_some() {
+    if policy.buy_notional_tiers_json.is_some() {
+        SizingMode::NotionalTiers
+    } else if policy.size_ratio.is_some() {
         SizingMode::Ratio
     } else if policy.max_order_shares.is_some() {
         SizingMode::FixedShares
@@ -114,6 +117,7 @@ pub fn sizing_mode(policy: &LivePolicy) -> SizingMode {
 /// One sentence describing how this leader's BUYs are sized and placed.
 pub fn strategy_summary(policy: &LivePolicy) -> String {
     let sizing = match sizing_mode(policy) {
+        SizingMode::NotionalTiers => "按成交金额分档，逐档使用固定金额或比例".to_owned(),
         SizingMode::Ratio => format!(
             "按 leader 份数的 {} 下单,单笔不超过 {} USDC",
             percent(policy.size_ratio.as_deref().unwrap_or_default()),
@@ -158,20 +162,63 @@ pub fn leader_field_rows(policy: &LivePolicy) -> Vec<FieldRow> {
     let mode = sizing_mode(policy);
     let mut rows = Vec::new();
 
+    let tiers = policy.buy_notional_tiers_json.as_deref().map(|raw| {
+        serde_json::from_str::<Vec<crate::copytrading::notional_tiers::BuyNotionalTier>>(raw)
+    });
+    let tier_text = match tiers {
+        None => "未启用".to_owned(),
+        Some(Err(_)) => "配置无法解析".to_owned(),
+        Some(Ok(tiers)) => tiers
+            .iter()
+            .enumerate()
+            .map(|(i, tier)| {
+                let interval = match tiers.get(i + 1) {
+                    Some(next) => format!(
+                        "{}–<{}",
+                        tier.min_leader_notional_usdc, next.min_leader_notional_usdc
+                    ),
+                    None => format!("≥{}", tier.min_leader_notional_usdc),
+                };
+                let target = match &tier.sizing {
+                    crate::copytrading::notional_tiers::TierSizing::FixedUsdc { amount_usdc } => {
+                        format!("固定 {amount_usdc} USDC")
+                    }
+                    crate::copytrading::notional_tiers::TierSizing::Ratio { ratio } => {
+                        format!("跟随 {}", percent(ratio))
+                    }
+                    crate::copytrading::notional_tiers::TierSizing::Skip => "不跟".to_owned(),
+                };
+                format!("{interval} USDC：{target}")
+            })
+            .collect::<Vec<_>>()
+            .join("；"),
+    };
+    rows.push(row(
+        "金额分档",
+        tier_text,
+        "仅用于买入；低于首档不跟",
+        if mode == SizingMode::NotionalTiers {
+            Active
+        } else {
+            Inactive
+        },
+    ));
+
     rows.push(match &policy.size_ratio {
         Some(ratio) => row(
             "跟单比例",
             percent(ratio),
-            format!("leader 买 100 份,我们买 {}", (decimal(ratio).unwrap_or_default() * Decimal::ONE_HUNDRED).normalize()),
-            Active,
+            if mode==SizingMode::NotionalTiers {"BUY按金额分档；SELL沿用此比例".to_owned()} else {format!("leader 买 100 份,我们买 {}", (decimal(ratio).unwrap_or_default() * Decimal::ONE_HUNDRED).normalize())},
+            if mode==SizingMode::NotionalTiers {Inactive}else{Active},
         ),
-        None => row("跟单比例", "未设置", "不按比例下单", Inactive),
+        None => row("跟单比例", "未设置", if mode==SizingMode::NotionalTiers {"BUY比例由各档决定；SELL沿用原退出方式"} else {"不按比例下单"}, Inactive),
     });
 
     rows.push(match (&policy.max_order_shares, mode) {
         (Some(shares), SizingMode::FixedShares) => {
             row("固定下单份数", format!("{shares} 份"), "每次固定买这么多份", Active)
         }
+        (Some(shares), SizingMode::NotionalTiers) => row("固定下单份数",format!("{shares} 份"),"买入由金额分档决定",Inactive),
         (Some(shares), _) => row(
             "固定下单份数",
             format!("{shares} 份"),
@@ -182,6 +229,7 @@ pub fn leader_field_rows(policy: &LivePolicy) -> Vec<FieldRow> {
     });
 
     rows.push(match mode {
+        SizingMode::NotionalTiers => row("单笔上限",format!("{} USDC",policy.max_order_notional),"金额档位仍受此上限约束",Active),
         SizingMode::Ratio => row(
             "单笔上限",
             format!("{} USDC", policy.max_order_notional),
@@ -342,6 +390,7 @@ mod tests {
 
     fn ratio_maker() -> LivePolicy {
         LivePolicy {
+            buy_notional_tiers_json: None,
             max_signal_age_seconds: 30,
             decision_window_seconds: 20,
             price_tolerance_bps: 0,

@@ -702,6 +702,52 @@ mod tests {
             "execution_schedule must never hold more than its one singleton row"
         );
     }
+    #[tokio::test]
+    async fn notional_tiers_migration_preserves_a_schema_38_configuration_copy() {
+        let path = unique_temp_db_path();
+        let copy = unique_temp_db_path();
+        let pool = open(&path).await.unwrap();
+        let migrations = sqlx::migrate!("./migrations");
+        let mut old = sqlx::migrate!("./migrations");
+        old.migrations = std::borrow::Cow::Owned(
+            migrations
+                .iter()
+                .filter(|m| m.version <= 38)
+                .cloned()
+                .collect(),
+        );
+        old.run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO leader_config(id,label) VALUES(1,'synthetic-tier-migration')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO leader_policy(leader_id,max_signal_age_seconds,decision_window_seconds,price_tolerance_bps,tick_size,max_order_notional,min_leader_trade_size,size_ratio) VALUES(1,30,20,0,'0.01','10','0','0.2')").execute(&pool).await.unwrap();
+        sqlx::query("VACUUM INTO ?")
+            .bind(copy.to_str().unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let upgraded = open_and_migrate(&copy).await.unwrap();
+        let row: (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT buy_notional_tiers_json,size_ratio FROM leader_policy")
+                .fetch_one(&upgraded)
+                .await
+                .unwrap();
+        assert_eq!(row, (None, Some("0.2".into())));
+        let source_version: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(source_version, 38);
+        upgraded.close().await;
+        pool.close().await;
+        for db in [path, copy] {
+            let _ = fs::remove_file(&db);
+            let _ = fs::remove_file(format!("{}-wal", db.display()));
+            let _ = fs::remove_file(format!("{}-shm", db.display()));
+        }
+    }
+
 }
 
 // Touched so an edited migration is re-embedded; see build.rs.

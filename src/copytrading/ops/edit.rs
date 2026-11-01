@@ -57,7 +57,8 @@ const RUNTIME_KEYS: [&str; 5] = [
     "backfill_every_seconds",
 ];
 const LEADER_KEYS: [&str; 5] = ["label", "display_name", "enabled", "addresses", "policy"];
-const POLICY_KEYS: [&str; 18] = [
+const POLICY_KEYS: [&str; 19] = [
+    "buy_notional_tiers",
     "max_signal_age_seconds",
     "decision_window_seconds",
     "price_tolerance_bps",
@@ -1127,6 +1128,27 @@ mod tests {
         assert!(snapshot_database(&read_only, &dest).await.unwrap_err().contains("不覆盖"));
         remove_database_files(&dest);
     }
+    #[tokio::test]
+    async fn notional_tiers_preview_is_readable_and_does_not_apply_the_new_amounts() {
+        let (db, _) = seeded().await;
+        let before = load_live_config(&db.pool).await.unwrap();
+        let exported = export_unified_json(&before, &BTreeMap::new()).unwrap();
+        let edited = edited(&exported, |value| {
+            value["leaders"][0]["policy"]["buy_notional_tiers"] = serde_json::json!([
+                {"min_leader_notional_usdc":"10","sizing":{"mode":"fixed_usdc","amount_usdc":"3"}},
+                {"min_leader_notional_usdc":"100","sizing":{"mode":"ratio","ratio":"0.1"}}
+            ]);
+        });
+        let preview = dry_run(&db.pool, &edited, &BTreeMap::new(), &std::env::temp_dir())
+            .await
+            .unwrap();
+        assert!(preview.changes.iter().any(|c| c.text.contains("金额分档")
+            && c.text.contains("固定 3 USDC")
+            && c.text.contains("10%")));
+        assert!(preview.needs_service_stop);
+        assert_eq!(load_live_config(&db.pool).await.unwrap(), before);
+    }
+
 }
 
 #[cfg(test)]
@@ -1140,4 +1162,6 @@ mod rest_poll_defaults {
         let explicit: super::RuntimeInput=serde_json::from_value(value).unwrap();
         assert_eq!(explicit.backfill_every_seconds,600);
     }
+
+
 }

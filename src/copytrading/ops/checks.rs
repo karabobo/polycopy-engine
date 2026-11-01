@@ -339,6 +339,7 @@ mod tests {
 
     fn policy(max: &str) -> LivePolicy {
         LivePolicy {
+            buy_notional_tiers_json: None,
             max_signal_age_seconds: 30,
             decision_window_seconds: 20,
             price_tolerance_bps: 0,
