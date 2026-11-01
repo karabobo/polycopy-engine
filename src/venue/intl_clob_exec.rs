@@ -195,32 +195,36 @@ impl IntlClobCopyAdapter {
         let token = token_id.parse::<polymarket_client_sdk_v2::types::U256>()
             .map_err(|error| error.to_string())?;
         let (tick, risk, fee, version) = tokio::join!(
-            self.client.tick_size(token),
-            self.client.neg_risk(token),
-            self.client.fee_exponent(token),
-            self.client.version(),
+            crate::venue::telemetry::measure("metadata_tick", self.client.tick_size(token)),
+            crate::venue::telemetry::measure("metadata_neg_risk", self.client.neg_risk(token)),
+            crate::venue::telemetry::measure("metadata_fee_exponent", self.client.fee_exponent(token)),
+            crate::venue::telemetry::measure("metadata_version", self.client.version()),
         );
         tick.map_err(|error| error.to_string())?;
         risk.map_err(|error| error.to_string())?;
         fee.map_err(|error| error.to_string())?;
         if version.map_err(|error| error.to_string())? == 1 {
-            self.client.fee_rate_bps(token).await.map_err(|error| error.to_string())?;
+            crate::venue::telemetry::measure("metadata_fee_rate", self.client.fee_rate_bps(token)).await.map_err(|error| error.to_string())?;
         }
         Ok(())
     }
 
     /// Cache raw responses only. Expiry of the signed order is derived later.
     pub async fn cached_market(&self, condition: &str) -> Result<polymarket_client_sdk_v2::clob::types::response::MarketResponse, String> {
+        let cache_start = std::time::Instant::now();
         let mut markets = self.markets.lock().await;
         // Recurring markets can report today's midnight as end_date_iso
         // while still trading. Cache freshness depends only on monotonic TTL;
         // derive_gtd_market_spec checks closed/accepting_orders on every use.
         markets.retain(|_, (fetched, _)| fetched.elapsed() < std::time::Duration::from_secs(60));
-        if let Some((_, market)) = markets.get(condition) { return Ok(market.clone()); }
+        if let Some((_, market)) = markets.get(condition) {
+            crate::venue::telemetry::record("gtd_market_cache", cache_start.elapsed(), &[("cache_hit", 1)]);
+            return Ok(market.clone());
+        }
         // Never hold the cache lock over HTTP: a slow advisory warmer must
         // not serialize unrelated execution lookups behind its request.
         drop(markets);
-        let market = self.client.market(condition).await.map_err(|error| format!("market end lookup failed: {error}"))?;
+        let market = crate::venue::telemetry::measure("gtd_market_fetch", self.client.market(condition)).await.map_err(|error| format!("market end lookup failed: {error}"))?;
         let mut markets = self.markets.lock().await;
         if markets.len() >= 256 {
             if let Some(oldest) = markets.iter().min_by_key(|(_, (time, _))| *time).map(|(key, _)| key.clone()) {
@@ -426,7 +430,26 @@ impl CopyExecution for IntlClobCopyAdapter {
         async move {
             let signed_order = reconstruct_signed_order(&envelope.signed_order_json)
                 .map_err(SubmitError::Local)?;
-            let response = match client.post_order(signed_order).await {
+            let sdk_start = std::time::Instant::now();
+            let (response, timing) = client.post_order_with_timing(signed_order).await;
+            let mut fields = vec![
+                ("resolve_requested", u128::from(timing.resolve_requested)),
+                ("resolve_queries", u128::from(timing.resolve_query_count)),
+                ("resolve_query_us", timing.resolve_query_time.as_micros()),
+                ("resolve_sleep_us", timing.resolve_sleep.as_micros()),
+            ];
+            for (name, value) in [
+                ("build_auth_us", timing.build_auth),
+                ("http_headers_us", timing.http.send_to_headers),
+                ("http_body_us", timing.http.body_read_decode),
+                ("typed_decode_us", timing.http.typed_decode),
+                ("resolve_us", timing.resolve),
+            ] {
+                if let Some(value) = value { fields.push((name, value.as_micros())); }
+            }
+            if let Some(status) = timing.http.status_code { fields.push(("http_status", u128::from(status))); }
+            crate::venue::telemetry::record("sdk_submit", sdk_start.elapsed(), &fields);
+            let response = match response {
                 Ok(response) => response,
                 Err(error) => return Err(classify_sdk_submit_error(&error)),
             };

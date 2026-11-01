@@ -1700,6 +1700,30 @@ mod authenticated {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn post_order_timing_preserves_rejection() -> anyhow::Result<()> {
+        let server = MockServer::start();
+        let client = create_authenticated(&server).await?;
+        ensure_requirements(&server, token_1(), TickSize::Hundredth);
+        let order_mock = server.mock(|when, then| {
+            when.method(POST).path("/order");
+            then.status(StatusCode::BAD_REQUEST)
+                .body("synthetic rejection");
+        });
+        let signer = LocalSigner::from_str(PRIVATE_KEY)?.with_chain_id(Some(POLYGON));
+        let signed_order = client.sign(&signer, SignableOrder::default()).await?;
+        let (response, timing) = client.post_order_with_timing(signed_order).await;
+        assert!(response.is_err());
+        assert_eq!(timing.http.status_code, Some(400));
+        assert!(timing.http.send_to_headers.is_some());
+        assert!(timing.http.body_read_decode.is_some());
+        assert!(timing.http.typed_decode.is_none());
+        assert!(!timing.resolve_requested);
+        assert_eq!(timing.resolve_query_count, 0);
+        order_mock.assert_calls(1);
+        Ok(())
+    }
+
     fn trade_json(id: &str, status: &str, transaction_hash: &str) -> serde_json::Value {
         json!({
             "id": id,
@@ -1791,6 +1815,67 @@ mod authenticated {
         let signer = LocalSigner::from_str(PRIVATE_KEY)?.with_chain_id(Some(POLYGON));
         let signed_order = client.sign(&signer, SignableOrder::default()).await?;
         let response = client.post_order(signed_order).await?;
+
+        assert_eq!(response.status, OrderStatusType::Matched);
+        assert_eq!(response.trade_ids, vec!["trade-1"]);
+        assert_eq!(
+            response.transaction_hashes,
+            vec![b256!(
+                "2369f69af45a559ad6e769d3d209d2379af9d412315e27b9283594a6392557b6"
+            )]
+        );
+        order_mock.assert();
+        trades_mock.assert();
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn post_order_timings_separate_post_from_trade_resolution() -> anyhow::Result<()> {
+        let server = MockServer::start();
+        let client = create_authenticated(&server).await?;
+
+        ensure_requirements(&server, token_1(), TickSize::Hundredth);
+
+        let order_mock = server.mock(|when, then| {
+            when.method(POST).path("/order");
+            then.status(StatusCode::OK)
+                .delay(std::time::Duration::from_millis(30))
+                .json_body(json!({
+                    "error_msg": "",
+                    "makingAmount": "50",
+                    "orderID": "0x23b457271bce9fa09b4f79125c9ec09e968235a462de82e318ef4eb6fe0ffeb0",
+                    "status": "matched",
+                    "success": true,
+                    "takingAmount": "100",
+                    "tradeIDs": ["trade-1"]
+                }));
+        });
+        let trades_mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/data/trades")
+                .query_param("id", "trade-1");
+            then.status(StatusCode::OK)
+                .delay(std::time::Duration::from_millis(60))
+                .json_body(trades_page(&[trade_json(
+                    "trade-1",
+                    "MINED",
+                    "0x2369f69af45a559ad6e769d3d209d2379af9d412315e27b9283594a6392557b6",
+                )]));
+        });
+
+        let signer = LocalSigner::from_str(PRIVATE_KEY)?.with_chain_id(Some(POLYGON));
+        let signed_order = client.sign(&signer, SignableOrder::default()).await?;
+        let (response, timing) = client.post_order_with_timing(signed_order).await;
+        let response = response?;
+        assert_eq!(timing.http.status_code, Some(200));
+        assert!(timing.http.send_to_headers.unwrap() >= std::time::Duration::from_millis(30));
+        assert!(timing.http.body_read_decode.is_some());
+        assert!(timing.http.typed_decode.is_some());
+        assert!(timing.resolve_requested);
+        assert_eq!(timing.resolve_query_count, 1);
+        assert!(timing.resolve_query_time >= std::time::Duration::from_millis(60));
+        assert_eq!(timing.resolve_sleep, std::time::Duration::ZERO);
 
         assert_eq!(response.status, OrderStatusType::Matched);
         assert_eq!(response.trade_ids, vec!["trade-1"]);

@@ -324,7 +324,10 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             Some(tick) if tick > Decimal::ZERO && tick < Decimal::ONE => tick,
             Some(_) => return Ok(SizingOutcome::Rejected("size_ratio FAK market tick metadata unavailable")),
             None => match tokio::time::timeout(std::time::Duration::from_millis(500),
-                balance_reader.fetch_market_tick(&claimed.token_id)).await {
+                async {
+                    let _span = super::timing::span(super::timing::Stage::ColdTick);
+                    balance_reader.fetch_market_tick(&claimed.token_id).await
+                }).await {
                 Ok(Ok(tick)) if tick > Decimal::ZERO && tick < Decimal::ONE => tick,
                 _ => return Ok(SizingOutcome::Rejected("size_ratio FAK market tick metadata unavailable")),
             },
@@ -470,7 +473,10 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                     Some(tick) if tick > Decimal::ZERO && tick < Decimal::ONE => tick,
                     Some(_) => return Ok(SizingOutcome::Rejected("sell market tick metadata unavailable")),
                     None => match tokio::time::timeout(std::time::Duration::from_millis(500),
-                        balance_reader.fetch_market_tick(&claimed.token_id)).await {
+                        async {
+                            let _span = super::timing::span(super::timing::Stage::ColdTick);
+                            balance_reader.fetch_market_tick(&claimed.token_id).await
+                        }).await {
                         Ok(Ok(tick)) if tick > Decimal::ZERO && tick < Decimal::ONE => tick,
                         _ => return Ok(SizingOutcome::Rejected("sell market tick metadata unavailable")),
                     },

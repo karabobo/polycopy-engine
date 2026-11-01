@@ -89,6 +89,18 @@ pub(crate) const ORDER_VERSION_MISMATCH_ERROR: &str = "order_version_mismatch";
 const RESOLVE_TRADES_TIMEOUT: Duration = Duration::from_secs(30);
 const RESOLVE_TRADES_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Advisory measurements for one post_order call, including optional trade resolution.
+#[derive(Debug, Default, Clone)]
+pub struct PostOrderTimings {
+    pub build_auth: Option<Duration>,
+    pub http: crate::HttpRequestTiming,
+    pub resolve: Option<Duration>,
+    pub resolve_requested: bool,
+    pub resolve_query_count: u32,
+    pub resolve_query_time: Duration,
+    pub resolve_sleep: Duration,
+}
+
 // A trade is resolved once execution reached a terminal outcome: it either
 // carries a settlement transaction hash or it failed and never will.
 fn is_trade_resolved(trade: &TradeResponse) -> bool {
@@ -1883,21 +1895,42 @@ impl<K: Kind> Client<Authenticated<K>> {
     /// trade can be followed via
     /// [`trade_ids`](PostOrderResponse::trade_ids).
     pub async fn post_order(&self, order: SignedOrder) -> Result<PostOrderResponse> {
-        let defer_exec = order.defer_exec == Some(true);
-        let request = self
-            .client()
-            .request(Method::POST, format!("{}order", self.host()))
-            .json(&order)
-            .build()?;
-        let headers = self.create_headers(&request).await?;
+        self.post_order_with_timing(order).await.0
+    }
 
-        let result = crate::request(&self.inner.client, request, Some(headers)).await;
-        self.invalidate_version_if_mismatch(&result).await;
-        let response = result?;
-        if defer_exec {
-            return Ok(response);
+    /// Same submission and resolution behavior as post_order; retains timings on errors.
+    pub async fn post_order_with_timing(
+        &self,
+        order: SignedOrder,
+    ) -> (Result<PostOrderResponse>, PostOrderTimings) {
+        let mut timing = PostOrderTimings::default();
+        let result = async {
+            let build_start = Instant::now();
+            let defer_exec = order.defer_exec == Some(true);
+            let request = self
+                .client()
+                .request(Method::POST, format!("{}order", self.host()))
+                .json(&order)
+                .build()?;
+            let headers = self.create_headers(&request).await?;
+            timing.build_auth = Some(build_start.elapsed());
+
+            let result = crate::request_with_timing(
+                &self.inner.client,
+                request,
+                Some(headers),
+                &mut timing.http,
+            )
+            .await;
+            self.invalidate_version_if_mismatch(&result).await;
+            let response = result?;
+            if defer_exec {
+                return Ok(response);
+            }
+            Ok(self.resolve_transaction_hashes(response, &mut timing).await)
         }
-        Ok(self.resolve_transaction_hashes(response).await)
+        .await;
+        (result, timing)
     }
 
     /// Posts multiple signed orders to the orderbook in a single request.
@@ -1961,6 +1994,15 @@ impl<K: Kind> Client<Authenticated<K>> {
     // FAILED) or the polling window elapses. Best-effort: returns whatever
     // trades resolved in time and never fails.
     async fn wait_for_resolved_trades(&self, trade_ids: &[String]) -> Vec<TradeResponse> {
+        self.wait_for_resolved_trades_with_timing(trade_ids, &mut PostOrderTimings::default())
+            .await
+    }
+
+    async fn wait_for_resolved_trades_with_timing(
+        &self,
+        trade_ids: &[String],
+        timing: &mut PostOrderTimings,
+    ) -> Vec<TradeResponse> {
         let mut ids: Vec<&String> = Vec::new();
         for id in trade_ids {
             if !id.is_empty() && !ids.contains(&id) {
@@ -1980,7 +2022,11 @@ impl<K: Kind> Client<Authenticated<K>> {
                     continue;
                 }
                 let request = TradesRequest::builder().id((*id).clone()).build();
-                let Ok(page) = self.trades(&request, None).await else {
+                let query_start = Instant::now();
+                let page = self.trades(&request, None).await;
+                timing.resolve_query_count += 1;
+                timing.resolve_query_time += query_start.elapsed();
+                let Ok(page) = page else {
                     continue;
                 };
                 resolved[index] = page
@@ -1992,7 +2038,9 @@ impl<K: Kind> Client<Authenticated<K>> {
             if resolved.iter().all(Option::is_some) || Instant::now() >= deadline {
                 return resolved.into_iter().flatten().collect();
             }
+            let sleep_start = Instant::now();
             tokio::time::sleep(RESOLVE_TRADES_POLL_INTERVAL).await;
+            timing.resolve_sleep += sleep_start.elapsed();
         }
     }
 
@@ -2004,16 +2052,22 @@ impl<K: Kind> Client<Authenticated<K>> {
     async fn resolve_transaction_hashes(
         &self,
         mut response: PostOrderResponse,
+        timing: &mut PostOrderTimings,
     ) -> PostOrderResponse {
         if !response.transaction_hashes.is_empty() || response.trade_ids.is_empty() {
             return response;
         }
 
-        let resolved_trades = self.wait_for_resolved_trades(&response.trade_ids).await;
+        timing.resolve_requested = true;
+        let resolve_start = Instant::now();
+        let resolved_trades = self
+            .wait_for_resolved_trades_with_timing(&response.trade_ids, timing)
+            .await;
         let hashes = transaction_hashes_for(&response.trade_ids, &resolved_trades);
         if !hashes.is_empty() {
             response.transaction_hashes = hashes;
         }
+        timing.resolve = Some(resolve_start.elapsed());
         response
     }
 

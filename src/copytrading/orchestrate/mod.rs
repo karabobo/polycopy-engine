@@ -937,10 +937,14 @@ where
     // Start advisory token lookups alongside sizing's strict collateral read.
     // Sizing keeps its original gate order and remains the only decision writer.
     let (sizing, book, _) = tokio::join!(
-        size_and_reserve(pool, balance_reader, &claimed),
+        async {
+            let _span = super::timing::span(super::timing::Stage::Sizing);
+            size_and_reserve(pool, balance_reader, &claimed).await
+        },
         prefetch_maker_book(pool, envelopes, &claimed),
         async {
             if claimed.side == super::execute::Side::Buy && claimed.existing_decision.is_none() {
+                let _span = super::timing::span(super::timing::Stage::MetadataWarm);
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_millis(500),
                     envelopes.warm_metadata(&claimed.token_id),
@@ -1528,6 +1532,7 @@ async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>
     pool: &SqlitePool, balance_reader: &B, envelopes: &F, claimed: &ClaimedIntent,
     now: DateTime<Utc>, book: Option<Result<BookObservation, String>>,
 ) -> Result<Option<OrchestrateOutcome>, OrchestrateError> {
+    let _prepare_span = super::timing::span(super::timing::Stage::FallbackPrepare);
     let Some(retry_claimed) = claim_or_resume_intent(pool, claimed.intent_id).await? else {
         return Ok(Some(OrchestrateOutcome::NotClaimed));
     };
@@ -1538,7 +1543,10 @@ async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>
             "post-only GTD retry is missing its persisted fixed-share decision",
         ));
     };
-    let market = match envelopes.market_spec_for_gtd(&retry_claimed.condition_id).await {
+    let market_span = super::timing::span(super::timing::Stage::FallbackMarket);
+    let market_result = envelopes.market_spec_for_gtd(&retry_claimed.condition_id).await;
+    drop(market_span);
+    let market = match market_result {
         Ok(market) => market,
         Err(detail) => {
             reject_pre_submit_intent(
@@ -1578,7 +1586,10 @@ async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>
     let price_cap = floor_to_valid_maker_price(original_limit, market.tick_size, target_qty)?;
     let book = match book {
         Some(book) => book,
-        None => envelopes.fetch_best_ask_for_maker_only(&claimed.token_id, claimed.leader_price).await,
+        None => {
+            let _span = super::timing::span(super::timing::Stage::FallbackBookWait);
+            envelopes.fetch_best_ask_for_maker_only(&claimed.token_id, claimed.leader_price).await
+        },
     };
     let maker_price = book.ok().and_then(|book| book.best_ask)
         .map_or(price_cap, |ask| price_cap.min(ask - market.tick_size));
@@ -1587,14 +1598,16 @@ async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>
         reject_pre_submit_intent(pool, claimed.intent_id, "no positive tick-aligned maker price below the best ask").await?;
         return Ok(OrchestrateOutcome::Rejected);
     }
-    let decision = match reprice_fixed_share_buy_after_no_fak(
+    let reprice_span = super::timing::span(super::timing::Stage::FallbackReprice);
+    let repriced = reprice_fixed_share_buy_after_no_fak(
         pool,
         balance_reader,
         &retry_claimed,
         maker_price,
     )
-    .await?
-    {
+    .await;
+    drop(reprice_span);
+    let decision = match repriced? {
         SizingOutcome::Decision(decision) => decision,
         SizingOutcome::NeedsReconcile(reason) => {
             open_execute_case(pool, claimed, reason).await?;
@@ -1641,7 +1654,10 @@ async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>
         .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)).execute(&mut *tx).await.map_err(|e|ExecuteError::Database(e.to_string()))?;
     if changed.rows_affected()!=1 {return Ok(OrchestrateOutcome::Expired);}
     tx.commit().await.map_err(|e|ExecuteError::Database(e.to_string()))?;
-    let envelope = match envelopes.prepare_post_only_gtd_buy(&decision, market.expires_at).await {
+    let build_span = super::timing::span(super::timing::Stage::FallbackBuild);
+    let prepared = envelopes.prepare_post_only_gtd_buy(&decision, market.expires_at).await;
+    drop(build_span);
+    let envelope = match prepared {
         Ok(envelope) => envelope,
         Err(detail) => {
             reject_pre_submit_intent(
@@ -1982,6 +1998,7 @@ where
             // Filled/partial/uncertain orders never need a fallback book and
             // must not wait for this optional read.
             if matches!(&reply, Err(SubmitError::Rejected(detail)) if detail.contains("no orders found to match with FAK order")) {
+                let _span = super::timing::span(super::timing::Stage::FallbackBookWait);
                 *book = read.await;
             }
             reply

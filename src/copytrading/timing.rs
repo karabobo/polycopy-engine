@@ -133,6 +133,7 @@ struct IntentTiming {
     /// feels as latency; the total is what the venue actually cost. Reporting
     /// only their sum makes a retried order look like a slow one.
     submit_attempts: Vec<Duration>,
+    stages: std::collections::BTreeMap<&'static str, (Duration, u32)>,
     submit_at: Option<DateTime<Utc>>,
     reply_at: Option<DateTime<Utc>>,
 }
@@ -147,6 +148,14 @@ pub(crate) enum Stage {
     Sign,
     NegRisk,
     Submit,
+    Sizing,
+    MetadataWarm,
+    ColdTick,
+    FallbackBookWait,
+    FallbackMarket,
+    FallbackReprice,
+    FallbackPrepare,
+    FallbackBuild,
 }
 
 pub(crate) struct Span { stage: Stage, start: Instant }
@@ -161,6 +170,23 @@ impl Drop for Span {
         let _ = CURRENT.try_with(|cell| {
             let mut timing = cell.borrow_mut();
             match self.stage {
+                Stage::Sizing | Stage::MetadataWarm | Stage::ColdTick | Stage::FallbackBookWait
+                | Stage::FallbackMarket | Stage::FallbackReprice | Stage::FallbackPrepare | Stage::FallbackBuild => {
+                    let name = match self.stage {
+                        Stage::Sizing => "sizing",
+                        Stage::MetadataWarm => "metadata_warm",
+                        Stage::ColdTick => "cold_tick",
+                        Stage::FallbackBookWait => "fallback_book_wait",
+                        Stage::FallbackMarket => "fallback_market",
+                        Stage::FallbackReprice => "fallback_reprice",
+                        Stage::FallbackPrepare => "fallback_prepare",
+                        Stage::FallbackBuild => "fallback_build",
+                        _ => unreachable!(),
+                    };
+                    let entry = timing.stages.entry(name).or_default();
+                    entry.0 += elapsed;
+                    entry.1 += 1;
+                }
                 Stage::Admission => timing.admission += elapsed,
                 Stage::Balance => timing.balance += elapsed,
                 Stage::Market => timing.market += elapsed,
@@ -264,7 +290,7 @@ pub fn line_without_observations(intent_id: i64) -> String {
 pub(crate) async fn instrument<T>(pool: &sqlx::SqlitePool, intent_id: i64, work: impl Future<Output = T>) -> T {
     CURRENT.scope(RefCell::new(IntentTiming::default()), async {
         let start = Instant::now();
-        let result = work.await;
+        let (result, venue_trace) = crate::venue::telemetry::capture(work).await;
         let total = start.elapsed();
         let dispatch = DISPATCH.try_with(|marks| *marks).ok();
         // Resolve diagnostic identity only after execution; never add a query
@@ -295,6 +321,17 @@ pub(crate) async fn instrument<T>(pool: &sqlx::SqlitePool, intent_id: i64, work:
                 let mut timing = cell.borrow_mut();
                 timing.waits = ExecutionWaits::measured(event.as_ref(), account_id, dispatch);
                 eprintln!("{}", timing.line(intent_id, total, tick_wait));
+                for (stage, (duration, count)) in &timing.stages {
+                    eprintln!("intent {intent_id} stage_timing: stage={stage} elapsed_us={} count={count} unit=us", duration.as_micros());
+                }
+                let mut submit_index = 0;
+                for (index, measurement) in venue_trace.iter().enumerate() {
+                    if measurement.operation == "sdk_submit" { submit_index += 1; }
+                    let fields = measurement.fields.iter().map(|(name, value)| format!("{name}={value}"))
+                        .collect::<Vec<_>>().join(" ");
+                    eprintln!("intent {intent_id} venue_timing: observation={} operation={} submit_index={submit_index} elapsed_us={} {fields} unit=us",
+                        index + 1, measurement.operation, measurement.elapsed_us);
+                }
             });
         }
         result
@@ -478,4 +515,21 @@ mod tests {
         })
         .await;
     }
+    #[tokio::test(start_paused = true)]
+    async fn overlapping_preparation_stages_remain_separate() {
+        CURRENT.scope(RefCell::new(IntentTiming::default()), async {
+            let (one, two) = tokio::join!(
+                async { let _span = span(Stage::Sizing); tokio::time::sleep(Duration::from_millis(10)).await; 7 },
+                async { let _span = span(Stage::MetadataWarm); tokio::time::sleep(Duration::from_millis(30)).await; 11 },
+            );
+            assert_eq!((one, two), (7, 11));
+            CURRENT.with(|cell| {
+                let timing = cell.borrow();
+                assert_eq!(timing.stages["sizing"], (Duration::from_millis(10), 1));
+                assert_eq!(timing.stages["metadata_warm"], (Duration::from_millis(30), 1));
+                assert!(timing.submit_attempts.is_empty());
+            });
+        }).await;
+    }
+
 }

@@ -260,8 +260,32 @@ impl<T: Serialize> ToQueryParams for T {}
 )]
 async fn request<Response: DeserializeOwned>(
     client: &reqwest::Client,
+    request: Request,
+    headers: Option<HeaderMap>,
+) -> Result<Response> {
+    request_with_timing(client, request, headers, &mut HttpRequestTiming::default()).await
+}
+
+/// Observable HTTP boundaries; send-to-headers includes connection and server time.
+#[derive(Debug, Default, Clone)]
+pub struct HttpRequestTiming {
+    pub send_to_headers: Option<std::time::Duration>,
+    pub body_read_decode: Option<std::time::Duration>,
+    pub typed_decode: Option<std::time::Duration>,
+    pub status_code: Option<u16>,
+}
+
+#[cfg(any(
+    feature = "bridge",
+    feature = "clob",
+    feature = "data",
+    feature = "gamma"
+))]
+async fn request_with_timing<Response: DeserializeOwned>(
+    client: &reqwest::Client,
     mut request: Request,
     headers: Option<HeaderMap>,
+    timing: &mut HttpRequestTiming,
 ) -> Result<Response> {
     let method = request.method().clone();
     let path = request.url().path().to_owned();
@@ -270,14 +294,20 @@ async fn request<Response: DeserializeOwned>(
         request.headers_mut().extend(h);
     }
 
-    let response = client.execute(request).await?;
+    let start = std::time::Instant::now();
+    let response = client.execute(request).await;
+    timing.send_to_headers = Some(start.elapsed());
+    let response = response?;
     let status_code = response.status();
+    timing.status_code = Some(status_code.as_u16());
 
     #[cfg(feature = "tracing")]
     tracing::Span::current().record("status_code", status_code.as_u16());
 
     if !status_code.is_success() {
+        let start = std::time::Instant::now();
         let message = response.text().await.unwrap_or_default();
+        timing.body_read_decode = Some(start.elapsed());
 
         #[cfg(feature = "tracing")]
         tracing::warn!(
@@ -291,8 +321,15 @@ async fn request<Response: DeserializeOwned>(
         return Err(Error::status(status_code, method, path, message));
     }
 
-    let json_value = response.json::<serde_json::Value>().await?;
-    let response_data: Option<Response> = serde_helpers::deserialize_with_warnings(json_value)?;
+    let start = std::time::Instant::now();
+    let json_value = response.json::<serde_json::Value>().await;
+    timing.body_read_decode = Some(start.elapsed());
+    let json_value = json_value?;
+    let start = std::time::Instant::now();
+    let response_data: Result<Option<Response>> =
+        serde_helpers::deserialize_with_warnings(json_value);
+    timing.typed_decode = Some(start.elapsed());
+    let response_data = response_data?;
 
     if let Some(response) = response_data {
         Ok(response)
@@ -311,6 +348,40 @@ async fn request<Response: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "clob")]
+    #[tokio::test]
+    async fn request_timing_separates_headers_from_delayed_body() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 2048];
+            socket.read(&mut request).unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            socket.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            socket.write_all(br#"{"value":7}"#).unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = client
+            .get(format!("http://{address}/synthetic"))
+            .build()
+            .unwrap();
+        let mut timing = HttpRequestTiming::default();
+        let value: serde_json::Value = request_with_timing(&client, request, None, &mut timing)
+            .await
+            .unwrap();
+        assert_eq!(value, serde_json::json!({"value": 7}));
+        assert_eq!(timing.status_code, Some(200));
+        assert!(timing.send_to_headers.is_some());
+        assert!(timing.body_read_decode.unwrap() >= std::time::Duration::from_millis(40));
+        assert!(timing.typed_decode.is_some());
+        server.join().unwrap();
+    }
 
     #[test]
     fn config_contains_80002() {

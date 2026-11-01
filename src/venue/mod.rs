@@ -44,6 +44,9 @@ pub mod signed_order;
 #[cfg(feature = "intl_clob")]
 pub mod intl_clob_exec;
 
+#[cfg(feature = "execute")]
+pub mod telemetry;
+
 pub use receipt::{OrderReceipt, ReceiptError};
 
 #[cfg(feature = "execute")]

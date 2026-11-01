@@ -427,3 +427,33 @@ GTD 市场信息缓存未命中查询和后备订单准备。现有数据定位�
 后续计时应拆分：POST 收到响应与 SDK 成交补查；首次定量与元数据预热；
 FAK 拒绝后等待盘口、市场信息缓存命中／查询、GTD 准备及第二次提交。
 本次未改动执行代码、服务器配置或运行服务。
+
+## 分段计时与观测部署（PERF-07）
+
+为定位上述两类延迟，沿用原执行流程增加以下执行结束日志：
+
+- `stage_timing`：`sizing`、`metadata_warm`、`cold_tick`、`fallback_book_wait`、
+  `fallback_market`、`fallback_reprice`、`fallback_build`、`fallback_prepare`，记录微秒耗时与调用次数。
+- `venue_timing`：元数据的 tick、neg-risk、fee-exponent、version 及必要的 fee-rate 查询；
+  GTD 市场信息的缓存命中或实际查询。被原有超时取消的元数据查询标记 `completed=0`。
+- `operation=sdk_submit`：按 `submit_index` 区分每次调用，记录 `build_auth_us`、
+  `http_headers_us`（发送调用至响应头）、`http_body_us`（响应体读取与 JSON 解码）、
+  `typed_decode_us`、`resolve_requested`、`resolve_us`、`resolve_queries`、
+  `resolve_query_us`、`resolve_sleep_us` 及 HTTP 状态码。
+
+`metadata_warm` 与 `sizing` 并行，`fallback_prepare` 包含后备准备子阶段；这些时间不能直接相加。
+字段缺失表示未观察或未执行，微秒值 0 表示不足一微秒；计数及布尔标记不使用时间单位。
+所有观测归属于当前任务，不从后台预热继承，也不进入交易决策。该变更不增加网络调用、
+不改变资金记账、订单内容、重试及超时，不需要数据库迁移。
+
+目标为 `47.238.228.42`，部署时保留该机账户、策略、通道数和执行开关。
+观察自然交易，分别检查长尾的 POST／SDK 补查占比，以及双提交的预热、盘口和市场信息阶段。
+
+只读汇总工具：`tools/observe_latency_stages.py --host ali-47 --since 'YYYY-MM-DD HH:MM:SS UTC'`。
+每个意图保留首次实际提交的执行；初始缓存暂缓不遮盖之后的首次提交。
+工具在服务器端按日志归组，仅输出匿名耗时与阶段统计，不导出订单或账户标识。
+离线测试：`python3 -m unittest discover -s tools -p test_observe_latency_stages.py`。
+
+验证：引擎全功能 938 项测试、SDK 的库及 CLOB 共 167 项测试、严格 Clippy、默认与独立 ingest
+编译通过。全仓 `cargo fmt --check` 存在改动前已有的格式差异；新模块及 SDK 修改已用 rustfmt 处理，
+未为本次观测重排无关历史代码。依赖及锁文件未变。
