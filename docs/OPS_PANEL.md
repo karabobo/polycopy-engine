@@ -6,7 +6,7 @@
 ssh -t <服务器别名> /opt/polycopy-engine/current/target/release/ops_panel
 ```
 
-面板的查询使用只读数据库连接，不会下单、签名或撤单。应用配置时会调用操作工具写库和管理服务，执行权限遵循 [AGENTS](../AGENTS.md) 和 [操作手册](OPERATIONS.md)。私钥文件只检查是否存在,面板本身从不读取它的内容。
+面板的查询使用只读数据库连接，不会下单、签名或撤单。应用配置时会调用操作工具写库和管理服务，执行权限遵循 [`@AGENTS.md` · polycopy-engine：代理工作指南](../AGENTS.md#polycopy-engine代理工作指南) 和 [`@docs/OPERATIONS.md` · Operations](OPERATIONS.md#operations)。私钥文件只检查是否存在,面板本身从不读取它的内容。
 
 ## 三个页面(按 1 / 2 / 3 切换,q 退出)
 
@@ -27,7 +27,7 @@ ssh -t <服务器别名> /opt/polycopy-engine/current/target/release/ops_panel
 - 列出每个 leader 当前生效的全部参数,每项附中文说明。灰色表示该参数在当前模式下不起作用,例如设置了跟单比例后,"固定下单份数"就不生效。
 - 账户与运行参数。
 - 一致性检查:数据库、`persistent-public.env` 和运行参数这三处必须一致。显示红色时,交易服务启动会失败。
-- e 修改配置(见下一节)。
+- e 修改配置(见 `@docs/OPS_PANEL.md` — “修改配置”)。
 
 ## 修改配置
 
@@ -85,12 +85,12 @@ leader 名称显示 `trading-config.json` 里的 `display_name`,没有设置时�
 | `src/bin/ops_panel.rs` | 入口和交互流程编排 |
 
 比例模式的单笔上限说明已有实现与回归覆盖，不再作为一条待发布计划重复维护。
-旧实施过程保存在[历史计划](archive/ops-panel-implementation.md)；部署事实见
-[RELEASES](../RELEASES.md)，尚未核实的旧待办见 [PLAN](../PLAN.md)。
+旧实施过程保存在[`@docs/archive/ops-panel-implementation.md` · Historical panel implementation plan](archive/ops-panel-implementation.md#historical-panel-implementation-plan)；部署事实见
+[`@RELEASES.md` · Production releases](../RELEASES.md#production-releases)，尚未核实的旧待办见 [`@PLAN.md` · Current work](../PLAN.md#current-work)。
 
 ## Related decision
 
-[Declarative configuration application](adr/0001-trading-config-apply-is-declarative.md) explains why omitted leaders are disabled.
+[`@docs/adr/0001-trading-config-apply-is-declarative.md` · Trading Config apply disables any Leader left out of it](adr/0001-trading-config-apply-is-declarative.md#trading-config-apply-disables-any-leader-left-out-of-it) explains why omitted leaders are disabled.
 
 ### Bounded in-flight execution (PERF-03)
 

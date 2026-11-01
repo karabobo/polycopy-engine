@@ -1,10 +1,10 @@
 # Phase 7: end-to-end verification
 
-See `docs/COPY_ENGINE_BLUEPRINT.md` section 12. This covers the "Historical
+See `@docs/COPY_ENGINE_BLUEPRINT.md` — “12. Phase 7: End-to-End Verification and Optional Live Diagnostics”. This covers the "Historical
 replay" and "Required tests" portions. A bounded one-leader progression and a
 12-hour GHOST window remain optional operational diagnostics; neither is a
 prerequisite for persistent execution. See
-`docs/LIVE_PROGRESSION_RUNBOOK.md`.
+`@docs/LIVE_PROGRESSION_RUNBOOK.md` — “Persistent execution and optional live-progression runbook”.
 
 ## Required tests: status
 
@@ -14,10 +14,10 @@ prerequisite for persistent execution. See
 | 2 | Multi-leader interleaved BUY/SELL, exact virtual-lot attribution | Done | `execute.rs::multiple_leaders_interleaved_buy_and_sell_keep_exact_per_leader_lot_attribution` |
 | 3 | Reservation collision: first SELL uncertain, second SELL arrives | Already done | `execute.rs::a_second_leaders_sell_cannot_oversell_while_the_first_is_still_uncertain` (pre-existing) |
 | 4 | Process death after dispatch, before receipt; recovery without a duplicate lot or unsafe resubmission | Done | `reconcile.rs::a_crash_between_dispatch_and_receipt_recovers_to_exactly_one_lot_no_resubmission` — chains real recovery + real finalize end to end, not just the pieces each already covered alone |
-| 5 | Duplicate receipt delivery, partial fill, exactly-once lot deltas | Already substantially done | `execute.rs`/`reconcile.rs`'s existing idempotent-finalize tests; also re-exercised by #4 above |
-| 6 | Token query failure, stale signal, changed lane count, second-process lock failure | Done | Token query failure and stale signal were already covered; second-process lock was already covered (`process_lock.rs`); **changed lane count was a genuine gap** — closed by the new `plan::verify_schedule_compatible_with_pending_work` (a real startup check, not just a test — see below) |
-| 7 | 12-hour GHOST run reconciling ledger/intent/strict venue reads with no unexplained event loss | Optional tooling built | See "12-hour GHOST run" below |
-| — | Historical replay | Done — 305 real PolyHermes production rows replayed; combination-bet exclusion implemented, grounded in PolyHermes's own source | See "Historical replay" below |
+| 5 | Duplicate receipt delivery, partial fill, exactly-once lot deltas | Already substantially done | `execute.rs`/`reconcile.rs`'s existing idempotent-finalize tests; also re-exercised by test #4 in `@docs/PHASE_7_VERIFICATION.md` — “Required tests: status” |
+| 6 | Token query failure, stale signal, changed lane count, second-process lock failure | Done | Token query failure and stale signal were already covered; second-process lock was already covered (`process_lock.rs`); **changed lane count was a genuine gap** — closed by the new `plan::verify_schedule_compatible_with_pending_work` (see `@docs/PHASE_7_VERIFICATION.md` — “New: the lane-count/shard-scheme startup check”) |
+| 7 | 12-hour GHOST run reconciling ledger/intent/strict venue reads with no unexplained event loss | Optional tooling built | See `@docs/PHASE_7_VERIFICATION.md` — “Optional 12-hour GHOST run” |
+| — | Historical replay | Done — 305 real PolyHermes production rows replayed; combination-bet exclusion implemented, grounded in PolyHermes's own source | See `@docs/PHASE_7_VERIFICATION.md` — “Historical replay” |
 
 ## New: the lane-count/shard-scheme startup check
 
@@ -46,8 +46,8 @@ to produce the evidence this required test asks for:
 
 ```sh
 # Every 5 minutes, for 12 hours: run ghost_verify with the operator's own
-# credentials and snapshot values (see README.md's "Authenticated GHOST
-# verification" section), append its output to one log.
+# credentials and snapshot values from @README.md — Authenticated GHOST verification.
+# Append its output to one log.
 ghost_verify >> ghost-12h.log 2>&1
 ```
 
@@ -108,7 +108,7 @@ every one landing as `pending` or `rejected` and nothing else.
 
 **`a_replayed_historical_batch_preserves_aggregated_outcome_direction_and_rejects_correctly`**
 replays a small, hand-built batch of `NormalizedTrade` rows through the same
-pipeline (the real dataset above happens not to contain a
+pipeline (the historical-replay dataset happens not to contain a
 naturally-occurring duplicate-transaction-hash case, so this pattern is
 still exercised synthetically) and pins:
 
@@ -132,10 +132,8 @@ attempts" impossible.
 in `copytrading::ingest::normalize::parse` (`src/copytrading/ingest/normalize.rs`).
 No official Polymarket documentation names this concept, and the real
 305-row replay dataset happens not to contain an example — but PolyHermes's
-own source, read directly (not vendored; see
-`docs/DRADIS_REFERENCE_BASELINE.md` for why reading a predecessor's source
-for a behavior it already discovered is a different thing than copying its
-code), settles what it means operationally:
+own source, inspected during that verification, established the operational
+meaning used by the regression:
 `CopyOrderTrackingService.kt`'s buy and sell paths both check
 `if (trade.isCombo == true) { recordUnsupportedComboDecisions(...); return }`
 before ever building a copy order, fed from an `isCombo: Boolean?` field

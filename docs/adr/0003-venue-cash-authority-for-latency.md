@@ -35,4 +35,4 @@ FUND-10 may not coexist with a second funding authority for the same account.
 PERF-03 unbinding, same-token overlap and strategy changes are separate decisions.
 
 No live latency improvement is claimed until separately authorized deployment and
-measurement. See [implementation and acceptance](../VENUE_CASH_CACHE_IMPLEMENTATION.md).
+measurement. See [`@docs/VENUE_CASH_CACHE_IMPLEMENTATION.md` · FUND-10: CLOB cash snapshots off the BUY hot path](../VENUE_CASH_CACHE_IMPLEMENTATION.md#fund-10-clob-cash-snapshots-off-the-buy-hot-path).

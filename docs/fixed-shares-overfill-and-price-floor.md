@@ -1,9 +1,8 @@
 # Fixed-shares BUYs can fill far above their target: one fix, one retracted
 
-**Correction, same day as the first draft**: this doc originally proposed
-two fixes. Fix 1 was wrong and is retracted below, with the evidence that
-killed it, rather than deleted outright -- the reasoning is worth keeping so
-nobody re-proposes it from the same stale premise. Only Fix 2 stands.
+**Correction, same day as the first draft:** of the two proposed fixes, only
+the symmetric price floor remains. The rejected shares-denominated approach
+and its evidence are retained in `@docs/fixed-shares-overfill-and-price-floor.md` — “Retracted: "switch to a shares-denominated order so the venue can't overfill"”.
 
 ## The observation (real production data, leader 2)
 
@@ -89,8 +88,7 @@ this side than that we got lucky -- decline the trade rather than lean into
 it.
 
 This is now the only available backstop, for every sizing mode (fixed-share
-and `max_order_notional` alike) -- there is no structural alternative per
-the section above. It needs a fresh best-ask read immediately before
+and `max_order_notional` alike) -- there is no structural alternative as established in `@docs/fixed-shares-overfill-and-price-floor.md` — “Retracted: "switch to a shares-denominated order so the venue can't overfill"”. It needs a fresh best-ask read immediately before
 submission: real added latency (a network round-trip, on top of the
 ~1-1.85s per-order budget already measured), not a free addition.
 

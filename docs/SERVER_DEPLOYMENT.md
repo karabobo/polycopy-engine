@@ -1,12 +1,12 @@
-# Server-first deployment boundary
+# Server deployment
 
 ## Purpose and scope
 
-The designated execution server is the only environment allowed to contact
-Polymarket for this project. Developer machines are for source editing and
-offline tests only. Persistent execution starts according to its explicit
-runtime configuration; Phase 0.5 and GHOST are optional diagnostics, not
-startup prerequisites.
+Production execution runs on the designated execution server. Local development
+uses offline tests; read-only diagnosis and production operations follow
+[`@AGENTS.md` · 安全与操作权限（Security / Permissions）](../AGENTS.md#安全与操作权限security--permissions). Persistent execution starts according to its
+explicit runtime configuration and the authorized operation; Phase 0.5 and GHOST
+are optional diagnostics, not startup prerequisites.
 
 The repository contains a bounded copy-execution binary, including a real
 `submit_exact_envelope` adapter. It refuses to write unless its runtime
@@ -15,7 +15,7 @@ automatic timer for copy execution.
 
 ## Layout and ownership
 
-All paths below are on the execution server's local block storage:
+Production paths on the execution server's local block storage:
 
 ```text
 /opt/polycopy-engine/
@@ -87,8 +87,8 @@ and creates root-only empty configuration/state directories. It refuses to
 overwrite a pre-existing unit. It never creates a configuration or credential
 file and never starts or enables the unit.
 
-Before a manual GHOST run, the account owner creates two root-only files
-directly on the server (each mode `0600`). Do not paste any private key, L2
+Before a manual GHOST run, create the following two files on the server within
+the authorized configuration task, each with root-only mode `0600`. Do not paste any private key, L2
 secret, passphrase, signed order, or full wallet address into chat, Git, shell
 history, or deployment logs.
 
@@ -122,23 +122,22 @@ After a release, `deploy/install-production-units.sh` may install the static
 copy unit and the disabled GHOST timer. It refuses to replace an existing unit,
 never creates either configuration file, never creates credentials, and never
 starts or enables anything. See
-[`LIVE_PROGRESSION_RUNBOOK.md`](LIVE_PROGRESSION_RUNBOOK.md) for the only
-permitted order of operations.
+[`@docs/LIVE_PROGRESSION_RUNBOOK.md` · Persistent execution and optional live-progression runbook](LIVE_PROGRESSION_RUNBOOK.md#persistent-execution-and-optional-live-progression-runbook) for runtime configuration and diagnostics.
 
 The copy unit reads public, non-secret bounds from
 `/etc/polycopy-engine/copy-public.env` and signing/L2 material only through
 `LoadCredential=polycopy-copy-secrets`. In its bounded-progression mode it
 requires exactly one enabled leader, exactly one attempted order per process,
-and a per-order maximum no greater than 5 USDC. Any schedule mismatch, open
-reconciliation case, or an Activity WS failure stops it. REST backfill is a
-low-frequency audit worker: it records and backs off on Data API failure
-without stopping a healthy realtime WS execution path.
+and a per-order maximum no greater than 5 USDC. Schedule mismatches and open
+reconciliation cases block execution. A connected WS or a recently successful
+REST supervisor can admit ledger work; one failed source does not stop its
+healthy sibling. If neither source is healthy, admission pauses. See
+`@docs/DUAL_ACTIVITY_EXECUTION.md` — “Availability and rollout”.
 
 The persistent runner is a separate static unit,
 `polycopy-engine-persistent.service`, using
-`/etc/polycopy-engine/persistent-public.env`. It must not replace the bounded
-`copy_run` workflow until its database config has been initialized with
-`persistent_control init-config` and reviewed. The service is restartable only
+`/etc/polycopy-engine/persistent-public.env`. Its database runtime configuration must be initialized before startup;
+see `@docs/LIVE_PROGRESSION_RUNBOOK.md` — “Persistent runtime configuration”. The service is restartable only
 for transient crashes; systemd is configured not to restart after lock,
 configuration, fuse, recovery, or rolling-budget safe-stop exit codes.
 
@@ -181,9 +180,10 @@ persistent-service configuration.
 
 ## Evidence, backups, and operation
 
-Keep raw canary artifacts and the future SQLite database only on the server,
-with root-only permissions. Before each migration or release promotion, make a
-timestamped, SQLite-consistent backup using SQLite's `.backup` command; verify
+Keep production canary artifacts and the SQLite database in protected runtime
+storage with access restricted to the required operator and service accounts.
+Retain backups separately as needed. Before each migration or release promotion,
+make a timestamped, SQLite-consistent backup using SQLite's `.backup` command; verify
 the copied database opens and run an integrity check before relying on it.
 Do not copy a live WAL database with a plain file copy.
 

@@ -1,5 +1,9 @@
 # Fixed-shares BUY sizing, and same-market balancing: handoff
 
+> Historical handoff: task assignments, done/pending labels and live observations
+> describe the original work. Current implementation and funding records are in
+> `@PLAN.md` — “Current work” and “Current funding decision (2026-10-16)”.
+
 ## Part 1: fixed-shares sizing -- done
 
 `leader_policy.max_order_shares` (migration `0012`), its config/validation

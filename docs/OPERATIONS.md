@@ -1,9 +1,7 @@
 # Operations
 
-Day-to-day commands for the production host. Agents may perform service,
-configuration and database operations only after explicit owner confirmation,
-within that scope and under the safeguards in `AGENTS.md`. Deployment needs
-separate authorization.
+Production commands; authorization and pause handling follow
+[`@AGENTS.md` · 安全与操作权限（Security / Permissions）](../AGENTS.md#安全与操作权限security--permissions).
 
 The deploy scripts accept only the approved ssh alias `aliyun-8-220-180-39`.
 - Run local commands from a checkout of the release being deployed.
@@ -46,7 +44,9 @@ After `e`, the panel asks you to:
 2. press `y` to apply, `e` to edit again, or `n` to discard;
 3. press `y` if it asks to restart the engine.
 
-The panel opens the database read-only and never migrates it.
+The panel display connection is read-only. Applying configuration invokes
+`copy_config_apply`, which takes the engine lock, applies pending migrations
+and writes configuration; follow `@docs/OPS_PANEL.md` — “修改配置”.
 
 ## Service state and logs
 
@@ -67,9 +67,9 @@ The engine reconnects the activity websocket after 60 s without a message. The `
 This changes concurrency inside one engine, not the number of engine processes.
 It does not change shares, prices, budgets, or the shard algorithm/version.
 
-1. Obtain explicit owner confirmation for the target lane count. Verify the
+1. Confirm that the requested target lane count is within the authorized task. Verify the
    installed engine reads `execution_schedule.lane_count` at startup.
-2. Make a backup before any administrative fuse change. Use `pause` below to
+2. Make a backup before any administrative fuse change. Use `pause` from [`@docs/OPERATIONS.md` · Fuse: status, pause, resume](#fuse-status-pause-resume) to
    close admission and let in-flight work finish. Check that the engine exits;
    stop its service before continuing. Do not force a hung submission into a
    terminal state.
@@ -87,7 +87,7 @@ It does not change shares, prices, budgets, or the shard algorithm/version.
    or error refuses the change; inspect the exit status before restarting.
 5. Restart the same engine service. Verify the single process, unchanged binary
    and trading configuration, persisted target count, ingestion progress and
-   absence of startup/reconciliation errors. Record the change in `RELEASES.md`.
+   absence of startup/reconciliation errors. Record the change in `@RELEASES.md` — “Production releases”.
 
 To revert the count, repeat this procedure with the current count as
 `--expected-lanes` and the old count as `--lanes`. Never restore a whole backup
@@ -121,7 +121,10 @@ The `reconcile-*`, `resolve-*`, `cancel-overdue-pre-submit`, `release-definitive
 - they migrate the database before running;
 - the authenticated ones check that the credential matches the database account.
 
-Run them only for a specific open case, with the exact command from the reviewer. A crash-left `submitting` attempt is recovered with `reconcile-uncertain <attempt-id>`. That command queries the venue first and never resubmits.
+Choose the command for the diagnosed state and authorized operation, and verify
+its arguments and evidence requirements before writing. A crash-left
+`submitting` attempt is recovered with `reconcile-uncertain <attempt-id>`. That
+command queries the venue first and never resubmits.
 
 ## Shared funding (opt-in, not yet activated)
 
@@ -172,7 +175,7 @@ read-only. Retry an interrupted collection with the same command. Saved segments
 are independently re-proved from both RPCs before continuing, so recovery can
 repeat historical RPC work. Invalid progress is discarded without modifying
 financial records. Changed ledger inventory requires a complete fresh audit.
-See [history evidence and recovery](SHARED_FUNDING.md#complete-history-bootstrap-and-segmented-reconciliation).
+See [`@docs/SHARED_FUNDING.md` · Complete-history bootstrap and segmented reconciliation](SHARED_FUNDING.md#complete-history-bootstrap-and-segmented-reconciliation).
 
 Keep the configured start strictly before every uncovered order. Unsupported
 legacy payloads, contradictory fills, unavailable historical state, provider
@@ -215,12 +218,13 @@ owner-only decisions.
 
 ## Deploy a release
 
-1. **Releases with a migration:** take a backup first (see Backups below).
+1. **Releases with a migration:** take a backup first (see [`@docs/OPERATIONS.md` · Backups](#backups)).
 2. **Build and switch `current`:** about 9–10 minutes. The script prints the release path when it finishes.
    ```bash
    deploy/remote-release.sh <commit>
    ```
-3. **Restart the engine:**
+3. **Restart the engine if startup is authorized and recovery gates are clear.**
+   Otherwise retain the stopped/paused state. When restarting:
    ```bash
    ssh aliyun-8-220-180-39 systemctl restart polycopy-engine-persistent
    ```
@@ -235,7 +239,7 @@ owner-only decisions.
    ```bash
    ssh aliyun-8-220-180-39 systemctl restart polycopy-engine-notify
    ```
-5. **Record the release:** add it to `RELEASES.md` and tag it `prod-YYYYMMDD-<short-hash>`.
+5. **Record the release:** add it to `@RELEASES.md` — “Production releases” and tag it `prod-YYYYMMDD-<short-hash>`.
 
 **If ssh drops during the build:**
 - The server-side `cargo build` usually finishes anyway.
@@ -243,9 +247,12 @@ owner-only decisions.
   ```bash
   ln -s /opt/polycopy-engine/releases/<full> /opt/polycopy-engine/current.new && mv -Tf /opt/polycopy-engine/current.new /opt/polycopy-engine/current
   ```
-- Then restart.
+- Restart only if startup is included in the authorized operation and recovery gates are clear.
 
-**Rollback:** switch `current` to the previous release the same way, then restart. A release with a migration cannot be rolled back this way. Restore from its backup instead, with the reviewer.
+**Rollback:** first verify that the previous binary supports the current schema.
+For a compatible schema, switch `current` to the previous release and restart
+within the authorized scope. A migration requires a recovery plan that preserves
+subsequent trades; do not overwrite newer ledger data with a pre-release backup.
 
 ## Backups
 
@@ -282,7 +289,7 @@ ssh aliyun-8-220-180-39 'rm -rf /opt/polycopy-engine/releases/<full-commit>'
 The signal-group change adds durable observations, snapshots, members, credits
 and per-account claims. It does not enroll funding, clear a fuse, or start
 trading. Before an authorized rollout, back up the database and read
-[Group confirmation configuration and limits](DUAL_ACTIVITY_EXECUTION.md#group-confirmation-configuration-and-limits).
+[`@docs/DUAL_ACTIVITY_EXECUTION.md` · Group confirmation configuration and limits](DUAL_ACTIVITY_EXECUTION.md#group-confirmation-configuration-and-limits).
 The optional `POLYCOPY_SIGNAL_RPC_URLS` setting supplies independent HTTPS Polygon
 providers for off-path confirmation. Without it, additional members remain
 unconfirmed and only the first provisional Activity credit is available.
@@ -325,7 +332,7 @@ run `funding_control cash-audit <account-id>` with two independent endpoints in
 progress and requires no venue credentials. It does not enroll a production
 account or authorize baseline adoption. Check historical RPC coverage and log
 range limits before launching a large scan; failures are not empty history.
-See [cash-history diagnostic](SHARED_FUNDING.md#independent-cash-history-diagnostic)
+See [`@docs/SHARED_FUNDING.md` · Independent cash-history diagnostic](SHARED_FUNDING.md#independent-cash-history-diagnostic)
 for the distinction between matched cash evidence and release authority.
 
 

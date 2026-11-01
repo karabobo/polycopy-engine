@@ -187,7 +187,7 @@ SELL FAK. Changing account configuration does not change existing snapshots.
 ### Direct post-only bounded replacement
 
 This applies only to new `post_only_gtd_v1` decisions on an enrolled, healthy
-shared-funding account, under the [owner-approved evidence rule](adr/0002-post-only-replacement-evidence.md).
+shared-funding account, under the [`@docs/adr/0002-post-only-replacement-evidence.md` · 0002: Post-only replacement evidence and retained cash obligations](adr/0002-post-only-replacement-evidence.md#0002-post-only-replacement-evidence-and-retained-cash-obligations).
 FAK-first fallbacks and legacy `maker_only` decisions do not chase.
 
 Initial BUY price is `floor_tick(min(original_limit, best_ask - tick))`;
@@ -381,7 +381,7 @@ matched settlement is unresolved this implementation waits before accounting or
 replacement. It therefore never frees a share allowance based on a failed or
 still-retrying member. Once settlement is confirmed, the original target, limit,
 budget and expiry remain authoritative and the old cash hold is retained as before.
-This is a conservative implementation within [ADR 0002](adr/0002-post-only-replacement-evidence.md),
+This is a conservative implementation within [`@docs/adr/0002-post-only-replacement-evidence.md` · 0002: Post-only replacement evidence and retained cash obligations](adr/0002-post-only-replacement-evidence.md#0002-post-only-replacement-evidence-and-retained-cash-obligations),
 not permission to weaken its old-obligation rule. GTD recovery never substitutes
 matched shares for USDC principal. SELL proceeds and cash availability still
 require the existing independent cash reconciliation.
@@ -697,8 +697,8 @@ this branch; production use still requires separate deployment/activation approv
 
 ## FUND-10 venue cash alternative
 
-[Venue cash cache](VENUE_CASH_CACHE_IMPLEMENTATION.md) and
-[ADR 0003](adr/0003-venue-cash-authority-for-latency.md) define the opt-in
+[`@docs/VENUE_CASH_CACHE_IMPLEMENTATION.md` · FUND-10: CLOB cash snapshots off the BUY hot path](VENUE_CASH_CACHE_IMPLEMENTATION.md#fund-10-clob-cash-snapshots-off-the-buy-hot-path) and
+[`@docs/adr/0003-venue-cash-authority-for-latency.md` · ADR 0003: Venue-authoritative cash snapshots for BUY latency](adr/0003-venue-cash-authority-for-latency.md#adr-0003-venue-authoritative-cash-snapshots-for-buy-latency) define the opt-in
 venue-authoritative alternative. It removes synchronous BUY collateral reads
 without requiring RPC history proofs. An account cannot enable it while enrolled
 in shared funding; there is no automatic conversion. Additive migrations

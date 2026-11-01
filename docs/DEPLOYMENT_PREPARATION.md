@@ -76,4 +76,4 @@ available. After migrations, do not assume the old binary can run against the
 new schema. Restore the verified pre-migration database only when no subsequent
 financial activity or ledger changes would be lost; otherwise use reviewed
 recovery that preserves all later obligations. Never overwrite later fills to
-make an old executable start. See [Operations](OPERATIONS.md).
+make an old executable start. See [`@docs/OPERATIONS.md` · Operations](OPERATIONS.md#operations).

@@ -2,12 +2,12 @@
 
 Newest first. Times are Asia/Shanghai (CST).
 
-**Deploy steps**, run by the owner:
+**Deploy steps**, performed within the authorization defined in [`@AGENTS.md` · polycopy-engine：代理工作指南](AGENTS.md#polycopy-engine代理工作指南):
 1. `deploy/remote-release.sh <commit>` builds on the server and switches `current`.
-2. Then `systemctl restart polycopy-engine-persistent`.
+2. If startup is authorized and recovery gates are clear, run `systemctl restart polycopy-engine-persistent`; otherwise preserve the stopped/paused state.
 3. If the notifier changed: `deploy/install-notify-unit.sh`, then restart `polycopy-engine-notify`.
 
-**Releases with a migration:** take a backup first with `deploy/backup-db.sh <label>`. The engine applies the migration when it starts; the panel and the notifier open the database read-only and never migrate.
+**Releases with a migration:** take a backup first with `deploy/backup-db.sh <label>`. The engine applies migrations at startup; `copy_config_apply` also migrates before configuration writes. The panel display connection and notifier are read-only and do not migrate.
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
@@ -249,7 +249,7 @@ Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
   - Back-to-back rounds are capped at 20.
   - Accepted-GTD polls keep a one-per-tick cadence while the queue drains.
   - Baseline before this release: `tick_wait` p90 1111 ms, p95 2129 ms, max 4271 ms (7 days, 175 BUY intents).
-- **Docs:** `docs/OPERATIONS.md` lists the owner's production commands.
+- **Docs:** `@docs/OPERATIONS.md` — “Operations” lists the owner's production commands.
 - **Migration:** none.
 
 ## 5b15319 — 2026-10-10 17:48 (`release/reliability`)
@@ -285,7 +285,7 @@ Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 ## 0ce6279 — 2026-10-10 03:59 (`release/per-order-cap`)
 
 - **Per-order cap:** the hidden 10 USDC code constant is removed. `runtime.max_order_notional_usdc` is the only per-order limit, bounded by the account rolling budget. The panel warns when any per-order cap more than doubles in one edit.
-- **Docs:** current-state `AGENTS.md`, `RELEASES.md`, `docs/STATUS.md` (historical path; current work is in [PLAN.md](PLAN.md)).
+- **Docs:** current-state `AGENTS.md`, `RELEASES.md`, `docs/STATUS.md` (historical path; current work is in [`@PLAN.md` · Current work](PLAN.md#current-work)).
 - **CI:** the isolated systemd unit check passes again (placeholders for `book_sampler` and `python3`, host target units copied into the isolated root).
 - **Migration:** none.
 

@@ -2,7 +2,7 @@
 
 Status: implementation assigned to local mcode; Codex owns acceptance and review.
 Base: main fc977c47cb205ad511d6e44be56ec0db82952672 plus this planning commit.
-Owner decision: [ADR 0003](adr/0003-venue-cash-authority-for-latency.md).
+Owner decision: [`@docs/adr/0003-venue-cash-authority-for-latency.md` · ADR 0003: Venue-authoritative cash snapshots for BUY latency](adr/0003-venue-cash-authority-for-latency.md#adr-0003-venue-authoritative-cash-snapshots-for-buy-latency).
 This task authorizes local implementation/tests only, not push, merge, deployment,
 activation, SSH, live API calls, production data or configuration changes.
 

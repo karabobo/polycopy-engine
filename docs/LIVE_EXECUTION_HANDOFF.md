@@ -3,9 +3,10 @@
 > Historical handoff note: this document described the pre-writer state at
 > commit `7dfaf29`. It is retained for design history only. The current
 > implementation includes `IntlClobCopyAdapter` and bounded `copy_run`; the
-> authoritative operating boundary is now
-> [`LIVE_PROGRESSION_RUNBOOK.md`](LIVE_PROGRESSION_RUNBOOK.md). Do not use the
-> statements below that say the writer is missing as current deployment advice.
+> current workflow and operation permissions are defined in
+> [`@AGENTS.md` · 安全与操作权限（Security / Permissions）](../AGENTS.md#安全与操作权限security--permissions), with commands in
+> [`@docs/OPERATIONS.md` · Operations](OPERATIONS.md#operations). The missing-writer statements and owner-only
+> task assignments describe that historical handoff, not current rules.
 
 ## Why this document exists
 
@@ -50,13 +51,13 @@ reading Rust.
 - **Offline order-ID computation** (`src/venue/order_hash.rs`): computes the
   CLOB's order ID from a signed order before it is ever submitted, live-proven
   on 2026-09-01 against both a rejected and a matched real order (see
-  `docs/PHASE_0_5_CANARY_REPORT.md`, Result 4 and Result 2's "Live result").
+  `@docs/PHASE_0_5_CANARY_REPORT.md` — “Result 4: offline order-ID hash equivalence” and “Live result (2026-09-01)”).
 - **Read-only venue adapters** (`src/venue/intl_clob.rs`):
   `StrictTokenBalanceReader`, `StrictAccountBalanceReader`,
   `StrictTradeHistoryReader` — all already implemented, tested, and
   live-verified against the real CLOB API.
 - **Status/traceability** (`src/copytrading/control_tower.rs`): read-only
-  views over all of the above.
+  views over leaders, events, intents, attempts and reconciliation cases.
 - **112+ tests** across this logic, all passing, all against fakes/an
   in-memory or temp-file SQLite database — none of them contact the venue.
 
@@ -121,7 +122,7 @@ A submission that returns a network/transport error (not a clean venue
 rejection) must call `mark_attempt_uncertain_after_submission_error`, never
 retry itself. A submission that returns a clean rejection before any
 `order_id` exists is a definitive rejection, not `uncertain` — see
-`docs/PHASE_0_5_CANARY_REPORT.md`'s Result 2 "Live result" for a real
+`@docs/PHASE_0_5_CANARY_REPORT.md` — “Live result (2026-09-01)” for a real
 example (`400`, `"invalid. Duplicated."`).
 
 ### 2. The other three `CopyExecution` methods (small — reuse what exists)
@@ -191,7 +192,9 @@ Ask for all of the following before accepting delivered work:
    finalize against one deliberately tiny real order, with the resulting
    receipt and lot compared by hand against the venue's own UI.
 
-## Non-negotiable properties (from `docs/COPY_ENGINE_BLUEPRINT.md`)
+## Non-negotiable properties
+
+Source: `@docs/COPY_ENGINE_BLUEPRINT.md` — “1. Release Position and Non-Negotiable Invariants”.
 
 A reviewer — technical or not — can sanity-check delivered code against
 this list by asking the developer to point to where each one is enforced:
@@ -215,5 +218,5 @@ Sequence the work as: (2) the three read-only trait methods, (3) envelope
 construction, (1) `submit_exact_envelope` itself, (4) the orchestration
 loop — in that order, since each step is directly testable against fakes
 before the next depends on it. Only the very last step of the whole
-engagement (acceptance criterion 5 above) should touch the real venue, and
+engagement (criterion 5 in `@docs/LIVE_EXECUTION_HANDOFF.md` — “Acceptance criteria (verifiable without reading Rust)”) should touch the real venue, and
 only the account owner should set the confirmation that allows it to.

@@ -136,7 +136,7 @@
 两个交易所各抽取 12 笔，共 24 笔、62 个成交腿。完整 order hash、方向、数量、本金、
 费用和 multiplicity 与双 RPC 成功回执相等；覆盖 complementary、mint/mixed BUY，
 以及第二交易所的 merge/mixed SELL。运行时与已验证来源的绑定见
-[来源核对](PENDING_SIGNAL_LONG_SOURCES.md)。主目标的实时样本不代替第二交易所目标延迟样本。
+[`@docs/PENDING_SIGNAL_LONG_SOURCES.md` · Target-account pending study: source and provider checks](PENDING_SIGNAL_LONG_SOURCES.md#target-account-pending-study-source-and-provider-checks)。主目标的实时样本不代替第二交易所目标延迟样本。
 
 62 个订单签名在 dRPC 的回执区块状态上通过验证函数；PublicNode 历史状态查询不可用。
 这不是双 RPC 签名状态验证，也不能倒填成 pending 到达时已验证；适配器等依赖仍有边界。

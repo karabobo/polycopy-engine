@@ -12,7 +12,7 @@ caused `copy_persistent` to open its execution fuse and exit (status 21,
 (`persistent_execution_fuse`), not in-memory state: the next
 `systemctl restart` will fail immediately at the startup fuse check
 (`persistent.rs:453-463`) without even reaching this bug again. **Do not
-restart until the fix below lands** -- a plain restart will not recover
+restart until the change in `@docs/maker-only-post-only-crosses-book-bug.md` — “Fix” lands** -- a plain restart will not recover
 service, and once the fuse is manually cleared without the fix, the very
 next leader 2 signal will very likely repeat this exact crash.
 
@@ -35,7 +35,7 @@ Real production evidence, `order_attempts` for `copy_intents.id = 721`
 | 5 | 0.22 | GTD | true | 400: `invalid post-only order: order crosses book` |
 
 This settles, with real venue evidence, the question flagged as open in
-`docs/leader2-strategy-redesign-handoff.md`'s Change 4 and repeated in
+Change 4 in `@docs/leader2-strategy-redesign-handoff.md` — “3. Maker-only execution: skip the taker attempt, GTD-maker as the only order, price capped at real-time best ask” and repeated in
 `0f58d10`'s commit message ("if post-deploy monitoring shows post-only
 rejections due to crossing, the next commit switches to `best_ask -
 tick_size`"): **the venue rejects a post-only BUY priced exactly at the
@@ -80,8 +80,7 @@ crossing problem, just not yet observed in production.
 `GtdMarketSpec` already carries `tick_size: Decimal`
 (`orchestrate/mod.rs:45-48`, populated from `market.minimum_tick_size` in
 `derive_gtd_market_spec`), and `prepare_maker_only_envelope` already binds
-`market: GtdMarketSpec` from the `market_spec_for_gtd` call two lines above
-this logic (`orchestrate/mod.rs:394-397`) -- no new parameter or plumbing
+`market: GtdMarketSpec` from the `market_spec_for_gtd` call in `prepare_maker_only_envelope` (`orchestrate/mod.rs:394-397`) -- no new parameter or plumbing
 needed, just use what's already in scope:
 
 ```rust
@@ -133,7 +132,7 @@ command that resolves a `blocked_recovery` / "retry budget exhausted" case
 caused by post-only crossing rejections instead of FAK no-match
 rejections.
 
-1. Deploy the price fix above (`deploy/remote-release.sh`, same as the
+1. Deploy the change in `@docs/maker-only-post-only-crosses-book-bug.md` — “Fix” (`deploy/remote-release.sh`, same as the
    last two rounds).
 2. Add a small sibling to `resolve_exhausted_fak_no_match` --
    e.g. `resolve_exhausted_maker_only_crossing(pool, account_id,

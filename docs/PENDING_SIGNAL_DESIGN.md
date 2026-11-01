@@ -7,11 +7,11 @@
 未来允许 pending 触发执行是单独的架构/风险决策，需评审实现和明确启用授权。
 “40ms、98%”来自他人建议，节点、样本、分母、计时起点未知，不作验收结论。
 
-合约与订阅语义依据见 [原始资料核对](PENDING_SIGNAL_SOURCES.md)，现有链路见
-[双源接入](DUAL_ACTIVITY_EXECUTION.md)，实测见 [本轮验证](#本轮验证)。
+合约与订阅语义依据见 [`@docs/PENDING_SIGNAL_SOURCES.md` · Pending signal: primary-source findings](PENDING_SIGNAL_SOURCES.md#pending-signal-primary-source-findings)，现有链路见
+[`@docs/DUAL_ACTIVITY_EXECUTION.md` · Dual Activity execution feeds](DUAL_ACTIVITY_EXECUTION.md#dual-activity-execution-feeds)，实测见 [`@docs/PENDING_SIGNAL_DESIGN.md` · 本轮验证](#本轮验证)。
 
 后续已完成增加活跃 BTC 5 分钟研究地址的 45 分钟只读比较，见
-[目标窗口结果与减少歧义方案](PENDING_SIGNAL_LONG_REPORT.md)。其中包含第二交易所回放、
+[`@docs/PENDING_SIGNAL_LONG_REPORT.md` · Pending 信号只读比较与减少歧义方案](PENDING_SIGNAL_LONG_REPORT.md#pending-信号只读比较与减少歧义方案)。其中包含第二交易所回放、
 公共 RPC 的覆盖/限额、完整成交组关联，以及现有保守键折叠不同订单的实际证据。
 后续重点是减少可消除的身份歧义；早期全网短测不能替代该报告的目标账户分母。
 

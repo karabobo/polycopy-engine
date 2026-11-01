@@ -2,8 +2,8 @@
 
 A Polymarket copy-execution engine that ingests Leader trades through Activity WS and REST and mirrors eligible events into bounded Account orders. On-chain data is confirmation/audit only; it does not create executable Leader events.
 
-See [AGENTS.md](AGENTS.md) for workflow and permissions, and the
-[document index](docs/README.md) for current references.
+See [`@AGENTS.md` · polycopy-engine：代理工作指南](AGENTS.md#polycopy-engine代理工作指南) for workflow and permissions, and the
+[`@docs/README.md` · Documentation navigation](docs/README.md#documentation-navigation) for current references.
 
 ## Language
 

@@ -5,7 +5,7 @@ observation stages: approximately 12 minutes for the original target accounts,
 then 45 minutes with additional active BTC 5-minute research addresses. It does
 not authorize production execution, configuration changes, accounts, purchases
 or removal of financial gates. Earlier amount
-derivations and limitations remain in [the source study](PENDING_SIGNAL_SOURCES.md).
+derivations and limitations remain in [`@docs/PENDING_SIGNAL_SOURCES.md` · Pending signal: primary-source findings](PENDING_SIGNAL_SOURCES.md#pending-signal-primary-source-findings).
 
 ## Version pins and hash reconstruction
 
