@@ -5,9 +5,8 @@ decision of 2026-10-16.** The owner accepts the production venue balance and
 admission-check trust premise. Execution no longer deducts completed fills as
 permanent shadow spends, and this proposal is not a prerequisite for that
 release. It remains a record of a stronger, unimplemented accounting model.
-The historical gates and proposed obligations below describe that research,
-not current runtime behavior or authorization to deploy. No chain coverage is
-activated, and production/lane settings remain unchanged.
+Its gates describe the proposal, not current runtime behavior or deployment
+authorization.
 
 **Four known gaps in this draft, all material, stated up front rather than left
 to the reader:**
@@ -15,18 +14,18 @@ to the reader:**
 - **A historical balance does not, by itself, license spending today.** Even
   with a perfect anchor between a snapshot and a settlement, collateral can
   leave the account after the scan head for reasons no local hold corresponds
-  to. §6.2 splits this into three time regimes and says plainly that without
+  to. `@docs/BLOCK_ANCHORED_COLLATERAL.md` — “6.2 Three time regimes, kept apart” splits this into three time regimes and says plainly that without
   exclusive account control or an atomic constraint at the venue, this design
   can claim soundness **as of block `B`** and nothing stronger.
 - **Block height is not chain identity.** Comparing `e ≤ B` proves two numbers
-  are ordered, not that both facts came from one chain. §5.2 specifies the
+  are ordered, not that both facts came from one chain. “5.2 Chain identity” specifies the
   hash binding, the backwards ancestry walk and the fork handling that are
-  required, and §5.4 what must happen when an already-released event loses its
+  required, and “5.4 Losing chain membership after a release” what must happen when an already-released event loses its
   chain membership. Merely refusing the *next* snapshot is not sufficient.
-- **Neither candidate approach is a proven precondition.** §6.3 demotes both to
+- **Neither candidate approach is a proven precondition.** “6.3 Candidate approaches, not proven preconditions” demotes both to
   candidates with stated, undischarged limitations. Option A is a scan, not a
   proof. Option B's allowance check cannot establish exclusive control at all.
-- **Coverage arithmetic must be one definition, applied once.** §6.4 works one
+- **Coverage arithmetic must be one definition, applied once.** “6.4 Coverage arithmetic, worked through one partial fill” works one
   partial fill through end to end: coverage is deducted once, `proven` is a
   cumulative set-sum rather than this round's additions, deduplication is by
   event identity rather than by monotonicity, and an anomalous event is refused
@@ -71,7 +70,7 @@ drafts of this work got wrong:
    the server offers no consistency contract.** It may hold a balance
    consistent with some internal ordering that is simply not exposed in the
    schema. Official documentation and client source have now been consulted
-   (section 11); they do not establish a snapshot binding or atomic concurrent
+   (`@docs/BLOCK_ANCHORED_COLLATERAL.md` — “11. Primary-source verification, 2026-10-15”); they do not establish a snapshot binding or atomic concurrent
    collateral-reservation contract. That is an unresolved guarantee, not proof
    that the backend lacks one. The response structure itself still carries no
    anchor we can rely on.
@@ -83,9 +82,8 @@ drafts of this work got wrong:
 ## 3. The account identity — partly existing, partly unverified
 
 An earlier draft of this document claimed the repository has no funder or
-proxy-wallet concept. **That was wrong, and the code says so.** `AGENTS.md`
-requires no real identifiers in what we write, so this refers to code rather
-than to any configured value.
+proxy-wallet concept. The implementation has both; this section examines
+code rather than configured account values.
 
 What already exists in `src/venue/intl_clob_exec.rs`:
 
@@ -116,14 +114,14 @@ narrower and sharper:
    already checks the client's signer, funder and mode against the ledger.
 3. Which address does the allowance name? The allowance is granted to a
    *spender*, which is the exchange, not the holder. The two must not be
-   conflated when auditing who can move funds (§6.1).
+   conflated when auditing who can move funds (`@docs/BLOCK_ANCHORED_COLLATERAL.md` — “6.1 The formula, and what it does not establish”).
 4. Does the neg-risk exchange hold collateral differently from the standard
    exchange, and does either appear in the `EXCHANGES` set used by
    `venue/gtd_chain_evidence.rs`?
 
 The vendored SDK already supplies the collateral contract through
 `contract_config(chain_id, neg_risk).collateral`; it need not be invented.
-Official V2 deployment and token evidence is recorded in section 11. An address
+Official V2 deployment and token evidence is recorded in `@docs/BLOCK_ANCHORED_COLLATERAL.md` — “11. Primary-source verification, 2026-10-15”. An address
 shared by two network configurations still denotes different chain-specific
 contract instances. `AssetType::Collateral` is a symbolic request type, not an
 address. `Rpc` in `venue/gtd_chain_evidence.rs` supports
@@ -139,7 +137,7 @@ A snapshot is a persisted, versioned record. One per account per advance.
 - account id
 - collateral token contract address
 - holder address (whose balance was read) and how it was derived — funder,
-  signer, or otherwise (§3)
+  signer, or otherwise (`@docs/BLOCK_ANCHORED_COLLATERAL.md` — “3. The account identity — partly existing, partly unverified”)
 - allowance spender(s) and the allowance values, with the owner of each
 - the identity the read path authenticated as, recorded so a mismatch with the
   submit path is detectable rather than silent
@@ -147,16 +145,16 @@ A snapshot is a persisted, versioned record. One per account per advance.
 **Position**
 
 - `block_number` — the block the balance was read at
-- `block_hash` — that block's hash; the position is meaningless without it (§5.2)
+- `block_hash` — that block's hash; the position is meaningless without it (`@docs/BLOCK_ANCHORED_COLLATERAL.md` — “5.2 Chain identity”)
 - `onchain_balance` — `balanceOf(holder)` in the state at that exact block
 - `venue_balance_reported` — the venue's figure read near the same moment,
   recorded **for comparison and diagnostics only**
 - `chain_valid` — sticky flag, cleared when evidence loses chain membership
-  (§5.4). While cleared, BUY admission is refused outright.
-- `scan_head` — the `H` the flow scan reached, since R2's boundary (§6.2)
-- `precondition_kind` and `precondition_checked_at` — which §6.3 candidate this
+  (“5.4 Losing chain membership after a release”). While cleared, BUY admission is refused outright.
+- `scan_head` — the `H` the flow scan reached, since R2's boundary (“6.2 Three time regimes, kept apart”)
+- `precondition_kind` and `precondition_checked_at` — which “6.3 Candidate approaches, not proven preconditions” candidate this
   snapshot was evaluated under, and when. Recorded as *not discharged* until
-  the limitations in §6.3 are answered; a snapshot whose precondition is not
+  the limitations in “6.3 Candidate approaches, not proven preconditions” are answered; a snapshot whose precondition is not
   discharged cannot authorize a release.
 
 **Provenance**
@@ -170,15 +168,15 @@ A snapshot is a persisted, versioned record. One per account per advance.
 - the order-attempt identity the evidence is matched against
 - the settlement event's transaction hash and log index
 - the block number **and block hash** the event was included in
-- the verified ancestry path from that block to the snapshot block (§5.2), or a
+- the verified ancestry path from that block to the snapshot block (`@docs/BLOCK_ANCHORED_COLLATERAL.md` — “5.2 Chain identity”), or a
   reference to a cached, previously verified one
 - `proven` — the sum over **distinct** event identities (transaction hash plus
   log index) of events verified as ancestors of `B`; an amount, not a flag
-  (§6.4)
+  (“6.4 Coverage arithmetic, worked through one partial fill”)
 - `applied_coverage` — the validated cumulative figure actually applied against
   `amount_usdc`; this is what the existing `retired_usdc` column would hold
   under the proposed model. There is no `max()` guard hiding evidence loss
-  (section 6.4).
+  (“6.4 Coverage arithmetic, worked through one partial fill”).
 
 The venue trade history remains part of coverage — it is what establishes that
 the event belongs to *this* attempt rather than to some other order id — but it
@@ -186,13 +184,13 @@ is no longer sufficient on its own. Coverage of an amount requires all of:
 
 1. the venue's authenticated trade history names this attempt's order id;
 2. that order's settlement event exists on chain in a block that is a
-   **verified ancestor** of the snapshot block (§5.2), not merely lower in
+   **verified ancestor** of the snapshot block (`@docs/BLOCK_ANCHORED_COLLATERAL.md` — “5.2 Chain identity”), not merely lower in
    height; and
 3. the event's own reported amount, accumulated per attempt, is what raises
    `proven_usdc`.
 
 Failing any one of them leaves the remainder held. Verification of the existing
-V2 topic and layout in section 11 establishes decoder scope, not snapshot-bound
+V2 topic and layout in `@docs/BLOCK_ANCHORED_COLLATERAL.md` — “11. Primary-source verification, 2026-10-15” establishes decoder scope, not snapshot-bound
 coverage or the actual holder's identity.
 
 ## 5. Anchoring both to the same block
@@ -213,12 +211,12 @@ this document got the first one wrong:
   this codebase already uses. It does not establish that a reorg beyond that
   depth is impossible, and this document must not claim it does. What the
   constant buys is a bounded window: the deeper the confirmation, the less likely
-  a reorg, and the more expensive the ancestry walk in §5.2. Whether the chosen
+  a reorg, and the more expensive the ancestry walk in `@docs/BLOCK_ANCHORED_COLLATERAL.md` — “5.2 Chain identity”. Whether the chosen
   depth is defensible for the chain in use has to be checked against that chain's
   documented finality behaviour. Until that is done, the honest statement is
   "not expected to reorg", not "cannot reorg".
 - **Depth alone does not make the deduction provably inside the balance.** The
-  two facts must also come from one chain. That is §5.2.
+  two facts must also come from one chain. That is “5.2 Chain identity”.
 
 ### 5.2 Chain identity
 
@@ -273,14 +271,14 @@ afterthought.
 
 If the event is a verified ancestor of `B`, the balance read at `B` reflects all
 state through `B`, so the deduction is inside the figure being admitted against —
-subject entirely to §6.1 and §6.2. Nothing after `B` is assumed. A spend whose event lands
+subject entirely to `@docs/BLOCK_ANCHORED_COLLATERAL.md` — “6.1 The formula, and what it does not establish” and “6.2 Three time regimes, kept apart”. Nothing after `B` is assumed. A spend whose event lands
 after `B` is not covered, and its hold stands, because the money is not yet
 inside the figure.
 
 The cost is explicit: **the funds snapshot lags the chain head by the
 confirmation depth**, so admission is decided against a finality-old figure. That
 is a bounded-staleness trade-off, not the current unbounded hold, and whether it
-is acceptable is the owner's call (§9).
+is acceptable is the owner's call (`@docs/BLOCK_ANCHORED_COLLATERAL.md` — “9. Failure-scenario test matrix”).
 
 `venue/gtd_chain_evidence.rs` already supplies the exchange addresses, the depth
 constant and query/validation helpers worth reusing. Its maker-fill proof is
@@ -289,7 +287,7 @@ establishes identity but says nothing about the balance clock.
 
 The official Polygon finality documentation provides a research lead beyond
 selecting another fixed depth: milestones and the RPC `finalized` block tag
-(section 11.4). Provider support, canonical hash identity and accounting still
+(`@docs/BLOCK_ANCHORED_COLLATERAL.md` — “11.4 Block binding and finality”). Provider support, canonical hash identity and accounting still
 need validation. This proposal does not change the existing depth constant or
 silently substitute a different snapshot algorithm.
 
@@ -319,7 +317,7 @@ has already fed admissions. The required behaviour:
   no longer fund.
 
 The engine must therefore be able to detect this, not merely avoid triggering it.
-Detection comes from §5.2's checks running on every advance, including checks
+Detection uses the checks in `@docs/BLOCK_ANCHORED_COLLATERAL.md` — “5.2 Chain identity” on every advance, including checks
 against evidence already used.
 
 ## 6. Computation rules
@@ -353,10 +351,10 @@ justified in all three.
 | Regime | What it establishes | What it cannot |
 |---|---|---|
 | **R1 — up to `B`** | The collateral position at `B`, and which spends are deducted inside it | Anything about `B+1` onward |
-| **R2 — `(B, H]`** | Net flows observed up to scan head `H`, if the scan is run at all | Anything after `H`. An external withdrawal at `H+1` lands before the engine's next submission and is invisible to everything above |
+| **R2 — `(B, H]`** | Net flows observed up to scan head `H`, if the scan is run at all | Anything after `H`. An external withdrawal at `H+1` lands before the engine's next submission and is invisible to the R1 snapshot and R2 scan |
 | **R3 — `H` to submission** | Nothing, on its own | This is the window in which `available` can lead reality, and no read closes it |
 
-**R2 is a scan, not a proof.** Option A below enumerates flows up to a fixed
+**R2 is a scan, not a proof.** Option A in `@docs/BLOCK_ANCHORED_COLLATERAL.md` — “6.3 Candidate approaches, not proven preconditions” enumerates flows up to a fixed
 head `H`. Between `H` and the moment the engine submits, the position can move.
 So the earlier claim — "closes the hole by construction, no assumption about
 who can move the funds" — is **too strong and is retracted here.** What the scan
@@ -364,7 +362,7 @@ establishes is the position at `H`; it establishes nothing after.
 
 **Inflows carry their own risk.** Crediting a net inflow observed in `(B, H]`
 straight into `available` means admitting orders against funds that may not yet
-reach the confirmation depth chosen in §5.1 — funds whose existence a reorg
+reach the confirmation depth chosen in `@docs/BLOCK_ANCHORED_COLLATERAL.md` — “5.1 The coverage rule” — funds whose existence a reorg
 could undo. A post-hoc `chain_valid = false` does not repair that: the order is
 already placed and already spent. Two policies are possible and the choice has
 to be explicit rather than inherited from the arithmetic:
@@ -384,7 +382,7 @@ model's risk profile and is the owner's call.
 read:
 
 - **Exclusive account control** — every movement out is this engine's and is
-  recorded locally. Option B below, whose limitations are severe.
+  recorded locally. Option B in `@docs/BLOCK_ANCHORED_COLLATERAL.md` — “6.3 Candidate approaches, not proven preconditions”, whose limitations are severe.
 - **An atomic constraint at the venue** — the venue is the arbiter of whether
   the order can be funded, at submission time, on its own state.
 
@@ -405,11 +403,11 @@ because neither limitation has been discharged.
 Enumerate the holder's collateral-token `Transfer` events over `(B, H]` and net
 them against recorded spends.
 
-- *Limitations.* It fixes the position at `H` and nothing beyond (§6.2, R2). It
+- *Limitations.* It fixes the position at `H` and nothing beyond (`@docs/BLOCK_ANCHORED_COLLATERAL.md` — “6.2 Three time regimes, kept apart”, R2). It
   requires reading events for the holder's entire token history, not only this
   attempt's, and it has to decide what an unmatched flow *means* — which is the
   same attribution question the balance decrease had, one level down. It also
-  needs the account identity resolved first (§3) and `eth_call` to exist at all.
+  needs the account identity resolved first (“3. The account identity — partly existing, partly unverified”) and `eth_call` to exist at all.
 - *Not a safety proof.* It reduces the unknown to the `(H, submission]` window.
 
 **Option B — verified exclusive account control.**
@@ -493,8 +491,8 @@ set only grows, so coverage rises without needing a guard. But if a rebuild
 finds *fewer* verified events than before — evidence lost its chain membership,
 or a membership error is found — `max(previous, proven)` would keep the old,
 higher value and release collateral that is no longer proven. That is the
-failure mode §5.4 exists to catch, and clamping would hide it. A coverage
-figure that decreases is therefore not clamped: it is routed into the §5.4
+failure mode `@docs/BLOCK_ANCHORED_COLLATERAL.md` — “5.4 Losing chain membership after a release” exists to catch, and clamping would hide it. A coverage
+figure that decreases is therefore not clamped: it is routed into the “5.4 Losing chain membership after a release”
 reorg-recovery flow, which stops admission and rebuilds from scratch.
 
 **The `min()` in `applied_coverage` is a last-resort bound, not the anomaly
@@ -502,7 +500,7 @@ handler.** The ordering matters: an event is validated *before* it enters
 `E(attempt, B)` at all, so an over-reporting or malformed event is stopped
 earlier and never reaches the arithmetic. If the cap is ever actually reached,
 that is a signal the validation step failed — not a routine outcome, and not a
-substitute for the reconciliation path below.
+substitute for the anomaly reconciliation rule in `@docs/BLOCK_ANCHORED_COLLATERAL.md` — “6.4 Coverage arithmetic, worked through one partial fill”.
 
 **Worked example.**
 
@@ -523,8 +521,7 @@ releases 8.00 against a 4.00 deduction. Coverage must be a set-sum over
 distinct event identities. The persisted value is a cache of that set, not an
 independent accumulator.
 
-**Anomalous evidence is refused, not capped.** The last row above was wrong and
-is worth separating carefully, because two different things look alike:
+**Anomalous evidence is refused, not capped.** Distinguish two cases:
 
 - A **trusted** on-chain deduction that exceeds the local booking is a real
   accounting discrepancy. The event enters the evidence set, the discrepancy is
@@ -562,7 +559,7 @@ original bug with a different input.
 
 - **Advance only, by hash as well as number.** A snapshot at a block already
   stored with a *different* hash is a fork, not a stale read: refuse admission
-  (§5.2), do not drop it silently.
+  (`@docs/BLOCK_ANCHORED_COLLATERAL.md` — “5.2 Chain identity”), do not drop it silently.
 - **Equal block is a re-read**, and may only fill in fields that were
   unavailable before.
 - **Atomic.** Advancing the snapshot, recomputing which spends it covers,
@@ -574,7 +571,7 @@ original bug with a different input.
 - **A covered spend stays covered** as later snapshots advance — but a later
   snapshot that is *older* may not become the admission basis. Rejecting
   regression is what prevents a stale-but-higher balance from re-entering.
-- **`chain_valid` is sticky false** until a full re-verification, per §5.4.
+- **`chain_valid` is sticky false** until a full re-verification, per “5.4 Losing chain membership after a release”.
 
 ## 8. Conditions explicitly rejected as retirement proof
 
@@ -587,23 +584,23 @@ Each of these was tried or proposed, and each fails for the same reason.
 - **A confirmation depth presented as a finality guarantee.** `FINALITY` in this
   repository is a depth the code already uses. It bounds how far back the
   snapshot is taken and how long the ancestry walk may be; it does not prove a
-  reorg beyond it is impossible (§5.1).
+  reorg beyond it is impossible (`@docs/BLOCK_ANCHORED_COLLATERAL.md` — “5.1 The coverage rule”).
 - **A height comparison presented as ancestry.** `e ≤ B` is necessary and not
-  sufficient; the event's block must be a *verified* ancestor of `B` (§5.2).
+  sufficient; the event's block must be a *verified* ancestor of `B` (“5.2 Chain identity”).
 - **An amount threshold on a balance decrease.** Rejected in the ninth review;
   reintroducing it would restore the over-release the tenth review closed.
 - **A time threshold or TTL.** Rejected in every round; elapsed time cannot
   distinguish "the venue caught up" from "the venue is lagging".
 - **Ordering `Matched`/`Confirmed` against the balance update by name.** Not
-  derivable from the vocabulary; see §2.
+  derivable from the vocabulary; see “2. What the current API surface establishes — and what it does not”.
 - **A matching trade row on its own.** It proves the venue named the order. It
   says nothing about the balance clock. This is what the corrected
   `retire_spend_with_evidence` comment now says.
 - **A venue refusal treated as proof of solvency.** It may only ever refuse. It
   becomes admissible as a second line of defence once its timeliness and its
-  consistency with the same collateral are proven (§6.2, R3).
+  consistency with the same collateral are proven (“6.2 Three time regimes, kept apart”, R3).
 - **Assuming single-actor account control without checking it.** The premise is
-  legitimate; leaving it unchecked is not (§6.3, Option B).
+  legitimate; leaving it unchecked is not (“6.3 Candidate approaches, not proven preconditions”, Option B).
 
 ## 9. Failure-scenario test matrix
 
@@ -615,23 +612,23 @@ stands; "refused" means admission is impossible, not merely reduced.
 |---|---|---|---|
 | 1 | External withdrawal after block `B`, no local spend | Outflow netted if it is observed in `(B, H]`; anything after `H` is unhandled by design and must not be claimed as covered | Reporting the snapshot figure as current — there is no local hold to keep, so "held" is not an answer |
 | 1b | External withdrawal at `H+1`, before the engine submits | Not detectable locally; the venue is the only arbiter. Must be stated as an accepted limit, not modelled as solved | Claiming the scan makes `available` never overestimate |
-| 2 | External deposit after block `B` | Credited only once the inflow policy (§6.2) is chosen and satisfied; never creates a hold | Treating any observed rise as spendable, or as absorption |
+| 2 | External deposit after block `B` | Credited only once the inflow policy (`@docs/BLOCK_ANCHORED_COLLATERAL.md` — “6.2 Three time regimes, kept apart”) is chosen and satisfied; never creates a hold | Treating any observed rise as spendable, or as absorption |
 | 3 | New spend recorded during the confirmation wait | Held; its event is after `B` | Covering it because the clock moved on |
 | 4 | Taker fee not present in the on-chain event | The fee portion stays held; it is not assumed deducted | Understating proven coverage by the fee |
 | 5 | Partial fill, remaining order live | Proven coverage covers only the settled batches; the remainder stays held | Retiring the whole `amount_usdc` because one event was found |
 | 5b | The same event is re-observed on a later scan | Deduplicated by transaction hash plus log index; coverage unchanged | Adding it again, which monotonicity alone does not prevent |
 | 5c | Trusted evidence exceeds `amount_usdc`, or input is malformed | Trusted discrepancy opens reconciliation without automatic coverage; malformed input never enters the evidence set | Treating a cap as validation or silently accepting bad evidence |
 | 6 | Settlement event reorged out below the confirmation depth | Never covered | Treating an unconfirmed event as final |
-| 7 | Event at height `e ≤ B` but on a different chain | Ancestry unproven → not covered; if already released, §5.4 applies | Accepting the height comparison as ancestry |
+| 7 | Event at height `e ≤ B` but on a different chain | Ancestry unproven → not covered; if already released, `@docs/BLOCK_ANCHORED_COLLATERAL.md` — “5.4 Losing chain membership after a release” applies | Accepting the height comparison as ancestry |
 | 8 | Snapshot at `B` arrives with a different hash than stored | Refused as a fork | Dropping it as a stale read |
 | 9 | **Event already released loses chain membership** | `chain_valid` cleared, **all BUY admission refused**, coverage rebuilt from scratch, affected admissions surfaced | Refusing only the next snapshot advance |
 | 10 | `eth_call` / `eth_getLogs` error or timeout | No coverage; a Busy event; **never** a zero balance and never "no fills" | Any RPC error degrading to an empty result |
 | 11 | Venue balance moves while the chain does not | Venue figure may refuse the order; it may not release a hold | Using the venue figure as a funding source |
 | 12 | Funder in config is not the collateral holder | Read fails closed; no snapshot | Reading the signer, or the exchange, by assumption |
 | 13 | Read path authenticates as a different identity than the submit path | Refused at startup or first read | Silently describing the wrong account |
-| 14 | Allowance granted to a spender outside our exchange set | Option B's precondition cannot be discharged → no release (§6.3) | Assuming sole control |
+| 14 | Allowance granted to a spender outside our exchange set | Option B's precondition cannot be discharged → no release (`@docs/BLOCK_ANCHORED_COLLATERAL.md` — “6.3 Candidate approaches, not proven preconditions”) | Assuming sole control |
 | 14b | An outstanding order or signature predating this run | Account control is not exclusive; Option B unavailable → no release | Counting current key custody as proof no other authorisation exists |
-| 15 | Neg-risk exchange holds collateral differently | Snapshot refused until §3 is answered per exchange | Assuming the standard-exchange layout |
+| 15 | Neg-risk exchange holds collateral differently | Snapshot refused until `@docs/BLOCK_ANCHORED_COLLATERAL.md` — “3. The account identity — partly existing, partly unverified” is answered per exchange | Assuming the standard-exchange layout |
 | 16 | Snapshot regresses to an older, higher block | Refused as an error | Falling back to the older figure |
 | 17 | Two lanes advance the snapshot concurrently | One transaction serialises them; the loser re-reads | Admitting against a snapshot it did not write |
 | 18 | Spend covered at `B`, later snapshot lower | Coverage retained; `available` falls accordingly | Re-covering the spend and inflating `available` |
@@ -645,26 +642,26 @@ Option B cannot be recorded as a satisfied precondition.
 ## 10. Open questions requiring owner or venue answers
 
 1. Validate the source/deployment-map collateral configuration against the live
-   chain and implementation at a recorded block hash (section 11.1).
+   chain and implementation at a recorded block hash (`@docs/BLOCK_ANCHORED_COLLATERAL.md` — “11.1 Collateral, deployment roles and event ABI”).
 2. Whether the configured funder is the actual holder, and whether the read and
-   submit paths use the same account identity (§3).
+   submit paths use the same account identity (“3. The account identity — partly existing, partly unverified”).
 3. Whether the venue exposes any consistency contract its response schema does
-   not reveal (§2.1).
+   not reveal (“2. What the current API surface establishes — and what it does not”).
 4. Whether `balanceOf(holder)` equals the venue's tradeable collateral in every
    respect, including fees and any venue-side hold — this must be proven before
    the chain figure is used as a funding base at all.
-5. Which of §6.3's candidates is pursued, and what discharges its stated
+5. Which candidate in “6.3 Candidate approaches, not proven preconditions” is pursued, and what discharges its stated
    limitations. **Neither is currently a usable precondition.**
 6. Whether the owner accepts that, absent exclusive account control or an
    atomic venue constraint, soundness is claimed only as of block `B` — and
-   only over the `(B, H]` scan window (§6.2, R3).
+   only over the `(B, H]` scan window (“6.2 Three time regimes, kept apart”, R3).
 7. Which inflow policy applies: confirmed inflows only, or recent inflows
-   admitted with carried reorg exposure (§6.2).
+   admitted with carried reorg exposure (“6.2 Three time regimes, kept apart”).
 8. Whether the chosen confirmation depth is defensible for the chain in use, and
-   how the ancestry walk of unbounded length (§5.2) is made affordable.
-9. Whether the two exchanges in `EXCHANGES` settle to the same holder (§3).
+   how the ancestry walk of unbounded length (“5.2 Chain identity”) is made affordable.
+9. Whether the two exchanges in `EXCHANGES` settle to the same holder (“3. The account identity — partly existing, partly unverified”).
 10. What recovery looks like after a `chain_valid` clear in production, given
-    that admitted orders cannot be unwound (§5.4).
+    that admitted orders cannot be unwound (“5.4 Losing chain membership after a release”).
 
 Until 1–7 are answered, no number produced by this model may be used to release
 a hold. The engine keeps holding, which is the safe direction and the reason the
@@ -719,7 +716,7 @@ Primary sources, with contract source versions fixed:
 - [CollateralToken implementation](https://github.com/Polymarket/ctf-exchange-v2/blob/ccc0596074f4dfd62c944fbca4de252893b82b4b/src/collateral/CollateralToken.sol).
 - [V2 Events emitter](https://github.com/Polymarket/ctf-exchange-v2/blob/ccc0596074f4dfd62c944fbca4de252893b82b4b/src/exchange/mixins/Events.sol).
 - [V1 ITrading event declaration](https://github.com/Polymarket/ctf-exchange/blob/ed5c7708b7be3aa98bf5f0c6602b57cc498e2ef4/src/exchange/interfaces/ITrading.sol).
-- [Official V2 migration guide](https://docs.polymarket.com/v2-migration), consulted on the date above: it documents pUSD and the April 2026 production cutover. It does not establish this account's holder or prove complete historical event coverage.
+- [Official V2 migration guide](https://docs.polymarket.com/v2-migration), consulted on 2026-10-15: it documents pUSD and the April 2026 production cutover. It does not establish this account's holder or prove complete historical event coverage.
 
 ### 11.2 Balance API and submission guarantees
 
@@ -803,6 +800,6 @@ Unsupported/stalled finality reads, inconsistent hashes and ancestry failures
 must still prevent use of a new snapshot. No RPC provider or live account has
 been certified by this documentary investigation.
 
-The historical-snapshot versus current-funding gap in section 6.2 remains open.
+The historical-snapshot versus current-funding gap in `@docs/BLOCK_ANCHORED_COLLATERAL.md` — “6.2 Three time regimes, kept apart” remains open.
 These findings refine the prerequisites; they do not activate any retirement,
 authorize real orders, or remove the merge and multi-lane gates.

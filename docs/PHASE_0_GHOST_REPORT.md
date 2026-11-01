@@ -1,16 +1,16 @@
 # Phase 0 GHOST verification report
 
-Status: **template only; it does not authorize trading.**
+Status: **completed historical verification, 2026-08-30.** This records the
+Phase 0 close-out; it does not describe current balances or authorize trading.
 
-Use one report per authenticated, read-only verification attempt. Do not store
+For later authenticated read-only checks, retain a separate dated record. Do not store
 private keys, API credentials, full wallet addresses, signed requests, raw API
 responses, or database files in this repository.
 
 The command is `cargo run --locked --features intl_clob --bin ghost_verify`.
 It derives an existing L2 credential from the supplied signing key when one is
 not supplied, but never calls API-key creation. Provide its configuration only
-through the local process environment; see the README for the exact variable
-names.
+through the local process environment; see `@README.md` — “Authenticated GHOST verification” for variable names.
 
 ## Scope
 

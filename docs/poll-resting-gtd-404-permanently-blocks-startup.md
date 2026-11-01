@@ -101,7 +101,7 @@ UPDATE + case-resolution in `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`.
 Follow that pattern here.
 
 **This stops the crash loop. It does NOT, by itself, determine whether
-any given attempt actually filled -- see the gap below before treating
+any given attempt actually filled -- see `@docs/poll-resting-gtd-404-permanently-blocks-startup.md` — “The load-bearing gap: there is currently no way to verify a GTD maker fill” before treating
 Part 1 as sufficient to resume and move on.**
 
 **Part 2 -- one-time manual recovery for attempt 537 specifically.**
@@ -123,11 +123,9 @@ at all again. Two ways to get there, in order of preference:
    recur -- every GTD order that terminates between its acceptance and
    the first poll after that termination hits this same gap).
 
-**Do not hand-edit `order_attempts.status` via direct SQL.** This
-codebase is explicit elsewhere (`reconfigure_config`'s doc comment,
-`persistent.rs:227-231`) that state transitions like this are "a code
-path, not a manual SQLite edit" -- there may be invariants (linked
-reservations, case bookkeeping) a bare UPDATE would silently violate.
+**Do not hand-edit `order_attempts.status` via direct SQL.** Use operator state transitions in `@src/copytrading/persistent.rs`
+(`reconfigure_config` and the resolution helpers) to preserve reservation and
+case bookkeeping.
 
 ## The load-bearing gap: there is currently no way to verify a GTD maker fill
 
@@ -152,7 +150,7 @@ inspect trade history at all; it fails immediately with
 `UnsupportedOrderType`, before it gets anywhere near determining a real
 answer.
 
-**Consequence: Part 1 (above) stops the crash loop, but does not, on its
+**Consequence: The `poll_resting_gtd` error-handling fix in `@docs/poll-resting-gtd-404-permanently-blocks-startup.md` — “Fix (two parts -- and a third, load-bearing gap this doc originally missed)” stops the crash loop, but does not, on its
 own, let anyone determine whether attempt 537 -- or any future GTD
 maker-only attempt that lands in `'uncertain'` -- actually filled before
 terminating.** After Part 1 ships and the service resumes, intent 723
@@ -192,12 +190,12 @@ gap block deploying Part 1, which is what actually stops the crash loop.
   atomically with it, not an unhandled error reaching the caller and not
   a status-changed-but-uncased half-state.
 - **This does NOT include a test proving `reconcile-uncertain` can
-  resolve a GTD attempt** -- it currently can't (see the gap above). A
+  resolve a GTD attempt** -- it currently can't (see `@docs/poll-resting-gtd-404-permanently-blocks-startup.md` — “The load-bearing gap: there is currently no way to verify a GTD maker fill”). A
   test asserting `a_maker_only`-shaped attempt promoted to `'uncertain'`
   by this fix, then run through `reconcile-uncertain`, correctly reports
   `UnsupportedOrderType` (not a false "resolved") is the honest version of
   this check until the matcher itself is extended.
-- If the matcher is extended (see "load-bearing gap" above): a test
+- If the matcher is extended (see “The load-bearing gap: there is currently no way to verify a GTD maker fill”): a test
   confirming it can correctly identify a maker-side fill for a GTD/
   post-only envelope, separate from and in addition to its existing FAK
   taker-fill coverage.
@@ -212,7 +210,7 @@ gap block deploying Part 1, which is what actually stops the crash loop.
 
 ## Resolution (2026-09-23): the load-bearing gap is closed
 
-Option 1 from the "load-bearing gap" section above -- extending the
+Option 1 in `@docs/poll-resting-gtd-404-permanently-blocks-startup.md` — “The load-bearing gap: there is currently no way to verify a GTD maker fill” -- extending the
 strict trade-history matcher to a maker-side fill -- has now been built,
 as the account owner's tracked-separately follow-up this doc always said
 it would need. What changed:
@@ -264,8 +262,7 @@ taker-role trades, ignores an unrelated order ID inside the same trade's
 BUY and SELL, excludes a fill priced worse than the post-only
 limit, sums correctly across multiple trades/maker orders, fails closed
 on a conflicting duplicate trade ID, and never reads a trade's top-level
-`size`/`price`); the two-directional regression this doc's own
-"Verification" section above asked for (a GTD envelope is never resolved
+`size`/`price`); the two-directional regression `@docs/poll-resting-gtd-404-permanently-blocks-startup.md` — “Verification” asked for (a GTD envelope is never resolved
 by the FAK matcher, and a FAK envelope is never resolved by the GTD
 matcher, even when fed trade history that would otherwise satisfy every
 other check); and an `inspect_uncertain_attempt_for_operator` integration

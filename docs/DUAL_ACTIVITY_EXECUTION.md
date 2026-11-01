@@ -86,8 +86,9 @@ alone does not rewrite production configuration. The bounded `copy_run` live
 feed uses the same availability semantics and a two-second default as well.
 
 Before rollout, back up the database for migration 0026, review the explicit
-polling interval in the unified configuration, and follow `docs/OPERATIONS.md`.
-Panel/notifier remain read-only and cannot apply migrations. Check both feed
+polling interval in the unified configuration, and follow `@docs/OPERATIONS.md` — “Deploy a release”.
+The panel display connection and notifier are read-only; configuration apply
+uses the lock-taking, migrating `copy_config_apply` process. Check both feed
 states, source observations, queue consumption, intent uniqueness, stale-signal
 rejections and financial recovery state after startup. A new live execution has
 not been established by synthetic tests; this PR does not deploy or enable

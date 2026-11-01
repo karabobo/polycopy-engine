@@ -67,8 +67,7 @@ if market.closed || !market.accepting_orders {
 **2. `GtdMarketSpec.expires_at` still needs a real timestamp for the GTD
 order itself** — the venue needs to know when an unfilled maker order should
 expire, and nothing in `MarketResponse` reliably gives "this specific
-window's real resolution instant" (`end_date_iso` is the wrong field per
-above; `game_start_time` was `None` in every sample market so it isn't a
+window's real resolution instant" (`end_date_iso` is the wrong field; see `@docs/gtd-market-end-lookup-bug.md` — “Root cause (verified against the live venue, not guessed)”; `game_start_time` was `None` in every sample market so it isn't a
 substitute either). Rather than trying to reconstruct the real per-slot end
 time from a field the API doesn't reliably provide, a short, fixed relative
 expiry decouples correctness from that missing data entirely — e.g.
@@ -93,7 +92,7 @@ change.
 - `cargo test --all-features --locked` stays green.
 - New test: a `MarketResponse` fixture with a past-midnight `end_date_iso`
   but `closed: false, accepting_orders: true` must succeed (this is the
-  exact real-world shape from the fourth row above — the current code fails
+  exact real-world shape from the fourth market row in `@docs/gtd-market-end-lookup-bug.md` — “Root cause (verified against the live venue, not guessed)” — the current code fails
   this case today).
 - New test: `closed: true` (or `accepting_orders: false`) still refuses,
   regardless of what `end_date_iso` says.

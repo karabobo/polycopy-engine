@@ -2,7 +2,7 @@
 
 ## Severity
 
-**Live: every leader 2 signal that reaches the venue-preparation step is rejected before submission.** No money is spent and no order reaches the venue: the failure is inside the SDK's local order builder, `reject_pre_submit_intent` handles it, the execution fuse stays closed, and no reconciliation case opens. The fail-closed design worked. The problem is that leader 2 currently cannot place a single trade unless the leader's share count happens to make the arithmetic below land on a 2-decimal number, which is rare.
+**Live: every leader 2 signal that reaches the venue-preparation step is rejected before submission.** No money is spent and no order reaches the venue: the failure is inside the SDK's local order builder, `reject_pre_submit_intent` handles it, the execution fuse stays closed, and no reconciliation case opens. The fail-closed design worked. The problem is that leader 2 currently cannot place a single trade unless the leader's share count happens to make the sizing calculation in `@docs/size-ratio-maker-only-share-scale-bug.md` — “Finding 1 (the reported failure): shares are re-derived from a cent budget, discarding the 2-decimal target” land on a 2-decimal number, which is rare.
 
 First observed: `copy_intents.id = 726` (leader event 1295), 2026-09-24 02:40 CST, first leader 2 signal large enough to pass the sizing checks after the crash-loop fix (`e163300`) and the GTD maker fill recovery (`916d06c`/`eea86a1`) were deployed. Its `rejection_reason`:
 
@@ -13,7 +13,7 @@ Unable to build Order: Size 7.6981 has 4 decimal places. Maximum lot size is 2
 
 The missed trade is terminal (intent status `rejected`); nothing needs to be recovered for it.
 
-There is also a second, latent failure one step further along (see Finding 3) that would **open the fuse** rather than reject cleanly. It should be fixed in the same change.
+There is also a second, latent failure one step further along (see `@docs/size-ratio-maker-only-share-scale-bug.md` — “F3 (required, separate root cause): pre-submit minimum order size check”) that would **open the fuse** rather than reject cleanly. It should be fixed in the same change.
 
 ## Root cause
 
@@ -39,7 +39,7 @@ How `7.6981` is produced, in `src/copytrading/execute.rs` (size_ratio branch, li
 Step 3 is the right shape for a FAK market BUY: the signed maker amount is the USDC budget, and the share figure is only informational, so four decimals are legal there (`market_buy_shares_for_budget`'s own doc comment says so, line 812). It is the wrong shape for a maker-only GTD limit order, where **the share count is the signed quantity**:
 
 - `src/copytrading/prepare.rs:292` builds the order with `.size(decision.qty)`.
-- The SDK rejects any size with more than 2 decimals: `vendor/polymarket_client_sdk_v2_source/src/clob/order_builder.rs:25` (`LOT_SIZE_SCALE = 2`) and `:311-314`. That is the exact error text above.
+- The SDK rejects any size with more than 2 decimals: `vendor/polymarket_client_sdk_v2_source/src/clob/order_builder.rs:25` (`LOT_SIZE_SCALE = 2`) and `:311-314`. This matches the SDK rejection recorded in `@docs/size-ratio-maker-only-share-scale-bug.md` — “Severity”.
 
 The flat `max_order_shares` branch never showed this because a whole-number share count times a 2-decimal price is always cent-aligned, so `budget / price` returns the same whole number back. `size_ratio` produces fractional targets, so it almost never round-trips.
 
@@ -73,7 +73,7 @@ Verified on 2026-09-24 against the public CLOB (`GET /markets/{condition_id}` fo
 
 With `size_ratio = 0.2`, any leader BUY under 25 shares produces a target under 5 shares. The existing pre-check (`execute.rs:573-580`, "computed buy notional is below the CLOB minimum of 1 USDC") only rejects targets under 1 USDC, so a 2-5 share target (about 1-2.5 USDC) passes it. Intents 724 and 725 were rejected by that check; a slightly larger signal would pass it and reach the venue.
 
-I have not observed a venue rejection for this in this system, so the exact venue error text and status are unverified. The likely consequence, by analogy with intent 721 (`docs/maker-only-post-only-crosses-book-bug.md`), is a definitive 400 on each of the five retry attempts, retry budget exhausted, fuse opened, service exit 21. That is a full outage from one small leader trade, which is why this belongs in the same change rather than a later one.
+I have not observed a venue rejection for this in this system, so the exact venue error text and status are unverified. The likely consequence, by analogy with intent 721 (`@docs/maker-only-post-only-crosses-book-bug.md` — “maker-only GTD orders always cross the book at exact best_ask, halting the whole service”), is a definitive 400 on each of the five retry attempts, retry budget exhausted, fuse opened, service exit 21. That is a full outage from one small leader trade, which is why this belongs in the same change rather than a later one.
 
 Fix shape: `GtdMarketSpec` (`orchestrate/mod.rs:46-49`) currently carries only `expires_at` and `tick_size`. Add the market's minimum order size, populated in `derive_gtd_market_spec` (`orchestrate/mod.rs:72-90`) from `market.minimum_order_size` (the field exists on `MarketResponse`, `vendor/.../response.rs:205`; it is already fetched, so no extra network call). In `prepare_maker_only_envelope` (`orchestrate/mod.rs:388-426`), after the market spec is fetched, reject when `decision.qty < min_order_size` via a new `MakerOnlyError` variant that goes through `reject_pre_submit_intent` (a clean pre-submit rejection, no attempt row, no fuse), with a reason that names both numbers.
 

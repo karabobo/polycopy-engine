@@ -2,18 +2,16 @@
 
 ## Chosen dependency
 
-Phase 0 uses the official Polymarket Rust SDK
-[`polymarket_client_sdk_v2` version `0.7.0`](https://crates.io/crates/polymarket_client_sdk_v2/0.7.0),
-with its `clob` feature only. The project pins the exact release so the adapter
-does not silently change when a compatible semver range resolves differently.
+The project uses a local source snapshot of official Rust SDK
+[`polymarket_client_sdk_v2` 0.7.0](https://crates.io/crates/polymarket_client_sdk_v2/0.7.0). `@docs/VENDORED_DEPENDENCIES.md` — “`polymarket_client_sdk_v2`” records its upstream commit and narrow compatibility patch.
+`@Cargo.toml` enables SDK `clob` for venue access and `data` for Activity REST
+ingestion; the engine features control which surfaces are compiled.
 
 The SDK's documented CLOB module exposes authenticated balance/allowance,
 single-order, filtered-order-list, and authenticated trade-history operations.
 The official order-management docs confirm lookup by order ID and open-order
-filters by order ID, condition ID, or outcome token. Trade history exposes a
-`taker_order_id`, but no official source yet proves that it is equal to a
-locally computed signed-envelope identifier for the FAK path; that remains a
-Phase 0.5 canary question.
+filters by order ID, condition ID, or outcome token. The FAK trade-history ID relationship was an initial canary question.
+Historical live observations are recorded in `@docs/PHASE_0_5_CANARY_REPORT.md` — “Result 5: authenticated trade-history exact-ID lookup”; they establish the tested construction, not an unconditional venue guarantee.
 
 Sources:
 
@@ -34,24 +32,26 @@ for a strict query.
 compares each response with a timestamped manual snapshot using exact decimal
 equality; a mismatch or a query failure makes the report unclean. It continues
 only to collect a complete read-only diagnostic report, never to retry or change
-venue state. The redacted evidence template is
-[`PHASE_0_GHOST_REPORT.md`](PHASE_0_GHOST_REPORT.md).
+venue state. The completed historical verification record is
+[`@docs/PHASE_0_GHOST_REPORT.md` · Phase 0 GHOST verification report](PHASE_0_GHOST_REPORT.md#phase-0-ghost-verification-report).
 
 The `ghost_verify` command either supplies pre-existing L2 API credentials or
 uses the SDK's explicit derive-only endpoint to recover an existing credential
 from the signing key. It never uses the SDK's create-or-derive path, which can
-create an API key before falling back to derivation. Phase 0 may authenticate
-using existing credentials and make balance reads, but it must not create keys,
-update balance allowances, or place orders.
+create an API key before falling back to derivation. The GHOST path reads balances using existing credentials; it does not create
+keys, update allowances or place orders. The separate execution adapter is
+`@src/venue/intl_clob_exec.rs` (`IntlClobCopyAdapter`).
 
 `IntlClobReadAdapter` also exposes `GET /data/trades` through a strict,
 paginated authenticated read for one outcome token and a bounded time window.
 It returns raw `AccountTrade` observations including `taker_order_id`, role,
 side, status, price, size, and match time. A query or pagination failure remains
-an error and cannot be treated as empty history. The adapter does not choose an
-order: the reconciliation layer accepts only a precomputed, stored
-`taker_order_id` that exactly equals the returned field, and otherwise opens
-`needs_reconcile`.
+an error and cannot be treated as empty history. The reader returns observations; matching is handled by
+`@src/venue/trade_history_recovery.rs`. FAK recovery matches the persisted
+precomputed ID to `taker_order_id` for the taker role. GTD recovery matches the
+accepted maker order ID inside `maker_orders`, with the corresponding role,
+side and quantity checks. Missing, conflicting or failed evidence remains
+blocked for reconciliation.
 
 This surface intentionally has no API for order construction, signing,
 submission, cancellation, retries, automatic envelope lookup, or credential

@@ -3,7 +3,7 @@
 Status: **closed 2026-08-30; GHOST remains an optional read-only diagnostic.**
 
 This document records evidence for Phase 0 of
-[`COPY_ENGINE_BLUEPRINT.md`](COPY_ENGINE_BLUEPRINT.md). A build, a passing
+[`@docs/COPY_ENGINE_BLUEPRINT.md` · 4. Phase 0: Independent Baseline and Venue Repair](COPY_ENGINE_BLUEPRINT.md#4-phase-0-independent-baseline-and-venue-repair). A build, a passing
 lock test, or a healthy connection is not permission to place an order.
 
 ## Completed local safeguards
@@ -39,10 +39,10 @@ lock test, or a healthy connection is not permission to place an order.
 1. Completed a GHOST-only, read-only CLOB check with authenticated collateral
    and strict token balances matched against a timestamped manual wallet
    snapshot. Redacted result recorded in
-   [`PHASE_0_GHOST_REPORT.md`](PHASE_0_GHOST_REPORT.md): collateral and one
+   [`@docs/PHASE_0_GHOST_REPORT.md` · Exact comparison](PHASE_0_GHOST_REPORT.md#exact-comparison): collateral and one
    outcome token both matched exactly for a Gnosis Safe account.
 2. The account owner approved closing Phase 0 on 2026-08-30 per the
-   financial-correctness gate review (see the report's Decision section).
+   financial-correctness gate review (see `@docs/PHASE_0_GHOST_REPORT.md` — “Decision”).
 
 ## Scope
 

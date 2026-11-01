@@ -18,7 +18,7 @@ execution integration and it does not authorize a trading decision.
 | What does a resolved share pay? | [Polymarket FAQ](https://docs.polymarket.com/faq) and [resolution concepts](https://docs.polymarket.com/concepts/resolution) | At final resolution, shares of the correct outcome pay $1 USDC per share and the losing outcome is worthless. A holder can instead sell before resolution. |
 
 The Data API v2 documentation describes a response envelope containing `data`.
-For the cursor-paged routes above, use the opaque `pagination.next_cursor` until
+For the cursor-paged routes listed in `@docs/POLYMARKET_PUBLIC_OUTCOME_AND_PNL_RESEARCH.md` — “Authoritative public interfaces”, use the opaque `pagination.next_cursor` until
 it is null, and use `pagination.has_more` as documented.  Do **not** synthesize
 or increment a cursor and do **not** send `offset`: v2 explicitly rejects
 offset.  The documented maximum `limit` is 1,000; on HTTP 429 or 503 honor

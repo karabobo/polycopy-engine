@@ -17,7 +17,7 @@ schedule, run the crash-left recovery gate, start supervised ingest and the
 metadata warmers, then drive the runner and render its report.
 
 That split exists because the loop was previously untestable -- reverting it
-to the old behaviour passed every test (recorded in `docs/STATUS.md`). It is
+to the old behaviour passed every test. It is
 now driven directly by `tests/concurrent_execution.rs` through the same
 functions production calls.
 
@@ -158,10 +158,13 @@ prerequisite for this funding model.
 
 Account/leader rolling budgets, fees, the fuse, token/same-market locks, GTD
 queries and uncertain-attempt recovery remain active. No periodic history or
-balance task is spawned to retire shadow spends. Migrations 0023-0025 are kept
-unchanged for database compatibility; their shadow-spend and runner-event
-tables are legacy data and are not funding inputs. Do not drop them or rewrite
-migration checksums on an existing database.
+balance task is spawned to retire shadow spends. Migrations 0023–0025 are retained for compatibility.
+`unproven_collateral_spends` holds legacy shadow rows and is not deducted from
+funding. `account_funds_state` remains active for stored balance/allowance and
+read-sequence watermarks in `@src/copytrading/funds.rs`
+(`record_snapshot_and_read_collateral`). `runner_events_log` is retained, but
+the current source has no reader/writer for that table. Preserve the tables
+and applied migration checksums.
 
 ## GTD queries
 
@@ -242,7 +245,7 @@ replacement funding test.
 
 | Issue | Test |
 |---|---|
-| Funding model superseded by owner decision above | `venue_funding_a_confirmed_buy_is_not_deducted_from_the_next_snapshot_twice` |
+| Funding model superseded by owner decision in `@docs/CONCURRENT_EXECUTION.md` — “Venue-authoritative funding (owner accepted 2026-10-16)” | `venue_funding_a_confirmed_buy_is_not_deducted_from_the_next_snapshot_twice` |
 | P1-2 global batch barrier between rounds | `lanes_a_freed_lane_refills_while_another_shard_is_still_in_flight` |
 | P1-3 GTD throttling after dispatch dropped results | `lifecycle_a_lookup_that_ran_always_reaches_the_fuse_when_it_needs_one` |
 | P1-4 admission gate not consulted at the boundary | `lifecycle_a_closed_gate_stops_an_order_that_is_already_past_dispatch` |
@@ -265,12 +268,12 @@ guards the ledger invariant rather than a driver bug.
 * **Production latency.** Nothing here can claim a production P95. The load
   numbers are a deterministic scheduling comparison under a simulated venue,
   and real improvement has to be observed after release.
-* **Venue freshness and multi-actor collateral**, under the accepted limitation above.
+* **Venue freshness and multi-actor collateral**, under `@docs/CONCURRENT_EXECUTION.md` — “Accepted limitation and retained protections”.
 * **Rollback to an older binary.** Migration 0023 adds tables the older
   binary knows nothing about. Rolling back means deploying the previous
   binary *and* deciding what to do with the new tables; symlinking back alone
-  is not a rollback. Enabling concurrency is the decision under review, and
-  the safe position is to keep `lane_count = 1` until an owner approves it.
+  is not a rollback. The first-phase fallback was to keep `lane_count = 1`;
+  subsequent three-lane activation is recorded in `@RELEASES.md` — “Configuration only: three lanes — 2026-10-20 14:57”.
 
 ## Enabling concurrency
 

@@ -2,13 +2,11 @@
 
 `polycopy-engine` is the standalone implementation project for a Polymarket copy engine.
 It begins with the financial-correctness blueprint in
-[`docs/COPY_ENGINE_BLUEPRINT.md`](docs/COPY_ENGINE_BLUEPRINT.md).
+[`@docs/COPY_ENGINE_BLUEPRINT.md` · Polycopy Engine Blueprint](docs/COPY_ENGINE_BLUEPRINT.md#polycopy-engine-blueprint).
 
-The project uses DRADIS as a read-only reference for selected venue concepts. It
-does not vendor DRADIS source code or preserve DRADIS commit history.
-
-The exact audit reference and this independent-implementation decision are
-recorded in [`docs/DRADIS_REFERENCE_BASELINE.md`](docs/DRADIS_REFERENCE_BASELINE.md).
+Development workflow, verification requirements, and operation permissions are
+defined in [`@AGENTS.md` · polycopy-engine：代理工作指南](AGENTS.md#polycopy-engine代理工作指南). Historical venue audit findings are
+recorded in [`@docs/DRADIS_REFERENCE_BASELINE.md` · Fixed reference](docs/DRADIS_REFERENCE_BASELINE.md#fixed-reference).
 
 No automated copy-trading client is enabled by default. The repository contains
 both a narrow Phase 0.5 canary and a bounded copy-execution binary. Persistent
@@ -23,24 +21,9 @@ first implemented primitive is a cross-process database ownership lock: a
 second engine instance fails instead of sharing a database and sending
 concurrently for the same account/token.
 
-Phase 1 (durable schema, blueprint section 6) through Phase 6 (Squadron,
-CAG, and Control Tower, section 11) are implemented. Phase 1's
-schema is complete (every table section 6 lists). Phase 2 has a working,
-live-verified connection to the leader-trade firehose plus REST backfill,
-both writing into that schema. Phase 3 turns a recorded event into a
-durably accepted or explicitly rejected `copy_intent`. Phase 4 claims an
-intent, sizes and reserves it, and finalizes an idempotent receipt into
-`position_lots`. Phase 5 adds the durably persisted order envelope, the
-submission recovery matrix, and the retry budget that govern how a claimed
-intent is actually submitted. The real writer reconstructs one persisted,
-signed envelope and submits it once; transport uncertainty never retries and
-instead enters query-first reconciliation.
-Phase 6 adds a read-only leader/intent/lot/reconciliation status layer and
-full attempt-to-event-to-account traceability; it writes nothing. See
-"Database (Phase 1)", "Activity ingestion (Phase 2)", "Intent planning
-(Phase 3)", "Fixed-lane executor (Phase 4)", "Prepared submission and
-reconciliation (Phase 5)", and "Squadron, CAG, and Control Tower (Phase 6)"
-below.
+Phases 1–6 are implemented: durable ingestion and planning, bounded execution,
+query-first reconciliation, and read-only traceability. Stage dependencies are
+listed in `@docs/COPY_ENGINE_BLUEPRINT.md` — “13. Dependency Order”.
 
 Run the complete local checks with:
 
@@ -52,20 +35,20 @@ cargo build --release --all-features --locked
 
 The `canary_probe` command is an optional, explicitly operator-confirmed
 diagnostic for CLOB submission behavior. See
-[`docs/PHASE_0_STATUS.md`](docs/PHASE_0_STATUS.md) for Phase 0's closed
-status and [`docs/PHASE_0_5_CANARY_REPORT.md`](docs/PHASE_0_5_CANARY_REPORT.md)
+[`@docs/PHASE_0_STATUS.md` · Phase 0 close-out](docs/PHASE_0_STATUS.md#phase-0-close-out) for Phase 0's closed
+status and [`@docs/PHASE_0_5_CANARY_REPORT.md` · Phase 0.5 CLOB submission-safety canary](docs/PHASE_0_5_CANARY_REPORT.md#phase-05-clob-submission-safety-canary)
 for the real-order diagnostic evidence template.
 
 The execution host's release, default-disabled systemd units, secret boundary,
 and operational guidance are documented in
-[`docs/SERVER_DEPLOYMENT.md`](docs/SERVER_DEPLOYMENT.md) and
-[`docs/LIVE_PROGRESSION_RUNBOOK.md`](docs/LIVE_PROGRESSION_RUNBOOK.md). The
+[`@docs/SERVER_DEPLOYMENT.md` · Server deployment](docs/SERVER_DEPLOYMENT.md#server-deployment) and
+[`@docs/LIVE_PROGRESSION_RUNBOOK.md` · Persistent execution and optional live-progression runbook](docs/LIVE_PROGRESSION_RUNBOOK.md#persistent-execution-and-optional-live-progression-runbook). The
 deployment scripts do not start or enable a copy-trading service.
 
 The optional `intl_clob` feature provides strict per-outcome token balances
 and authenticated account-trade-history reads. The execution feature adds one
 narrow, default-disabled order-writing adapter; see
-[`docs/INTL_CLOB_SDK_BOUNDARY.md`](docs/INTL_CLOB_SDK_BOUNDARY.md).
+[`@docs/INTL_CLOB_SDK_BOUNDARY.md` · Phase 0 adapter surface](docs/INTL_CLOB_SDK_BOUNDARY.md#phase-0-adapter-surface).
 
 ## Authenticated GHOST verification
 
@@ -106,7 +89,7 @@ Then run `cargo run --locked --features intl_clob --bin ghost_verify`. The
 command prints only redacted per-row status, returns exit code `3` for a
 mismatch or query failure, and never treats a clean result as trading approval.
 Record the result using
-[`docs/PHASE_0_GHOST_REPORT.md`](docs/PHASE_0_GHOST_REPORT.md).
+[`@docs/PHASE_0_GHOST_REPORT.md` · Phase 0 GHOST verification report](docs/PHASE_0_GHOST_REPORT.md#phase-0-ghost-verification-report).
 
 ## Phase 0.5 canary probe (dry run by default)
 
@@ -147,13 +130,13 @@ directory (spec, submission, and lookup records only — never a private key,
 full envelope, or raw response body). Each new `spec.json` records the build
 Git commit and a construction-contract fingerprint; a canary result is valid
 only for that recorded construction version. Record the redacted result using
-[`docs/PHASE_0_5_CANARY_REPORT.md`](docs/PHASE_0_5_CANARY_REPORT.md).
+[`@docs/PHASE_0_5_CANARY_REPORT.md` · Phase 0.5 CLOB submission-safety canary](docs/PHASE_0_5_CANARY_REPORT.md#phase-05-clob-submission-safety-canary).
 
 ## Database (Phase 1)
 
 The optional `db` feature (`polycopy_engine::copytrading`) opens a pooled
 SQLite connection and applies every migration under `migrations/`. Every
-connection is configured exactly as blueprint section 6 requires: foreign
+connection is configured exactly as `@docs/COPY_ENGINE_BLUEPRINT.md` — “6. Phase 1: Account Model, Connection Policy, and Schema” requires: foreign
 keys on, WAL journal mode, a 5 second busy timeout, and `synchronous=FULL`.
 Migrations run through sqlx's built-in migrator, which keeps its own
 checksum-protected ledger (an `_sqlx_migrations` table) and refuses to run if
@@ -174,7 +157,7 @@ Schema so far covers:
   a partial unique index enforces that the same address can never be enabled
   under two leaders at once (or twice under one). This does **not** limit how
   many leaders one account follows — v1's whole scope is "one account,
-  multiple leaders" (blueprint section 1), and multiple simultaneously
+  multiple leaders" (`@docs/COPY_ENGINE_BLUEPRINT.md` — “1. Release Position and Non-Negotiable Invariants”), and multiple simultaneously
   enabled leaders is a directly tested case.
 - `leader_events`, `leader_event_observations` — the canonical, immutable
   leader-trade ledger and its raw source observations. `canonical_event_key`
@@ -207,14 +190,13 @@ Schema so far covers:
 
 The database file must live on local block storage, not NFS/SMB — this is a
 single-host, single-writer deployment; see [`EngineLock`](src/engine_lock.rs)
-for the process-level enforcement of "single writer". This covers every table
-blueprint section 6 lists. The Phase 3–5 logic described below has since been
-implemented, but its real order-writing seam remains intentionally unimplemented.
+for process-level enforcement. Live order submission and recovery are described
+in `@README.md` — “Prepared submission and reconciliation (Phase 5)”.
 
 ## Activity ingestion (Phase 2)
 
 The optional `ingest` feature (`polycopy_engine::copytrading::ingest`, implies
-`db`) is the first slice of blueprint section 7: a live connection to
+`db`) is the first slice of `@docs/COPY_ENGINE_BLUEPRINT.md` — “7. Phase 2: Activity-Led Ingestion and Auditing”: a live connection to
 Polymarket's real-time activity firehose, filtered to watched leader
 addresses and written into `leader_events`/`leader_event_observations`.
 
@@ -235,7 +217,7 @@ filters client-side. Both `trades` and `orders_matched` are subscribed
 because the same trade can arrive under either or both.
 
 There is no dedicated trade-ID field in either this payload or the REST
-backfill response below. The reference implementation uses
+backfill response handled by `@src/copytrading/ingest/backfill.rs` (`backfill_leader`). The reference implementation uses
 `transaction_hash` alone as the trade identity; **this project does not**,
 because a single settlement transaction was confirmed live (2026-08-31,
 against real Data API results) to sometimes contain more than one of a
@@ -275,10 +257,9 @@ available field rules that out entirely.
   `occurred_at` as a high-water mark (minus a 30s overlap; canonical-event
   uniqueness absorbs the overlap). Verified live: correctly ingested 499
   distinct events from 500 fetched real activity rows for a real address
-  (the 500th was the duplicate-transaction-hash fill described above,
-  ingested as its own event once the fix above landed).
-  REST observations are durable audit/recovery data only: only a matching
-  Activity WS observation may make the canonical event executable.
+  (the 500th shared a transaction hash with another fill and was ingested
+  separately after canonical-key disambiguation). Current executable-source
+  and deduplication rules are in `@docs/DUAL_ACTIVITY_EXECUTION.md` — “Canonical identity and durable planning”.
 
 One easy-to-miss setup requirement: `rustls` 0.23+ does not select a default
 crypto backend on its own, and without installing one every TLS connect
@@ -294,7 +275,7 @@ first connection attempt (idempotent on every reconnect).
 for each event, either records a `copy_intents` row with `status='pending'`
 or one with `status='rejected'` and a specific reason — it never silently
 skips an event, and it never mutates `position_lots` or sends an order.
-Per blueprint section 8, it deliberately does **not** compute
+Per `@docs/COPY_ENGINE_BLUEPRINT.md` — “8. Phase 3: Transactional Intent Planning”, it deliberately does **not** compute
 `planned_qty`/`planned_price`/tick-rounded limit price/TIF: those depend on
 live account state and market data at execution time, so they are the
 lane's job (Phase 4, not built).
@@ -322,19 +303,20 @@ exercised with hand-built test data, not a real query, is now wired up.
 ## Fixed-lane executor (Phase 4)
 
 The optional `execute` feature (`polycopy_engine::copytrading::execute`,
-implies `db` and `intl_clob`) is `execute_intent`: claim a pending intent
-(compare-and-set to `in_progress` — the single-in-flight guarantee two
-lanes racing the same intent rely on), size and reserve it, submit via a
+implies `db` and `intl_clob`) is `execute_intent`: transition a pending intent
+to `in_progress`, size and reserve it, submit via a
 generic [`OrderSubmitter`](src/copytrading/execute.rs), then finalize the
-receipt into `position_lots`. **`OrderSubmitter` has no real implementation
-anywhere in this crate.** Per this project's own operating rule, the
-assistant that has been building it will never write or run the code that
-places a live order — that boundary is why this trait exists as a seam:
-it lets Phase 4's own logic be built and fully tested now, against a fake
-submitter, without touching anything that could trade. Phase 5 (below)
-extends this same seam to the actual submission and reconciliation layer.
+receipt into `position_lots`. `OrderSubmitter` is the seam for testing this
+accounting logic with fake submissions. The database transition also supports
+resuming an existing `in_progress` intent; it is not an exclusive ownership
+claim. Concurrent intent ownership is provided by `IntentOwner` in
+`@src/copytrading/registry.rs`, as described in `@docs/CONCURRENT_EXECUTION.md` — “Ownership and serialization”. The live execution path uses
+`CopyExecution`, implemented by `IntlClobCopyAdapter`, through the orchestration
+and reconciliation layer in [`@README.md` · Prepared submission and reconciliation (Phase 5)](#prepared-submission-and-reconciliation-phase-5). Live operations follow
+[`@AGENTS.md` · polycopy-engine：代理工作指南](AGENTS.md#polycopy-engine代理工作指南);
+offline tests use fake venues.
 
-Sizing follows blueprint section 9's `sell_all_on_exit` algorithm exactly
+Sizing follows the `sell_all_on_exit` algorithm in `@docs/COPY_ENGINE_BLUEPRINT.md` — “Sell algorithm”
 for `SELL`: `sell_qty = max(0, min(leader_virtual_lot, strict_actual_available
 - reservations_of_other_active_intents))`, with the intent's own reservation
 excluded from that subtraction so a recovery doesn't shrink its original
@@ -365,13 +347,12 @@ paths for a failed balance query and a non-positive sell result.
 ## Prepared submission and reconciliation (Phase 5)
 
 The `execute` feature includes `polycopy_engine::copytrading::reconcile`
-(blueprint section 10): the layer between a sized, reserved intent and the
+(`@docs/COPY_ENGINE_BLUEPRINT.md` — “10. Phase 5: Prepared Submission, Strict Venue API, and Reconciliation”): the layer between a sized, reserved intent and the
 venue. It defines a generic `CopyExecution` trait —
 `position_for_token_strict`, `order_for_receipt`,
-`query_prepared_envelope`, and `submit_exact_envelope`. The `execute` feature
-implements this adapter only for the bounded `copy_run` process. It accepts
+`query_prepared_envelope`, and `submit_exact_envelope`. The live adapter is used by `copy_run` and `copy_persistent`. It accepts
 one persisted envelope and never rebuilds it after a transport error. See
-[`docs/LIVE_PROGRESSION_RUNBOOK.md`](docs/LIVE_PROGRESSION_RUNBOOK.md).
+[`@docs/LIVE_PROGRESSION_RUNBOOK.md` · Persistent execution and optional live-progression runbook](docs/LIVE_PROGRESSION_RUNBOOK.md#persistent-execution-and-optional-live-progression-runbook).
 
 What Phase 5 does implement, and test without ever calling a real venue,
 is the logic around that seam:
@@ -387,7 +368,7 @@ is the logic around that seam:
   query the venue first and can never be resubmitted directly; `accepted`/
   `finalized` route to reconciliation or finalization; `rejected` may
   prepare a new attempt only if the rejection was definitive *and* the
-  retry budget below still allows it; every other status, including an
+  `attempts_in_window` retry budget still allows it; every other status, including an
   indefinite rejection or one the matrix doesn't recognize, is `Blocked`.
 - `attempts_in_window` and the `MAX_ATTEMPTS_PER_WINDOW` /
   `RETRY_WINDOW_SECONDS` constants (5 attempts per 600 seconds) cap how
@@ -397,7 +378,7 @@ is the logic around that seam:
   records a `reconciliation_cases` row in one transaction, so a strict
   venue-query failure or an unresolved submission always produces a
   visible, blocking case rather than silently stalling.
-- Before a future order writer can cross the HTTP boundary, it must call
+- Before the order writer crosses the HTTP boundary, it must call
   `mark_attempt_submitting`, which durably stores the submission timestamp.
   `recover_lost_submission_response` then issues only authenticated
   trade-history reads, accepts an exact persisted `taker_order_id` match, and
@@ -413,7 +394,7 @@ history, and exact partial-fill lot accounting.
 
 ## Squadron, CAG, and Control Tower (Phase 6)
 
-`polycopy_engine::copytrading::control_tower` (blueprint section 11,
+`polycopy_engine::copytrading::control_tower` (`@docs/COPY_ENGINE_BLUEPRINT.md` — “11. Phase 6: Squadron, CAG, and Control Tower”,
 gated by `db` alone — it needs no venue feature) is a read-only status and
 traceability layer. It writes nothing: enabling/disabling a leader and
 updating its policy remain plain `UPDATE` statements a caller runs
@@ -423,7 +404,7 @@ back what already happened.
 - `CopyStrategyStatusShim` always reports `SignalStatus::NoSignal`. DRADIS's
   own Squadron/CAG objects are configuration and read-only status consumers
   that this crate does not link against, vendor, or depend on (see
-  `docs/DRADIS_REFERENCE_BASELINE.md`); this shim is this project's own
+  `@docs/DRADIS_REFERENCE_BASELINE.md` — “DRADIS reference baseline”); this shim is this project's own
   implementation of that contract, and it is always `NoSignal` because the
   copy pipeline's ingest/plan/execute/reconcile modules own signal
   generation and execution end to end.
@@ -451,9 +432,9 @@ linked table.
 
 ## End-to-end verification (Phase 7)
 
-See [`docs/PHASE_7_VERIFICATION.md`](docs/PHASE_7_VERIFICATION.md) for the
+See [`@docs/PHASE_7_VERIFICATION.md` · Phase 7: end-to-end verification](docs/PHASE_7_VERIFICATION.md#phase-7-end-to-end-verification) for the
 full status. Summary: the historical-replay and required-tests portions of
-blueprint section 12 are built (crash-injection, multi-leader interleaved
+`@docs/COPY_ENGINE_BLUEPRINT.md` — “12. Phase 7: End-to-End Verification and Optional Live Diagnostics” are built (crash-injection, multi-leader interleaved
 BUY/SELL, an end-to-end crash-recovery test chaining the real recovery and
 finalize paths together, a new startup check that refuses to run when
 `execution_schedule`'s lane count changed while a non-terminal intent still
@@ -463,4 +444,4 @@ now emits a structured `GHOST_RECORD:` line per run,
 and the new `ghost_drift_report` binary summarizes a log of them for
 mismatches and gaps). A bounded one-leader progression remains a recommended
 operational validation, not a prerequisite for persistent execution; see
-[`docs/LIVE_PROGRESSION_RUNBOOK.md`](docs/LIVE_PROGRESSION_RUNBOOK.md).
+[`@docs/LIVE_PROGRESSION_RUNBOOK.md` · Persistent execution and optional live-progression runbook](docs/LIVE_PROGRESSION_RUNBOOK.md#persistent-execution-and-optional-live-progression-runbook).

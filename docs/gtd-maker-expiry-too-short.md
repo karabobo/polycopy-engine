@@ -1,6 +1,6 @@
 # GTD maker fallback is now 100% non-functional: `GTD_MAKER_EXPIRY` violates the venue's real minimum
 
-**Urgent correction to `docs/gtd-market-end-lookup-bug.md`**, which this repo
+**Urgent correction to `@docs/gtd-market-end-lookup-bug.md` — “Post-only GTD maker retry: `end_date_iso` does not mean what the code assumes”**, which this repo
 already implemented and deployed (commit `ca3186f`, live on production as of
 2026-09-21 15:59 CST). That fix corrected the `end_date_iso` misuse but chose
 a expiry duration that the venue rejects outright. Net effect: the post-only
@@ -93,5 +93,4 @@ field -- is unaffected.
   `"expiration is less than 180 seconds"` -- it should stop appearing
   entirely.
 - Also watch `copy_intents.rejection_reason` for `"unexpected repeated
-  no-FAK rejection after maker fallback selection"` -- per the mechanism
-  above, this should also stop once the GTD attempt can actually succeed.
+  no-FAK rejection after maker fallback selection"` -- per `@docs/gtd-maker-expiry-too-short.md` — “Why the second FAK attempt (and the confusing final rejection) happens too”, this should also stop once the GTD attempt can actually succeed.

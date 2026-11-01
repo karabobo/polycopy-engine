@@ -16,12 +16,12 @@ under the ignored `canary-artifacts/` directory and retain it only according to
 the operational security policy.
 
 The command is `cargo run --locked --features intl_clob --bin canary_probe`;
-see `README.md`'s "Phase 0.5 canary probe" section for its full environment
+see `@README.md` — “Phase 0.5 canary probe (dry run by default)” for its full environment
 variable list. It is a dry run — it builds and signs but never submits —
 unless `POLYCOPY_CANARY_CONFIRM_SUBMIT=yes` is set by the operator in their
 own shell. Nothing else can set that variable. Set
 `POLYCOPY_CANARY_CONFIRM_DUPLICATE=yes` in the same run to also submit a
-second, independently-signed copy of the identical order for Result 2 below.
+second, independently-signed copy of the identical order for `@docs/PHASE_0_5_CANARY_REPORT.md` — “Result 2: byte-identical duplicate submission”.
 
 ## Construction-version attestation
 
@@ -63,7 +63,7 @@ so the result can be attributed to its construction version.
 - Deliberately interrupted client-side response method: not deliberately
   interrupted this run. The submission response was received normally and
   its `order_id` persisted. The immediately-following `GET /data/order/{id}`
-  lookup then failed on its own (see below), which is real, unprompted
+  lookup then failed on its own, providing
   evidence for the same class of problem a genuinely lost response would
   present.
 - Persisted envelope fields used for deterministic lookup: `token_id`,
@@ -85,7 +85,7 @@ so the result can be attributed to its construction version.
     order became findable by ID some time after it matched.
   - At that same later time, `GET /data/orders?asset_id=<token>` (no
     `order_id` filter — the "I don't know the order_id" case) returned
-    **zero orders**, even though the order above unambiguously exists and
+    **zero orders**, even though the submitted order unambiguously exists and
     is matched. This endpoint appears scoped to currently-open/resting
     orders only, not historical/matched ones, regardless of how long has
     passed.
@@ -107,8 +107,7 @@ so the result can be attributed to its construction version.
 
 ## Result 2: byte-identical duplicate submission
 
-**Tested live and answered on 2026-09-01** (see "Live result" below, after
-the earlier attempts that could not reach this step).
+**Tested live and answered on 2026-09-01**; see `@docs/PHASE_0_5_CANARY_REPORT.md` — “Live result (2026-09-01)”.
 
 The necessary precondition — that two independent
 `sign()` calls over one built `SignableOrder` (same salt, cloned before
@@ -151,7 +150,7 @@ retry automatically or on a timer.
 
 - Label: `order-id-verify-2-2026-09-01`. Market: "Will Arsenal FC win on
   2026-08-31?" (EPL, Aston Villa vs. Arsenal), a different market from the
-  original Fed canary and from all three outage-blocked attempts above.
+  original Fed canary and from all three outage-blocked attempts recorded in `@docs/PHASE_0_5_CANARY_REPORT.md` — “Result 2: byte-identical duplicate submission”.
   BUY, `price=0.66`, `size=5`, FAK.
 - First submission: **matched in full.** `order_id
   0x828d2fc088f1c10cb5723b77a59cdf9a53673520b1984fa0309dabe9cc90489e`,
@@ -230,11 +229,10 @@ retry automatically or on a timer.
   order — and it held even for a rejected, zero-fill FAK (the venue clearly
   computes/assigns the ID before or independent of matching, not only after a
   fill). This directly answers, in the positive, the open question in
-  `docs/INTL_CLOB_SDK_BOUNDARY.md` about whether a locally computed
+  `@docs/INTL_CLOB_SDK_BOUNDARY.md` — “Remaining diagnostic question” about whether a locally computed
   signed-envelope identifier matches the venue's own field.
 - What remains open: this run proved equivalence against the
-  order-submission response's `orderID` field for a rejected order. Result 2
-  above's `order-id-verify-2-2026-09-01` run (2026-09-01, same day)
+  order-submission response's `orderID` field for a rejected order. The `order-id-verify-2-2026-09-01` run in `@docs/PHASE_0_5_CANARY_REPORT.md` — “Live result (2026-09-01)” (2026-09-01, same day)
   additionally proved it for a **matched** fill: `expected_order_id` again
   matched `order_id` exactly, this time with `status: Matched, success:
   true`. That closes the practical question of whether this project's
@@ -299,7 +297,7 @@ venue's matched-order submission ID and the authenticated trade-history
 - [x] Receipt fields are sufficient for idempotent fill-delta accounting —
       `making_amount`/`taking_amount` are precise and matched the observed
       balance change exactly, **provided `filled_qty` is read from
-      `taking_amount`, not from the requested `size`** (see Result 3).
+      `taking_amount`, not from the requested `size`** (see `@docs/PHASE_0_5_CANARY_REPORT.md` — “Result 3: receipt fields”).
 - [x] The exact lookup and recovery rule has a regression test.
       `CanaryLookupRecord::{found, not_found, query_failed}` in `canary.rs`
       retains separate records for found, completed-but-empty, and query-failed
@@ -380,7 +378,7 @@ SDK's market builder then encodes the order with `takerAmount = q` and
 venue treats as a regular FAK at limit `L` spending the maker side up
 to `q × L` to obtain exactly `q` taking side. Whether the venue actually
 caps the filled shares at `q` when it matches a better price is exactly
-the empirical question the table below will answer.
+the empirical question recorded in `@docs/PHASE_0_5_CANARY_REPORT.md` — “Results”.
 
 ### Results
 

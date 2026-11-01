@@ -1,9 +1,13 @@
 # Leader 2 strategy redesign: proportional sizing, no per-direction cap, maker-only execution
 
+> Historical handoff: task assignments, done/pending labels and live observations
+> describe the original work. Current implementation and funding records are in
+> `@docs/STATUS.md` — “Implementation records” and “Current funding decision (2026-10-16)”.
+
 **Note**: an earlier version of this doc was written for leader 1 --
 address mix-up on my part (account owner confirmed the target address,
 `0xf3ce251f9c4ae0f3940a9f32de5dd1a1d05b8bc6`, is leader 2, not leader 1).
-The mechanisms below are unchanged (all per-leader-configurable), but the
+The proposed mechanisms are unchanged (all per-leader-configurable), but the
 *why* is corrected: this is leader 2's own confirmed behavior, not a
 statistic borrowed from leader 1's unrelated rejection profile.
 
@@ -13,13 +17,13 @@ by account-owner request (`enabled: false`, applied via `copy_config_apply`,
 verified directly against the live DB: `leader_config` shows
 `(1, 'leader-fixed-5-shares', 0)`). This is a config-only change, already
 live. Leader 2 (`leader2-fixed-5-shares`) remains the only active leader on
-this account; everything below is scoped to leader 2 only.
+this account; this proposal is scoped to leader 2 only.
 
 **Note 3**: this version replaces Part 3's earlier "FOK-first, GTD-maker
 fallback only if FOK fails" proposal. The account owner's latest,
 more complete instruction is simpler and supersedes it: leader 2 should
 submit **only** a GTD/maker order (no taker attempt at all), sized off
-Part 1, with a new rule for choosing its price. See Part 3 below; the old
+Part 1, with a new rule for choosing its price. See `@docs/leader2-strategy-redesign-handoff.md` — “3. Maker-only execution: skip the taker attempt, GTD-maker as the only order, price capped at real-time best ask”; the old
 FOK idea is kept as a non-blocking side note at the end of that section.
 
 Account owner's request, informed directly by leader 2's own real trading
@@ -27,7 +31,7 @@ pattern found this session: of leader 2's ~1758 markets traded in
 September, **400 (22.8%) had both outcome tokens bought** -- a first
 directional bet, then (when the trend reversed) a flip to the opposite
 side, sometimes followed by adding more as that new side's price confirmed
-(see the session's leader2 hedge/pyramid analysis for full trade sequences).
+(The full trade-sequence analysis was not archived in this repository.)
 Today's copy setup can only ever capture the *first* leg of that pattern:
 the account-wide `market_direction_order_locks` mechanism permanently
 blocks any later copy order in the same market+direction, so the flip and
@@ -41,14 +45,14 @@ Five changes requested across this and prior sessions; two already applied
 Applied via `copy_config_apply` against the live DB. No code change.
 Config verified: `leader_policy.max_signal_age_seconds = 30` for
 `leader_id = 2` (leader 1 was also `30`, set in an earlier, separately
--justified pass, before leader 1 was disabled entirely -- see Note 2 above).
+-justified pass, before leader 1 was disabled entirely -- see `@docs/leader2-strategy-redesign-handoff.md` — “Done: leader 1 disabled entirely”).
 
 ## Done: leader 1 disabled entirely
 
 Applied via `copy_config_apply` against the live DB (`enabled: false`,
 leader 2's policy passed through unchanged in the same payload -- the
 declarative apply requires every leader in the JSON, see
-`docs/adr/0001-trading-config-apply-is-declarative.md`). No code change.
+`@docs/adr/0001-trading-config-apply-is-declarative.md` — “Trading Config apply disables any Leader left out of it”). No code change.
 Verified directly: `SELECT id, label, enabled FROM leader_config` ->
 `[(1, 'leader-fixed-5-shares', 0), (2, 'leader2-fixed-5-shares', 1)]`.
 
@@ -56,7 +60,7 @@ Verified directly: `SELECT id, label, enabled FROM leader_config` ->
 
 **Not implementable as a config-only change under today's schema.**
 `leader_policy` currently has exactly two BUY sizing modes
-(`docs/fixed-shares-sizing-handoff.md`): `max_order_shares` (fixed target)
+(`@docs/fixed-shares-sizing-handoff.md` — “Fixed-shares BUY sizing, and same-market balancing: handoff”): `max_order_shares` (fixed target)
 and `max_order_notional` (budget cap, `qty` derived by division). Neither
 is "a ratio of whatever the leader just did." This is a third mode.
 
@@ -87,10 +91,10 @@ the leader's own per-trade amount at least tracks *relative* conviction
 between legs, which flat fixed-shares structurally cannot.
 
 **Interaction with the overfill finding -- now moot for leader 2.**
-`docs/fixed-shares-overfill-and-price-floor.md` established that the FAK
+`@docs/fixed-shares-overfill-and-price-floor.md` — “Why the overfill happens” established that the FAK
 overfill mechanism (venue spends the maker USDC budget regardless of
 construction method, so a favorable price returns more shares than
-signed) applies to *taker* (FAK) orders. Part 3 below removes leader 2's
+signed) applies to *taker* (FAK) orders. The maker-only execution proposal in `@docs/leader2-strategy-redesign-handoff.md` — “3. Maker-only execution: skip the taker attempt, GTD-maker as the only order, price capped at real-time best ask” removes leader 2's
 taker attempt entirely -- every leader 2 BUY becomes a GTD/maker order,
 which this session separately confirmed (via leader 1's own
 `order_attempts`, `attempt_number=2` GTD fills) lands at *exactly* the
@@ -109,7 +113,7 @@ keyed on `(account_id, condition_id, token_id)`, never released. First copy
 order for a given market+outcome, ever, wins; every later signal for that
 exact direction becomes an auditable rejection. This is exactly the
 mechanism that stops us from ever copying leader 2's second and third legs
-in the 400-market hedge/pyramid pattern above -- the migration's own stated
+in the 400-market hedge/pyramid pattern recorded in this proposal's introduction -- the migration's own stated
 purpose ("a copy of YES must not silently prohibit a later copy of NO")
 already lets the *opposite*-side flip through; what's blocked is a *second*
 add on the side already held (e.g. the third line of the `0x33a11cce...`
@@ -122,7 +126,7 @@ today).
 `balance_within_market`: default `false`, every existing leader
 unaffected) and skip the `market_direction_order_locks` check in
 `plan.rs` when the triggering event's leader has it set, rather than
-deleting the mechanism. Leader 1 is disabled entirely (Note 2 above), so
+deleting the mechanism. Leader 1 is disabled entirely (see `@docs/leader2-strategy-redesign-handoff.md` — “Done: leader 1 disabled entirely”), so
 this is moot for it either way, but the flag stays leader-scoped rather
 than global in case leader 1 (or a future leader) is ever re-enabled.
 
@@ -217,13 +221,13 @@ leader-derived price, when the ask is lower.** `decision.limit_price` is
 BUY *ceiling* (`execute.rs:419-431`, `apply_tolerance` at
 `execute.rs:715-737` -- confirmed this only ever raises the price above
 `event_price`, never lowers it; the symmetric floor proposed as "Fix 2" in
-`docs/fixed-shares-overfill-and-price-floor.md` is still unimplemented and,
-per Part 1's note above, no longer needed for leader 2 once this ships).
+`@docs/fixed-shares-overfill-and-price-floor.md` — “Fix 2 (the only one left): a symmetric price floor” is still unimplemented and,
+per `@docs/leader2-strategy-redesign-handoff.md` — “1. Proportional sizing: size = leader's own trade size x 1/5”, no longer needed for leader 2 once this ships).
 For a maker-only leader, fetch the current top-of-book ask immediately
 before submission and use it instead when it's more favorable:
 
 ```
-best_ask = fetch current lowest ask for decision.token_id   // new small helper, see below
+best_ask = fetch current lowest ask for decision.token_id   // new order-book helper described in the accompanying prose
 maker_price = if best_ask < decision.limit_price { best_ask } else { decision.limit_price }
 ```
 
@@ -307,7 +311,7 @@ shouldn't block shipping this.
   single level) and for the `maker_price = min(decision.limit_price,
   best_ask)` selection logic, including the order-book-fetch-failure case
   (should fail closed via `reject_pre_submit_intent`, per the decision
-  above -- test that it does, not that it silently falls back).
+  in `@docs/leader2-strategy-redesign-handoff.md` — “3. Maker-only execution: skip the taker attempt, GTD-maker as the only order, price capped at real-time best ask”; test this rejection rather than a silent fallback).
 - `cargo test --all-features --locked` and
   `cargo clippy --all-targets --all-features --locked -- -D warnings` stay
   green throughout.

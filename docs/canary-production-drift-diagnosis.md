@@ -43,7 +43,7 @@ cover the current construction version without a new attested canary.
 Originally, nothing tracked "which commit was the last passing canary run
 validated against," nor whether signing/order construction had changed:
 
-- `docs/PHASE_0_5_CANARY_REPORT.md` records dates (2026-08-31 through
+- `@docs/PHASE_0_5_CANARY_REPORT.md` — “Phase 0.5 CLOB submission-safety canary” records dates (2026-08-31 through
   2026-09-02) and one unrelated commit hash (cited for a different patch,
   not the gate decision itself). Its "Decision: passed" line is not tied
   to any commit SHA.
@@ -79,7 +79,7 @@ builder is reached.
 
 **C. Track what a canary covers — implemented for new runs.** Each new
 `spec.json` stores the build Git commit and a construction-source fingerprint.
-`PHASE_0_5_CANARY_REPORT.md` now requires both values for a new live BUY
+`@docs/PHASE_0_5_CANARY_REPORT.md` — “Construction-version attestation” requires both values for a new live BUY
 canary. Historical records deserialize explicitly as `unknown`, so they cannot
 silently appear current.
 
@@ -91,8 +91,8 @@ the BUY-construction rewrite has settled.
 
 Building a friendlier wrapper around `canary_probe` (streamlining the
 env-var setup / dry-run / confirm-submit / confirm-duplicate sequence,
-which is legitimately tedious today — see `canary_probe.rs`'s and
-`canary_run.rs`'s current env-var-only, no-TTY-prompt design) is good,
+see `@src/bin/canary_probe.rs` and `@src/canary_run.rs` for the
+current environment-variable interface) is good,
 worthwhile tooling work and doesn't touch signing/submission logic at all. It
 must continue to preserve the independent construction contract, provenance
-record, and explicit human submission gate implemented above.
+record, and explicit human submission gate described in `@docs/canary-production-drift-diagnosis.md` — “Resolution and remaining option”.

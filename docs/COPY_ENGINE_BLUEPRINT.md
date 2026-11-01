@@ -1,13 +1,14 @@
-# DRADIS Copy Engine Blueprint
+# Polycopy Engine Blueprint
 
 **Status:** implementation specification; persistent execution is controlled by runtime safeguards
 **Scope:** one account, multiple leaders, leader-specific policy, Polymarket Intl CLOB
 **Out of scope:** pm-robot integration, automated leader import, paper trading, multi-instance HA,
 generic multi-venue support, and proportional leader exits in the first release.
 
-This document is the repository source of truth for the PolyHermes-to-DRADIS copy
-engine rebuild. It replaces external planning artifacts. `pm-robot` remains a
-research product; it neither starts this engine nor changes its configuration.
+This document specifies the copy engine's architecture and financial invariants.
+Development workflow and operation permissions are maintained in
+[`@AGENTS.md` · polycopy-engine：代理工作指南](../AGENTS.md#polycopy-engine代理工作指南); current work and releases are recorded in
+[`@docs/STATUS.md` · Work status](STATUS.md#work-status) and [`@RELEASES.md` · Production releases](../RELEASES.md#production-releases).
 
 ## 1. Release Position and Non-Negotiable Invariants
 
@@ -54,10 +55,9 @@ not prerequisites for starting persistent execution.
 These are implementation constraints, not hypotheses.
 
 The fixed audit reference is recorded in
-[`DRADIS_REFERENCE_BASELINE.md`](DRADIS_REFERENCE_BASELINE.md). This project is
-an independent implementation: it does not vendor or build against DRADIS, and
-it does not preserve DRADIS Git history. Official Polymarket documentation and
-the Phase 0.5 canary remain the authority for CLOB behavior.
+[`@docs/DRADIS_REFERENCE_BASELINE.md` · Fixed reference](DRADIS_REFERENCE_BASELINE.md#fixed-reference). The venue paths and findings in this section refer to that revision. Official Polymarket
+documentation, SDK behavior and relevant verification evidence guide the
+current CLOB adapter.
 
 - `src/venues/intl/orders.rs` builds order salt and timestamp from wall-clock
   time, then signs the full EIP-712 order. Rebuilding a logical order therefore
@@ -126,10 +126,9 @@ Only a venue receipt can finalize that intent automatically; otherwise it is
 
 ### Work
 
-- Pin the DRADIS audit reference in `DRADIS_REFERENCE_BASELINE.md`; do not track
-  upstream `main` and do not import DRADIS source or history.
+- Record the inspected revision and venue findings in `@docs/DRADIS_REFERENCE_BASELINE.md` — “DRADIS reference baseline”.
 - Create a dedicated, strict Polymarket Intl CLOB adapter from official SDK and
-  venue evidence. It must not reuse DRADIS's permissive `Execution` trait.
+  venue evidence, preserving typed query errors and exact fill accounting.
 - Ensure the adapter records actual `matched_shares` as filled quantity, never
   the requested quantity. Keep requested, accepted, and filled quantities
   distinct from the first adapter boundary.
@@ -178,8 +177,8 @@ future implementation work.
 ## 6. Phase 1: Account Model, Connection Policy, and Schema
 
 Create `src/copytrading/` with `leader.rs`, `event.rs`, and a standalone
-versioned migration module. It must not reuse DRADIS's error-suppressed
-`ALTER TABLE` pattern.
+versioned migration module. Migration errors must propagate rather than be
+suppressed.
 
 ### Connection and migration rules
 
@@ -257,7 +256,7 @@ Implement `copytrading/ingest/{activity_ws,onchain_ws,backfill,normalize}.rs`.
 - Activity WS and Activity REST can both trigger execution through one canonical
   event and one intent per account/event. A matching observation from the other
   source confirms the existing event; it never submits a second order. On-chain
-  data remains confirmation-only. See `docs/DUAL_ACTIVITY_EXECUTION.md`.
+  data remains confirmation-only. See `@docs/DUAL_ACTIVITY_EXECUTION.md` — “Canonical identity and durable planning”.
 - On-chain WS writes audit observations and confirms existing events only. It
   never creates an additional `leader_event`.
 - Address resolution uses an `ArcSwap<HashMap<normalized_address, leader_id>>`.

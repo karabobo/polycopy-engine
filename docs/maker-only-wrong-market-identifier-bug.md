@@ -72,8 +72,8 @@ error(404 Not Found) making GET call to /markets/<token_id> with
 The venue 404s because a decimal token id was sent to a path that expects
 a hex condition id -- this is not a flaky-network repeat of the earlier
 `intl_clob` test flake, and not the same class of bug as either of the two
-GTD fixes shipped earlier this session (`docs/gtd-market-end-lookup-bug.md`,
-`docs/gtd-maker-expiry-too-short.md` -- both of those were about *which
+GTD fixes shipped earlier this session (`@docs/gtd-market-end-lookup-bug.md` — “Post-only GTD maker retry: `end_date_iso` does not mean what the code assumes”,
+`@docs/gtd-maker-expiry-too-short.md` — “GTD maker fallback is now 100% non-functional: `GTD_MAKER_EXPIRY` violates the venue's real minimum” -- both of those were about *which
 fields of a correctly-identified market* to trust, not about *which
 identifier* to look the market up by).
 
@@ -113,7 +113,7 @@ just need to pass `&claimed.condition_id` through:
   here too, no new plumbing needed to get it into scope.
 
 No other call site of `prepare_maker_only_envelope` exists (grep confirms
-exactly two, matching the two listed above).
+exactly two, both in `@docs/maker-only-wrong-market-identifier-bug.md` — “Root cause”).
 
 ## Verification
 
@@ -129,7 +129,7 @@ exactly two, matching the two listed above).
   not the seeded `token_id`) so this class of bug can't reappear silently.
 - Add a small regression test that seeds a `ClaimedIntent` whose
   `condition_id` and `token_id` are deliberately different-looking strings
-  (like the real production pair above -- one hex, one decimal) and asserts
+  (like the hex/decimal pair in `@docs/maker-only-wrong-market-identifier-bug.md` — “Real production evidence”) and asserts
   `prepare_maker_only_envelope` is invoked with the `condition_id` one.
 - After the fix, `cargo test --all-features --locked` and
   `cargo clippy --all-targets --all-features --locked -- -D warnings` stay

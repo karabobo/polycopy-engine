@@ -1,14 +1,10 @@
 # DRADIS reference baseline
 
-## Decision
+## Historical context
 
-`polycopy-engine` is an independent implementation. It does **not** vendor,
-fork, link to, or inherit Git history from DRADIS. It will implement its own
-strict Polymarket Intl CLOB adapter using official venue documentation and SDK
-evidence.
-
-DRADIS is retained only as an auditable reference for venue behaviors and known
-failure modes. No DRADIS source file may be copied into this repository.
+This file records the DRADIS revision inspected during the initial venue audit.
+It explains the origin of the fill-accounting and strict-query regression cases;
+current development and operation rules are in [`@AGENTS.md` · polycopy-engine：代理工作指南](../AGENTS.md#polycopy-engine代理工作指南).
 
 ## Fixed reference
 
@@ -27,11 +23,9 @@ quantity instead. The independent adapter must retain requested, accepted, and
 filled quantities as separate values and prove the behavior with its own
 tests before it can submit any order.
 
-## Change control
+## Using this reference
 
-- Never update this reference merely because upstream `main` moves.
-- A reference upgrade requires a reviewed change to this file, the reason for
-  the upgrade, and revalidation of every recorded venue behavior that affects
-  financial correctness.
-- A DRADIS reference may inform a test case, but official Polymarket
-  documentation and observed canary evidence control the implementation.
+The commit in `@docs/DRADIS_REFERENCE_BASELINE.md` — “Fixed reference” identifies the historical audit, rather than a dependency to
+keep synchronized with upstream. Record later audits with their own revision
+and evidence. Use official Polymarket documentation, SDK behavior and relevant
+verification evidence when changing the adapter.
