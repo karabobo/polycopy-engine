@@ -4,9 +4,9 @@ Iteration: consolidate panel documentation and remove obsolete project-origin te
 Repository records migrated on 2026-10-23. Latest deployment check: 2026-11-03.
 项目采用多服务器独立部署，以下状态分别对应各台服务器。
 `47.238.228.42`（`ali-47`）运行 `0998c23`，已于 2026-11-03 02:20 CST 部署资金确认修复并恢复原跟单状态；
-`8.220.180.39`（`aliyun-8-220-180-39`）已停机归档。
+`8.220.180.39`（`aliyun-8-220-180-39`）已安装 `62583fc` 并新建账本，旧 Leader 全部禁用，服务停止；新 Leader 策略配置待完成。
 详见 `@RELEASES.md` — “47.238.228.42 FUND-11 资金确认修复 — 2026-11-03 02:20 CST”及
-`@RELEASES.md` — “8.220.180.39 停机与本地归档 — 2026-11-02 04:15 CST”。
+`@RELEASES.md` — “8.220.180.39 最新版安装与新账本 — 2026-11-03 02:50 CST”。
 
 The coordinator assigns tasks here. Update the corresponding row on assignment,
 substantive blocking/unblocking, merge completion or cancellation; keep ongoing
@@ -17,6 +17,8 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 
 | ID | Task / completion evidence | State | Owner | Branch / PR | Relevant reference / ADR |
 |---|---|---|---|---|---|
+| OPS-08 | 8.220.180.39 安装最新 main，原账户使用新账本 | 已安装 62583fc；本地构建及 13 个程序校验通过，schema 40，新账本无交易记录，旧账本未变。旧 Leader 全部禁用，服务保持停止；新策略见 CONFIG-05 | Codex | `codex/deploy-8-latest` | `@RELEASES.md` — “8.220.180.39 最新版安装与新账本 — 2026-11-03 02:50 CST” |
+| CONFIG-05 | 8.220.180.39 新 Leader：FAK 优先、GTD 一小时、固定 5 USDC、严格 2% 滑点 | 新 Leader 已指定；去重范围、信号时效及累计限额待用户选择。现行版本缺少一小时期限配置，价格步长取整也需核验严格滑点上限。尚未启用新策略 | Codex | `codex/deploy-8-latest` | `@docs/LEADER_ORDER_EXPIRY.md` — “配置” |
 | FUND-11 | 修复 GTD 互补代币成交漏查造成的资金重复扣留 | PR #38 已合并 main；本地构建 0998c23 并部署，3 笔历史占用合计 26.448 USDC 已由后台确认及后续快照全部覆盖；配置不变，跟单已恢复。4 项回归、完整 972 项测试及严格 Clippy 通过；CI 复核见发布记录 | Codex | [PR #38](https://github.com/karabobo/polycopy-engine/pull/38) | `@docs/VENUE_CASH_CACHE_IMPLEMENTATION.md` — “GTD 互补代币成交与资金确认（FUND-11）” |
 | PERF-08 | 规划与派发解耦、短批次规划及积压持续唤醒 | PR #37 已合并 main，b33f988 已部署至 47.238.228.42；PR/main CI 全通过，13 个程序校验通过；无迁移，配置未变；2026-11-03 01:30 CST 启动、缓存就绪后恢复跟单，运行核验通过；延迟改善待自然样本验证 | Codex | [PR #37](https://github.com/karabobo/polycopy-engine/pull/37) | `@docs/CONCURRENT_EXECUTION.md` — “规划与派发解耦（PERF-08）”；`@RELEASES.md` — “47.238.228.42 PERF-08 部署（保留调查暂停） — 2026-11-03 01:20 CST” |
 | OPS-06 | 核对 47.238.228.42 的独立部署状态 | 已完成：f6079a6，13 个程序校验通过；引擎及通知运行，交易开启，单通道、schema 38；缓存持续刷新，订单尝试全部终态。与远端 main 仅文档差异；现有远程部署脚本仍固定指向 8.220.180.39，已明确标注 | Codex | | [`@RELEASES.md` · 47.238.228.42 部署状态核对 — 2026-11-02 04:27 CST](RELEASES.md#4723822842-部署状态核对--2026-11-02-0427-cst) |

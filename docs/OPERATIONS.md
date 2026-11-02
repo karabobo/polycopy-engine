@@ -10,10 +10,10 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `0998c23`，schema 40；2026-11-03 02:20 CST 部署 FUND-11 并恢复原跟单状态；历史重复占用已解除，配置未变 |
-| `8.220.180.39` | `aliyun-8-220-180-39` | 服务已停止，已备份归档及清理历史构建 |
+| `8.220.180.39` | `aliyun-8-220-180-39` | `62583fc`，新账本 schema 40，旧 Leader 全部禁用；服务停止，新策略待配置 |
 
 核验详情见 `@RELEASES.md` — “47.238.228.42 FUND-11 资金确认修复 — 2026-11-03 02:20 CST”和
-`@RELEASES.md` — “8.220.180.39 停机与本地归档 — 2026-11-02 04:15 CST”。
+`@RELEASES.md` — “8.220.180.39 最新版安装与新账本 — 2026-11-03 02:50 CST”。
 
 本页通用 SSH 命令使用显式选择的 `TARGET_HOST`，例如：
 
@@ -34,7 +34,7 @@ export TARGET_HOST=ali-47  # 选择 47.238.228.42；另一台使用 aliyun-8-220
 | Binaries | `/opt/polycopy-engine/current/target/release/` |
 | Public environment | `/etc/polycopy-engine/persistent-public.env` |
 | Credentials | `/etc/polycopy-engine/credentials/` (systemd `LoadCredential`, root-only) |
-| Database | `/var/lib/polycopy-engine/polycopy.sqlite` |
+| Database | 以目标服务器 `persistent-public.env` 的 `POLYCOPY_DB_PATH` 为准；8.220.180.39 新账本为 `polycopy-20261103.sqlite`，旧 `polycopy.sqlite` 归档保留 |
 | Backups | `/var/lib/polycopy-engine/backups/` |
 
 **Services:**

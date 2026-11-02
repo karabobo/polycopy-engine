@@ -13,6 +13,16 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 8.220.180.39 最新版安装与新账本 — 2026-11-03 02:50 CST
+
+- 按用户要求部署本轮核对的最新 main `62583fcea1111e6d3282fa65935caa5b25b79643`；[该提交 CI](https://github.com/karabobo/polycopy-engine/actions/runs/41501595850) 全通过。包含 FUND-11 资金确认修复、PERF-08 规划与派发改进及此前金额分档、市场结束期限支持。
+- 全部构建在本地完成；13 个 Linux x86_64／glibc 2.35 程序的校验和、远端动态库和无参数 `lock_probe` 探针通过。发布包 SHA-256：`425a8d9bd7cf32d51d9ac9a4f45e8b176d2940221a506227991ffa126fdfbbd1`；`current` 已原子切换，旧 `9d39bc7` 发布目录保留。
+- 沿用原账户及凭证，新建 `/var/lib/polycopy-engine/polycopy-20261103.sqlite`（schema 40）；原 `/var/lib/polycopy-engine/polycopy.sqlite` 继续保留，全部数据库表指纹未变。写前一致性备份 `polycopy-20261102T184551Z-pre-new-ledger-62583fc.sqlite` 完整性通过，配置与 systemd 单元同时归档。
+- 最初以原配置完成新账本初始化，保留暂停进行加载及认证核验：PID 574078、自动重启 0，资金缓存序号 7、快照年龄 1949ms。其后按用户“不用老的leader”的补充要求，使用 `copy_config_apply` 将旧 Leader 全部禁用；未创建交易意图、订单、成交或持仓记录。
+- 最终核验：启用 Leader 0、paused=1，全部六个项目服务／定时器停止。用户已指定新的跟随对象及 FAK 优先、GTD 一小时、固定 5 USDC、最高 2% 滑点要求；去重范围、信号时效与累计限额待确认。当前版本仅支持默认约 200 秒或市场结束期限，且价格步长取整须单独核验严格滑点上限，新策略尚未配置完成。
+- 主服务、对账和通知读取新账本路径；通知使用新的 `polycopy-engine-notify-20261103` 状态目录，盘口采样使用 `samples-20261103.sqlite`，原通知游标和采样数据保留。新增 systemd drop-in 的语法校验通过；没有启动通知、采样或真实跟单。
+- 服务器操作记录及配置归档：`/var/lib/polycopy-engine/deployments/main-62583fc-new-ledger/`；本地匿名核验：`/Users/karabobo/.local/share/polycopy-observations/8.220.180.39/main-62583fc-new-ledger/`；本地产物：`/Users/karabobo/.local/share/polycopy-artifacts/62583fc-8-latest/`。旧账本未迁移，既有本地原始备份保留。
+
 ## 47.238.228.42 FUND-11 资金确认修复 — 2026-11-03 02:20 CST
 
 - [PR #38](https://github.com/karabobo/polycopy-engine/pull/38) 在 [PR CI](https://github.com/karabobo/polycopy-engine/actions/runs/41497873323) 全通过后快进合并 main，部署提交 `0998c23d8237becb8c2335845575d8b90b7218fc`。本地完整 972 项 Rust 测试、严格 Clippy 通过；全仓格式检查存在既有差异，新增测试已格式化。
