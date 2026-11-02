@@ -5,7 +5,7 @@
 项目支持多服务器独立部署，每个部署使用各自的配置、账本、服务及版本目录。
 目前已核验：`47.238.228.42`（`ali-47`）正在运行；`8.220.180.39` 已停机归档。
 主机与命令目标见 `@docs/OPERATIONS.md` — “服务器与命令目标”，核验记录见
-`@RELEASES.md` — “47.238.228.42 金额分档功能部署（配置未启用） — 2026-11-02 06:24 CST”。
+`@RELEASES.md` — “47.238.228.42 FUND-11 资金确认修复 — 2026-11-03 02:20 CST”。
 本页现有 `deploy/` 远程脚本仍固定连接服务器 `8.220.180.39`。
 
 Each deployment runs on its selected execution server. Local development
@@ -24,7 +24,7 @@ Production paths on the execution server's local block storage:
 
 ```text
 /opt/polycopy-engine/
-  releases/<immutable-git-commit>/   source archive and verified binaries
+  releases/<immutable-git-commit>/   verified binaries and checksum manifest
   current -> releases/<commit>       atomically selected release
 /etc/polycopy-engine/                root-only configuration; never in Git
 /var/lib/polycopy-engine/             future SQLite database and lock file
@@ -44,43 +44,21 @@ needs read access to the source secrets.
 
 ## Release procedure
 
-The execution server needs an isolated Rust stable toolchain once, before its
-first source build. On Ubuntu 24.04, the distribution owns `/usr/bin/rustup`
-and its proxy launchers; the script verifies that the resolved Cargo binary is
-under the project-owned toolchain and keeps its build cache there rather than
-under root's home directory. It also forces Cargo and every build script to use
-that same resolved `rustc`, rather than an unrelated compiler that may appear
-earlier in root's `PATH`:
+生产发布在本地构建 Linux x86-64 程序；服务器不编译源码，也不需要 Rust 工具链。
+从通过 CI 并合并 main 的提交导出源码，使用 `deploy/local-linux-build.sh`
+生成完整发布包，再上传到选定服务器的新版本目录。
 
-```sh
-deploy/bootstrap-rust-toolchain.sh
-```
+命令、构建依赖、目标选择、校验和及启动核验步骤统一见
+`@docs/OPERATIONS.md` — “Deploy a release”和“Local Linux artifact upload (FUND-10)”。
+上传不会切换版本或启动服务；校验通过后再原子切换 `current`，核验配置及资金缓存，
+并保持部署前的运行或暂停状态。各服务器使用各自的配置、账本和备份。
 
-It installs no service and does not receive source code, credentials, database
-files, or runtime data. The toolchain setup is separate from a release so a
-failed compiler download cannot change `current`.
-
-From a clean local Git worktree, set the SSH host alias only in the invoking
-shell and run:
-
-```sh
-deploy/remote-release.sh
-```
-
-The release script refuses a dirty worktree, exports exactly one committed
-source tree with `git archive`, creates a new immutable remote directory, and
-builds all features remotely. It never copies `.git`, credentials, databases,
-runtime evidence, or artifacts. It does not start, restart, enable, or install
-a service. A failed build remains non-current for diagnosis; do not delete it
-until the cause has been recorded.
-
-The `current` symlink is changed only after the remote build succeeds. It does
-not start, restart, enable, or reload a unit, so changing it cannot send an
-order.
+`deploy/bootstrap-rust-toolchain.sh` 与 `deploy/remote-release.sh` 保留为
+固定指向 `8.220.180.39` 的旧远程构建工具，不用于当前发布流程。
 
 ## Read-only GHOST unit
 
-After one remote release has built successfully, install the intentionally
+After a verified release has been uploaded, install the intentionally
 disabled unit:
 
 ```sh
@@ -144,9 +122,9 @@ see `@docs/LIVE_PROGRESSION_RUNBOOK.md` — “Persistent runtime configuration�
 for transient crashes; systemd is configured not to restart after lock,
 configuration, fuse, recovery, or rolling-budget safe-stop exit codes.
 
-All deployment scripts are hard-locked to the SSH alias
-`aliyun-8-220-180-39` and use key-only, strict-host-key SSH options. Supplying
-a different `POLYCOPY_DEPLOY_HOST` is rejected.
+旧远程构建及单元安装脚本固定使用 SSH 别名 `aliyun-8-220-180-39`，
+设置其他 `POLYCOPY_DEPLOY_HOST` 会被拒绝。本地构建产物的多服务器上传使用
+`@docs/OPERATIONS.md` — “Local Linux artifact upload (FUND-10)”中的显式目标命令。
 
 ## Phase 0.5 signing dry run
 

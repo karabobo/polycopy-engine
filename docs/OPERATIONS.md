@@ -9,10 +9,10 @@ Production commands; authorization and pause handling follow
 
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
-| `47.238.228.42` | `ali-47` | `b33f988`，schema 40；PERF-08 已运行，2026-11-03 01:30 CST 恢复跟单；leader1 至市场结束，金额分档未启用 |
+| `47.238.228.42` | `ali-47` | `0998c23`，schema 40；2026-11-03 02:20 CST 部署 FUND-11 并恢复原跟单状态；历史重复占用已解除，配置未变 |
 | `8.220.180.39` | `aliyun-8-220-180-39` | 服务已停止，已备份归档及清理历史构建 |
 
-核验详情见 `@RELEASES.md` — “47.238.228.42 PERF-08 启动并恢复跟单 — 2026-11-03 01:30 CST”和
+核验详情见 `@RELEASES.md` — “47.238.228.42 FUND-11 资金确认修复 — 2026-11-03 02:20 CST”和
 `@RELEASES.md` — “8.220.180.39 停机与本地归档 — 2026-11-02 04:15 CST”。
 
 本页通用 SSH 命令使用显式选择的 `TARGET_HOST`，例如：
@@ -233,42 +233,19 @@ Activation order:
 
 ## Deploy a release
 
-本节本地部署脚本的目标仍为`8.220.180.39`。
+默认在本地构建 Linux 发布程序，服务器不编译源码。
 
-1. **Releases with a migration:** take a backup first (see [`@docs/OPERATIONS.md` · Backups](#backups)).
-2. **Build and switch `current`:** about 9–10 minutes. The script prints the release path when it finishes.
-   ```bash
-   deploy/remote-release.sh <commit>
-   ```
-3. **Restart after the configuration, migration and recovery checks pass.**
-   Preserve existing pause/fuse state; for a paused installation, follow the
-   paused-startup procedure in `@docs/OPERATIONS.md` — “Local Linux artifact upload (FUND-10)”. When restarting:
-   ```bash
-   ssh aliyun-8-220-180-39 systemctl restart polycopy-engine-persistent
-   ```
-   Then confirm that the running binary is the new release:
-   ```bash
-   ssh aliyun-8-220-180-39 'readlink /proc/$(systemctl show -p MainPID --value polycopy-engine-persistent)/exe'
-   ```
-4. **If `tools/notify` or the notify unit changed:**
-   ```bash
-   deploy/install-notify-unit.sh
-   ```
-   ```bash
-   ssh aliyun-8-220-180-39 systemctl restart polycopy-engine-notify
-   ```
-5. **Record the release:** add it to `@RELEASES.md` — “Production releases” and tag it `prod-YYYYMMDD-<short-hash>`.
+1. 确认待发布提交已合并 main 且 CI 通过，按 `@docs/OPERATIONS.md` — “Local Linux artifact upload (FUND-10)”在本地构建、核验并上传到明确选择的服务器。
+2. 备份数据库和配置，记录配置指纹；暂停新任务并等待在途操作结束，然后停止主引擎。原有熔断或对账事项按对应恢复流程处理。
+3. 核对上传产物的校验和、动态库依赖及安全探针；持引擎锁原子切换 `current`，保留旧版本和备份。迁移只按发布版本的实际需求执行。
+4. 启动服务，在暂停状态核验新进程的可执行文件、资金缓存及账本状态。部署前运行中的服务在核验通过后恢复原状态；部署前已暂停的服务保留暂停。
+5. 对比配置指纹，在 `@RELEASES.md` — “Production releases”记录结果，并创建本地标签 `prod-YYYYMMDD-<short-hash>`。只有通知程序或其单元变更时才更新、重启通知服务。
 
-**If ssh drops during the build:**
-- The server-side `cargo build` usually finishes anyway.
-- Verify the binaries in the new release directory before switching `current` by hand:
-  ```bash
-  ln -s /opt/polycopy-engine/releases/<full> /opt/polycopy-engine/current.new && mv -Tf /opt/polycopy-engine/current.new /opt/polycopy-engine/current
-  ```
-- Use the same startup and recovery checks as step 3.
+上传中断不会改变 `current`；先检查失败目录和上传记录，不能覆盖已有版本目录。
+`deploy/remote-release.sh` 是固定指向旧服务器的远程编译工具，不用于默认发布。
 
 **Rollback:** first verify that the previous binary supports the current schema.
-For a compatible schema, switch `current` to the previous release and apply the startup checks in step 3. A migration requires a recovery plan that preserves
+For a compatible schema, switch `current` to the previous release and apply the startup checks in step 4. A migration requires a recovery plan that preserves
 subsequent trades; do not overwrite newer ledger data with a pre-release backup.
 
 ## Backups
@@ -353,8 +330,8 @@ for the distinction between matched cash evidence and release authority.
 
 ## Opt-in cash cutover (migration 0034)
 
-`47.238.228.42` 已安装 `887b0b7`；账户未登记共享资金，现金切换未启用。
-详见 `@RELEASES.md` — “47.238.228.42 部署状态核对 — 2026-11-02 04:27 CST”。
+`47.238.228.42` 的账户未登记共享资金，现金切换未启用；使用交易所资金缓存。
+详见 `@RELEASES.md` — “47.238.228.42 FUND-11 资金确认修复 — 2026-11-03 02:20 CST”。
 
 This is the FUND-06 alternative to a global historical cash bootstrap, with the
 same engine lock, account binding and independent safety gates. It does not
@@ -390,26 +367,50 @@ existing financial reconciliation/rollback procedure, not just a binary switch.
 
 ## Local Linux artifact upload (FUND-10)
 
-本节上传脚本的固定目标仍为`8.220.180.39`。
+以下命令在本地执行。构建机需要 Rust 的 `x86_64-unknown-linux-gnu` 目标、
+`cargo-zigbuild`、Zig 和 `llvm-objdump`；macOS 可用
+`export LLVM_OBJDUMP="$(xcrun --find llvm-objdump)"` 指定检查工具。
+服务器只需要运行时依赖，不需要安装 Rust、Cargo 或 Zig。
 
-Build with `deploy/local-linux-build.sh <reviewed-full-commit> <absolute-output-dir>`.
-The build checks ELF architecture, required glibc symbol versions and the commit
-carrier. Check dynamic dependencies against the target host and run the Linux
-probe described in this section.
-
-Before uploading, validate the exact artifact bundle locally:
+从干净的 main 检出构建已通过 CI 的确切提交：
 
 ```sh
-python3 deploy/upload-linux-release.py <absolute-output-dir> --check-only
+RELEASE_COMMIT=$(git rev-parse HEAD)
+BUILD_DIR="$PWD/../polycopy-linux-build/$RELEASE_COMMIT"
+bash deploy/local-linux-build.sh "$RELEASE_COMMIT" "$BUILD_DIR"
+python3 deploy/upload-linux-release.py "$BUILD_DIR" --check-only
 ```
 
-Omit `--check-only` to upload to the
-fixed execution host. The uploader saves `COMMIT` and `SHA256SUMS` at the release
-root and the 13 binaries under `target/release`. It atomically creates a new
-`releases/<full-commit>` directory and refuses an existing directory (including
-an incomplete prior upload). It never overwrites/deletes a release, switches
-`current`, starts services, changes configuration or touches the database.
-Failed uploads remain for diagnosis; do not bypass the existing-directory check.
+构建脚本使用该提交的 `git archive`，编译全部功能，并检查 Linux x86-64 ELF、
+glibc 版本要求、提交标记及 13 个程序的 SHA256。产物目录在仓库外。
+
+上传时显式指定目标，例如 47.238.228.42 使用 `ali-47`。现有上传脚本的直接
+执行入口仍固定指向 `aliyun-8-220-180-39`；多服务器发布使用同一模块的打包与
+远端校验函数，明确传入 SSH 目标：
+
+```sh
+TARGET_HOST=ali-47
+python3 - "$BUILD_DIR" "$TARGET_HOST" <<'PYUPLOAD'
+import importlib.util
+import subprocess
+import sys
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location(
+    "release_upload", Path("deploy/upload-linux-release.py").resolve())
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+archive, commit = module.prepare(sys.argv[1])
+subprocess.run([
+    "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+    "-o", "ConnectTimeout=15", sys.argv[2], module.remote_command(commit),
+], input=archive, check=True)
+PYUPLOAD
+```
+
+上传将 `COMMIT`、`SHA256SUMS` 和 `target/release/` 下的 13 个程序写入新的
+`releases/<full-commit>` 目录。已有目录（包括未完成的上传）会被拒绝覆盖。
+上传不切换 `current`，不启动服务，不修改配置或数据库。
 
 The remote check verifies all checksums and invokes **only `lock_probe` with no
 arguments**, in an empty environment. Its reviewed entry point prints

@@ -3,16 +3,27 @@
 Newest first. Times are Asia/Shanghai (CST).
 
 项目支持多服务器独立部署，版本、服务、配置、账本和备份按服务器分别记录。
-下列 `deploy/` 远程脚本目前固定连接 `8.220.180.39`，尚未支持选择其他部署目标。
+生产程序默认在本地构建，服务器只接收及校验产物、切换版本并运行服务。
+发布流程及显式目标选择见 `@docs/OPERATIONS.md` — “Deploy a release”和
+“Local Linux artifact upload (FUND-10)”。每次发布先保存目标服务器的数据库和配置备份，
+完成后核验实际版本、配置指纹、资金缓存及运行状态。
 
-**Deploy steps**, performed within the authorization defined in [`@AGENTS.md` · polycopy-engine：代理工作指南](AGENTS.md#polycopy-engine代理工作指南):
-1. `deploy/remote-release.sh <commit>` builds on the server and switches `current`.
-2. If startup is authorized and recovery gates are clear, run `systemctl restart polycopy-engine-persistent`; otherwise preserve the stopped/paused state.
-3. If the notifier changed: `deploy/install-notify-unit.sh`, then restart `polycopy-engine-notify`.
-
-**Releases with a migration:** take a backup first with `deploy/backup-db.sh <label>`. The engine applies migrations at startup; `copy_config_apply` also migrates before configuration writes. The panel display connection and notifier are read-only and do not migrate.
+涉及迁移时，引擎在启动时应用；`copy_config_apply` 在配置写入前也会迁移。
+展示面板与通知程序只读，不执行迁移。
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
+
+## 47.238.228.42 FUND-11 资金确认修复 — 2026-11-03 02:20 CST
+
+- [PR #38](https://github.com/karabobo/polycopy-engine/pull/38) 在 [PR CI](https://github.com/karabobo/polycopy-engine/actions/runs/41497873323) 全通过后快进合并 main，部署提交 `0998c23d8237becb8c2335845575d8b90b7218fc`。本地完整 972 项 Rust 测试、严格 Clippy 通过；全仓格式检查存在既有差异，新增测试已格式化。
+- [main CI](https://github.com/karabobo/polycopy-engine/actions/runs/41498949186) 首次运行中，共享资金并发测试 `a05_shared_cash_cannot_be_spent_twice` 出现提交计数 0／预期 1；失败任务复跑后全通过。本地单项连续 30 次及整组 5 次（85 项）均通过；未更改测试断言，原因尚未复现，后续定位见 `@PLAN.md` — “Current work”的 TEST-02。
+- GTD 后台资金确认改查无代币筛选的完整分页认证历史，核对本订单 maker 明细，修复互补代币成交漏查。FAK 查询、资金准入及策略不变；无迁移、依赖或 SDK 修改，不增加下单关键路径网络请求。
+- 全部构建在本地完成，服务器只接收已校验产物。13 个 Linux x86_64／glibc 2.35 程序的校验和、动态库与无参数 `lock_probe` 探针通过；发布包 SHA-256：`dd52d18490710967bcb6454c21f79c5a7a0c2b6844fa1b49b4ddd980650fda68`。
+- 暂停前在线备份 `polycopy-20261102T182005Z-pre-fund11.sqlite`，暂停、排空并停止后的备份 `polycopy-20261102T182006Z-fund11-stopped.sqlite`，均保存于服务器备份目录并通过完整性检查。配置归档、指纹及各阶段记录保存在 `/var/lib/polycopy-engine/deployments/fund11-0998c23/`；旧发布目录保留。
+- 暂停预热时，正常后台流程确认三笔历史 GTD 支出 9.7971、2.0629、14.588 USDC，合计 **26.448 USDC**；后续快照序号 88084 高于确认门槛 88083，三笔资金均完全覆盖，重复扣留归零。七张交易记账表指纹未变，未手工释放资金或发送测试订单。
+- 02:20:52 CST 恢复部署前的跟单状态。02:22:03 CST 核验：主服务 active/running、PID 2150349、自动重启 0；paused=0、未关闭对账事项 0、schema 40；余额及可用资金均为 **31.702674 USDC**，额外占用 0、快照年龄 1439ms；通知服务正常。
+- 五张配置表和配置文件指纹前后一致：Leader1 新 GTD 至市场结束；Leader2 固定 10 份／200 秒；金额分档未启用。账户、跟随对象、调度与执行配置均未更改。
+- 本地产物：`/Users/karabobo/.local/share/polycopy-artifacts/0998c23-fund11/`。发布规范已同步为本地构建、显式选择上传服务器。
 
 ## 47.238.228.42 PERF-08 启动并恢复跟单 — 2026-11-03 01:30 CST
 

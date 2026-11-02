@@ -5,9 +5,9 @@ Implementation and acceptance for the venue cash cache. Current work is in
 `@RELEASES.md` — “Production releases”. The funding decision is documented in
 `@docs/adr/0003-venue-cash-authority-for-latency.md` — “ADR 0003: Venue-authoritative cash snapshots for BUY latency”.
 
-`47.238.228.42` 运行 `a4204ee`，执行及资金缓存已开启，快照持续刷新；
+`47.238.228.42` 运行 `0998c23`，执行及资金缓存已开启，FUND-11 历史重复占用已解除；
 `8.220.180.39` 的服务已停止归档。详见
-`@RELEASES.md` — “47.238.228.42 金额分档功能部署（配置未启用） — 2026-11-02 06:24 CST”。
+`@RELEASES.md` — “47.238.228.42 FUND-11 资金确认修复 — 2026-11-03 02:20 CST”。
 
 ## Goal and scope
 
@@ -178,7 +178,13 @@ Leader2 的 10 份 BUY 在价格上限 0.64、预算 6.40 USDC 时被本地拒�
 仍需下一次余额快照才能释放对应扣留；不改持仓或交易策略，无数据库迁移。
 
 本地回归覆盖互补代币的多次部分成交、重复记录、查询失败、错误订单或
-代币/方向/角色、未确认状态、旧快照以及手续费保留。修复尚未部署。
+代币/方向/角色、未确认状态、旧快照以及手续费保留。
+
+修复 `0998c23` 已于 2026-11-03 02:20 CST 部署。暂停预热期间，后台确认全部
+26.448 USDC，后续快照序号 88084 覆盖确认门槛 88083；三笔额外占用均归零。
+恢复原跟单状态后，02:22 CST 核验余额与可用资金均为 31.702674 USDC，
+资金缓存持续刷新，配置指纹未变，未关闭对账事项为 0。
+详细发布与备份记录见 `@RELEASES.md` — “47.238.228.42 FUND-11 资金确认修复 — 2026-11-03 02:20 CST”。
 
 ### 5. Bootstrap and restart without historical replay
 

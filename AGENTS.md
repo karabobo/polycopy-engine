@@ -47,7 +47,7 @@ cargo build --release --all-features --locked
 
 默认不启用可选功能；只跑默认测试不能覆盖业务。`db` 启用存储，`ingest` 启用信号源，`intl_clob` 启用交易所读取，`execute` 启用执行适配，`copy_run` 组合执行和摄取；终端工具另有 `dashboard`、`ops_panel`。完整定义以 `Cargo.toml` 为准。
 
-`deploy/bootstrap-rust-toolchain.sh` 用于服务器工具链安装，会通过 SSH 修改远端环境。
+生产发布在本地构建 Linux 程序，服务器只接收并校验产物、切换版本及运行服务。具体流程见 `@docs/OPERATIONS.md` — “Local Linux artifact upload (FUND-10)”。`deploy/bootstrap-rust-toolchain.sh` 和 `deploy/remote-release.sh` 保留为旧远程构建工具，不用于当前发布流程。
 
 ## 测试
 
