@@ -13,6 +13,15 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 8.220.180.39 添加 10% 跟随对象并开启跟单 — 2026-11-03 03:37 CST
+
+- 按用户要求开启跟单，并重新启用用户指定的原跟随对象，按其成交份数的 10% 定量、单笔本金上限 5 USDC；原固定金额 Leader 仍使用 5 USDC 本金预算。仅这两个跟随对象启用，其他旧 Leader 保持禁用。
+- 两者均 FAK 优先、无成交转一小时 post-only GTD、绝对价差 0.02 USDC、相对滑点 0；同一账户同市场同方向只跟一次；信号及决策窗口 5 秒。各 Leader 每 10 分钟累计上限 25 USDC，共用账户滚动 24 小时 100 USDC 上限，手续费沿用原预留规则。
+- 新增比例 Leader 的 `size_ratio=0.1`，`buy_notional_tiers` 与固定份数留空，避免固定金额档位覆盖比例。配置文件、数据库及运行白名单已核验一致；版本仍为 `8e1543a`／schema 41，无重新部署或代码变更。
+- 写前一致性备份 `polycopy-20261102T193604Z-pre-add-ratio10-start.sqlite` 完整性检查通过，配置及 systemd 单元已归档。先在数据库副本应用完整配置及运行参数，再使用 `copy_config_apply` 和 `persistent_control reconfigure` 正式应用；原 Leader 配置与账户限额保持原值。
+- 暂停启动、认证及资金缓存就绪后，于 2026-11-03 03:37 CST 通过 `persistent_control resume` 开启准入。复核主服务 active/running、PID 581606、自动重启 0、paused=0、未关闭对账事项 0；现金缓存序号 52、年龄 1918ms。启动后已建立 WS 活动连接，9 条超龄回填信号按时效拒绝，核验时未产生订单尝试；未发送测试订单。
+- 继续使用 `/var/lib/polycopy-engine/polycopy-20261103.sqlite`，原始旧账本保留。服务器操作记录及配置归档：`/var/lib/polycopy-engine/deployments/add-ratio10-start-20261103/`；本地匿名核验：`/Users/karabobo/.local/share/polycopy-observations/8.220.180.39/add-ratio10-start-20261103/`。
+
 ## 8.220.180.39 新 Leader 配置与一小时 GTD — 2026-11-03 03:29 CST
 
 - [PR #40](https://github.com/karabobo/polycopy-engine/pull/40) 的 [CI](https://github.com/karabobo/polycopy-engine/actions/runs/41508841007) 全通过后合并 main，部署提交 `8e1543a93bafb2554f5de15d9f91f4b460450b03`，实现提交 `f73514b`。完整 981 项本地 Rust 测试、严格 Clippy、默认及独立 ingest 编译通过；全仓格式检查存在既有差异，新增代码已格式化。

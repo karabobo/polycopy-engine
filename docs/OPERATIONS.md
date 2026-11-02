@@ -10,10 +10,10 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 03:08 CST 部署 TEST-02 并恢复原跟单状态；配置未变，资金缓存正常 |
-| `8.220.180.39` | `aliyun-8-220-180-39` | `8e1543a`，新账本 schema 41；仅新 Leader 启用，固定 5 USDC／2 美分价差／一小时 GTD，服务停止并保留暂停 |
+| `8.220.180.39` | `aliyun-8-220-180-39` | `8e1543a`／schema 41；两名 Leader 跟单运行：固定 5 USDC 与 10% 比例（5 USDC 封顶），2 美分价差／一小时 GTD |
 
 核验详情见 `@RELEASES.md` — “47.238.228.42 TEST-02 并发资金拒绝修复 — 2026-11-03 03:08 CST”和
-`@RELEASES.md` — “8.220.180.39 新 Leader 配置与一小时 GTD — 2026-11-03 03:29 CST”。
+`@RELEASES.md` — “8.220.180.39 添加 10% 跟随对象并开启跟单 — 2026-11-03 03:37 CST”。
 
 本页通用 SSH 命令使用显式选择的 `TARGET_HOST`，例如：
 

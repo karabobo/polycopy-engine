@@ -39,6 +39,7 @@ Leader 的 `policy.gtd_expiry_mode` 可设为 `market_close`，新 GTD 挂单保
 
 ## 8.220.180.39 应用状态
 
-2026-11-03 03:29 CST，`8e1543a`／schema 41 已安装，仅用户指定的新 Leader 启用，
-`gtd_duration_seconds=3600`。FAK 优先、固定 5 USDC 本金预算和 0.02 USDC 绝对价差配置已核验，
-服务停止并保留暂停，尚无新策略实盘订单。详见 `@RELEASES.md` — “8.220.180.39 新 Leader 配置与一小时 GTD — 2026-11-03 03:29 CST”。
+2026-11-03 03:37 CST，`8e1543a`／schema 41 上的两名指定 Leader 已开启跟单，均为
+`gtd_duration_seconds=3600`、FAK 优先和 0.02 USDC 绝对价差。
+原 Leader 固定 5 USDC 本金预算；新增跟随对象按成交份数 10% 定量，单笔本金上限 5 USDC。
+配置、资金缓存及运行核验见 `@RELEASES.md` — “8.220.180.39 添加 10% 跟随对象并开启跟单 — 2026-11-03 03:37 CST”。
