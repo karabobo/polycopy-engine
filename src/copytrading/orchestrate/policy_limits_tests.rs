@@ -5,10 +5,14 @@ async fn configured_gtd_duration_is_frozen_and_includes_exchange_offset() {
     let (db, id) = fallback_pricing_fixture("0.50", "0", "0.99").await;
     sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.gtd_duration_seconds',3600) WHERE id=?")
         .bind(id).execute(&db.pool).await.unwrap();
-    sqlx::query("UPDATE leader_policy SET gtd_duration_seconds=180")
-        .execute(&db.pool)
-        .await
-        .unwrap();
+    sqlx::query("INSERT INTO leader_policy (leader_id,max_signal_age_seconds,decision_window_seconds,price_tolerance_bps,tick_size,min_price,max_price,max_order_notional,min_leader_trade_size,gtd_duration_seconds) VALUES (1,5,5,0,'0.01','0.01','0.99','5','0',180)")
+        .execute(&db.pool).await.unwrap();
+    let live: i64 =
+        sqlx::query_scalar("SELECT gtd_duration_seconds FROM leader_policy WHERE leader_id=1")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(live, 180);
     let claimed = claim_or_resume_intent(&db, id).await.unwrap().unwrap();
     let venue = FakeVenue::succeeding(Decimal::ZERO);
     let before = Utc::now();
