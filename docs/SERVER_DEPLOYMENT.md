@@ -5,7 +5,7 @@
 项目支持多服务器独立部署，每个部署使用各自的配置、账本、服务及版本目录。
 目前已核验：`47.238.228.42`（`ali-47`）正在运行；`8.220.180.39` 已安装 `62583fc`，新账本使用原账户，旧 Leader 全部禁用、服务停止，新策略待配置。
 主机与命令目标见 `@docs/OPERATIONS.md` — “服务器与命令目标”，核验记录见
-`@RELEASES.md` — “47.238.228.42 FUND-11 资金确认修复 — 2026-11-03 02:20 CST”。
+`@RELEASES.md` — “47.238.228.42 TEST-02 并发资金拒绝修复 — 2026-11-03 03:08 CST”。
 本页现有 `deploy/` 远程脚本仍固定连接服务器 `8.220.180.39`。
 
 Each deployment runs on its selected execution server. Local development
