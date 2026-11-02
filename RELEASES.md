@@ -14,6 +14,14 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 47.238.228.42 leader2 信号密集与主动暂停 — 2026-11-02 23:40 CST
+
+- 用户追问恢复后 leader2 跟单量。23:38:12–23:38:48 共 26 个新意图实际成交，对应 26 个不同 Leader 交易哈希；事件发生时间为 23:38:10–23:38:48。没有证据表明同一意图重复提交或停机历史任务集中执行。
+- 每个 Leader 信号为 2.631579 份、约 1.631579 USDC，原策略固定跟 10 份，`allow_repeated_market_direction=true`、`min_leader_trade_size=0`，无单 Leader 滚动预算，金额分档未启用。故密集独立小额信号逐笔触发较大跟单；26 笔计划本金合计 166.40 USDC，现金流水记录本金 166.399974 USDC，实际确认份数合计 264.126954（FAK 的 USDC 定量与实际成交价格决定最终份数）。
+- 当时信号共 918 个：399 个 REST 回填、519 个 WS 信号；拒绝原因统计为 399 个信号超龄、484 个可用资金不足，另 9 个超过决策截止时间，26 个完成。历史回填的超龄信号未下单。
+- 先保存完整性通过的 `polycopy-20261102T154040Z-leader2-burst.sqlite`，再暂停新任务准入，保留所有成交和账本。暂停原因 `investigate leader2 signal burst after recovery; preserve all orders and ledger`。没有自动调整 Leader 配置或恢复执行。
+- 本次恢复的是整个账户服务，leader2 同时恢复；用户尚未指定并启用金额档位。后续需按用户确定的过滤、分档或额度配置处理，不能把原配置未变解释为成交频率会保持不变。PERF-07 观测任务已更新主动暂停基线。
+
 ## 47.238.228.42 结算对账与恢复 — 2026-11-02 23:38 CST
 
 - 按用户“检查并修复”要求，核对 11:59 CST 的 GTD 结算熔断。该订单部分成交 14.13 份、支出 0.86193 USDC；认证成交历史的按代币及无代币过滤查询均返回同一笔 Maker／Confirmed 记录。两家独立 Polygon RPC（PublicNode、dRPC）给出相同的订单哈希日志及成功回执，数量与支出一致。
