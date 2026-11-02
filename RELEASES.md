@@ -14,6 +14,16 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 47.238.228.42 结算对账与恢复 — 2026-11-02 23:38 CST
+
+- 按用户“检查并修复”要求，核对 11:59 CST 的 GTD 结算熔断。该订单部分成交 14.13 份、支出 0.86193 USDC；认证成交历史的按代币及无代币过滤查询均返回同一笔 Maker／Confirmed 记录。两家独立 Polygon RPC（PublicNode、dRPC）给出相同的订单哈希日志及成功回执，数量与支出一致。
+- 对账前备份 `polycopy-20261102T153544Z-pre-settlement-55.sqlite`，完整性通过。先在数据库副本执行现有 `persistent_control reconcile-fill 55`，核对结果后在正式数据库执行；成交记账、预留和案件关闭由工具事务完成。未手改数据库，未重提订单。
+- 核验：尝试 finalized、已记账 14.13 份，意图 partially_filled；资金预留实际本金 0.86193 USDC；未关闭对账事项 0、未完成订单尝试 0，配置哈希不变。先保留熔断启动并等待新进程的资金缓存就绪，再恢复执行。
+- 23:38:14 CST 恢复运行，PID 2145513，单引擎 active/running、自动重启 0；随后复核缓存刷新正常，通知服务 active，无暂停和未关闭对账事项。
+- 当前仍为 `be849ee`／schema 40，leader1 挂至市场结束、leader2 默认 200 秒、金额分档未启用。没有部署交易逻辑变更或放宽结算证据规则。
+- 当前订单查询接口已返回 404，认证历史及链上证据仍可核实成交；无法据现在的返回重建停机时缺失的具体结算字段。发现的 LIVE 查询条件经核对不能直接解释终态结算熔断，未把该假设作为生产补丁。
+- 证据与工具日志保留在服务器 `/var/lib/polycopy-engine/diagnostics/settlement-55/`、`/var/lib/polycopy-engine/settlement-repair-55/`；本地匿名核验结果在 `/Users/karabobo/Documents/server-observations/polycopy-engine/47.238.228.42/SETTLEMENT-55/`。PERF-07 已更新恢复基线，继续只读观察。
+
 ## 47.238.228.42 leader1 挂单至市场结束 — 2026-11-02 17:05 CST
 
 - 程序 `be849ee9ab93c6c9ececa2954ac8864e9204549f` 已合并 main 并安装、选择为 current；schema 40。仅 leader1 的 `gtd_expiry_mode=market_close`，leader2 保持 NULL／200 秒；配置文件与数据库一致。
