@@ -796,7 +796,11 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             };
             let qty = pinned_shares.unwrap_or_else(|| market_buy_shares_for_budget(buy_budget, limit_price, tick_size));
             if qty <= Decimal::ZERO {
-                return Ok(SizingOutcome::NeedsReconcile(
+                // Another intent can exhaust available cash before this one
+                // sizes; cent rounding can also leave no executable quantity.
+                // Neither is evidence of drift. Reject only this intent so a
+                // funded peer can still submit without an account-wide fuse.
+                return Ok(SizingOutcome::Rejected(
                     "computed buy quantity is not positive",
                 ));
             }

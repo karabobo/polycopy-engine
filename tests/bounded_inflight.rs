@@ -37,6 +37,8 @@
 #![cfg(all(feature = "copy_run", feature = "execute"))]
 
 mod common;
+#[path = "bounded_inflight/funding_exhaustion.rs"]
+mod funding_exhaustion;
 
 use std::{
     collections::HashMap,

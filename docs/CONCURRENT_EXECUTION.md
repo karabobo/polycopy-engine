@@ -195,6 +195,21 @@ fixed-share or balancing order would reintroduce exactly the drift those
 policies exist to prevent, so the intent is rejected and recomputed on a
 later round against fresh state.
 
+### 并发资金耗尽的局部拒绝（TEST-02）
+
+BUY 定量可能在另一笔订单预留完现金后读到零可用资金，也可能在预算按分向下
+取整后得到零数量。这是当前订单无法定量，应拒绝该意图；不代表余额漂移，
+不创建对账事项或触发账户熔断。已完成预留的并发订单继续走原有提交校验。
+余额查询失败、SELL 的真实持仓差异和不确定提交仍按各自对账路径处理。
+
+`tests/bounded_inflight.rs` 的 A05 曾因这个分类错误偶发返回零次提交：
+第二笔先读到零余额并触发熔断，第一笔尚未越过提交边界；若两笔都先读到
+足够余额，后续事务内预留校验会正常拒绝竞争失败的一笔，因此重复运行未必复现。
+`@tests/bounded_inflight/funding_exhaustion.rs` 使用生产定量函数先完成第一笔预留，
+在信封准备阶段用信号量固定交错顺序，复现相同的 `Blocked` 和零提交结果。
+回归覆盖已获资金的订单完成、另一笔拒绝、无对账或熔断、实际扣款与剩余保留
+不超出单份预留，以及共享资金和交易所余额路径中的零余额／不足一分余额。
+
 ### Venue-authoritative funding (owner accepted 2026-10-16)
 
 The owner accepts the production trust premise: strict venue balance and
