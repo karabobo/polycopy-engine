@@ -27,6 +27,21 @@ pub struct PlanSummary {
     pub rejected: usize,
 }
 
+pub(crate) struct PlanSlice {
+    pub summary: PlanSummary,
+    #[cfg(any(test, all(feature = "execute", feature = "intl_clob")))]
+    pub has_more: bool,
+}
+
+#[cfg(any(test, all(feature = "execute", feature = "intl_clob")))]
+pub(crate) async fn plan_next_slice(
+    pool: &SqlitePool,
+    account_id: i64,
+    budget: std::time::Duration,
+) -> Result<PlanSlice, PlanError> {
+    plan_batch(pool, account_id, 16, Some(budget)).await
+}
+
 /// Plans up to [`DEFAULT_BATCH_SIZE`] events past `account_id`'s cursor.
 pub async fn plan_next_batch(pool: &SqlitePool, account_id: i64) -> Result<PlanSummary, PlanError> {
     plan_next_batch_with_limit(pool, account_id, DEFAULT_BATCH_SIZE).await
@@ -37,6 +52,26 @@ pub async fn plan_next_batch_with_limit(
     account_id: i64,
     batch_size: i64,
 ) -> Result<PlanSummary, PlanError> {
+    Ok(plan_batch(pool, account_id, batch_size, None)
+        .await?
+        .summary)
+}
+
+/// A budget is checked between complete event transactions, never by cancelling one.
+/// Fetch one extra candidate for bounded slices so a coalesced hint can drain
+/// both the cursor and the durable re-observation queue without sleeping.
+async fn plan_batch(
+    pool: &SqlitePool,
+    account_id: i64,
+    batch_size: i64,
+    budget: Option<std::time::Duration>,
+) -> Result<PlanSlice, PlanError> {
+    let started = tokio::time::Instant::now();
+    let fetch_size = if budget.is_some() {
+        batch_size + 1
+    } else {
+        batch_size
+    };
     let schedule = load_execution_schedule(pool).await?;
 
     let cursor: i64 =
@@ -59,11 +94,11 @@ pub async fn plan_next_batch_with_limit(
          FROM leader_events e JOIN candidates c ON c.id = e.id ORDER BY e.id LIMIT ?",
     )
     .bind(cursor)
-    .bind(batch_size)
+    .bind(fetch_size)
     .bind(account_id)
-    .bind(batch_size)
+    .bind(fetch_size)
     .bind(account_id)
-    .bind(batch_size)
+    .bind(fetch_size)
     .fetch_all(pool)
     .await
     .map_err(|error| PlanError::Database(error.to_string()))?;
@@ -71,6 +106,12 @@ pub async fn plan_next_batch_with_limit(
     let mut summary = PlanSummary::default();
 
     for event in &events {
+        if budget.is_some_and(|budget| {
+            summary.processed > 0
+                && (summary.processed >= batch_size as usize || started.elapsed() >= budget)
+        }) {
+            break;
+        }
         // Legacy audit-only rows do not become executable on migration.
         // New live REST/WS observations use the durable queue, including
         // observations of canonical rows already behind this cursor.
@@ -216,7 +257,11 @@ pub async fn plan_next_batch_with_limit(
         }
     }
 
-    Ok(summary)
+    Ok(PlanSlice {
+        #[cfg(any(test, all(feature = "execute", feature = "intl_clob")))]
+        has_more: summary.processed < events.len(),
+        summary,
+    })
 }
 
 async fn advance_cursor(
@@ -746,6 +791,84 @@ mod tests {
             .unwrap()
             .as_nanos() as u64;
         nanos.wrapping_add(COUNTER.fetch_add(1, Ordering::Relaxed))
+    }
+
+    #[tokio::test]
+    async fn planning_slice_yields_at_a_committed_event_when_time_budget_expires() {
+        let db = TestDb::new().await;
+        seed_account_and_leader(&db).await;
+        seed_policy(&db, 3600, "1").await;
+        for _ in 0..3 {
+            insert_event(&db, "0.1", &chrono::Utc::now().to_rfc3339()).await;
+        }
+        // A zero soft budget still completes one atomic event, then yields.
+        for remaining in (0..3).rev() {
+            let slice = plan_next_slice(&db, 1, std::time::Duration::ZERO)
+                .await
+                .unwrap();
+            assert_eq!(slice.summary.processed, 1);
+            assert_eq!(slice.summary.rejected, 1);
+            assert_eq!(slice.has_more, remaining > 0);
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM copy_intents")
+                .fetch_one(&*db)
+                .await
+                .unwrap();
+            assert_eq!(count, 3 - remaining);
+        }
+        let replay = plan_next_slice(&db, 1, std::time::Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(replay.summary.processed, 0);
+        assert!(!replay.has_more);
+    }
+
+    #[tokio::test]
+    async fn planning_slice_drains_old_queued_events_in_bounded_persisted_order() {
+        let db = TestDb::new().await;
+        seed_account_and_leader(&db).await;
+        seed_policy(&db, 3600, "1").await;
+        for _ in 0..33 {
+            insert_event(&db, "0.1", &chrono::Utc::now().to_rfc3339()).await;
+        }
+        sqlx::query("UPDATE leader_events SET realtime_observed=0")
+            .execute(&*db)
+            .await
+            .unwrap();
+        assert_eq!(plan_next_batch(&db, 1).await.unwrap().processed, 33);
+        sqlx::query("INSERT INTO leader_event_execution_queue SELECT 1, id FROM leader_events")
+            .execute(&*db)
+            .await
+            .unwrap();
+        for (processed, remaining) in [(16, 17), (16, 1), (1, 0)] {
+            let slice = plan_next_slice(&db, 1, std::time::Duration::from_secs(60))
+                .await
+                .unwrap();
+            assert_eq!(slice.summary.processed, processed);
+            assert_eq!(slice.has_more, remaining > 0);
+            let queued: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM leader_event_execution_queue")
+                    .fetch_one(&*db)
+                    .await
+                    .unwrap();
+            assert_eq!(queued, remaining);
+        }
+        let events: Vec<i64> = sqlx::query_scalar("SELECT event_id FROM copy_intents ORDER BY id")
+            .fetch_all(&*db)
+            .await
+            .unwrap();
+        assert_eq!(events, (1..=33).collect::<Vec<_>>());
+        let cursor: i64 =
+            sqlx::query_scalar("SELECT last_event_id FROM planner_cursor WHERE account_id=1")
+                .fetch_one(&*db)
+                .await
+                .unwrap();
+        assert_eq!(cursor, 33, "re-observations must not rewind the cursor");
+        assert!(
+            !plan_next_slice(&db, 1, std::time::Duration::ZERO)
+                .await
+                .unwrap()
+                .has_more
+        );
     }
 
     #[tokio::test]

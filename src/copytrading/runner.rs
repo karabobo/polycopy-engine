@@ -72,7 +72,7 @@ use super::{
     reconcile::CopyExecution,
 };
 
-/// The ingestion hint and health source used when the runner has idle lanes.
+/// The ingestion hint and health source used for planning and lane dispatch.
 /// Object safe so the real ingest guard and a test double are
 /// interchangeable.
 pub trait RunnerWakeup: Send + Sync {
@@ -318,9 +318,14 @@ struct Scheduler {
     executed: Vec<i64>,
     consecutive: u32,
     last_polls: Option<tokio::time::Instant>,
+    /// Due poll candidates seen by the first (hot-only) selection pass.
+    polls_ready: bool,
     /// When the ledger was last re-read. Sets the fallback scan deadline;
     /// an ingestion hint may request an earlier scan of an idle lane.
     last_select: Option<tokio::time::Instant>,
+    /// Planning has its own backlog and fallback clock, independent of lane capacity.
+    planning_pending: bool,
+    next_plan: Option<tokio::time::Instant>,
     /// When the supervision timer last fired. The supervisor itself is
     /// called at the top of every loop iteration; the timer arm exists
     /// only to wake `complete_next` when every lane is busy, so a WS drop
@@ -344,6 +349,8 @@ struct Scheduler {
     immediate_retry: bool,
     stop: Option<StopReason>,
     fatal: Option<RunnerError>,
+    /// A planner failure closes admission but must not discard an outstanding receipt.
+    planning_error: Option<RunnerError>,
 }
 
 impl Scheduler {
@@ -517,7 +524,8 @@ where
         if let Some(fatal) = state.fatal.take() {
             return Err(fatal);
         }
-        self.dispatch(&mut state).await?;
+        self.plan_work(&mut state, false).await?;
+        self.dispatch(&mut state, true).await?;
         while state.has_in_flight() && state.stop.is_none() && state.fatal.is_none() {
             self.complete_next(&mut state, false).await?;
         }
@@ -535,6 +543,13 @@ where
         let mut state = Scheduler::default();
         let mut cycles = 0usize;
         loop {
+            if !state.has_in_flight() {
+                if let Some(error) = state.planning_error.take() {
+                    let stop = state.stop;
+                    observer(&state.into_report(stop));
+                    return Err(error);
+                }
+            }
             // Lock the deadline in the moment stop transitions to Some.
             // Subsequent loops must not refresh it -- otherwise a fresh
             // supervise() on every iteration would silently extend the
@@ -581,7 +596,29 @@ where
                 }
             }
 
-            self.dispatch(&mut state).await?;
+            // Start ready hot work first. Launch due GTD queries after planning,
+            // immediately before selecting completions: a poll can need the sole
+            // DB connection while the scheduler is supervising it.
+            self.dispatch(&mut state, false).await?;
+            let planned = match self.plan_work(&mut state, true).await {
+                Ok(planned) => planned,
+                Err(error) => {
+                    self.deps.gate.request_stop();
+                    state.stop = Some(StopReason::StopRequested);
+                    state
+                        .finalization_started_at
+                        .get_or_insert_with(tokio::time::Instant::now);
+                    state.planning_error = Some(error);
+                    false
+                }
+            };
+            if planned
+                || (state.polls_ready
+                    && self.polls_are_due(&state, tokio::time::Instant::now())
+                    && self.poll_room(&state) > 0)
+            {
+                self.dispatch(&mut state, true).await?;
+            }
 
             if state.has_in_flight() {
                 // Handle exactly one completion, then go straight back to the
@@ -591,9 +628,18 @@ where
                 continue;
             }
 
+            if state.planning_error.is_some() {
+                continue;
+            }
+            if state.planning_pending && self.deps.gate.admission_is_open() {
+                tokio::task::yield_now().await;
+                continue;
+            }
             let report = self.finish_cycle(&mut state).await?;
             cycles += 1;
             observer(&report);
+            // A returned hint or fallback wait requests a fresh durable scan.
+            state.planning_pending = true;
             match schedule {
                 Schedule::Rounds(limit) => {
                     wait_unless_retry(
@@ -712,14 +758,80 @@ where
         Ok(None)
     }
 
-    /// Plans, selects and dispatches work to whatever is idle. Returns whether
+    /// One ordered planner progresses even while all HTTP slots are occupied.
+    /// Transactions finish before returning; no planner is detached on shutdown.
+    async fn plan_work(&self, state: &mut Scheduler, sliced: bool) -> Result<bool, RunnerError> {
+        let now = tokio::time::Instant::now();
+        if !state.planning_pending && state.next_plan.is_some_and(|next| now < next) {
+            return Ok(false);
+        }
+        state.planning_pending = false;
+        state.next_plan = Some(now + self.deps.settings.tick);
+        if state.stop.is_some()
+            || !self.wakeup.execution_available()
+            || !self.deps.gate.admission_is_open()
+            || !super::shared_funding::admission_open(
+                &self.deps.pool,
+                self.deps.settings.account_id,
+            )
+            .await
+            .map_err(RunnerError::Other)?
+        {
+            return Ok(false);
+        }
+        let started = tokio::time::Instant::now();
+        match retry_local_busy("plan_next_batch", || async {
+            if sliced {
+                super::plan::plan_next_slice(
+                    &self.deps.pool,
+                    self.deps.settings.account_id,
+                    Duration::from_millis(10),
+                )
+                .await
+            } else {
+                super::plan_next_batch(&self.deps.pool, self.deps.settings.account_id)
+                    .await
+                    .map(|summary| super::plan::PlanSlice {
+                        summary,
+                        has_more: false,
+                    })
+            }
+        })
+        .await
+        {
+            Ok(slice) => {
+                state.planning_pending = slice.has_more;
+                state.next_plan = Some(tokio::time::Instant::now() + self.deps.settings.tick);
+                if slice.summary.processed > 0 {
+                    println!("scheduler_timing: stage=planning elapsed_us={} processed={} has_more={} unit=us",
+                        started.elapsed().as_micros(), slice.summary.processed, slice.has_more);
+                }
+                Ok(slice.summary.pending > 0)
+            }
+            Err(error) if is_sqlite_busy(&error.to_string()) => {
+                state.next_plan = Some(tokio::time::Instant::now() + self.deps.settings.tick);
+                state.events.push(RunnerEvent::Busy {
+                    operation: "plan_next_batch",
+                    detail: error.to_string(),
+                });
+                Ok(false)
+            }
+            Err(error) => Err(RunnerError::Other(error.to_string())),
+        }
+    }
+
+    /// Selects and dispatches already planned work to whatever is idle. Returns whether
     /// anything was dispatched.
     ///
     /// The ledger is re-read only when re-reading can actually admit
     /// something: free hot capacity, or a GTD lookup that has become due.
     /// With every slot busy this is a no-op, so a drain costs one select per
     /// free slot rather than one select per completed intent.
-    async fn dispatch(&self, state: &mut Scheduler) -> Result<bool, RunnerError> {
+    async fn dispatch(
+        &self,
+        state: &mut Scheduler,
+        allow_polls: bool,
+    ) -> Result<bool, RunnerError> {
         // Whether the bounded enhanced scheduler applies is a property of the
         // account's funding authority. It is consulted once per round, and
         // only when the operator configured a capacity, so the legacy path
@@ -730,6 +842,8 @@ where
         }
 
         let now = tokio::time::Instant::now();
+        // Discover due polls even when every hot slot is occupied. The first
+        // pass defers launching them, not reading their durable candidates.
         let poll_due = self.polls_are_due(state, now);
         let poll_room = self.poll_room(state) > 0;
         let has_room = state.hot.len() < self.hot_capacity(state);
@@ -774,25 +888,7 @@ where
                 return Err(RunnerError::Other(error.to_string()));
             }
         }
-        if !recovery_only {
-            match retry_local_busy("plan_next_batch", || {
-                super::plan_next_batch(&self.deps.pool, self.deps.settings.account_id)
-            })
-            .await
-            {
-                Ok(_) => {}
-                Err(error) => {
-                    if is_sqlite_busy(&error.to_string()) {
-                        state.events.push(RunnerEvent::Busy {
-                            operation: "plan_next_batch",
-                            detail: error.to_string(),
-                        });
-                        return Ok(false);
-                    }
-                    return Err(RunnerError::Other(error.to_string()));
-                }
-            }
-        }
+        let scan_started = tokio::time::Instant::now();
         let selection = match retry_local_busy("list_runnable_intents", || {
             select_work(
                 &self.deps.pool,
@@ -815,6 +911,11 @@ where
                 return Err(RunnerError::Persistent(error));
             }
         };
+        if !selection.hot_work.is_empty() || !selection.polls.is_empty() {
+            println!("scheduler_timing: stage=dispatch_scan elapsed_us={} hot_candidates={} poll_candidates={} unit=us",
+                scan_started.elapsed().as_micros(), selection.hot_work.len(), selection.polls.len());
+        }
+        state.polls_ready = !selection.polls.is_empty();
         state.last_select = Some(tokio::time::Instant::now());
 
         let mut dispatched = false;
@@ -859,7 +960,7 @@ where
         // already ran -- including a NeedsReconcile or an uncertain outcome
         // that has to reach the fuse.
         let now = tokio::time::Instant::now();
-        if self.polls_are_due(state, now) && self.poll_room(state) > 0 {
+        if allow_polls && self.polls_are_due(state, now) && self.poll_room(state) > 0 {
             let budget = self.poll_room(state).min(selection.polls.len());
             if budget > 0 {
                 state.last_polls = Some(now);
@@ -1020,8 +1121,9 @@ where
     /// soon as it fails, not after its whole batch drains, and a freed lane is
     /// refilled on the very next dispatch.
     ///
-    /// With `allow_redispatch`, an idle lane also listens for ingestion hints.
-    /// The tick-paced fallback still discovers durable work if a hint is lost.
+    /// With `allow_redispatch`, ingestion hints wake planning even with all
+    /// lanes occupied. Known planner backlog yields between slices; a lost
+    /// hint is recovered by the planner's fallback clock.
     async fn complete_next(
         &self,
         state: &mut Scheduler,
@@ -1032,7 +1134,7 @@ where
         //
         // Hints never contain executable work: every wake returns through
         // supervision and ledger selection. Notify coalesces repeated hints;
-        // the remaining scan interval is used when no hint is pending.
+        // independent planning and selection clocks bound the fallback wait.
         //
         // "Idle" means free hot capacity: one free lane under the legacy
         // scheduler, one free slot under the enhanced one.
@@ -1051,10 +1153,18 @@ where
         // `supervise()` directly so the gate closes inside this call,
         // not after the next completion.
         let supervise_at = tokio::time::Instant::now() + self.deps.settings.tick;
-        let step = if allow_redispatch && has_idle_lane {
-            let wakeup = self.wakeup.wait_for_work(
-                next_select_at.saturating_duration_since(tokio::time::Instant::now()),
-            );
+        let step = if allow_redispatch && state.stop.is_none() {
+            let next_plan_at = state.next_plan.unwrap_or_else(tokio::time::Instant::now);
+            let next_work_at = if !self.deps.gate.admission_is_open() {
+                supervise_at
+            } else if has_idle_lane {
+                next_select_at.min(next_plan_at)
+            } else {
+                next_plan_at
+            };
+            let wakeup = self
+                .wakeup
+                .wait_for_work(next_work_at.saturating_duration_since(tokio::time::Instant::now()));
             let supervise_tick = tokio::time::sleep_until(supervise_at);
             tokio::pin!(wakeup);
             tokio::pin!(supervise_tick);
@@ -1066,6 +1176,7 @@ where
                 Some((intent_id, result)) = state.polls.next() => {
                     Step::Poll { intent_id, result }
                 }
+                _ = tokio::task::yield_now(), if state.planning_pending => Step::Redispatch,
                 _ = &mut wakeup => Step::Redispatch,
                 _ = &mut supervise_tick => Step::Supervise,
             }
@@ -1100,7 +1211,9 @@ where
             } => {
                 self.handle_outcome(state, intent_id, result, true).await?;
             }
-            Step::Redispatch => {}
+            Step::Redispatch => {
+                state.planning_pending = true;
+            }
             Step::Supervise => {
                 state.last_supervise = Some(tokio::time::Instant::now());
                 if let Some(stop) = self.supervise(state).await? {
@@ -1319,9 +1432,8 @@ enum Step {
         intent_id: i64,
         result: Result<OrchestrateOutcome, OrchestrateError>,
     },
-    /// An ingestion hint or the fallback timer fired: re-read the ledger
-    /// so an idle lane can pick up work that arrived while the others were
-    /// busy.
+    /// A work hint, known planner backlog or a fallback deadline requests
+    /// another planning slice and selection of runnable ledger work.
     Redispatch,
     /// The supervision timer fired. The scheduler's `select!` would otherwise
     /// only wake on completions; with every lane busy, a WS drop during that

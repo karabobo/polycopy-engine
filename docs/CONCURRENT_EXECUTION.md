@@ -87,22 +87,53 @@ bearing: a test that violates the rule deadlocks rather than passes slowly.
   nothing: an idle lane takes its next intent as soon as it frees, and a
   signal that arrived mid-flight is picked up by an idle lane instead of
   waiting for a whole round to drain.
-* The ledger is re-read only when re-reading can admit something: an idle
-  lane, or a GTD lookup that has become due. With every lane busy, dispatch
-  is a no-op, so draining costs one select per freed lane rather than one
-  per completed intent.
-* While other operations are in flight, an idle lane also waits on the same
-  coalesced ingestion notification used by the idle runner. A committed-work
-  hint returns through supervision, planning and ledger selection immediately;
-  it does not carry an executable event or bypass any gate. The remaining
-  `tick` interval is a fallback when a notification is absent or lost. The
-  timer-only wakeup used without an ingest supervisor waits that interval
-  rather than returning immediately. When all lanes are busy, completion and
-  supervision still govern progress; a notification cannot create another lane.
+* 派发器在有空闲执行容量或到期 GTD 查询时读取可运行意图；规划有独立的唤醒与兜底时钟。
+  通道全部占用时仍可将新信号规划成持久化意图，执行容量与代币／市场锁不变。
+* 摄取提示在入库后触发，合并重复提示；提示不携带可执行工作。持续循环先派发已就绪的
+  执行任务，再推进一个规划切片，随后派发新增意图及到期 GTD 查询。
+  网络请求在独立执行任务中等待，规划无需等待其响应。完成结果优先于下一次积压唤醒处理。
+* 规划积压持续推进；没有积压或提示时，按 `tick` 兜底扫描。通知丢失不会丢失持久化工作。
 * Each lane builds its own short-lived collateral cache. A cache shared by
   all workers would serve a figure the account has since moved past.
 * The execution ceiling is read from the persisted `execution_schedule`. It
   is not a second configuration knob.
+
+### 规划与派发解耦（PERF-08）
+
+持续 runner 使用一个有序规划器，每个切片最多处理 16 个事件，时间预算为 10ms。
+预算在事件之间检查：至少推进一个事件，意图、队列消费和游标更新仍在原事务中完成。
+这是软预算，数据库等待或单个事件处理可以超过 10ms；不会为满足预算中断事务。
+公开的 `plan_next_batch` / `plan_next_batch_with_limit` 和确定性 `run_round` 保留原有批处理语义。
+
+切片多取一个候选事件判断积压，同时覆盖游标之后的新事件和游标之前重新入队的事件。
+有剩余候选时让出执行权后继续规划，不依赖新的通知，也不要求前一批产生成功订单。
+重启后重新读取持久化队列与游标，不依赖内存中的积压标记。
+
+已有可运行意图先获得执行机会，不再等待最多 200 个新事件全部规划。
+每个代币仍按持久化意图顺序执行，各代币已规划队首之间仍按原截止时间规则选择；
+新的规划时机会改变哪些意图已进入候选集，以及哪些信号能赶上原有效期。
+这不是吞吐上限的提升：同一代币／市场持续过载仍会排队，订单数量、定量和有效期规则不变。
+
+规划切片之间重新检查监督状态。暂停、来源不可用或资金准入关闭时不继续新规划。
+GTD 查询在本轮规划之后启动，随后进入完成等待，保留单连接数据库下的查询／监督进度。
+规划错误先关闭准入，按现有停止期限处理在途结果，再返回原错误；未完成的规划工作留在账本。
+数据库忙时沿用有界重试并推迟后续规划尝试，避免积压标记触发空转。
+
+新增匿名日志 `scheduler_timing`：
+
+| stage | 字段与口径 |
+| --- | --- |
+| `planning` | `elapsed_us` 为本次规划调用及重试耗时；`processed` 为本次成功返回的处理数，`has_more` 为是否仍有候选；空批次不输出 |
+| `dispatch_scan` | `elapsed_us` 为读取并筛选可运行意图的耗时，另含执行与查询候选数；无候选时不输出 |
+
+这些计时帮助区分批次处理和选择开销，不能与包含它们的 `plan_wait`、`ready_wait` 或
+`tick_wait` 直接相加。规划调用若部分提交后遇到数据库忙并重试，成功返回的计数只覆盖最后一次尝试。
+
+回归入口：`@tests/concurrent_execution/planning.rs` 验证满通道规划、丢失／合并通知、
+拒绝事件积压、已有任务优先、暂停恢复以及规划错误时在途回执处理；
+`@src/copytrading/plan.rs` 的 `planning_slice_*` 测试验证事务边界时间预算与旧事件队列顺序。
+本地离线验证不代表实盘延迟已改善，部署与观测结果分别记录于 `@RELEASES.md` — “Production releases”
+和 `@docs/VENUE_CASH_CACHE_IMPLEMENTATION.md` — “分段计时与观测部署（PERF-07）”。
 
 ## Execution latency diagnostics
 
