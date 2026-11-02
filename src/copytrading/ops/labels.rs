@@ -161,7 +161,7 @@ pub fn leader_field_rows(policy: &LivePolicy) -> Vec<FieldRow> {
     use Effect::{Active, Inactive};
     let mode = sizing_mode(policy);
     let mut rows = Vec::new();
-    rows.push(row("挂单期限", if policy.gtd_expiry_mode.as_deref() == Some("market_close") { "至市场结束".to_owned() } else { "固定 200 秒".to_owned() }, "用于新 GTD 订单", Effect::Active));
+    rows.push(row("挂单期限", if policy.gtd_expiry_mode.as_deref() == Some("market_close") { "至市场结束".to_owned() } else if let Some(seconds) = policy.gtd_duration_seconds { format!("{seconds} 秒") } else { "固定 200 秒".to_owned() }, "用于新 GTD 订单", Effect::Active));
 
     let tiers = policy.buy_notional_tiers_json.as_deref().map(|raw| {
         serde_json::from_str::<Vec<crate::copytrading::notional_tiers::BuyNotionalTier>>(raw)
@@ -392,6 +392,7 @@ mod tests {
     fn ratio_maker() -> LivePolicy {
         LivePolicy {
             gtd_expiry_mode: None,
+            gtd_duration_seconds: None,
             buy_notional_tiers_json: None,
             max_signal_age_seconds: 30,
             decision_window_seconds: 20,

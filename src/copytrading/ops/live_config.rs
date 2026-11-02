@@ -45,6 +45,7 @@ pub struct LiveVenueCashCache {
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct LivePolicy {
     pub gtd_expiry_mode: Option<String>,
+    pub gtd_duration_seconds: Option<i64>,
     pub buy_notional_tiers_json: Option<String>,
     pub max_signal_age_seconds: i64,
     pub decision_window_seconds: i64,
@@ -181,7 +182,7 @@ pub async fn load_live_config(pool: &SqlitePool) -> Result<LiveConfig, sqlx::Err
             "SELECT max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
              tick_size, min_price, max_price, max_order_notional, min_leader_trade_size, \
              rolling_budget_usdc, budget_window_seconds, max_order_shares, balance_within_market, \
-             price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json, gtd_expiry_mode \
+             price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json, gtd_expiry_mode, gtd_duration_seconds \
              FROM leader_policy WHERE leader_id = ?",
         )
         .bind(id)
@@ -269,6 +270,8 @@ struct PolicyOut<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     gtd_expiry_mode: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    gtd_duration_seconds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     buy_notional_tiers: Option<Vec<crate::copytrading::notional_tiers::BuyNotionalTier>>,
     size_ratio: Option<&'a str>,
     maker_only: bool,
@@ -327,6 +330,7 @@ pub fn export_unified_json(
             addresses: &leader.addresses,
             policy: PolicyOut {
                 gtd_expiry_mode: policy.gtd_expiry_mode.as_deref(),
+                gtd_duration_seconds: policy.gtd_duration_seconds,
                 buy_notional_tiers: policy.buy_notional_tiers_json.as_deref().map(serde_json::from_str).transpose().map_err(|e| format!("invalid buy_notional_tiers: {e}"))?,
                 size_ratio: policy.size_ratio.as_deref(),
                 maker_only: policy.maker_only,
@@ -435,6 +439,7 @@ mod tests {
     fn base_policy() -> LeaderPolicyInput {
         LeaderPolicyInput {
             gtd_expiry_mode: None,
+            gtd_duration_seconds: None,
             buy_notional_tiers: None,
             max_signal_age_seconds: 30,
             decision_window_seconds: 20,
@@ -583,6 +588,25 @@ mod tests {
             .leaders
             .iter()
             .all(|l| l.change == ChangeKind::Unchanged));
+    }
+
+    #[tokio::test]
+    async fn duration_survives_panel_export_and_reapply() {
+        let db = TestDb::new().await;
+        let mut input = config();
+        input.leaders[0].policy.gtd_duration_seconds = Some(3600);
+        apply_trading_config(&db.pool, &input, SIGNER, &options())
+            .await
+            .unwrap();
+        let live = load_live_config(&db.pool).await.unwrap();
+        let exported = export_unified_json(&live, &BTreeMap::new()).unwrap();
+        let parsed: TradingConfig = serde_json::from_str(&exported).unwrap();
+        assert_eq!(parsed.leaders[0].policy.gtd_duration_seconds, Some(3600));
+        let applied = apply_trading_config(&db.pool, &parsed, SIGNER, &options())
+            .await
+            .unwrap();
+        assert_eq!(applied.leaders[0].change, ChangeKind::Unchanged);
+        assert!(crate::copytrading::ops::edit::parse_unified(&exported).is_ok());
     }
 
 }

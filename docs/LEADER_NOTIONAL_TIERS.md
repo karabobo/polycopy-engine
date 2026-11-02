@@ -104,3 +104,18 @@ SELL 仍使用其原有配置，不按 BUY 新档位重新推算。移除该字�
 BUY／SELL 区分、快照不随配置修改、面板导出与只读预览、schema 38 副本升级。
 新模块已用 rustfmt 处理，既有文件只格式化新增代码段；全仓既有格式差异未顺带重排。
 依赖及锁文件未改；已部署程序，未设定或应用真实账户的档位参数。
+
+## 固定金额与 FAK 后备单
+
+所有成交信号均按同一金额跟单时，可使用覆盖全部金额的单档配置，例如：
+
+```json
+"buy_notional_tiers": [
+  {"min_leader_notional_usdc": "0", "sizing": {"mode": "fixed_usdc", "amount_usdc": "5"}}
+]
+```
+
+同时将 `max_order_notional` 设为 `5`，`size_ratio` 与 `max_order_shares` 留空。
+FAK 使用 5 USDC 本金预算；转 GTD 时使用已持久化的目标份数向下取两位小数，
+成本不超过原本金预算。手续费按既有资金预留规则另计。
+挂单期限见 `@docs/LEADER_ORDER_EXPIRY.md` — “配置”。
