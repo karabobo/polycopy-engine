@@ -14,6 +14,15 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 47.238.228.42 leader1 挂单至市场结束 — 2026-11-02 17:05 CST
+
+- 程序 `be849ee9ab93c6c9ececa2954ac8864e9204549f` 已合并 main 并安装、选择为 current；schema 40。仅 leader1 的 `gtd_expiry_mode=market_close`，leader2 保持 NULL／200 秒；配置文件与数据库一致。
+- 959 项完整 Rust 测试、严格 Clippy、默认及 ingest 编译通过；13 个 Linux 程序校验和、安全探针通过。此次未取得远端 CI 结果，未发送实盘测试单。
+- 写前完整性备份 `polycopy-20261102T090320Z-pre-market-close.sqlite` 已校验；对照备份确认其余策略、账户、调度、资金配置、旧意图及订单、熔断和对账记录未变。
+- 原计划先预演，但 systemd 环境变量优先级使首次成功调用指向正式数据库，该调用完成了授权的配置变更。改用进程级显式环境覆盖后，在独立副本补做验证并完成全部数据比对。保留操作日志与备份，不将其描述为先预演后应用。
+- 服务保持停止，原结算熔断和 1 项未关闭对账事项保留。新模式仅作用于新意图，旧签名订单不变。资金记账、第三方源码及依赖未变。
+- 记录目录：`/var/lib/polycopy-engine/config-preview-market-close-be849ee/`；本地核验：`/Users/karabobo/Documents/server-observations/polycopy-engine/47.238.228.42/CONFIG-04-be849ee/`。期限语义与新增 Gamma 查询见 `@docs/LEADER_ORDER_EXPIRY.md` — “市场时间”和“执行与恢复”。
+
 ## 47.238.228.42 金额分档功能部署（配置未启用） — 2026-11-02 06:24 CST
 
 - `main` 已快进合并金额分档提交 `a4204eee29dcef27c97d60ab928e206e2bc2a155`，同时纳入已部署的分段计时及相关记录；PR #36 已被 GitHub 标记为合并。
