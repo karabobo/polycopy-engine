@@ -199,6 +199,12 @@ pub trait EnvelopeFactory {
         Box::pin(async { Err("market end lookup for GTD maker retry is unavailable".to_owned()) })
     }
 
+    fn market_spec_until_close<'a>(
+        &'a self, _condition_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<GtdMarketSpec, String>> + Send + 'a>> {
+        Box::pin(async { Err("market close lookup unavailable".into()) })
+    }
+
     /// Fetches the real-time best ask for `token_id` and returns just the
     /// price. Also used as an advisory read for FAK-first maker fallbacks;
     /// only maker-only execution fails closed on read errors. Caps GTD price
@@ -620,6 +626,27 @@ async fn prefetch_maker_book<F: EnvelopeFactory>(pool: &SqlitePool, envelopes: &
     Some((policy, book))
 }
 
+async fn market_spec_for_intent<F: EnvelopeFactory>(
+    pool: &SqlitePool,
+    envelopes: &F,
+    claimed: &ClaimedIntent,
+    condition: &str,
+) -> Result<GtdMarketSpec, String> {
+    let raw: String =
+        sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE id=?")
+            .bind(claimed.intent_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    let policy: super::plan::PolicySnapshot =
+        serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    match policy.gtd_expiry_mode.as_deref() {
+        Some("market_close") => envelopes.market_spec_until_close(condition).await,
+        None | Some("fixed_200s") => envelopes.market_spec_for_gtd(condition).await,
+        Some(_) => Err("invalid GTD expiry mode in policy snapshot".into()),
+    }
+}
+
 async fn prepare_maker_only_envelope<F>(
     envelopes: &F,
     pool: &SqlitePool,
@@ -639,8 +666,7 @@ where
         ));
     }
     let market_span = super::timing::span(super::timing::Stage::Market);
-    let mut market = envelopes
-        .market_spec_for_gtd(condition_id)
+    let mut market = market_spec_for_intent(pool, envelopes, claimed, condition_id)
         .await
         .map_err(MakerOnlyError::MarketSpec)?;
     drop(market_span);
@@ -1544,7 +1570,7 @@ async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>
         ));
     };
     let market_span = super::timing::span(super::timing::Stage::FallbackMarket);
-    let market_result = envelopes.market_spec_for_gtd(&retry_claimed.condition_id).await;
+    let market_result = market_spec_for_intent(pool, envelopes, &retry_claimed, &retry_claimed.condition_id).await;
     drop(market_span);
     let market = match market_result {
         Ok(market) => market,
@@ -2464,6 +2490,23 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
                 book.asks.into_iter().map(|level| (level.price, level.size)),
                 target_shares,
             )
+        })
+    }
+
+    fn market_spec_until_close<'a>(
+        &'a self, condition_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<GtdMarketSpec, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let market = self.cached_market(condition_id).await?;
+            let mut spec = derive_gtd_market_spec(&market, Utc::now())?;
+            let rows: Vec<serde_json::Value> = crate::venue::telemetry::measure("gtd_market_close_fetch", async {
+                reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build()
+                    .map_err(|e| e.to_string())?.get("https://gamma-api.polymarket.com/markets")
+                    .query(&[("condition_ids", condition_id)]).send().await.map_err(|e| e.to_string())?
+                    .error_for_status().map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())
+            }).await?;
+            spec.expires_at = crate::venue::market_close::expiration(&rows, condition_id, &market.market_slug, Utc::now())?;
+            Ok(spec)
         })
     }
 

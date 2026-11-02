@@ -44,6 +44,7 @@ pub struct LiveVenueCashCache {
 /// stored (same shape as `setup`'s private `StoredPolicy`).
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct LivePolicy {
+    pub gtd_expiry_mode: Option<String>,
     pub buy_notional_tiers_json: Option<String>,
     pub max_signal_age_seconds: i64,
     pub decision_window_seconds: i64,
@@ -180,7 +181,7 @@ pub async fn load_live_config(pool: &SqlitePool) -> Result<LiveConfig, sqlx::Err
             "SELECT max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
              tick_size, min_price, max_price, max_order_notional, min_leader_trade_size, \
              rolling_budget_usdc, budget_window_seconds, max_order_shares, balance_within_market, \
-             price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json \
+             price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json, gtd_expiry_mode \
              FROM leader_policy WHERE leader_id = ?",
         )
         .bind(id)
@@ -266,6 +267,8 @@ struct LeaderOut<'a> {
 #[derive(Debug, Serialize)]
 struct PolicyOut<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
+    gtd_expiry_mode: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     buy_notional_tiers: Option<Vec<crate::copytrading::notional_tiers::BuyNotionalTier>>,
     size_ratio: Option<&'a str>,
     maker_only: bool,
@@ -323,6 +326,7 @@ pub fn export_unified_json(
             enabled: leader.enabled,
             addresses: &leader.addresses,
             policy: PolicyOut {
+                gtd_expiry_mode: policy.gtd_expiry_mode.as_deref(),
                 buy_notional_tiers: policy.buy_notional_tiers_json.as_deref().map(serde_json::from_str).transpose().map_err(|e| format!("invalid buy_notional_tiers: {e}"))?,
                 size_ratio: policy.size_ratio.as_deref(),
                 maker_only: policy.maker_only,
@@ -430,6 +434,7 @@ mod tests {
 
     fn base_policy() -> LeaderPolicyInput {
         LeaderPolicyInput {
+            gtd_expiry_mode: None,
             buy_notional_tiers: None,
             max_signal_age_seconds: 30,
             decision_window_seconds: 20,
@@ -561,6 +566,7 @@ mod tests {
     async fn notional_tiers_survive_panel_export_and_reapply() {
         let db = TestDb::new().await;
         let mut input = config();
+        input.leaders[0].policy.gtd_expiry_mode=Some("market_close".into());
         input.leaders[0].policy.buy_notional_tiers=Some(serde_json::from_str(r#"[{"min_leader_notional_usdc":"10","sizing":{"mode":"fixed_usdc","amount_usdc":"3"}},{"min_leader_notional_usdc":"100","sizing":{"mode":"ratio","ratio":"0.1"}}]"#).unwrap());
         apply_trading_config(&db.pool, &input, SIGNER, &options())
             .await
@@ -569,6 +575,7 @@ mod tests {
         let exported = export_unified_json(&live, &BTreeMap::new()).unwrap();
         let parsed: TradingConfig = serde_json::from_str(&exported).unwrap();
         assert!(parsed.leaders[0].policy.buy_notional_tiers.is_some());
+        assert_eq!(parsed.leaders[0].policy.gtd_expiry_mode.as_deref(),Some("market_close"));
         let applied = apply_trading_config(&db.pool, &parsed, SIGNER, &options())
             .await
             .unwrap();

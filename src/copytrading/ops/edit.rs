@@ -57,8 +57,9 @@ const RUNTIME_KEYS: [&str; 5] = [
     "backfill_every_seconds",
 ];
 const LEADER_KEYS: [&str; 5] = ["label", "display_name", "enabled", "addresses", "policy"];
-const POLICY_KEYS: [&str; 19] = [
+const POLICY_KEYS: [&str; 20] = [
     "buy_notional_tiers",
+    "gtd_expiry_mode",
     "max_signal_age_seconds",
     "decision_window_seconds",
     "price_tolerance_bps",

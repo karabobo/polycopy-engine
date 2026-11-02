@@ -54,3 +54,6 @@ pub mod signal_evidence;
 
 #[cfg(feature = "execute")]
 mod gtd_settlement;
+
+#[cfg(feature = "execute")]
+pub mod market_close;

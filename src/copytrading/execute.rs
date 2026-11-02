@@ -2788,6 +2788,7 @@ mod tests {
         .expect("event must insert");
 
         let snapshot = PolicySnapshot {
+            gtd_expiry_mode: None,
             buy_notional_tiers_json: None,
             selected_buy_tier: None,
             execution_strategy: None,
@@ -3260,7 +3261,8 @@ mod tests {
             // fixed-share policy is an absolute per-trade target, not a ratio.
             let intent = seed_pending_intent(&db, 1, "123456", "BUY", "3", price).await;
             let snapshot = PolicySnapshot {
-                buy_notional_tiers_json: None,
+                gtd_expiry_mode: None,
+            buy_notional_tiers_json: None,
                 selected_buy_tier: None,
                 execution_strategy: None,
                 max_signal_age_seconds: 3600,
@@ -3317,6 +3319,7 @@ mod tests {
         // Leader traded 75 outcome tokens at 0.40 -> ratio=0.2 -> 15 shares.
         let intent = seed_pending_intent(&db, 1, "123456", "BUY", "75", "0.40").await;
         let snapshot = PolicySnapshot {
+            gtd_expiry_mode: None,
             buy_notional_tiers_json: None,
             selected_buy_tier: None,
             execution_strategy: None,
@@ -3740,6 +3743,7 @@ mod tests {
         seed_leader(&db, 1).await;
         let intent = seed_pending_intent(&db, 1, "123456", "BUY", "10", "0.50").await;
         let snapshot = PolicySnapshot {
+            gtd_expiry_mode: None,
             buy_notional_tiers_json: None,
             selected_buy_tier: None,
             execution_strategy: None,
@@ -3784,6 +3788,7 @@ mod tests {
         seed_leader(&db, 1).await;
         let intent = seed_pending_intent(&db, 1, "123456", "BUY", "3", "0.58").await;
         let snapshot = PolicySnapshot {
+            gtd_expiry_mode: None,
             buy_notional_tiers_json: None,
             selected_buy_tier: None,
             execution_strategy: None,
@@ -3845,6 +3850,7 @@ mod tests {
         assert_eq!(lot_qty(&db, 1, "up-token").await, Decimal::new(50, 0));
 
         let balanced_policy = PolicySnapshot {
+            gtd_expiry_mode: None,
             buy_notional_tiers_json: None,
             selected_buy_tier: None,
             execution_strategy: None,
@@ -4193,6 +4199,7 @@ mod tests {
         seed_leader(&db, 1).await;
         let intent = seed_pending_intent(&db, 1, "123456", "BUY", "100", "0.58").await;
         let snapshot = PolicySnapshot {
+            gtd_expiry_mode: None,
             buy_notional_tiers_json: None,
             selected_buy_tier: None,
             execution_strategy: None,

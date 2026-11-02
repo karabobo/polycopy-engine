@@ -178,6 +178,8 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct LeaderPolicyInput {
     #[serde(default)]
+    pub gtd_expiry_mode: Option<String>,
+    #[serde(default)]
     pub buy_notional_tiers: Option<Vec<super::notional_tiers::BuyNotionalTier>>,
     pub max_signal_age_seconds: i64,
     pub decision_window_seconds: i64,
@@ -717,8 +719,8 @@ async fn insert_policy(
          (leader_id, max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
           tick_size, min_price, max_price, max_order_notional, min_leader_trade_size, \
           rolling_budget_usdc, budget_window_seconds, max_order_shares, balance_within_market, \
-          price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json, gtd_expiry_mode) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(leader_id)
     .bind(policy.max_signal_age_seconds)
@@ -740,6 +742,7 @@ async fn insert_policy(
     .bind(&policy.maker_floor_below_leader)
     .bind(&policy.maker_floor_mode)
     .bind(&policy.buy_notional_tiers_json)
+    .bind(&policy.gtd_expiry_mode)
     .execute(&mut **tx)
     .await
     .map_err(ConfigError::Database)?;
@@ -752,6 +755,7 @@ async fn insert_policy(
 /// field name at each site is worth more than the brevity was.
 #[derive(Debug, PartialEq, sqlx::FromRow)]
 struct StoredPolicy {
+    gtd_expiry_mode: Option<String>,
     buy_notional_tiers_json: Option<String>,
     max_signal_age_seconds: i64,
     decision_window_seconds: i64,
@@ -782,7 +786,7 @@ async fn update_policy_if_changed(
         "SELECT max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
          tick_size, min_price, max_price, max_order_notional, min_leader_trade_size, \
          rolling_budget_usdc, budget_window_seconds, max_order_shares, balance_within_market, \
-         price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json \
+         price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json, gtd_expiry_mode \
          FROM leader_policy WHERE leader_id = ?",
     )
     .bind(leader_id)
@@ -791,6 +795,7 @@ async fn update_policy_if_changed(
     .map_err(ConfigError::Database)?;
 
     let desired = StoredPolicy {
+        gtd_expiry_mode: policy.gtd_expiry_mode.clone(),
         buy_notional_tiers_json: policy.buy_notional_tiers_json.clone(),
         max_signal_age_seconds: policy.max_signal_age_seconds,
         decision_window_seconds: policy.decision_window_seconds,
@@ -822,7 +827,7 @@ async fn update_policy_if_changed(
              max_order_notional = ?, min_leader_trade_size = ?, \
              rolling_budget_usdc = ?, budget_window_seconds = ?, max_order_shares = ?, \
              balance_within_market = ?, price_tolerance_abs = ?, \
-             size_ratio = ?, allow_repeated_market_direction = ?, maker_only = ?, maker_floor_below_leader = ?, maker_floor_mode = ?, buy_notional_tiers_json = ?, \
+             size_ratio = ?, allow_repeated_market_direction = ?, maker_only = ?, maker_floor_below_leader = ?, maker_floor_mode = ?, buy_notional_tiers_json = ?, gtd_expiry_mode = ?, \
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE leader_id = ?",
         )
         .bind(policy.max_signal_age_seconds)
@@ -844,6 +849,7 @@ async fn update_policy_if_changed(
         .bind(&policy.maker_floor_below_leader)
         .bind(&policy.maker_floor_mode)
         .bind(&policy.buy_notional_tiers_json)
+    .bind(&policy.gtd_expiry_mode)
         .bind(leader_id)
         .execute(&mut **tx)
         .await
@@ -855,6 +861,7 @@ async fn update_policy_if_changed(
 }
 
 struct NormalizedPolicy {
+    gtd_expiry_mode: Option<String>,
     buy_notional_tiers_json: Option<String>,
     max_signal_age_seconds: i64,
     decision_window_seconds: i64,
@@ -974,6 +981,11 @@ fn normalize_policy(
         Some(raw) => Some(parse_size_ratio(raw, "size_ratio")?),
     };
 
+    let gtd_expiry_mode = match policy.gtd_expiry_mode.as_deref() {
+        None | Some("fixed_200s") => None,
+        Some("market_close") => Some("market_close".to_owned()),
+        Some(_) => return Err(ConfigError::InvalidPolicyField("gtd_expiry_mode")),
+    };
     let buy_notional_tiers_json = policy
         .buy_notional_tiers
         .as_ref()
@@ -1001,6 +1013,7 @@ fn normalize_policy(
     };
 
     Ok(NormalizedPolicy {
+        gtd_expiry_mode,
         buy_notional_tiers_json,
         max_signal_age_seconds: policy.max_signal_age_seconds,
         decision_window_seconds: policy.decision_window_seconds,
@@ -1244,6 +1257,7 @@ mod tests {
 
     fn policy(max_order_notional: &str) -> LeaderPolicyInput {
         LeaderPolicyInput {
+            gtd_expiry_mode: None,
             buy_notional_tiers: None,
             max_signal_age_seconds: 3,
             decision_window_seconds: 3,
@@ -2231,6 +2245,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn market_close_policy_applies_and_clears_without_changing_sizing() {
+        let db = TestDb::new().await;
+        let mut config = config_with_one_leader("100");
+        config.leaders[0].policy.gtd_expiry_mode = Some("market_close".into());
+        let options = ConfigApplyOptions { max_notional_ceiling: Decimal::from(100) };
+        apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
+        let value: Option<String> = sqlx::query_scalar("SELECT gtd_expiry_mode FROM leader_policy").fetch_one(&*db).await.unwrap();
+        assert_eq!(value.as_deref(), Some("market_close"));
+        let again = apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
+        assert_eq!(again.leaders[0].change, ChangeKind::Unchanged);
+        config.leaders[0].policy.gtd_expiry_mode = Some("unknown".into());
+        assert!(apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.is_err());
+        config.leaders[0].policy.gtd_expiry_mode = None;
+        apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
+        let value: Option<String> = sqlx::query_scalar("SELECT gtd_expiry_mode FROM leader_policy").fetch_one(&*db).await.unwrap();
+        assert_eq!(value, None);
     }
 
 }

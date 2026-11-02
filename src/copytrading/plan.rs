@@ -369,7 +369,7 @@ async fn evaluate_event(
     let policy = sqlx::query_as::<_, PolicySnapshot>(
         "SELECT max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
                 tick_size, min_price, max_price, max_order_notional, max_order_shares, balance_within_market, min_leader_trade_size, \
-                price_tolerance_abs, allow_repeated_market_direction, size_ratio, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json, \
+                price_tolerance_abs, allow_repeated_market_direction, size_ratio, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json, gtd_expiry_mode, \
                 (SELECT execution_strategy FROM accounts WHERE id=?2) AS execution_strategy \
          FROM leader_policy WHERE leader_id = ?1",
     )
@@ -478,6 +478,8 @@ fn reject(shard_id: i64, reason: &'static str) -> Decision {
 /// reads that snapshot rather than re-querying live policy.
 #[derive(Debug, Clone, FromRow, serde::Serialize, serde::Deserialize)]
 pub struct PolicySnapshot {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub gtd_expiry_mode: Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub buy_notional_tiers_json: Option<String>,
     #[sqlx(skip)]

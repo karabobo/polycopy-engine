@@ -927,7 +927,8 @@ async fn seed_pending_buy_with_event_key(db: &TestDb, event_key: &str) -> i64 {
     .await
     .expect("event");
     let snapshot = PolicySnapshot {
-        buy_notional_tiers_json: None,
+        gtd_expiry_mode: None,
+            buy_notional_tiers_json: None,
         selected_buy_tier: None,
         execution_strategy: None,
         max_signal_age_seconds: 3600,
@@ -971,7 +972,8 @@ async fn set_fixed_share_policy_with_max_price(
     max_price: &str,
 ) {
     let snapshot = PolicySnapshot {
-        buy_notional_tiers_json: None,
+        gtd_expiry_mode: None,
+            buy_notional_tiers_json: None,
         selected_buy_tier: None,
         execution_strategy: None,
         max_signal_age_seconds: 3600,
@@ -1015,7 +1017,8 @@ async fn seed_pending_sell_with_event_key(db: &TestDb, event_key: &str) -> i64 {
     .await
     .expect("event");
     let snapshot = PolicySnapshot {
-        buy_notional_tiers_json: None,
+        gtd_expiry_mode: None,
+            buy_notional_tiers_json: None,
         selected_buy_tier: None,
         execution_strategy: None,
         max_signal_age_seconds: 3600,
@@ -1073,7 +1076,8 @@ fn live_execute_guard_requires_exact_yes() {
 /// field on the persisted row is what flips the orchestrate branch.
 async fn set_maker_only_policy(db: &TestDb, intent_id: i64) {
     let snapshot = PolicySnapshot {
-        buy_notional_tiers_json: None,
+        gtd_expiry_mode: None,
+            buy_notional_tiers_json: None,
         selected_buy_tier: None,
         execution_strategy: None,
         max_signal_age_seconds: 3600,
@@ -6746,4 +6750,20 @@ async fn cutover_goal_both_buy_routes_and_fak_fallback_use_no_balance_rpc() {
         if mode=="fak-fill" {assert_eq!(result,OrchestrateOutcome::Filled{filled_qty:Decimal::from(5)});} else {assert_eq!(result,OrchestrateOutcome::Resting);}
         assert_eq!(venue.submit_count.load(Ordering::SeqCst),if mode=="fak-fallback" {2}else{1});
     }
+}
+
+#[tokio::test]
+async fn market_close_uses_frozen_policy_instead_of_live_policy() {
+    let (db, id, _) = ratio_fak_fixture("38.46").await;
+    sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.gtd_expiry_mode','market_close') WHERE id=?")
+        .bind(id).execute(&*db).await.unwrap();
+    let claimed = claim_or_resume_intent(&db, id).await.unwrap().unwrap();
+    let venue = FakeVenue::succeeding(Decimal::ZERO);
+    // This factory supports legacy GTD only. A frozen market-close decision
+    // must use the distinct method, even after live config is disabled.
+    let result = market_spec_for_intent(&db, &venue, &claimed, "0xcond").await;
+    assert_eq!(result.unwrap_err(), "market close lookup unavailable");
+    sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_remove(config_snapshot_json,'$.gtd_expiry_mode') WHERE id=?")
+        .bind(id).execute(&*db).await.unwrap();
+    assert!(market_spec_for_intent(&db, &venue, &claimed, "0xcond").await.is_ok());
 }

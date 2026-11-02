@@ -992,7 +992,8 @@ mod tests {
                 addresses: vec!["0x00000000000000000000000000000000000000c2".into()],
                 disabled_address_count: 0,
                 policy: Some(LivePolicy {
-                    buy_notional_tiers_json: None,
+                    gtd_expiry_mode: None,
+            buy_notional_tiers_json: None,
                     max_signal_age_seconds: 30,
                     decision_window_seconds: 20,
                     price_tolerance_bps: 0,

@@ -1,0 +1,27 @@
+# 按 Leader 配置挂单期限
+
+## 配置
+
+Leader 的 `policy.gtd_expiry_mode` 可设为 `market_close`，新 GTD 挂单保留到市场计划结束时间。
+字段缺省、`null` 或 `fixed_200s` 沿用原 200 秒模式；其他 Leader 不受影响。
+首笔 FAK 的下单、定量、价格及重试次数不变。配置只作用于新意图，旧订单保留原签名和到期时间。
+
+## 市场时间
+
+采用 Gamma `/markets?condition_ids=...` 返回的精确 `endDate`，必须唯一匹配 condition 与 CLOB market slug，
+并确认 `closed=false`、`acceptingOrders=true`。5／15 分钟 updown 市场另外核对 slug 的窗口起点与长度。
+不用 CLOB 的日期占位字段推算，不把无法确认的关闭时间替换为更晚时间。
+
+[官方 GTD 规则](https://docs.polymarket.com/trading/place-orders)说明，订单实际提前 60 秒过期，
+签名到期时间须至少在未来 180 秒；因此签名使用市场结束时间加 60 秒。
+新挂单保留原有 20 秒发送余量：距市场结束不足 140 秒时不再创建 GTD 后备单。
+市场提前关闭、人工撤单或已成交可使挂单更早结束。
+
+## 执行与恢复
+
+选择模式固化在意图策略快照中，已签名的订单按持久化到期时间恢复；资金预留、成交记账及对账流程不变。
+迁移 0040 只新增可空的 `leader_policy.gtd_expiry_mode`，默认保持原行为。
+新模式在 GTD 准备阶段增加一次 Gamma HTTP 读取（5 秒超时），日志记为 `gtd_market_close_fetch`；
+查询失败则不创建该后备订单。现阶段未加独立预热缓存，可能增加准备延迟。
+
+服务当前的 GTD 结算熔断与本配置独立，调整期限不清除未决订单、对账事项或熔断。
