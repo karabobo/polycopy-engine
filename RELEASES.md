@@ -13,6 +13,17 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 47.238.228.42 TEST-02 并发资金拒绝修复 — 2026-11-03 03:08 CST
+
+- [PR #39](https://github.com/karabobo/polycopy-engine/pull/39) 在 [PR CI](https://github.com/karabobo/polycopy-engine/actions/runs/41505391512) 全通过后快进合并 main，部署提交 `014e62a531ca16b8d1637d573a515ad66049b108`；[main CI](https://github.com/karabobo/polycopy-engine/actions/runs/41506426325) 也全部通过。
+- BUY 因可用资金耗尽或预算取整而得到零数量时，仅拒绝该意图，不再误建对账事项、触发账户熔断并阻止已预留资金的并发订单。余额查询失败、真实持仓差异和不确定提交仍走原有对账规则。无迁移、依赖或 SDK 变更，不增加关键路径网络请求。
+- 确定性交错在修复前 10/10 复现原失败；修复后原 A05 和新增回归组各重复 100 次，共 400 次测试执行通过。完整 975 项 Rust 测试、严格 Clippy 和新增测试格式检查通过；全仓格式检查仍存在既有差异。
+- 在本地从 main 的确切提交构建 Linux x86_64／glibc 2.35 产物；13 个程序架构、校验和、远端动态库及无参数 `lock_probe` 探针全部通过。发布包 SHA-256：`f6bb1aca1a6d0451d6cd74968935a2f47d946e5c3429625abf4326055e39785a`；服务器未编译源码。
+- 切换前保存在线备份 `polycopy-20261102T190718Z-pre-test02.sqlite`，暂停准入、排空并停止后保存 `polycopy-20261102T190719Z-test02-stopped.sqlite`，均在服务器备份目录且完整性检查通过。配置归档及各阶段记录位于 `/var/lib/polycopy-engine/deployments/test02-014e62a/`；上一版本 `0998c23` 保留。
+- 暂停预热时验证新进程资金缓存会话已建立、序号推进，五张配置表和配置文件指纹不变，七张交易记账表指纹不变。03:08:11 CST 恢复部署前的跟单运行状态。
+- 03:09:03 CST 复核：主服务 active/running、PID 2151336、自动重启 0；paused=0、未关闭对账事项 0、非终态订单尝试 0、schema 40；缓存序号 89398、年龄 2212ms；通知服务 active。账户、跟随对象、定量、策略及调度配置均未修改，未发测试订单。
+- 本地产物位于 `/Users/karabobo/.local/share/polycopy-artifacts/014e62a-test02/`，本地发布标签为 `prod-20261103-014e62a`。测试复现与处理规则见 `@docs/CONCURRENT_EXECUTION.md` — “并发资金耗尽的局部拒绝（TEST-02）”。
+
 ## 47.238.228.42 FUND-11 资金确认修复 — 2026-11-03 02:20 CST
 
 - [PR #38](https://github.com/karabobo/polycopy-engine/pull/38) 在 [PR CI](https://github.com/karabobo/polycopy-engine/actions/runs/41497873323) 全通过后快进合并 main，部署提交 `0998c23d8237becb8c2335845575d8b90b7218fc`。本地完整 972 项 Rust 测试、严格 Clippy 通过；全仓格式检查存在既有差异，新增测试已格式化。
