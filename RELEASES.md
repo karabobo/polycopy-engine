@@ -14,6 +14,17 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 47.238.228.42 PERF-08 部署（保留调查暂停） — 2026-11-03 01:20 CST
+
+- 按用户“合并并部署”要求，PR #37 快进合并 main，部署提交 `b33f988c2412008ba80265107e1b34474ec9c2a7`；实现提交为 `fb17f5d`。[PR CI](https://github.com/karabobo/polycopy-engine/actions/runs/41483101710) 和 [main CI](https://github.com/karabobo/polycopy-engine/actions/runs/41487769168) 全部通过。
+- 规划采用最多 16 个事件／10ms 软预算的短批次，先派发已就绪任务，并持续处理积压；新增匿名规划／派发计时。9 项新增回归、完整 968 项本地测试及严格 Clippy 通过。无资金策略、迁移、依赖、SDK 或关键路径网络请求变更。
+- 按精确提交构建 Linux x86_64／glibc 2.35 产物，13 个程序架构、校验和、动态库及无参数 `lock_probe` 探针均通过；发布包 SHA-256：`8d0caa4b008d6e74b90da6765986d9ae23c247f30dff0bf4fe9eaccbd92494bd`。首次本地构建因 Documents 输出目录消失而失败，改用独立本地目录重建成功，未使用失败产物。
+- 切换前持引擎锁保存一致性备份 `polycopy-20261102T170710Z-pre-perf08.sqlite`，完整性通过、schema 40、模式 0600；SHA-256：`4d7eb80374d50930c203a42627a86cfbfa4e6dd1b5a508717a24a563d7b1fd9e`。配置与 systemd 单元归档保存在本次部署目录。
+- 01:20:51 CST 原子切换 `current`；旧 `be849ee` 发布目录保留。切换前后全部 45 张数据库表及配置文件指纹一致。Leader1 至市场结束、Leader2 固定10份／200秒、金额分档未启用，调度与执行配置均未改动。
+- 部署后主服务保持调查暂停后的停止状态（MainPID 0、status 21、paused=1），未关闭对账事项及非终态订单尝试均为 0；通知服务运行，PID 2118501、自动重启 0。未启动或恢复交易，也未发送测试订单。程序安装与加载探针已验证，尚无新版本运行或延迟改善样本。
+- 服务器记录：`/var/lib/polycopy-engine/deployments/perf08-b33f988/`。本地发布包：`/Users/karabobo/.local/share/polycopy-artifacts/b33f988-perf08/`。部署元数据、匿名计数和案例 SHA256 指纹：`/Users/karabobo/.local/share/polycopy-observations/47.238.228.42/PERF-07/`。原 Documents 目录部分状态文件缺失，基线由服务器只读聚合重建，旧资料保留。
+- 原定时观测任务 `47-238-228-42` 在应用中不存在，更新返回失败，未重新创建。已保存的基线为 528 次首次执行、35 次提交均含计时、0 个 >800ms 首次调用、3 个双提交案例；后续恢复观测时需区分 PERF-08 前后样本。
+
 ## 47.238.228.42 leader2 信号密集与主动暂停 — 2026-11-02 23:40 CST
 
 - 用户追问恢复后 leader2 跟单量。23:38:12–23:38:48 共 26 个新意图实际成交，对应 26 个不同 Leader 交易哈希；事件发生时间为 23:38:10–23:38:48。没有证据表明同一意图重复提交或停机历史任务集中执行。
