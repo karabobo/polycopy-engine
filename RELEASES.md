@@ -14,6 +14,14 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 47.238.228.42 PERF-08 启动并恢复跟单 — 2026-11-03 01:30 CST
+
+- 按用户“开启运行”要求，在 `b33f988` 上启动引擎并恢复现有配置下的 Leader1、Leader2 跟单；无重新部署、迁移或策略变更。
+- 启动前持引擎锁确认暂停来自 Leader2 调查、未关闭对账事项及非终态订单尝试均为 0。保存一致性备份 `polycopy-20261102T172948Z-pre-perf08-resume.sqlite`，完整性通过。
+- 先保留暂停启动；新进程 PID 2148329、可执行文件对应 `b33f988`，资金缓存使用新会话，快照序号持续推进。缓存就绪后，于 01:30:09 CST 通过 `persistent_control resume` 解除暂停。
+- 初次核验：服务 active/running、自动重启 0、paused=0、未关闭对账事项 0；缓存年龄 2496ms。五张配置表及配置文件指纹未变。Leader1 挂至市场结束；Leader2 固定10份／200秒、允许同方向重复、无最小量过滤；金额分档仍未启用。
+- 操作记录保存在 `/var/lib/polycopy-engine/deployments/perf08-b33f988/` 的 `resume-before.json`、`warmup.json`、`resume.log`、`resumed.json`；仅恢复服务与准入，未发送测试订单。
+
 ## 47.238.228.42 PERF-08 部署（保留调查暂停） — 2026-11-03 01:20 CST
 
 - 按用户“合并并部署”要求，PR #37 快进合并 main，部署提交 `b33f988c2412008ba80265107e1b34474ec9c2a7`；实现提交为 `fb17f5d`。[PR CI](https://github.com/karabobo/polycopy-engine/actions/runs/41483101710) 和 [main CI](https://github.com/karabobo/polycopy-engine/actions/runs/41487769168) 全部通过。
