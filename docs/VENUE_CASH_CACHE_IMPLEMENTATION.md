@@ -154,6 +154,32 @@ N-second expiry may silently release unsettled cash. A stuck item remains visibl
 as an item with a concrete reason; available unrelated cash can still fund orders.
 Existing independent no-fill rules are not bypassed by this implementation.
 
+### GTD 互补代币成交与资金确认（FUND-11）
+
+2026-11-03 对 47.238.228.42 的只读核对发现，3 笔终态 GTD 订单的
+9.7971、2.0629、14.588 USDC 支出一直未完成缓存确认。按代币筛选的
+认证成交历史未匹配到这些订单；相同时间窗口的无代币筛选查询分别找到
+2、1、1 条 `CONFIRMED` maker 成交。每条成交的本订单明细代币和方向均匹配，
+外层 taker 代币则不同，成交本金合计与账本的 26.448 USDC 完全一致。
+
+这使余额 31.702674 USDC 被再次扣减至可用 5.254674 USDC，导致
+Leader2 的 10 份 BUY 在价格上限 0.64、预算 6.40 USDC 时被本地拒绝，
+没有提交到交易所；固定份数配置未改变。
+
+资金后台确认改为按已持久化的订单类型选择查询：GTD 使用完整分页的
+无代币筛选认证历史，FAK 沿用代币筛选查询。GTD 必须在完整历史中核对
+精确订单号、maker 明细代币、方向、角色及成交状态，使用明细价格和数量。
+不能只在筛选结果为空时补查，因为部分成交可能出现在筛选结果中，
+另一些成交位于互补代币下。
+
+每笔查询仍有 5 秒截止时间，每批最多 16 笔；查询在后台运行，
+不增加下单关键路径网络请求。分页失败或超时保留占用，重复成交不重复确认，
+部分确认只覆盖对应本金，费用按原有证据处理。确认记录写入后，
+仍需下一次余额快照才能释放对应扣留；不改持仓或交易策略，无数据库迁移。
+
+本地回归覆盖互补代币的多次部分成交、重复记录、查询失败、错误订单或
+代币/方向/角色、未确认状态、旧快照以及手续费保留。修复尚未部署。
+
 ### 5. Bootstrap and restart without historical replay
 
 Initialize a durable cutover watermark/generation under the existing engine lock.

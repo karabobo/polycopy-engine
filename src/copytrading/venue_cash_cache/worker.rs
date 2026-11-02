@@ -270,8 +270,9 @@ pub fn evaluate_trade_confirmation(
 /// exact-trade evidence.
 ///
 /// The pass is bounded: at most [`CONFIRMATION_BATCH_SIZE`] pending spends
-/// are examined, and each one queries one token's trade history in a
-/// bounded window. Nothing here scans the whole history, and nothing here
+/// are examined, and each one queries trade history in its attempt window.
+/// GTD uses unfiltered history because a maker fill can have a different
+/// outer taker asset. Exact order/member token checks still apply. Nothing here
 /// releases money on a timer: a spend that no evidence covers stays held.
 pub async fn confirm_outstanding_once<T>(
     pool: &SqlitePool,
@@ -281,7 +282,7 @@ pub async fn confirm_outstanding_once<T>(
 where
     T: StrictTradeHistoryReader,
 {
-    type Row = (i64, i64, i64, Option<String>, String, String);
+    type Row = (i64, i64, i64, Option<String>, String, String, String);
     // Claim the next cyclic batch before network I/O. Errors, timeouts and
     // cancellation therefore cannot keep the oldest rows at the queue head.
     let mut claim = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
@@ -290,8 +291,10 @@ where
     let cursor: i64 = sqlx::query_scalar("SELECT confirmation_cursor FROM venue_cash_cache_state WHERE account_id=?")
         .bind(account_id).fetch_one(&mut *claim).await.map_err(db)?;
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT s.id, s.attempt_id, s.intent_id, s.venue_order_id, i.token_id, i.side \
+        "SELECT s.id, s.attempt_id, s.intent_id, s.venue_order_id, i.token_id, i.side, \
+         COALESCE(json_extract(a.envelope_json,'$.order_type'),'') \
          FROM venue_cash_pending_spends s JOIN copy_intents i ON i.id = s.intent_id \
+         JOIN order_attempts a ON a.id = s.attempt_id \
          WHERE s.account_id = ? AND s.fully_confirmed = 0 AND s.venue_order_id IS NOT NULL \
          ORDER BY CASE WHEN s.id > ? THEN 0 ELSE 1 END, s.id LIMIT ?",
     ).bind(account_id).bind(cursor).bind(CONFIRMATION_BATCH_SIZE as i64)
@@ -305,7 +308,7 @@ where
         return Ok(0);
     }
     let mut confirmed_count = 0usize;
-    for (id, attempt_id, _intent_id, venue_order_id, token_id, side) in rows {
+    for (id, attempt_id, _intent_id, venue_order_id, token_id, side, order_type) in rows {
         let Some(order_id) = venue_order_id else {
             continue;
         };
@@ -321,7 +324,17 @@ where
         let window = trade_window(pool, attempt_id).await?;
         let observed = match tokio::time::timeout(
             std::time::Duration::from_millis(CONFIRMATION_DEADLINE_MS),
-            trades.trades_for_token_between(&token, window.0, window.1),
+            async {
+                if order_type == "GTD" {
+                    trades
+                        .trades_between_unfiltered(&token, window.0, window.1)
+                        .await
+                } else {
+                    trades
+                        .trades_for_token_between(&token, window.0, window.1)
+                        .await
+                }
+            },
         )
         .await
         {
@@ -330,6 +343,19 @@ where
             // an empty history: it confirms nothing.
             Ok(Err(_)) | Err(_) => continue,
         };
+        // The outer asset belongs to the taker. For our maker order only its
+        // exact member asset is relevant; unrelated account trades are ignored.
+        if observed.iter().any(|trade| {
+            (trade.role == AccountTradeRole::Taker
+                && trade.taker_order_id == order_id
+                && trade.token_id != token)
+                || trade
+                    .maker_orders
+                    .iter()
+                    .any(|fill| fill.order_id == order_id && fill.asset_id != token)
+        }) {
+            continue;
+        }
         let (confirmed, members) = match evaluate_trade_confirmation(&observed, &order_id, side) {
             TradeConfirmation::Confirmed { principal, members } if members > 0 => (principal, members),
             _ => continue,

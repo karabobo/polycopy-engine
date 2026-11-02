@@ -27,6 +27,9 @@ use polycopy_engine::venue::intl_clob::{
 use rust_decimal::Decimal;
 use sqlx::{Row as _, SqlitePool};
 
+#[path = "venue_cash_cache/complementary_maker.rs"]
+mod complementary_maker;
+
 fn d(value: &str) -> Decimal {
     value.parse().expect("decimal")
 }
@@ -1204,6 +1207,7 @@ struct ReviewHistory(Vec<AccountTrade>);
 #[async_trait::async_trait]
 impl StrictTradeHistoryReader for ReviewHistory {
     async fn trades_for_token_between(&self, _: &OutcomeTokenId, _: chrono::DateTime<chrono::Utc>, _: chrono::DateTime<chrono::Utc>) -> Result<Vec<AccountTrade>, StrictTradeHistoryError> { Ok(self.0.clone()) }
+    async fn trades_between_unfiltered(&self, _: &OutcomeTokenId, _: chrono::DateTime<chrono::Utc>, _: chrono::DateTime<chrono::Utc>) -> Result<Vec<AccountTrade>, StrictTradeHistoryError> { Ok(self.0.clone()) }
 }
 fn review_trade(order: &str, price: &str, qty: &str) -> AccountTrade {
     AccountTrade { trade_id:format!("trade-{order}"),taker_order_id:order.into(),token_id:OutcomeTokenId::from_str("900001").unwrap(),side:AccountTradeSide::Buy,price:d(price),size:d(qty),match_time:chrono::Utc::now(),role:AccountTradeRole::Taker,status:AccountTradeStatus::Confirmed,maker_orders:vec![] }
