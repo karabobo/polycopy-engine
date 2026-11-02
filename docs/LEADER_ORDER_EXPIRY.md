@@ -36,3 +36,9 @@ Leader 的 `policy.gtd_expiry_mode` 可设为 `market_close`，新 GTD 挂单保
 
 2026-11-02 17:05 CST，`be849ee`／schema 40 已安装，leader1 启用 `market_close`，其他 Leader 保持默认。
 23:38 CST 完成结算对账后恢复运行，挂单期限配置未变。原配置操作与验证见 `@RELEASES.md` — “47.238.228.42 leader1 挂单至市场结束 — 2026-11-02 17:05 CST”。
+
+## 8.220.180.39 应用状态
+
+2026-11-03 03:29 CST，`8e1543a`／schema 41 已安装，仅用户指定的新 Leader 启用，
+`gtd_duration_seconds=3600`。FAK 优先、固定 5 USDC 本金预算和 0.02 USDC 绝对价差配置已核验，
+服务停止并保留暂停，尚无新策略实盘订单。详见 `@RELEASES.md` — “8.220.180.39 新 Leader 配置与一小时 GTD — 2026-11-03 03:29 CST”。

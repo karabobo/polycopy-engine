@@ -13,6 +13,17 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 8.220.180.39 新 Leader 配置与一小时 GTD — 2026-11-03 03:29 CST
+
+- [PR #40](https://github.com/karabobo/polycopy-engine/pull/40) 的 [CI](https://github.com/karabobo/polycopy-engine/actions/runs/41508841007) 全通过后合并 main，部署提交 `8e1543a93bafb2554f5de15d9f91f4b460450b03`，实现提交 `f73514b`。完整 981 项本地 Rust 测试、严格 Clippy、默认及独立 ingest 编译通过；全仓格式检查存在既有差异，新增代码已格式化。
+- 新增可空迁移 0041 `leader_policy.gtd_duration_seconds`，贯通配置、规划快照、执行及面板。设为 3600 时，签名到期时间包含交易所提前过期的 60 秒偏移；已签名订单恢复沿用原到期时间。默认模式和市场结束模式保持，无依赖、SDK 或新增网络调用。
+- 全部程序在本地构建，13 个 Linux x86_64／glibc 2.35 程序的校验和、远端动态库和安全探针通过。发布包 SHA-256：`6687a5c966d2e74be94fc63846a6ae863d1ef343c466e648b875fde361325492`；服务器未编译源码。
+- 写前一致性备份 `polycopy-20261102T192832Z-pre-config05-8e1543a.sqlite`，完整性检查通过。先在独立副本应用配置并核对全部参数、账户身份及暂停状态，再使用 `copy_config_apply` 与 `persistent_control reconfigure` 应用正式配置，原子切换 `current`。
+- 仅启用用户指定的新 Leader，旧 Leader 全部禁用；FAK 优先，未成交后转 post-only GTD，挂单期限一小时。固定本金预算 5 USDC（使用覆盖全部金额的 `fixed_usdc` 单档），绝对价差 0.02 USDC、相对滑点 0；同一市场同一方向只跟一次；信号和决策窗口均 5 秒。
+- 账户 24 小时累计下单限额 100 USDC，Leader 每 10 分钟 25 USDC，手续费沿用既有预留规则。调度保持三通道，资金缓存设置保持原值；原账户与凭证未更换，原始旧账本全部表指纹未变。
+- 新版暂停预热验证通过：PID 580262、自动重启 0，现金缓存序号 12、年龄 616ms。核验后停止主服务；最终 schema 41、paused=1，交易意图、订单、持仓批次及新事件均为 0，未关闭对账事项 0。没有恢复实盘或发送测试订单。
+- 最终新账本完整性备份 `polycopy-20261102T192926Z-config05-verified-8e1543a.sqlite`；服务器记录及配置归档位于 `/var/lib/polycopy-engine/deployments/config05-8e1543a/`。本地匿名核验位于 `/Users/karabobo/.local/share/polycopy-observations/8.220.180.39/CONFIG-05-8e1543a/`；本地产物位于 `/Users/karabobo/.local/share/polycopy-artifacts/8e1543a-config05/`，发布标签 `prod-20261103-8e1543a`。
+
 ## 47.238.228.42 TEST-02 并发资金拒绝修复 — 2026-11-03 03:08 CST
 
 - [PR #39](https://github.com/karabobo/polycopy-engine/pull/39) 在 [PR CI](https://github.com/karabobo/polycopy-engine/actions/runs/41505391512) 全通过后快进合并 main，部署提交 `014e62a531ca16b8d1637d573a515ad66049b108`；[main CI](https://github.com/karabobo/polycopy-engine/actions/runs/41506426325) 也全部通过。

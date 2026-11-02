@@ -4,9 +4,9 @@ Iteration: consolidate panel documentation and remove obsolete project-origin te
 Repository records migrated on 2026-10-23. Latest deployment check: 2026-11-03.
 项目采用多服务器独立部署，以下状态分别对应各台服务器。
 `47.238.228.42`（`ali-47`）运行 `014e62a`，已于 2026-11-03 03:08 CST 部署 TEST-02 修复并恢复原跟单状态；
-`8.220.180.39`（`aliyun-8-220-180-39`）已安装 `62583fc` 并新建账本，旧 Leader 全部禁用，服务停止；新 Leader 策略配置待完成。
+`8.220.180.39`（`aliyun-8-220-180-39`）已部署 `8e1543a`，原账户使用新账本，单一新 Leader 已配置，旧 Leader 禁用，服务停止并保留暂停。
 详见 `@RELEASES.md` — “47.238.228.42 TEST-02 并发资金拒绝修复 — 2026-11-03 03:08 CST”及
-`@RELEASES.md` — “8.220.180.39 最新版安装与新账本 — 2026-11-03 02:50 CST”。
+`@RELEASES.md` — “8.220.180.39 新 Leader 配置与一小时 GTD — 2026-11-03 03:29 CST”。
 
 The coordinator assigns tasks here. Update the corresponding row on assignment,
 substantive blocking/unblocking, merge completion or cancellation; keep ongoing
@@ -17,8 +17,8 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 
 | ID | Task / completion evidence | State | Owner | Branch / PR | Relevant reference / ADR |
 |---|---|---|---|---|---|
-| OPS-08 | 8.220.180.39 安装最新 main，原账户使用新账本 | 已安装 62583fc；本地构建及 13 个程序校验通过，schema 40，新账本无交易记录，旧账本未变。旧 Leader 全部禁用，服务保持停止；新策略见 CONFIG-05 | Codex | `codex/deploy-8-latest` | `@RELEASES.md` — “8.220.180.39 最新版安装与新账本 — 2026-11-03 02:50 CST” |
-| CONFIG-05 | 8.220.180.39 新 Leader：FAK 优先、GTD 一小时、固定 5 USDC、2 美分价差 | 实现中：同一市场同方向一次，信号时效 5 秒，账户 24 小时 100 USDC、Leader 每 10 分钟 25 USDC；保持暂停。新增可空期限字段及配置／快照／后备单回归；完整 981 项测试、严格 Clippy、默认及独立 ingest 编译通过，全仓格式检查有既有差异；待 CI 及部署 | Codex | `codex/deploy-8-latest` | `@docs/LEADER_ORDER_EXPIRY.md` — “配置” |
+| OPS-08 | 8.220.180.39 部署最新主线，原账户使用新账本 | 已部署 8e1543a，schema 41；本地构建及 13 个程序校验通过，原始旧账本未变；新 Leader 已配置，服务停止并保留暂停 | Codex | [PR #40](https://github.com/karabobo/polycopy-engine/pull/40) | `@RELEASES.md` — “8.220.180.39 新 Leader 配置与一小时 GTD — 2026-11-03 03:29 CST” |
+| CONFIG-05 | 8.220.180.39 新 Leader：FAK 优先、GTD 一小时、固定 5 USDC、2 美分价差 | 已合并 main 并部署 8e1543a；PR CI、完整 981 项测试及 Clippy 通过。副本预演及正式读回核验通过：同市场同方向一次、5 秒时效、账户 24 小时 100 USDC、Leader 每 10 分钟 25 USDC；保持暂停，无新交易 | Codex | [PR #40](https://github.com/karabobo/polycopy-engine/pull/40) | `@docs/LEADER_ORDER_EXPIRY.md` — “配置”；`@RELEASES.md` — “8.220.180.39 新 Leader 配置与一小时 GTD — 2026-11-03 03:29 CST” |
 | FUND-11 | 修复 GTD 互补代币成交漏查造成的资金重复扣留 | PR #38 已合并 main；本地构建 0998c23 并部署，3 笔历史占用合计 26.448 USDC 已由后台确认及后续快照全部覆盖；配置不变，跟单已恢复。4 项回归、完整 972 项测试及严格 Clippy 通过；CI 复核见发布记录 | Codex | [PR #38](https://github.com/karabobo/polycopy-engine/pull/38) | `@docs/VENUE_CASH_CACHE_IMPLEMENTATION.md` — “GTD 互补代币成交与资金确认（FUND-11）” |
 | PERF-08 | 规划与派发解耦、短批次规划及积压持续唤醒 | PR #37 已合并 main，b33f988 已部署至 47.238.228.42；PR/main CI 全通过，13 个程序校验通过；无迁移，配置未变；2026-11-03 01:30 CST 启动、缓存就绪后恢复跟单，运行核验通过；延迟改善待自然样本验证 | Codex | [PR #37](https://github.com/karabobo/polycopy-engine/pull/37) | `@docs/CONCURRENT_EXECUTION.md` — “规划与派发解耦（PERF-08）”；`@RELEASES.md` — “47.238.228.42 PERF-08 部署（保留调查暂停） — 2026-11-03 01:20 CST” |
 | OPS-06 | 核对 47.238.228.42 的独立部署状态 | 已完成：f6079a6，13 个程序校验通过；引擎及通知运行，交易开启，单通道、schema 38；缓存持续刷新，订单尝试全部终态。与远端 main 仅文档差异；现有远程部署脚本仍固定指向 8.220.180.39，已明确标注 | Codex | | [`@RELEASES.md` · 47.238.228.42 部署状态核对 — 2026-11-02 04:27 CST](RELEASES.md#4723822842-部署状态核对--2026-11-02-0427-cst) |
