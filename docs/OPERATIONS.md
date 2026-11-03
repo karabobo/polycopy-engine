@@ -136,6 +136,11 @@ ssh "$TARGET_HOST" 'systemd-run --wait --pipe -q -p User=polycopy-engine -p Envi
 
 ## Other `persistent_control` commands
 
+`dump-trades <attempt-id>` 只读检查已提交的 FAK／GTD，包括已终结尝试，不迁移或获取引擎锁。
+FAK 查询精确订单状态与提交后 30 分钟的认证成交记录；空结果不等于无成交证明。
+设置 `POLYCOPY_GTD_CHAIN_RPCS` 后还运行独立 RPC 的精确哈希缺席检查，说明见
+`@docs/SHARED_FUNDING.md` — “FUND-12 修复行为”。
+
 The `reconcile-*`, `resolve-*`, `cancel-overdue-pre-submit`, `release-definitive-rejection`, `mark-attempt-gtd-uncertain`, `reconfigure` and `init-config` commands work differently from the fuse commands:
 - they take the engine lock, so **stop the engine first**;
 - they migrate the database before running;

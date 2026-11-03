@@ -829,14 +829,14 @@ async fn a06_out_of_order_responses_are_attributed_exactly_once() {
         phase, "submitting",
         "another operation's receipt must not settle this hold"
     );
-    assert_eq!(dec(&amount), dec("5.10"), "the held reservation keeps its amount");
+    assert_eq!(dec(&amount), dec("5.00"), "the held reservation keeps its amount");
     let debit: String = sqlx::query_scalar("SELECT CAST(COALESCE(SUM(CAST(debit AS NUMERIC)),0) AS TEXT) FROM shared_funding_receipts WHERE account_id = 1 AND retired=0")
         .fetch_one(&pool)
         .await
         .expect("shared funding row");
     assert_eq!(
         dec(&debit),
-        dec("5.10"),
+        dec("5.00"),
         "only the early receipt is booked so far"
     );
 
@@ -844,8 +844,8 @@ async fn a06_out_of_order_responses_are_attributed_exactly_once() {
     handle.await.expect("runner task").expect("runner");
 
     // Replay confirmed receipts through the real atomic finalization API.
-    let receipt = polycopy_engine::venue::OrderReceipt::from_fak_buy_budget(dec("5.1"), dec("5.1"), dec("10"))
-        .and_then(|r| r.with_executed_principal(dec("5.1"))).unwrap();
+    let receipt = polycopy_engine::venue::OrderReceipt::from_fak_buy_budget(dec("5.0"), dec("5.0"), dec("10"))
+        .and_then(|r| r.with_executed_principal(dec("5.0"))).unwrap();
     for intent in [held, early] {
         let attempt: i64 = sqlx::query_scalar("SELECT id FROM order_attempts WHERE intent_id=?").bind(intent).fetch_one(&pool).await.unwrap();
         for _ in 0..3 {
@@ -873,7 +873,7 @@ async fn a06_out_of_order_responses_are_attributed_exactly_once() {
         .expect("shared funding row");
     assert_eq!(
         dec(&debit),
-        dec("10.20"),
+        dec("10.00"),
         "the shared cash is spent exactly once per intent"
     );
 }
@@ -1044,7 +1044,7 @@ async fn a08_a_reopened_database_keeps_its_durable_state() {
         phase, "submitting",
         "the reservation is not released by a restart"
     );
-    assert_eq!(dec(&amount), dec("5.10"), "the reservation keeps its amount");
+    assert_eq!(dec(&amount), dec("5.00"), "the reservation keeps its amount");
     let debit: String = sqlx::query_scalar("SELECT CAST(COALESCE(SUM(CAST(debit AS NUMERIC)),0) AS TEXT) FROM shared_funding_receipts WHERE account_id = 1 AND retired=0")
         .fetch_one(&reopened)
         .await

@@ -717,3 +717,24 @@ but leave the mode disabled by default.
 
 本轮没有修改生产配置、账本或服务，也没有恢复交易。匿名核对记录：
 `/Users/karabobo/.local/share/polycopy-observations/8.220.180.39/post-start-audit-20261103/summary.json`。
+
+### FUND-12 修复行为
+
+账户汇总、账户提交准入和 Leader 提交准入统一接受非负的实际预算金额。
+零成交留下的 `reserved=0` 审计记录计入零支出；不删除历史记录，不改变滚动窗口，
+负数和无法解析的金额仍拒绝。回归覆盖真实回执终结、事务故障回滚、重新打开数据库后的重放，
+以及同一 Leader 下一笔提交。此修复不需要迁移或修改历史零金额行。
+
+FAK 成功响应还须为 `matched` 且 maker／taker 金额均为正，才直接生成成交回执。
+延迟撮合、未知状态或空金额转入已有的不确定提交查单流程，保留原签名订单和资金预留；
+明确的 FAK 无匹配拒绝仍沿用 GTD 后备流程。正常成功提交不增加网络调用，
+这类不确定响应会执行原有认证成交补查。依据见 [Polymarket 下单状态](https://docs.polymarket.com/trading/place-orders)。
+
+BUY 容差上限按 tick 向下取整；若策略最小价格高于该上限则拒绝本次意图，
+FAK 与其 GTD 后备使用同一原始价格上限。例如上述 0.835726036948246 上限在 0.01 tick 下为 0.83。
+复用 `codex/fix-strict-price-tolerance` 工作区的相关修复与回归，原工作区未改动。
+
+`persistent_control dump-trades` 支持已提交的 FAK／GTD，包括已终结尝试，仍只读打开数据库。
+输出仅含匹配数量、状态、时间与成交量，不输出真实订单或代币标识。
+FAK 可通过 `POLYCOPY_GTD_CHAIN_RPCS` 指定两个独立 RPC，检查提交后 30 分钟内的精确哈希缺席、
+非空对照日志与区块终局性；这项诊断不修改账本，也不执行恢复。

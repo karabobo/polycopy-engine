@@ -298,6 +298,28 @@ pub fn receipt_from_submitted_envelope(
     }
 }
 
+fn receipt_from_post_response(
+    envelope: &PreparedOrderEnvelope,
+    response: &polymarket_client_sdk_v2::clob::types::response::PostOrderResponse,
+) -> Result<OrderReceipt, SubmitError> {
+    if !response.success {
+        return Err(SubmitError::Rejected(response.error_msg.clone().unwrap_or_default()));
+    }
+    // Acceptance is not a settled zero-fill receipt. Delayed matching and empty
+    // amounts must retain the attempt and its funds for exact-order recovery.
+    if envelope.order_type == "FAK"
+        && (response.status != polymarket_client_sdk_v2::clob::types::OrderStatusType::Matched
+            || response.making_amount <= Decimal::ZERO
+            || response.taking_amount <= Decimal::ZERO)
+    {
+        return Err(SubmitError::Transport(
+            format!("FAK accepted without final positive fill amounts: status={}", response.status),
+        ));
+    }
+    receipt_from_submitted_envelope(envelope, response.making_amount, response.taking_amount)
+        .map_err(SubmitError::Transport)
+}
+
 /// Classifies an SDK `post_order` error. HTTP 4xx is a definitive rejection;
 /// anything else (5xx, transport, internal) is treated as possibly-sent.
 pub fn classify_sdk_submit_error(error: &polymarket_client_sdk_v2::error::Error) -> SubmitError {
@@ -453,21 +475,7 @@ impl CopyExecution for IntlClobCopyAdapter {
                 Ok(response) => response,
                 Err(error) => return Err(classify_sdk_submit_error(&error)),
             };
-            if !response.success {
-                return Err(SubmitError::Rejected(
-                    response.error_msg.unwrap_or_default(),
-                ));
-            }
-            // The HTTP POST already crossed the venue boundary. A receipt
-            // that cannot be built from that response is uncertain, not a
-            // local pre-submit failure: treating it as Local would release
-            // the rolling-budget reservation and leave a live fill untracked.
-            receipt_from_submitted_envelope(
-                &envelope,
-                response.making_amount,
-                response.taking_amount,
-            )
-            .map_err(SubmitError::Transport)
+            receipt_from_post_response(&envelope, &response)
         }
     }
 }
@@ -755,6 +763,37 @@ mod tests {
             expected_taker_order_id: "0xabc".to_owned(),
             signed_order_json: "{}".to_owned(),
         }
+    }
+
+    fn post_response(status: &str, making: &str, taking: &str) -> polymarket_client_sdk_v2::clob::types::response::PostOrderResponse {
+        serde_json::from_value(serde_json::json!({
+            "success": true, "errorMsg": "", "orderID": "0xabc", "status": status,
+            "makingAmount": making, "takingAmount": taking, "tradeIDs": [], "transactionsHashes": []
+        })).unwrap()
+    }
+
+    #[test]
+    fn fak_post_response_keeps_zero_or_delayed_results_uncertain() {
+        for status in ["delayed", "live", "unmatched", "matched", "future-status"] {
+            for side in ["BUY", "SELL"] {
+                assert!(matches!(receipt_from_post_response(&envelope(side, "5"), &post_response(status, "0", "0")), Err(SubmitError::Transport(_))), "status={status} side={side}");
+            }
+        }
+        assert!(matches!(receipt_from_post_response(&envelope("BUY", "5"), &post_response("delayed", "1", "2")), Err(SubmitError::Transport(_))));
+    }
+
+    #[test]
+    fn fak_post_response_preserves_matched_fill_and_explicit_rejection() {
+        let receipt = receipt_from_post_response(&envelope("BUY", "5"), &post_response("matched", "1", "2")).unwrap();
+        assert_eq!(receipt.filled_qty(), Decimal::from(2));
+        assert_eq!(receipt.executed_principal(), Some(Decimal::ONE));
+        let mut rejected = post_response("unmatched", "0", "0");
+        rejected.success = false;
+        rejected.error_msg = Some("no orders found to match with FAK order".into());
+        assert!(matches!(receipt_from_post_response(&envelope("BUY", "5"), &rejected), Err(SubmitError::Rejected(_))));
+        let mut gtd = envelope("BUY", "5");
+        gtd.order_type = "GTD".into();
+        assert!(receipt_from_post_response(&gtd, &post_response("live", "0", "0")).is_ok());
     }
 
     #[test]
