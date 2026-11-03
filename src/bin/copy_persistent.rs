@@ -395,7 +395,7 @@ mod live {
                     filled_qty,
                 } => eprintln!("intent {intent_id}: filled_qty={filled_qty}"),
                 RunnerEvent::Resting { intent_id } => {
-                    eprintln!("intent {intent_id}: post-only GTD remains on book")
+                    eprintln!("intent {intent_id}: accepted order awaits terminal receipt")
                 }
                 RunnerEvent::GtdLookupRetry {
                     intent_id,

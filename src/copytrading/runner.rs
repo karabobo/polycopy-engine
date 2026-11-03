@@ -1630,7 +1630,7 @@ where
     let identity = load_intent_identity(&deps.pool, owner.intent_id()).await?;
     let outcome = match identity {
         Some(identity) => {
-            let fetched = super::orchestrate::fetch_accepted_gtd_status(
+            let fetched = super::orchestrate::delayed_fak::fetch_any(
                 &deps.pool,
                 deps.execution.as_ref(),
                 intent_id,
@@ -1648,9 +1648,14 @@ where
                         &identity.condition_id,
                     );
                     let _market = market_guard.lock().await;
-                    super::orchestrate::post_only_repricing::apply_with_repricing(
-                        &deps.pool, deps.balance.as_ref(), deps.execution.as_ref(),
-                        deps.envelopes.as_ref(), deps.marker.as_ref(), fetched, Utc::now()).await
+                    match fetched {
+                        super::orchestrate::delayed_fak::AcceptedFetch::Fak(fetched) =>
+                            super::orchestrate::delayed_fak::apply(&deps.pool, fetched, Utc::now()).await,
+                        super::orchestrate::delayed_fak::AcceptedFetch::Gtd(fetched) =>
+                            super::orchestrate::post_only_repricing::apply_with_repricing(
+                                &deps.pool, deps.balance.as_ref(), deps.execution.as_ref(),
+                                deps.envelopes.as_ref(), deps.marker.as_ref(), fetched, Utc::now()).await,
+                    }
                 }
             }
         }

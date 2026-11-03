@@ -706,7 +706,8 @@ pub async fn open_reconciliation_case(
             "UPDATE order_attempts \
              SET status = 'uncertain', failure_detail = ?, \
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
-             WHERE id = ? AND intent_id = ? AND status IN ('submitting', 'uncertain')",
+             WHERE id = ? AND intent_id = ? AND (status IN ('submitting', 'uncertain') \
+             OR (status = 'accepted' AND json_extract(envelope_json, '$.order_type') = 'FAK'))",
         )
         .bind(detail)
         .bind(order_attempt_id)

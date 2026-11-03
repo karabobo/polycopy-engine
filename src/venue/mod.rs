@@ -57,3 +57,6 @@ mod gtd_settlement;
 
 #[cfg(feature = "execute")]
 pub mod market_close;
+
+#[cfg(feature = "execute")]
+mod delayed_fak;

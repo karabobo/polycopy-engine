@@ -567,6 +567,7 @@ pub struct VenueScript {
     pub history_call_count: std::sync::atomic::AtomicUsize,
     /// When set, `submit_exact_envelope` returns this transport failure once.
     pub submit_error: Mutex<Option<String>>,
+    pub submit_delayed_once: Mutex<bool>,
     pub resting_status: String,
     pub resting_matched: Mutex<Decimal>,
     pub order_lookup_error: Mutex<Option<String>>,
@@ -598,6 +599,7 @@ impl VenueScript {
             history_park: Mutex::new(None),
             history_call_count: std::sync::atomic::AtomicUsize::new(0),
             submit_error: Mutex::new(None),
+            submit_delayed_once: Mutex::new(false),
             resting_status: "LIVE".to_owned(),
             resting_matched: Mutex::new(Decimal::ZERO),
             order_lookup_error: Mutex::new(None),
@@ -886,6 +888,11 @@ impl CopyExecution for FakeVenue {
         outcome
     }
 
+    async fn query_delayed_fak(&self, _: &PreparedOrderEnvelope) -> Result<Option<OrderReceipt>, String> {
+        tokio::time::sleep(self.script.lookup_delay).await;
+        Ok(None)
+    }
+
     async fn query_prepared_envelope(
         &self,
         _envelope: &PreparedOrderEnvelope,
@@ -972,6 +979,10 @@ impl FakeVenue {
         };
         if !token_delay.is_zero() {
             tokio::time::sleep(token_delay).await;
+        }
+        if std::mem::take(&mut *self.script.submit_delayed_once.lock().expect("script lock")) {
+            self.log.submits.lock().expect("log lock").push(envelope.token_id.clone());
+            return Err(SubmitError::Delayed("accepted pending".into()));
         }
         let injected = { self.script.submit_error.lock().expect("script lock").take() };
         if let Some(detail) = injected {

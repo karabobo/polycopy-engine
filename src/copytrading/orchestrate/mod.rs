@@ -3,6 +3,7 @@
 //! the venue.
 
 pub(crate) mod post_only_repricing;
+pub(crate) mod delayed_fak;
 
 use chrono::{DateTime, Utc};
 use crate::copytrading::book_observation::{observe_book, BookObservation};
@@ -298,7 +299,7 @@ impl SubmitAttemptMarker for StandardSubmitAttemptMarker {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrchestrateOutcome {
     Filled { filled_qty: Decimal },
-    /// A post-only GTD order is accepted by the venue and remains open. Its
+    /// A GTD or delayed FAK is accepted and awaits terminal evidence. Its
     /// reservation stays active; the next runner tick polls the exact order.
     Resting,
     /// The live-order read failed while the GTD is within its expiry margin.
@@ -387,7 +388,7 @@ pub async fn list_runnable_intents_by_phase(
         "SELECT ci.id FROM copy_intents ci JOIN order_attempts oa ON oa.intent_id = ci.id \
          WHERE ci.account_id = ? AND ci.status = 'in_progress' \
            AND oa.status = 'accepted' \
-           AND json_extract(oa.envelope_json, '$.order_type') = 'GTD' \
+           AND json_extract(oa.envelope_json, '$.order_type') IN ('GTD', 'FAK') \
            AND oa.attempt_number = (SELECT MAX(latest.attempt_number) FROM order_attempts latest \
                                     WHERE latest.intent_id = ci.id) \
          ORDER BY oa.last_polled_at IS NOT NULL, oa.last_polled_at ASC, ci.id ASC",
@@ -1145,6 +1146,12 @@ where
     H: StrictTradeHistoryReader,
     M: SubmitAttemptMarker,
 {
+    if attempt.envelope.order_type == "FAK" && attempt.status == "accepted" {
+        return match delayed_fak::fetch(pool, execution, claimed.intent_id).await? {
+            Some(fetched) => delayed_fak::apply(pool, fetched, now).await,
+            None => Ok(OrchestrateOutcome::NotClaimed),
+        };
+    }
     if attempt.envelope.order_type == "GTD" && attempt.status == "accepted" {
         // The same fetch/apply split as the poll path: the venue lookup is
         // the only network call here, and the apply half owns every write.
@@ -2056,7 +2063,11 @@ where
                 filled_qty: receipt.filled_qty(),
             })
         }
-        Err(SubmitError::Transport(detail)) => {
+        Err(SubmitError::Delayed(_)) if attempt.envelope.order_type == "FAK" => {
+            mark_attempt_accepted(pool, intent_id, attempt.id).await?;
+            Ok(OrchestrateOutcome::Resting)
+        }
+        Err(SubmitError::Delayed(detail) | SubmitError::Transport(detail)) => {
             mark_attempt_uncertain_after_submission_error(pool, intent_id, attempt.id, &detail)
                 .await?;
             Ok(OrchestrateOutcome::Uncertain)

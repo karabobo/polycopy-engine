@@ -1,0 +1,111 @@
+//! Accepted FAK orders are polled without re-entering submission or fallback.
+use super::*;
+
+const SETTLEMENT_WAIT: chrono::Duration = chrono::Duration::minutes(30);
+
+pub(crate) enum AcceptedFetch {
+    Fak(FakFetch),
+    Gtd(GtdStatusFetch),
+}
+
+pub(crate) struct FakFetch {
+    pub intent_id: i64,
+    pub attempt_id: i64,
+    pub observation: Result<Option<OrderReceipt>, String>,
+}
+
+pub(crate) async fn fetch_any<E: CopyExecution>(
+    pool: &SqlitePool,
+    execution: &E,
+    intent_id: i64,
+) -> Result<Option<AcceptedFetch>, OrchestrateError> {
+    if let Some(fetched) = fetch(pool, execution, intent_id).await? {
+        return Ok(Some(AcceptedFetch::Fak(fetched)));
+    }
+    Ok(fetch_accepted_gtd_status(pool, execution, intent_id)
+        .await?
+        .map(AcceptedFetch::Gtd))
+}
+
+pub(crate) async fn fetch<E: CopyExecution>(
+    pool: &SqlitePool,
+    execution: &E,
+    intent_id: i64,
+) -> Result<Option<FakFetch>, OrchestrateError> {
+    let Some(attempt) = load_latest_attempt(pool, intent_id).await? else {
+        return Ok(None);
+    };
+    if attempt.status != "accepted" || attempt.envelope.order_type != "FAK" {
+        return Ok(None);
+    }
+    let observation = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        execution.query_delayed_fak(&attempt.envelope),
+    )
+    .await
+    .unwrap_or_else(|_| Err("delayed FAK query timed out".into()));
+    Ok(Some(FakFetch {
+        intent_id,
+        attempt_id: attempt.id,
+        observation,
+    }))
+}
+
+pub(crate) async fn apply(
+    pool: &SqlitePool,
+    fetched: FakFetch,
+    now: DateTime<Utc>,
+) -> Result<OrchestrateOutcome, OrchestrateError> {
+    if token_has_open_reconciliation_lock(pool, fetched.intent_id).await? {
+        return Ok(OrchestrateOutcome::Blocked(
+            "account/token needs reconciliation",
+        ));
+    }
+    let Some(attempt) = load_latest_attempt(pool, fetched.intent_id).await? else {
+        return Ok(OrchestrateOutcome::NotClaimed);
+    };
+    if attempt.id != fetched.attempt_id
+        || attempt.status != "accepted"
+        || attempt.envelope.order_type != "FAK"
+    {
+        return Ok(OrchestrateOutcome::NotClaimed);
+    }
+    let (status, submitted): (String, Option<String>) = sqlx::query_as(
+        "SELECT ci.status, oa.submission_started_at FROM copy_intents ci JOIN order_attempts oa ON oa.intent_id=ci.id WHERE oa.id=?")
+        .bind(attempt.id).fetch_one(pool).await
+        .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e.to_string())))?;
+    if status != "in_progress" {
+        return Ok(OrchestrateOutcome::NotClaimed);
+    }
+    sqlx::query("UPDATE order_attempts SET last_polled_at=? WHERE id=?")
+        .bind(now.to_rfc3339())
+        .bind(attempt.id)
+        .execute(pool)
+        .await
+        .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e.to_string())))?;
+    if let Ok(Some(receipt)) = fetched.observation {
+        finalize_receipt(pool, fetched.intent_id, attempt.id, &receipt).await?;
+        return Ok(OrchestrateOutcome::Filled {
+            filled_qty: receipt.filled_qty(),
+        });
+    }
+    let within_wait = submitted
+        .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
+        .is_some_and(|started| {
+            now >= started && now.signed_duration_since(started) < SETTLEMENT_WAIT
+        });
+    if within_wait {
+        return Ok(OrchestrateOutcome::Resting);
+    }
+    open_reconciliation_case(
+        pool,
+        fetched.intent_id,
+        Some(attempt.id),
+        "unknown_submission",
+        "accepted FAK has no confirmed terminal receipt after settlement wait",
+    )
+    .await?;
+    Ok(OrchestrateOutcome::NeedsReconcile(
+        "delayed FAK settlement unresolved",
+    ))
+}

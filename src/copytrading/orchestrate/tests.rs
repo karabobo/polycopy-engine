@@ -826,6 +826,11 @@ impl CopyExecution for FakeVenue {
         }
     }
 
+    fn query_delayed_fak(&self, envelope: &PreparedOrderEnvelope)
+        -> impl std::future::Future<Output=Result<Option<OrderReceipt>, String>> + Send {
+        self.query_prepared_envelope(envelope)
+    }
+
     #[allow(clippy::manual_async_fn)]
     fn query_prepared_envelope(
         &self,
@@ -3182,22 +3187,7 @@ async fn an_accepted_attempt_with_a_recoverable_receipt_finalizes_without_resubm
 
 #[tokio::test]
 async fn an_accepted_attempt_with_no_recoverable_receipt_opens_unknown_submission() {
-    // P0-3 step 3 (negative-path): the `reconcile_or_finalize` arm at
-    // orchestrate.rs:522-532 takes the Some(receipt) happy path ONLY
-    // when the venue's `query_prepared_envelope` returns Ok(Some(_))
-    // (driven by `pre_accepted_with_receipt` in the test above). When
-    // the venue returns Ok(None) (the audit-baseline default), the
-    // orchestrator opens an `unknown_submission "accepted without
-    // receipt"` reconciliation case rather than crediting a phantom
-    // lot.
-    //
-    // Note on the Err arm of `query_prepared_envelope` (orchestrate.rs:525):
-    // that path maps to `OrchestrateError::Submit(SubmitError::Local(_))`,
-    // which propagates out of the orchestrator entirely -- it does
-    // NOT open a reconciliation case. A direct end-to-end test for
-    // that arm requires a FakeVenue constructor that forces the
-    // query to return Err (analogous to `order_lookup_failure(...)`);
-    // that constructor is deferred to a follow-up round.
+    // An accepted FAK without terminal evidence escalates after its durable wait.
     let db = TestDb::new().await;
     seed_account_and_schedule(&db).await;
     seed_leader(&db, 1).await;
@@ -3251,14 +3241,14 @@ async fn an_accepted_attempt_with_no_recoverable_receipt_opens_unknown_submissio
         &recovering_venue,
         &EmptyHistory,
         intent_id,
-        Utc::now(),
+        Utc::now() + chrono::Duration::minutes(31),
     )
     .await
     .expect("recovery pass");
 
     assert_eq!(
         outcome,
-        OrchestrateOutcome::NeedsReconcile("accepted without receipt"),
+        OrchestrateOutcome::NeedsReconcile("delayed FAK settlement unresolved"),
         "with audit-baseline Ok(None) the orchestrator must NOT take the Some(receipt) branch"
     );
 
@@ -3467,10 +3457,7 @@ async fn a_local_submission_failure_releases_the_persistent_budget_reservation()
 
 #[tokio::test]
 async fn a_query_prepared_envelope_failure_during_recovery_opens_strict_query_reconciliation() {
-    // P3-4: a lookup error after submission is not a local failure. The
-    // request has crossed the venue boundary, so its state is uncertain;
-    // fail closed with a durable strict_query_failure case, block the
-    // account/token, and never prepare or submit a replacement FAK.
+    // An accepted FAK without terminal evidence escalates after its durable wait.
     let db = TestDb::new().await;
     seed_account_and_schedule(&db).await;
     seed_leader(&db, 1).await;
@@ -3515,11 +3502,11 @@ async fn a_query_prepared_envelope_failure_during_recovery_opens_strict_query_re
             &failing_venue,
             &EmptyHistory,
             intent_id,
-            Utc::now(),
+            Utc::now() + chrono::Duration::minutes(31),
         )
         .await
         .expect("post-boundary lookup error must fail closed, not propagate locally"),
-        OrchestrateOutcome::NeedsReconcile("prepared envelope lookup failed")
+        OrchestrateOutcome::NeedsReconcile("delayed FAK settlement unresolved")
     );
     assert_eq!(failing_venue.submit_count.load(Ordering::SeqCst), 0);
     assert_eq!(failing_venue.prepare_count.load(Ordering::SeqCst), 0);
@@ -3533,8 +3520,8 @@ async fn a_query_prepared_envelope_failure_during_recovery_opens_strict_query_re
     .await
     .expect("strict query failure must be visible to the operator");
     assert_eq!(intent_status, "needs_reconcile");
-    assert_eq!(case_type, "strict_query_failure");
-    assert_eq!(attempt_status(&db, intent_id).await, "accepted");
+    assert_eq!(case_type, "unknown_submission");
+    assert_eq!(attempt_status(&db, intent_id).await, "uncertain");
     let lot_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM position_lots WHERE account_id = 1")
             .fetch_one(&db.pool)
@@ -6815,3 +6802,64 @@ async fn market_close_uses_frozen_policy_instead_of_live_policy() {
 
 #[path = "policy_limits_tests.rs"]
 mod policy_limits_tests;
+
+#[tokio::test]
+async fn delayed_fak_polls_without_resubmission_and_finalizes_once() {
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    let intent_id = seed_pending_buy(&db).await;
+    let venue = FakeVenue::succeeding(Decimal::new(5, 0));
+    *venue.submit_result.lock().unwrap() = Err(SubmitError::Delayed("accepted pending".into()));
+    let first = execute_one_intent(&db, &FixedBalance(Decimal::from(100)), &venue, &venue,
+        &EmptyHistory, intent_id, Utc::now()).await.unwrap();
+    assert_eq!(first, OrchestrateOutcome::Resting);
+    assert_eq!(attempt_status(&db, intent_id).await, "accepted");
+    let (polls, hot) = list_runnable_intents_by_phase(&db, 1).await.unwrap();
+    assert_eq!(polls, vec![intent_id]); assert!(!hot.contains(&intent_id));
+    let reserved: String = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id=?")
+        .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+    assert!(reserved.parse::<Decimal>().unwrap() > Decimal::ZERO);
+    for result in [Ok(None), Err("temporary lookup failure".into())] {
+        *venue.query_receipt_result.lock().unwrap() = Some(result);
+        let fetched = delayed_fak::fetch(&db, &venue, intent_id).await.unwrap().unwrap();
+        assert_eq!(delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(), OrchestrateOutcome::Resting);
+        assert_eq!(attempt_status(&db, intent_id).await, "accepted");
+        let retained: String = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id=?")
+            .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(retained, reserved);
+    }
+    let receipt = OrderReceipt::from_fak_buy_shares(Decimal::from(5), Decimal::from(5), Decimal::from(2)).unwrap();
+    *venue.query_receipt_result.lock().unwrap() = Some(Ok(Some(receipt)));
+    let first = delayed_fak::fetch(&db, &venue, intent_id).await.unwrap().unwrap();
+    let stale = delayed_fak::fetch(&db, &venue, intent_id).await.unwrap().unwrap();
+    assert_eq!(delayed_fak::apply(&db, first, Utc::now()).await.unwrap(), OrchestrateOutcome::Filled { filled_qty: Decimal::from(2) });
+    assert_eq!(delayed_fak::apply(&db, stale, Utc::now()).await.unwrap(), OrchestrateOutcome::NotClaimed);
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
+    assert_eq!(venue.prepare_count.load(Ordering::SeqCst), 1);
+    assert_eq!(attempt_status(&db, intent_id).await, "finalized");
+}
+
+#[tokio::test]
+async fn delayed_fak_deadline_survives_restart_and_keeps_funds_for_reconciliation() {
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await; seed_leader(&db, 1).await;
+    let intent_id = seed_pending_buy(&db).await;
+    let venue = FakeVenue::succeeding(Decimal::from(5));
+    *venue.submit_result.lock().unwrap() = Err(SubmitError::Delayed("pending".into()));
+    let now = Utc::now();
+    execute_one_intent(&db, &FixedBalance(Decimal::from(100)), &venue, &venue,
+        &EmptyHistory, intent_id, now).await.unwrap();
+    // A fresh executor sees only the durable accepted attempt, never submits it.
+    let restarted = FakeVenue::succeeding(Decimal::from(5));
+    let outcome = execute_one_intent(&db, &FixedBalance(Decimal::from(100)), &restarted, &restarted,
+        &EmptyHistory, intent_id, now + chrono::Duration::minutes(31)).await.unwrap();
+    assert_eq!(outcome, OrchestrateOutcome::NeedsReconcile("delayed FAK settlement unresolved"));
+    assert_eq!(restarted.submit_count.load(Ordering::SeqCst), 0);
+    assert_eq!(attempt_status(&db, intent_id).await, "uncertain");
+    let reserved: String = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id=?")
+        .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+    assert!(reserved.parse::<Decimal>().unwrap() > Decimal::ZERO);
+    let cases:i64 = sqlx::query_scalar("SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL")
+        .fetch_one(&db.pool).await.unwrap(); assert_eq!(cases, 1);
+}

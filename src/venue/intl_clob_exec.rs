@@ -305,6 +305,15 @@ fn receipt_from_post_response(
     if !response.success {
         return Err(SubmitError::Rejected(response.error_msg.clone().unwrap_or_default()));
     }
+    if envelope.order_type == "FAK"
+        && response.status == polymarket_client_sdk_v2::clob::types::OrderStatusType::Delayed
+        && response.order_id == envelope.expected_taker_order_id
+        && !response.order_id.is_empty()
+        && response.making_amount >= Decimal::ZERO
+        && response.taking_amount >= Decimal::ZERO
+    {
+        return Err(SubmitError::Delayed("exact FAK accepted with DELAYED status".into()));
+    }
     // Acceptance is not a settled zero-fill receipt. Delayed matching and empty
     // amounts must retain the attempt and its funds for exact-order recovery.
     if envelope.order_type == "FAK"
@@ -440,6 +449,25 @@ impl CopyExecution for IntlClobCopyAdapter {
                 Ok(TradeHistoryLookup::NotFound) => Ok(None),
                 Err(error) => Err(error.to_string()),
             }
+        }
+    }
+
+    fn query_delayed_fak(
+        &self,
+        envelope: &PreparedOrderEnvelope,
+    ) -> impl std::future::Future<Output = Result<Option<OrderReceipt>, String>> + Send {
+        let client = self.client.clone();
+        let read = self.read.clone();
+        let envelope = envelope.clone();
+        async move {
+            let order = client.order(&envelope.expected_taker_order_id).await
+                .map_err(|e| e.to_string())?;
+            let token = OutcomeTokenId::from_str(&envelope.token_id).map_err(|e|e.to_string())?;
+            let after = order.created_at.checked_sub_signed(chrono::Duration::seconds(1))
+                .ok_or("invalid delayed FAK creation time")?;
+            let trades = read.trades_between_unfiltered(&token, after, chrono::Utc::now()).await
+                .map_err(|e|e.to_string())?;
+            super::delayed_fak::settled_receipt(&envelope, &order, &trades)
         }
     }
 
@@ -774,15 +802,35 @@ mod tests {
 
     #[test]
     fn fak_post_response_keeps_zero_or_delayed_results_uncertain() {
-        for status in ["delayed", "live", "unmatched", "matched", "future-status"] {
+        for status in ["live", "unmatched", "matched", "future-status"] {
             for side in ["BUY", "SELL"] {
                 assert!(matches!(receipt_from_post_response(&envelope(side, "5"), &post_response(status, "0", "0")), Err(SubmitError::Transport(_))), "status={status} side={side}");
             }
         }
-        assert!(matches!(receipt_from_post_response(&envelope("BUY", "5"), &post_response("delayed", "1", "2")), Err(SubmitError::Transport(_))));
+        assert!(matches!(receipt_from_post_response(&envelope("BUY", "5"), &post_response("delayed", "1", "2")), Err(SubmitError::Delayed(_))));
         for (making, taking) in [("0", "2"), ("1", "0"), ("-1", "2"), ("1", "-2")] {
             assert!(matches!(receipt_from_post_response(&envelope("BUY", "5"), &post_response("matched", making, taking)), Err(SubmitError::Transport(_))));
         }
+    }
+
+    #[test]
+    fn delayed_fak_ack_requires_exact_identity_and_nonnegative_amounts() {
+        let expected = envelope("BUY", "5");
+        for id in ["", "another-order"] {
+            let mut response = post_response("delayed", "0", "0");
+            response.order_id = id.into();
+            assert!(matches!(receipt_from_post_response(&expected, &response), Err(SubmitError::Transport(_))));
+        }
+        assert!(matches!(receipt_from_post_response(&expected, &post_response("delayed", "-1", "0")), Err(SubmitError::Transport(_))));
+    }
+
+    #[test]
+    fn delayed_fak_ack_is_not_a_transport_failure() {
+        let mut e = envelope("BUY", "5");
+        e.expected_taker_order_id = "0xabc".into();
+        let result = receipt_from_post_response(&e, &post_response("delayed", "0", "0"));
+        assert!(!matches!(result, Err(SubmitError::Transport(_))));
+        assert!(result.is_err(), "a pending acknowledgement is not a settled receipt");
     }
 
     #[test]

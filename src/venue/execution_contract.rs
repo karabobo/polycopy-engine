@@ -179,6 +179,15 @@ pub trait CopyExecution {
         envelope: &PreparedOrderEnvelope,
     ) -> impl std::future::Future<Output = Result<Option<OrderReceipt>, String>> + Send;
 
+    /// Query an acknowledged delayed FAK. Only an exact terminal order with
+    /// complete confirmed fills (or explicit zero-fill cancellation) may settle.
+    fn query_delayed_fak(
+        &self,
+        _envelope: &PreparedOrderEnvelope,
+    ) -> impl std::future::Future<Output = Result<Option<OrderReceipt>, String>> + Send {
+        async { Err("delayed FAK lookup unavailable".into()) }
+    }
+
     fn submit_exact_envelope(
         &self,
         envelope: &PreparedOrderEnvelope,
@@ -196,6 +205,8 @@ pub enum SubmitError {
     /// A network/timeout/5xx error after the request may have been sent.
     /// The attempt becomes `uncertain` and is never retried automatically.
     Transport(String),
+    /// The venue acknowledged the exact FAK identity but matching is pending.
+    Delayed(String),
     /// The venue processed the request and refused it before creating an
     /// order (HTTP 4xx, including the live `invalid. Duplicated.` case).
     Rejected(String),
@@ -205,6 +216,7 @@ impl fmt::Display for SubmitError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Local(detail) => write!(formatter, "local submission error: {detail}"),
+            Self::Delayed(detail) => write!(formatter, "delayed FAK acknowledgement: {detail}"),
             Self::Transport(detail) => write!(formatter, "transport submission error: {detail}"),
             Self::Rejected(detail) => write!(formatter, "venue rejected order: {detail}"),
         }

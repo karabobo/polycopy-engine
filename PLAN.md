@@ -17,6 +17,7 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 
 | ID | Task / completion evidence | State | Owner | Branch / PR | Relevant reference / ADR |
 |---|---|---|---|---|---|
+| EXEC-05 | FAK DELAYED 受理后持续查单，不立即账户熔断 | 修复完成：回归先失败后通过，完整 1005 项测试、严格 Clippy、默认/ingest 编译通过，双独立审查通过；待本地构建部署及核对现有未决订单。8.220.180.39 于 18:20 CST 因旧版将 DELAYED 归为网络不确定而退出 | Codex | `codex/fix-delayed-fak` | `@docs/SHARED_FUNDING.md` — “FAK 延迟受理恢复（EXEC-05）” |
 | CONFIG-06 | leader1 改用固定滑点并修复买入限价向上取整越界 | 47.238.228.42 已设 abs=0.02、bps=0，leader2 和其他配置不变；BUY 严格上限修复已完成本地验证：3 项回归先失败后通过，完整 978 项测试和严格 Clippy 通过；修复提交 1e5af3b，远端 f5c14f8 已包含相同代码，本轮整合记录；47.238.228.42 已暂停停机，未部署。优先本地检查，减少 GitHub Actions | Codex | `codex/fix-strict-price-tolerance` | `@RELEASES.md` — “47.238.228.42 leader1 滑点调整为 2 美分 — 2026-11-03 03:35 CST”；`@docs/SHARED_FUNDING.md` — “买入滑点上限与价格步长” |
 | OPS-09 | 8.220.180.39 信号源健康排查 | 2026-11-03 16:06 CST：引擎/通知运行，队列与资金无积压；REST /activity 自日志 12:35:59 起返回 410（v1 退役），30 分钟内两名 Leader 合计失败 60 次。只读 curl 验证 v2 可用，最新交易均早于本轮部署；v2 字段及游标分页修复、回填落后/恢复告警已实现；完整 Rust 995 项、SDK 65 项、通知 30 项及严格 Clippy 通过，两轮独立双人审查通过，包含重复游标回归；6571a61 已于 16:42 CST 本地构建部署，两个回填游标追上，11 条历史信号按时效拒绝，未增加订单 | Codex | `codex/fix-data-v2` | `@docs/SERVER_DEPLOYMENT.md` — “2026-11-03 信号源只读核验” |
 | OPS-08 | 8.220.180.39 部署及运行 | 6571a61／schema 41；OPS-09 本地构建部署，16:42 CST 恢复运行及 REST v2 回填；缓存正常，未关闭对账事项 0，配置不变 | Codex | `codex/deploy-8-latest` | `@RELEASES.md` — “8.220.180.39 REST v2 修复部署 — 2026-11-03 16:42 CST” |

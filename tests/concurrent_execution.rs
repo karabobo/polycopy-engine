@@ -2624,14 +2624,14 @@ async fn funding_regression_runner_recovers_existing_orders_while_new_orders_sta
         } else {
             // This fake deliberately returns no receipt. The recovery query
             // must open a case, without treating missing evidence as no fill.
-            assert_eq!(status, "accepted");
+            assert_eq!(status, "uncertain");
             assert_eq!(
                 common::intent_row(&pool, existing).await.status,
                 "needs_reconcile"
             );
             assert!(report.events.iter().any(|event| matches!(event,
                 polycopy_engine::copytrading::runner::RunnerEvent::Blocked { intent_id, reason }
-                    if *intent_id == existing && reason == "accepted without receipt")));
+                    if *intent_id == existing && reason == "delayed FAK settlement unresolved")));
         }
         assert!(
             !polycopy_engine::copytrading::shared_funding::admission_open(&pool, 1)
@@ -2719,4 +2719,24 @@ async fn runner_notification_dispatches_before_the_in_flight_scan_timer() {
         venue.clone(), venue.clone(), venue.clone(), venue);
     replay.run_round().await.unwrap();
     assert_eq!(log.submit_count(), 2);
+}
+
+#[tokio::test]
+async fn lifecycle_delayed_fak_keeps_runner_open_for_independent_orders() {
+    let pool = common::open_temp_db("delayed-fak-lanes").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let pending = seed_intent(&pool,"930001",Side::Buy,"5","0.50","delayed-a").await;
+    let script=VenueScript::new("1000");
+    *script.submit_delayed_once.lock().unwrap()=true;
+    let (venue,log)=FakeVenue::new(script);
+    let runner=Runner::new_standard(pool.clone(),settings(),venue.clone(),venue.clone(),venue.clone(),venue.clone());
+    runner.run_round().await.unwrap();
+    assert_eq!(common::intent_row(&pool,pending).await.status,"in_progress");
+    let fresh=seed_intent(&pool,"930002",Side::Buy,"5","0.50","fresh-b").await;
+    runner.run_round().await.unwrap();
+    assert_eq!(common::intent_row(&pool,fresh).await.status,"completed");
+    runner.run_round().await.unwrap();
+    assert_eq!(log.submit_count(),2,"pending FAK must never be submitted again");
+    let paused:i64=sqlx::query_scalar("SELECT count(*) FROM persistent_execution_fuse WHERE paused_at IS NOT NULL")
+        .fetch_one(&pool).await.unwrap();assert_eq!(paused,0);
 }
