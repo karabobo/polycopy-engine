@@ -13,6 +13,16 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 8.220.180.39 REST v2 修复部署 — 2026-11-03 16:42 CST
+
+- 修复 `6571a61bd602892a5f7654ab494728c8349302c1` 已推送 main 并本地构建部署，仅更新 8.220.180.39。REST 回填改用 Data API v2 的响应封装、snake_case 字段与 cursor 分页；保留窗口暂存、重复事件去重及原信号有效期。飞书通知新增回填落后超过 120 秒及当前无落后对象提示，发送失败重试。
+- 完整 Rust 995 项、SDK data 65 项、通知 Python 30 项和严格 Clippy 通过；两轮独立双人审查通过。默认及 ingest 功能组合编译通过（既有 Side dead-code 警告）；本轮使用本地验证，提交跳过 CI。无迁移、依赖版本变更、资金流或跟单策略变更；SDK 补丁见 `@docs/VENDORED_DEPENDENCIES.md` — “Data API v2 activity pages（OPS-09）”。没有新增交易执行关键路径网络调用。
+- 13 个 Linux x86-64/glibc 2.35 程序的格式、提交标记、SHA256 和远端依赖检查通过；发布包 SHA256 `a73076dca7b788624310a9db1024191b026baa545409f24ba7dcb4ae118d2ff0`。切换前在线备份 `polycopy-20261103T084210Z-pre-main-6571a61.sqlite`、停机备份 `polycopy-20261103T084223Z-main-6571a61-stopped.sqlite` 完整性通过，配置归档保留。旧版本 `8bee7c7` 保留为 previous。
+- 16:42:47 CST 缓存预热后恢复原运行状态。两个 Leader 的完成游标从旧进度追到 16:42:55，并在 16:43:58 核验时持续推进至 16:43:55（落后 3.28 秒），恢复后 REST 错误 0。补回 11 条历史事件，均因原 5 秒时效规则拒绝；订单尝试仍为 3，没有补发过期订单。
+- 引擎 PID 680921、通知 PID 681271，均 active/running、自动重启 0；schema 41、paused=0、未关闭对账事项/规划队列/非零意图预留/未覆盖支出均为 0，缓存年龄 776ms。两名 Leader 配置、环境文件、旧账本指纹不变。
+- 通知脚本独立更新并保留原 cursor，旧脚本和游标备份于 `/var/lib/polycopy-engine/deployments/main-6571a61/`；新脚本 SHA256 `e1351ff84b6d4bf659fba164c9c1982c65406daf206239fd9d704404d5a98301`。本地产物 `/Users/karabobo/.local/share/polycopy-artifacts/6571a61-v2/`，匿名核验 `/Users/karabobo/.local/share/polycopy-observations/8.220.180.39/OPS-09-6571a61/`，本地标签 `prod-20261103-6571a61`。
+- 本轮未发测试订单；恢复回填与持续推进已实测，新版本自然下单尚无样本。Gamma 只读复查 HTTP 200，WS 未改动。
+
 ## 8.220.180.39 开启飞书通知 — 2026-11-03 14:34 CST
 
 - 按用户要求启动 `polycopy-engine-notify`，核验 active/running、PID 664207、自动重启 0；三项飞书凭证均已配置，启动日志无发送或轮询错误。
