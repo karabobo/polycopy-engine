@@ -780,6 +780,9 @@ mod tests {
             }
         }
         assert!(matches!(receipt_from_post_response(&envelope("BUY", "5"), &post_response("delayed", "1", "2")), Err(SubmitError::Transport(_))));
+        for (making, taking) in [("0", "2"), ("1", "0"), ("-1", "2"), ("1", "-2")] {
+            assert!(matches!(receipt_from_post_response(&envelope("BUY", "5"), &post_response("matched", making, taking)), Err(SubmitError::Transport(_))));
+        }
     }
 
     #[test]

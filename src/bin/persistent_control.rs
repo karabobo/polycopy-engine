@@ -16,6 +16,10 @@ mod gtd_chain_no_fill;
 mod gtd_chain_historical_fill;
 
 #[cfg(feature = "execute")]
+#[path = "persistent_control/fak_diagnostics.rs"]
+mod fak_diagnostics;
+
+#[cfg(feature = "execute")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     use std::process;
@@ -130,11 +134,15 @@ async fn main() {
                     ))
                 })?;
                 adapter.verify_account_identity(&pool, account_id_from_env()?).await?;
+                let mut order_conflicts = false;
                 if envelope.order_type == "FAK" {
                     use polycopy_engine::copytrading::CopyExecution;
                     use polycopy_engine::venue::types::OrderId;
                     match adapter.order_for_receipt(&OrderId(order_id.clone())).await {
-                        Ok(order) => println!("exact-order lookup: status={} size_matched={}", order.status, order.size_matched),
+                        Ok(order) => {
+                            order_conflicts = fak_diagnostics::order_conflicts_with_absence(&order, &order_id);
+                            println!("exact-order lookup: status={} size_matched={}", order.status, order.size_matched);
+                        }
                         Err(_) => println!("exact-order lookup unavailable; not proof of no fill"),
                     }
                 }
@@ -166,7 +174,7 @@ async fn main() {
                 }
                 if envelope.order_type == "FAK" {
                     if let Ok(urls) = std::env::var("POLYCOPY_GTD_CHAIN_RPCS") {
-                        if exact_history_matches != 0 {
+                        if exact_history_matches != 0 || order_conflicts {
                             return Err(polycopy_engine::copytrading::PersistentError::UnresolvedRecovery);
                         }
                         use polycopy_engine::venue::gtd_chain_evidence::{Rpc, ScanRequest};
@@ -175,7 +183,7 @@ async fn main() {
                         let submitted = after + chrono::Duration::seconds(1);
                         let settled = submitted + chrono::Duration::minutes(30);
                         let first = rpc.first_block_at(after.timestamp().try_into().map_err(|_| polycopy_engine::copytrading::PersistentError::UnresolvedRecovery)?).await.map_err(fail)?;
-                        let last = rpc.first_block_at(settled.timestamp().try_into().map_err(|_| polycopy_engine::copytrading::PersistentError::UnresolvedRecovery)?).await.map_err(fail)?;
+                        let last = rpc.first_block_at(fak_diagnostics::end_timestamp(settled).map_err(|_| polycopy_engine::copytrading::PersistentError::UnresolvedRecovery)?).await.map_err(fail)?;
                         let funder: String = sqlx::query_scalar("SELECT funder_address FROM accounts WHERE id=?")
                             .bind(account_id).fetch_one(&pool).await
                             .map_err(|error| polycopy_engine::copytrading::PersistentError::Database(error.to_string()))?;
