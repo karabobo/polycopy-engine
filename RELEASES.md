@@ -13,6 +13,16 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 8.220.180.39 延迟对账与市场名额修复部署 — 2026-11-03 22:33 CST
+
+- 两轮修复提交 `3a59185` 经 [PR #42](https://github.com/karabobo/polycopy-engine/pull/42) 合并为 main `19d5b834b213405e81bc3ed32c16b756c824f5ae`。PR 与合并后的 main CI 均通过（运行 `41652632813`、`41653842574`）；本地完整 Rust 1036 项、严格 Clippy、默认/ingest 编译及链上工具 4 项离线测试通过。
+- 延迟 FAK 查单失败后仍读取完整认证历史，使用成熟双 RPC 证据结案；确认无成交且无资金义务时释放 BUY 名额，SELL 与 BUY 入场去重分离，缓存预判 GTD 最小量且不放大跟单数量。无数据库迁移、SDK 或依赖变化；下单关键路径不新增网络调用，延迟恢复的后台取证新增 RPC 读取。
+- 合并后的确切提交在本地构建 Linux x86-64/glibc 2.35 产物；13 个程序的 ELF、提交标记、SHA256、远端动态库及无参数 `lock_probe` 检查通过。包 SHA256 `bb9495f84cca64a18e4f7412d6939e8ec1a2695ef0a720b27c44e369c51d751d`，本地产物 `/Users/karabobo/.local/share/polycopy-artifacts/exec07-08/`。
+- 切换前数据库备份 `polycopy-20261103T142842Z-exec07-08-19d5b83.sqlite` 完整性检查通过，SHA256 `7fbb17f12541eb722bb7e031056b919e522d77323f7ec944d4fda84e11808951`。数据库和配置归档均已复制本地并校验；服务器记录目录 `/var/lib/polycopy-engine/deployments/exec07-08-19d5b83/`，本地记录 `/Users/karabobo/.local/share/polycopy-observations/8.220.180.39/EXEC-07-08/`。持引擎锁切换 `current`，`previous` 保留 `010251e`。
+- 两名 Leader、账户和运行策略的数据库指纹及交易配置文件指纹不变；当前账本和旧账本 SHA256 不变。引擎环境仅增加 `POLYCOPY_GTD_CHAIN_RPCS=https://polygon-bor-rpc.publicnode.com,https://polygon.drpc.org`；两家节点的 chain ID 和链高度读取一致。未操作 47.238.228.42。
+- 新程序只读 `dump-trades` 检查通过：完整认证历史可读，原订单精确匹配为 0；独立 RPC 缺席扫描 `96669329..96670531` 通过。此检查没有执行对账结案或解除预留，自动恢复路径仍待自然样本。
+- 原结算熔断保留：schema 41、paused=1、open_cases=1、54 个意图、7 个订单尝试（1 finalized、5 rejected、1 uncertain），引擎 PID 0；通知服务仍 active/running、PID 681271。未启动主引擎或恢复交易，未处理原未决事项。资金缓存序号仍为 16383，停机期间不刷新；新版本自动对账和名额释放尚无自然运行样本。
+
 ## 8.220.180.39 FAK 延迟受理修复与恢复 — 2026-11-03 18:55 CST
 
 - 发布 `010251ef6853e48c4f5b01482e2957c29e7c899b`，已推送 main、本地构建并部署到 8.220.180.39。FAK 成功返回精确订单 ID 的 `DELAYED` 后转为 accepted 只读轮询，保留原签名身份及预留，不立即账户熔断、不重提或回退。终态与完整 CONFIRMED 成交证据一致后结算；原提交时间起 30 分钟仍无终态时转对账。见 `@docs/SHARED_FUNDING.md` — “FAK 延迟受理恢复（EXEC-05）”。
