@@ -993,6 +993,7 @@ mod tests {
                 disabled_address_count: 0,
                 policy: Some(LivePolicy {
                     gtd_expiry_mode: None,
+                    gtd_duration_seconds: None,
             buy_notional_tiers_json: None,
                     max_signal_age_seconds: 30,
                     decision_window_seconds: 20,

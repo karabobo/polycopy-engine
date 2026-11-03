@@ -67,6 +67,21 @@ impl MakerPrice {
     }
 }
 
+/// Requested resting lifetime; CLOB expires GTD orders 60 seconds before the signed timestamp.
+pub(crate) fn fixed_gtd_expiration(
+    seconds: i64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<chrono::DateTime<chrono::Utc>, &'static str> {
+    // Retain the existing 20-second send margin above the exchange's 180-second floor.
+    if seconds < 140 {
+        return Err("GTD duration must be at least 140 seconds");
+    }
+    let signed_seconds = seconds.checked_add(60).ok_or("GTD duration overflow")?;
+    let duration = chrono::Duration::try_seconds(signed_seconds).ok_or("GTD duration overflow")?;
+    now.checked_add_signed(duration)
+        .ok_or("GTD expiration overflow")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

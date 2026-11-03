@@ -641,9 +641,17 @@ async fn market_spec_for_intent<F: EnvelopeFactory>(
     let policy: super::plan::PolicySnapshot =
         serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     match policy.gtd_expiry_mode.as_deref() {
-        Some("market_close") => envelopes.market_spec_until_close(condition).await,
-        None | Some("fixed_200s") => envelopes.market_spec_for_gtd(condition).await,
-        Some(_) => Err("invalid GTD expiry mode in policy snapshot".into()),
+        Some("market_close") if policy.gtd_duration_seconds.is_none() => {
+            envelopes.market_spec_until_close(condition).await
+        }
+        None | Some("fixed_200s") => {
+            let mut spec = envelopes.market_spec_for_gtd(condition).await?;
+            if let Some(seconds) = policy.gtd_duration_seconds {
+                spec.expires_at = super::strategy::fixed_gtd_expiration(seconds, Utc::now())?;
+            }
+            Ok(spec)
+        }
+        Some(_) => Err("invalid or conflicting GTD expiry policy snapshot".into()),
     }
 }
 

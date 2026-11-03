@@ -16,6 +16,10 @@ mod gtd_chain_no_fill;
 mod gtd_chain_historical_fill;
 
 #[cfg(feature = "execute")]
+#[path = "persistent_control/fak_diagnostics.rs"]
+mod fak_diagnostics;
+
+#[cfg(feature = "execute")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     use std::process;
@@ -95,9 +99,9 @@ async fn main() {
                         "invalid attempt id".to_owned(),
                     ))?;
                 let row: Option<(String, String, String, String)> = sqlx::query_as(
-                    "SELECT ci.token_id, oa.envelope_json, oa.venue_order_id, oa.submission_started_at \
+                    "SELECT ci.token_id, oa.envelope_json, COALESCE(oa.venue_order_id, json_extract(oa.envelope_json, '$.expected_taker_order_id')), oa.submission_started_at \
                      FROM order_attempts oa JOIN copy_intents ci ON ci.id = oa.intent_id \
-                     WHERE oa.id = ? AND ci.account_id = ? AND oa.status IN ('uncertain', 'rejected')",
+                     WHERE oa.id = ? AND ci.account_id = ? AND oa.submission_started_at IS NOT NULL",
                 )
                 .bind(attempt_id)
                 .bind(account_id)
@@ -111,7 +115,7 @@ async fn main() {
                     serde_json::from_str(&envelope_raw).map_err(|_| {
                         polycopy_engine::copytrading::PersistentError::UnresolvedRecovery
                     })?;
-                if envelope.order_type != "GTD" || envelope.token_id != token_raw
+                if !matches!(envelope.order_type.as_str(), "GTD" | "FAK") || envelope.token_id != token_raw
                     || order_id != envelope.expected_taker_order_id || order_id.is_empty() {
                     return Err(polycopy_engine::copytrading::PersistentError::UnresolvedRecovery);
                 }
@@ -123,13 +127,26 @@ async fn main() {
                     .with_timezone(&chrono::Utc) - chrono::Duration::seconds(1);
                 let before = chrono::DateTime::parse_from_rfc3339(&started_at)
                     .map_err(|_| polycopy_engine::copytrading::PersistentError::UnresolvedRecovery)?
-                    .with_timezone(&chrono::Utc) + chrono::Duration::minutes(15);
+                    .with_timezone(&chrono::Utc) + chrono::Duration::minutes(30) + chrono::Duration::seconds(1);
                 let adapter = IntlClobCopyAdapter::from_env().await.map_err(|error| {
                     polycopy_engine::copytrading::PersistentError::Config(format!(
                         "authenticated trade-history setup failed: {error}"
                     ))
                 })?;
                 adapter.verify_account_identity(&pool, account_id_from_env()?).await?;
+                let mut order_conflicts = false;
+                if envelope.order_type == "FAK" {
+                    use polycopy_engine::copytrading::CopyExecution;
+                    use polycopy_engine::venue::types::OrderId;
+                    match adapter.order_for_receipt(&OrderId(order_id.clone())).await {
+                        Ok(order) => {
+                            order_conflicts = fak_diagnostics::order_conflicts_with_absence(&order, &order_id);
+                            println!("exact-order lookup: status={} size_matched={}", order.status, order.size_matched);
+                        }
+                        Err(_) => println!("exact-order lookup unavailable; not proof of no fill"),
+                    }
+                }
+                let mut exact_history_matches = 0;
                 for (label, trades) in [
                     ("asset-filtered", adapter.read_adapter().trades_for_token_between(&token, after, before).await),
                     ("unfiltered", adapter.read_adapter().trades_between_unfiltered(&token, after, before).await),
@@ -138,15 +155,42 @@ async fn main() {
                         format!("{label} strict trade-history query failed: {error}"),
                     ))?;
                     let total = trades.len();
-                    let relevant = trades.iter().filter(|trade| trade.maker_orders.iter().any(|fill| fill.order_id == order_id)).count();
-                    println!("{label}: trades={total} exact_order_id_trades={relevant} (empty is not proof of no fill)");
-                    for trade in trades.iter().filter(|trade| trade.maker_orders.iter().any(|fill| fill.order_id == order_id)) {
-                        println!("trade id={} asset_id={} side={:?} role={:?} status={:?} match_time={}",
-                            trade.trade_id, trade.token_id, trade.side, trade.role, trade.status, trade.match_time);
-                        for fill in &trade.maker_orders {
-                            println!("  maker order_id={} asset_id={} side={:?} price={} matched_amount={}",
-                                fill.order_id, fill.asset_id, fill.side, fill.price, fill.matched_amount);
+                    let relevant: Vec<_> = trades.iter().filter(|trade|
+                        trade.taker_order_id == order_id || trade.maker_orders.iter().any(|fill| fill.order_id == order_id)
+                    ).collect();
+                    exact_history_matches += relevant.len();
+                    println!("{label}: trades={total} exact_order_id_trades={} (empty is not proof of no fill)", relevant.len());
+                    for trade in relevant {
+                        println!("exact-order trade side={:?} role={:?} status={:?} match_time={}",
+                            trade.side, trade.role, trade.status, trade.match_time);
+                        if trade.taker_order_id == order_id {
+                            println!("  taker price={} size={}", trade.price, trade.size);
                         }
+                        for fill in trade.maker_orders.iter().filter(|fill| fill.order_id == order_id) {
+                            println!("  maker side={:?} price={} matched_amount={}",
+                                fill.side, fill.price, fill.matched_amount);
+                        }
+                    }
+                }
+                if envelope.order_type == "FAK" {
+                    if let Ok(urls) = std::env::var("POLYCOPY_GTD_CHAIN_RPCS") {
+                        if exact_history_matches != 0 || order_conflicts {
+                            return Err(polycopy_engine::copytrading::PersistentError::UnresolvedRecovery);
+                        }
+                        use polycopy_engine::venue::gtd_chain_evidence::{Rpc, ScanRequest};
+                        let fail = |_: String| polycopy_engine::copytrading::PersistentError::Config("FAK chain absence scan incomplete or conflicting; no no-fill conclusion".into());
+                        let rpc = Rpc::new(urls.split(',').map(|s| s.trim().to_owned()).collect()).map_err(fail)?;
+                        let submitted = after + chrono::Duration::seconds(1);
+                        let settled = submitted + chrono::Duration::minutes(30);
+                        let first = rpc.first_block_at(after.timestamp().try_into().map_err(|_| polycopy_engine::copytrading::PersistentError::UnresolvedRecovery)?).await.map_err(fail)?;
+                        let last = rpc.first_block_at(fak_diagnostics::end_timestamp(settled).map_err(|_| polycopy_engine::copytrading::PersistentError::UnresolvedRecovery)?).await.map_err(fail)?;
+                        let funder: String = sqlx::query_scalar("SELECT funder_address FROM accounts WHERE id=?")
+                            .bind(account_id).fetch_one(&pool).await
+                            .map_err(|error| polycopy_engine::copytrading::PersistentError::Database(error.to_string()))?;
+                        rpc.prove_zero(ScanRequest { order_hash: &order_id, maker: &funder,
+                            token: &token_raw, start: first, end: last, submitted, settled })
+                            .await.map_err(fail)?;
+                        println!("FAK exact-hash absence: independent RPC scan passed, blocks={first}..{last}; ledger unchanged");
                     }
                 }
             }

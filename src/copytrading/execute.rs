@@ -2851,6 +2851,7 @@ mod tests {
 
         let snapshot = PolicySnapshot {
             gtd_expiry_mode: None,
+            gtd_duration_seconds: None,
             buy_notional_tiers_json: None,
             selected_buy_tier: None,
             execution_strategy: None,
@@ -3324,6 +3325,7 @@ mod tests {
             let intent = seed_pending_intent(&db, 1, "123456", "BUY", "3", price).await;
             let snapshot = PolicySnapshot {
                 gtd_expiry_mode: None,
+                gtd_duration_seconds: None,
             buy_notional_tiers_json: None,
                 selected_buy_tier: None,
                 execution_strategy: None,
@@ -3382,6 +3384,7 @@ mod tests {
         let intent = seed_pending_intent(&db, 1, "123456", "BUY", "75", "0.40").await;
         let snapshot = PolicySnapshot {
             gtd_expiry_mode: None,
+            gtd_duration_seconds: None,
             buy_notional_tiers_json: None,
             selected_buy_tier: None,
             execution_strategy: None,
@@ -3810,6 +3813,7 @@ mod tests {
         let intent = seed_pending_intent(&db, 1, "123456", "BUY", "10", "0.50").await;
         let snapshot = PolicySnapshot {
             gtd_expiry_mode: None,
+            gtd_duration_seconds: None,
             buy_notional_tiers_json: None,
             selected_buy_tier: None,
             execution_strategy: None,
@@ -3855,6 +3859,7 @@ mod tests {
         let intent = seed_pending_intent(&db, 1, "123456", "BUY", "3", "0.58").await;
         let snapshot = PolicySnapshot {
             gtd_expiry_mode: None,
+            gtd_duration_seconds: None,
             buy_notional_tiers_json: None,
             selected_buy_tier: None,
             execution_strategy: None,
@@ -3917,6 +3922,7 @@ mod tests {
 
         let balanced_policy = PolicySnapshot {
             gtd_expiry_mode: None,
+            gtd_duration_seconds: None,
             buy_notional_tiers_json: None,
             selected_buy_tier: None,
             execution_strategy: None,
@@ -4266,6 +4272,7 @@ mod tests {
         let intent = seed_pending_intent(&db, 1, "123456", "BUY", "100", "0.58").await;
         let snapshot = PolicySnapshot {
             gtd_expiry_mode: None,
+            gtd_duration_seconds: None,
             buy_notional_tiers_json: None,
             selected_buy_tier: None,
             execution_strategy: None,

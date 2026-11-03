@@ -928,6 +928,7 @@ async fn seed_pending_buy_with_event_key(db: &TestDb, event_key: &str) -> i64 {
     .expect("event");
     let snapshot = PolicySnapshot {
         gtd_expiry_mode: None,
+        gtd_duration_seconds: None,
             buy_notional_tiers_json: None,
         selected_buy_tier: None,
         execution_strategy: None,
@@ -973,6 +974,7 @@ async fn set_fixed_share_policy_with_max_price(
 ) {
     let snapshot = PolicySnapshot {
         gtd_expiry_mode: None,
+        gtd_duration_seconds: None,
             buy_notional_tiers_json: None,
         selected_buy_tier: None,
         execution_strategy: None,
@@ -1018,6 +1020,7 @@ async fn seed_pending_sell_with_event_key(db: &TestDb, event_key: &str) -> i64 {
     .expect("event");
     let snapshot = PolicySnapshot {
         gtd_expiry_mode: None,
+        gtd_duration_seconds: None,
             buy_notional_tiers_json: None,
         selected_buy_tier: None,
         execution_strategy: None,
@@ -1077,6 +1080,7 @@ fn live_execute_guard_requires_exact_yes() {
 async fn set_maker_only_policy(db: &TestDb, intent_id: i64) {
     let snapshot = PolicySnapshot {
         gtd_expiry_mode: None,
+        gtd_duration_seconds: None,
             buy_notional_tiers_json: None,
         selected_buy_tier: None,
         execution_strategy: None,
@@ -6808,3 +6812,6 @@ async fn market_close_uses_frozen_policy_instead_of_live_policy() {
         .bind(id).execute(&*db).await.unwrap();
     assert!(market_spec_for_intent(&db, &venue, &claimed, "0xcond").await.is_ok());
 }
+
+#[path = "policy_limits_tests.rs"]
+mod policy_limits_tests;

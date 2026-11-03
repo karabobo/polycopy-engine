@@ -9,11 +9,13 @@ Production commands; authorization and pause handling follow
 
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
-| `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 03:08 CST 部署 TEST-02 并恢复原跟单状态；配置未变，资金缓存正常 |
-| `8.220.180.39` | `aliyun-8-220-180-39` | 服务已停止，已备份归档及清理历史构建 |
+| `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
+| `8.220.180.39` | `aliyun-8-220-180-39` | `f5c14f8`／schema 41；2026-11-03 12:35 CST 完成 FUND-12 修复并恢复跟单，配置不变，未关闭对账事项 0 |
 
-核验详情见 `@RELEASES.md` — “47.238.228.42 TEST-02 并发资金拒绝修复 — 2026-11-03 03:08 CST”和
-`@RELEASES.md` — “8.220.180.39 停机与本地归档 — 2026-11-02 04:15 CST”。
+8.220.180.39 当前停机核对见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
+
+历史部署及配置见 `@RELEASES.md` — “47.238.228.42 暂停运行待滑点修复部署 — 2026-11-03 13:10 CST”和
+`@RELEASES.md` — “8.220.180.39 添加 10% 跟随对象并开启跟单 — 2026-11-03 03:37 CST”。
 
 本页通用 SSH 命令使用显式选择的 `TARGET_HOST`，例如：
 
@@ -34,7 +36,7 @@ export TARGET_HOST=ali-47  # 选择 47.238.228.42；另一台使用 aliyun-8-220
 | Binaries | `/opt/polycopy-engine/current/target/release/` |
 | Public environment | `/etc/polycopy-engine/persistent-public.env` |
 | Credentials | `/etc/polycopy-engine/credentials/` (systemd `LoadCredential`, root-only) |
-| Database | `/var/lib/polycopy-engine/polycopy.sqlite` |
+| Database | 以目标服务器 `persistent-public.env` 的 `POLYCOPY_DB_PATH` 为准；8.220.180.39 新账本为 `polycopy-20261103.sqlite`，旧 `polycopy.sqlite` 归档保留 |
 | Backups | `/var/lib/polycopy-engine/backups/` |
 
 **Services:**
@@ -133,6 +135,11 @@ ssh "$TARGET_HOST" 'systemd-run --wait --pipe -q -p User=polycopy-engine -p Envi
 `status` prints either `running-allowed` or `paused` with the time, actor and reason.
 
 ## Other `persistent_control` commands
+
+`dump-trades <attempt-id>` 只读检查已提交的 FAK／GTD，包括已终结尝试，不迁移或获取引擎锁。
+FAK 查询精确订单状态与提交后 30 分钟的认证成交记录；空结果不等于无成交证明。
+设置 `POLYCOPY_GTD_CHAIN_RPCS` 后还运行独立 RPC 的精确哈希缺席检查，说明见
+`@docs/SHARED_FUNDING.md` — “FUND-12 修复行为”。
 
 The `reconcile-*`, `resolve-*`, `cancel-overdue-pre-submit`, `release-definitive-rejection`, `mark-attempt-gtd-uncertain`, `reconfigure` and `init-config` commands work differently from the fuse commands:
 - they take the engine lock, so **stop the engine first**;

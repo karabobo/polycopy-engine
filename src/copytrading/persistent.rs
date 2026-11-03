@@ -560,7 +560,8 @@ pub async fn rolling_reserved_total(
         let amount = row
             .parse::<Decimal>()
             .map_err(|_| PersistentError::MalformedBudgetState)?;
-        if amount <= Decimal::ZERO {
+        // A finalized zero-fill FAK retains its audit row with zero actual spend.
+        if amount < Decimal::ZERO {
             return Err(PersistentError::MalformedBudgetState);
         }
         total += amount;
@@ -701,7 +702,7 @@ pub async fn reserve_budget_and_mark_submitting(
                 let existing = entry
                     .parse::<Decimal>()
                     .map_err(|_| PersistentError::MalformedBudgetState)?;
-                if existing <= Decimal::ZERO {
+                if existing < Decimal::ZERO {
                     return Err(PersistentError::MalformedBudgetState);
                 }
                 leader_used += existing;
@@ -731,7 +732,7 @@ pub async fn reserve_budget_and_mark_submitting(
             let existing = row
                 .parse::<Decimal>()
                 .map_err(|_| PersistentError::MalformedBudgetState)?;
-            if existing <= Decimal::ZERO {
+            if existing < Decimal::ZERO {
                 return Err(PersistentError::MalformedBudgetState);
             }
             used += existing;
@@ -2117,6 +2118,7 @@ impl std::error::Error for PersistentError {}
 
 #[cfg(test)]
 mod tests {
+    mod zero_receipt_tests;
     use super::*;
     use crate::copytrading::{
         db::open_and_migrate,
