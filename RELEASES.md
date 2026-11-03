@@ -13,6 +13,19 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 47.238.228.42 leader1 滑点调整为 2 美分 — 2026-11-03 03:35 CST
+
+- 根据用户最新选择，将 leader1 的 `price_tolerance_abs` 从 `0.01` 改为 `0.02`，`price_tolerance_bps` 保持 `0`；leader2 和其余配置不变。数据库副本预演通过后，由 `copy_config_apply` 持锁事务应用并同步配置文件。
+- 在线备份 `polycopy-20261102T193425Z-pre-l1-slippage-2c.sqlite`、停机备份 `polycopy-20261102T193441Z-l1-slippage-2c-stopped.sqlite` 均通过完整性检查；除 leader1 滑点及更新时间外，其他数据库字段保持。操作记录位于 `/var/lib/polycopy-engine/config-leader1-slippage-2c-20261103/`。
+- 03:35:10 CST 资金缓存就绪后恢复原运行状态；paused=0、未关闭对账事项 0，随后缓存年龄 1438ms。运行版本仍为 `014e62a`，BUY 取整越界修复尚未部署，故本次配置修改不能单独保证严格的 2 美分上限。
+
+## 47.238.228.42 leader1 滑点配置 — 2026-11-03 03:29 CST
+
+- leader1 的 `price_tolerance_abs` 从 `0` 改为 `0.01`，`price_tolerance_bps` 从 `300` 改为 `0`；leader2 仍为 300 bps，leader1 挂至市场结束及其余配置不变。配置文件与数据库已核验一致。
+- 修改前备份 `polycopy-20261102T192845Z-pre-l1-slippage.sqlite`；数据库副本预演通过后暂停准入、排空并停止服务，用现有持锁事务工具 `copy_config_apply` 应用。停机备份为 `polycopy-20261102T192902Z-l1-slippage-stopped.sqlite`，两份备份完整性检查通过。除 leader1 的两项滑点字段及策略更新时间外，停机前后数据库表指纹一致。
+- 原版本 `014e62a` 重新启动，缓存就绪后于 03:29:20 CST 恢复原运行状态；paused=0、未关闭对账事项 0，随后缓存年龄 1431ms。操作记录保存在 `/var/lib/polycopy-engine/config-leader1-slippage-20261103/`。
+- 排查发现现有 BUY 定价会向上取整，FAK 和后续 GTD 可因此超过配置滑点。上述操作只更新配置，严格买入上限的代码修复尚未部署。已有意图的策略快照和已有订单未改写。
+
 ## 47.238.228.42 TEST-02 并发资金拒绝修复 — 2026-11-03 03:08 CST
 
 - [PR #39](https://github.com/karabobo/polycopy-engine/pull/39) 在 [PR CI](https://github.com/karabobo/polycopy-engine/actions/runs/41505391512) 全通过后快进合并 main，部署提交 `014e62a531ca16b8d1637d573a515ad66049b108`；[main CI](https://github.com/karabobo/polycopy-engine/actions/runs/41506426325) 也全部通过。

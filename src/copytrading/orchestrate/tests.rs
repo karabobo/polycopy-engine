@@ -4917,7 +4917,7 @@ async fn fak_fallback_book_error_uses_original_cap_and_zero_price_rejects() {
         if !zero {
             let price: String = sqlx::query_scalar("SELECT json_extract(envelope_json, '$.price') FROM order_attempts WHERE intent_id = ? AND attempt_number = 2")
                 .bind(id).fetch_one(&db.pool).await.unwrap();
-            assert_eq!(price, "0.53");
+            assert_eq!(price, "0.52");
         }
     }
 }
@@ -5034,7 +5034,7 @@ async fn fak_fallback_book_overlaps_submit_and_empty_book_keeps_cap() {
         tokio::time::resume();
         let price: String = sqlx::query_scalar("SELECT json_extract(envelope_json, '$.price') FROM order_attempts WHERE intent_id = ? AND attempt_number = 2")
             .bind(id).fetch_one(&db.pool).await.unwrap();
-        assert_eq!(price, if empty { "0.53" } else { "0.51" });
+        assert_eq!(price, if empty { "0.52" } else { "0.51" });
     }
 }
 
@@ -6513,10 +6513,51 @@ async fn fallback_pricing_orders(db: &TestDb, id: i64) -> Vec<PreparedOrderEnvel
 }
 
 #[tokio::test]
+async fn strict_buy_tolerance_bounds_both_fak_and_gtd_envelopes() {
+    for (leader, tolerance) in [
+        ("0.060000000376", "0.01"),
+        ("0.3081591421244852", "0.01"),
+        ("0.659999999", "0.01"),
+        ("0.060000000376", "0.02"),
+    ] {
+        let (db, id) = fallback_pricing_fixture(leader, tolerance, "0.99").await;
+        sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.max_order_notional','100','$.max_order_shares','20') WHERE id=?")
+            .bind(id).execute(&db.pool).await.unwrap();
+        let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
+        *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(90, 2)));
+        let outcome = execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::from(100)),
+            &venue,
+            &venue,
+            &EmptyHistory,
+            id,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, OrchestrateOutcome::Resting);
+        let orders = fallback_pricing_orders(&db, id).await;
+        assert_eq!(orders.len(), 2);
+        let cap = leader.parse::<Decimal>().unwrap() + tolerance.parse::<Decimal>().unwrap();
+        for order in &orders {
+            let price = order.price.parse::<Decimal>().unwrap();
+            assert!(
+                price <= cap,
+                "{} price {price} exceeds cap {cap}",
+                order.order_type
+            );
+        }
+        assert!(orders[1].post_only);
+        assert_eq!(orders[0].size, orders[1].size);
+    }
+}
+
+#[tokio::test]
 async fn fallback_pricing_uses_original_limit_without_reflooring_leader_price() {
     for (leader, tolerance, max, ask, tick, expected) in [
         ("0.50", "0.02", "0.99", "0.60", "0.01", "0.52"),
-        ("0.659999999", "0.02", "0.99", "0.70", "0.01", "0.68"),
+        ("0.659999999", "0.02", "0.99", "0.70", "0.01", "0.67"),
         ("0.50", "0.02", "0.51", "0.60", "0.01", "0.51"),
         ("0.50", "0.02", "0.99", "0.515", "0.001", "0.514"),
     ] {
@@ -6688,7 +6729,7 @@ async fn direct_post_only_terminal_observation_must_match_the_requested_order() 
 async fn direct_post_only_initial_price_keeps_original_ceiling_shares_and_budget() {
     for (leader, tolerance, max, ask, tick, expected) in [
         ("0.50", "0.02", "0.99", "0.60", "0.01", "0.52"),
-        ("0.659999999", "0.02", "0.99", "0.70", "0.01", "0.68"),
+        ("0.659999999", "0.02", "0.99", "0.70", "0.01", "0.67"),
         ("0.50", "0.02", "0.51", "0.60", "0.01", "0.51"),
         ("0.50", "0.02", "0.99", "0.515", "0.001", "0.514"),
     ] {

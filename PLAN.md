@@ -17,6 +17,7 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 
 | ID | Task / completion evidence | State | Owner | Branch / PR | Relevant reference / ADR |
 |---|---|---|---|---|---|
+| CONFIG-06 | leader1 改用固定滑点并修复买入限价向上取整越界 | 47.238.228.42 已设 abs=0.02、bps=0，leader2 和其他配置不变；BUY 严格上限修复已完成本地验证：3 项回归先失败后通过，完整 978 项测试和严格 Clippy 通过；尚未提交、部署。后续优先本地检查，减少 GitHub Actions | Codex | `codex/fix-strict-price-tolerance` | `@RELEASES.md` — “47.238.228.42 leader1 滑点调整为 2 美分 — 2026-11-03 03:35 CST”；`@docs/SHARED_FUNDING.md` — “买入滑点上限与价格步长” |
 | FUND-11 | 修复 GTD 互补代币成交漏查造成的资金重复扣留 | PR #38 已合并 main；本地构建 0998c23 并部署，3 笔历史占用合计 26.448 USDC 已由后台确认及后续快照全部覆盖；配置不变，跟单已恢复。4 项回归、完整 972 项测试及严格 Clippy 通过；CI 复核见发布记录 | Codex | [PR #38](https://github.com/karabobo/polycopy-engine/pull/38) | `@docs/VENUE_CASH_CACHE_IMPLEMENTATION.md` — “GTD 互补代币成交与资金确认（FUND-11）” |
 | PERF-08 | 规划与派发解耦、短批次规划及积压持续唤醒 | PR #37 已合并 main，b33f988 已部署至 47.238.228.42；PR/main CI 全通过，13 个程序校验通过；无迁移，配置未变；2026-11-03 01:30 CST 启动、缓存就绪后恢复跟单，运行核验通过；延迟改善待自然样本验证 | Codex | [PR #37](https://github.com/karabobo/polycopy-engine/pull/37) | `@docs/CONCURRENT_EXECUTION.md` — “规划与派发解耦（PERF-08）”；`@RELEASES.md` — “47.238.228.42 PERF-08 部署（保留调查暂停） — 2026-11-03 01:20 CST” |
 | OPS-06 | 核对 47.238.228.42 的独立部署状态 | 已完成：f6079a6，13 个程序校验通过；引擎及通知运行，交易开启，单通道、schema 38；缓存持续刷新，订单尝试全部终态。与远端 main 仅文档差异；现有远程部署脚本仍固定指向 8.220.180.39，已明确标注 | Codex | | [`@RELEASES.md` · 47.238.228.42 部署状态核对 — 2026-11-02 04:27 CST](RELEASES.md#4723822842-部署状态核对--2026-11-02-0427-cst) |

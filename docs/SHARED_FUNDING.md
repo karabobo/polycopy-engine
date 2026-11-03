@@ -688,3 +688,17 @@ without requiring RPC history proofs. An account cannot enable it while enrolled
 in shared funding; there is no automatic conversion. Additive migrations
 0036–0038 install configuration, receipt watermarks and confirmation progress,
 but leave the mode disabled by default.
+
+## 买入滑点上限与价格步长
+
+BUY 的价格上限为 leader 成交价加上 `max(price_tolerance_abs, leader_price × price_tolerance_bps / 10000)`。
+固定 2 美分上限对应 `price_tolerance_abs="0.02"`、`price_tolerance_bps=0`。
+
+严格上限修复（本地验证通过，尚未部署）：买入限价向下对齐价格步长，不能向上跨过上述上限。
+若价格下界与可用的限价冲突，则拒绝该意图；不通过抬高价格满足下界。
+首次 FAK、直接挂单和 FAK 后的 GTD 都受该买入上限约束。配置变更适用于新规划的意图，
+已有意图沿用持久化的策略与订单；本次修复不修改 SELL 定价、数量规则或订单恢复流程。
+
+验证：3 项回归先复现价格越界与最低价格冲突，再通过修复；完整 978 项 Rust 测试、
+严格 Clippy 通过。覆盖带尾数的 leader 价格、1／2 美分配置、比例滑点、FAK／GTD／直接挂单、
+资金预留与重启恢复。没有新增网络调用、数据库迁移或 SDK 变更。

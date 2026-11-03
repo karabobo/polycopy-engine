@@ -529,16 +529,25 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         Side::Buy => {
             let event_size = load_event_size(pool, claimed.intent_id).await?;
             let event_price = load_event_price(pool, claimed.intent_id).await?;
-            let limit_price = round_price(
-                apply_tolerance(
-                    event_price,
-                    policy.price_tolerance_bps,
-                    price_tolerance_abs,
-                    claimed.side,
-                ),
-                tick_size,
+            let price_ceiling = apply_tolerance(
+                event_price,
+                policy.price_tolerance_bps,
+                price_tolerance_abs,
                 claimed.side,
             );
+            // Tick alignment must stay inside the authorized BUY ceiling.
+            // Rounding up can add almost a full tick beyond the tolerance;
+            // the FAK-to-GTD fallback would then inherit that excessive cap.
+            let limit_price = if tick_size > Decimal::ZERO {
+                (price_ceiling / tick_size).floor() * tick_size
+            } else {
+                price_ceiling
+            };
+            if min_price > limit_price {
+                return Ok(SizingOutcome::Rejected(
+                    "buy minimum price exceeds leader tolerance",
+                ));
+            }
             // P2-5: same absolute-band enforcement as the SELL branch.
             let limit_price = match clamp_to_policy_band(limit_price, min_price, max_price) {
                 Ok(price) => price,
@@ -1200,12 +1209,7 @@ fn apply_tolerance(
 ) -> Decimal {
     let proportional = event_price * Decimal::new(tolerance_bps, 4); // bps / 10_000
     let tolerance = proportional.max(tolerance_abs);
-                                                                  // BUY ceiling strictly below 1.00: the Polymarket CLOB accepts only
-                                                                  // prices in the open interval (0, 1). A tolerance-adjusted BUY must
-                                                                  // never reach 1.00 (or above) before tick alignment; otherwise the
-                                                                  // subsequent `round_price(BUY=ceil)` would emit exactly 1.00 or step
-                                                                  // over the boundary. We use a tick-size-agnostic cap below 1.00 that
-                                                                  // is safe for every documented tick granularity (>= 0.001).
+    // Keep BUY ceilings below 1.00 before alignment to the price step.
     const BUY_CEILING: Decimal = Decimal::from_parts(999999, 0, 0, false, 6); // 0.999999
     match side {
         // Willing to pay slightly more than the leader did, to raise the
@@ -2416,6 +2420,60 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn strict_buy_tolerance_survives_tick_alignment() {
+        for (leader, abs, bps, expected) in [
+            ("0.060000000376", "0.01", 0, "0.07"),
+            ("0.060000000376", "0.02", 0, "0.08"),
+            ("0.3081591421244852", "0.01", 0, "0.31"),
+            ("0.51", "0", 300, "0.52"),
+        ] {
+            let db = TestDb::new().await;
+            seed_account_and_schedule(&db).await;
+            seed_leader(&db, 1).await;
+            let id = seed_pending_intent(&db, 1, "123456", "BUY", "10", leader).await;
+            sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.max_order_notional','100','$.max_order_shares','20','$.price_tolerance_abs',?,'$.price_tolerance_bps',?) WHERE id=?")
+                .bind(abs).bind(bps).bind(id).execute(&*db).await.unwrap();
+            let claimed = claim_or_resume_intent(&db, id).await.unwrap().unwrap();
+            let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::from(100));
+            let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
+            let SizingOutcome::Decision(decision) = outcome else {
+                panic!("{outcome:?}")
+            };
+            assert_eq!(
+                decision.limit_price,
+                expected.parse::<Decimal>().unwrap(),
+                "leader={leader}"
+            );
+            let ceiling = leader.parse::<Decimal>().unwrap()
+                + abs
+                    .parse::<Decimal>()
+                    .unwrap()
+                    .max(leader.parse::<Decimal>().unwrap() * Decimal::new(bps, 4));
+            assert!(decision.limit_price <= ceiling);
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_buy_tolerance_rejects_conflicting_minimum_price() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let id = seed_pending_intent(&db, 1, "123456", "BUY", "10", "0.005").await;
+        sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.max_order_notional','100','$.max_order_shares','20','$.price_tolerance_abs','0.01','$.price_tolerance_bps',0,'$.min_price','0.05') WHERE id=?")
+            .bind(id).execute(&*db).await.unwrap();
+        let claimed = claim_or_resume_intent(&db, id).await.unwrap().unwrap();
+        let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::from(100));
+        let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
+        assert!(
+            matches!(
+                outcome,
+                SizingOutcome::Rejected("buy minimum price exceeds leader tolerance")
+            ),
+            "{outcome:?}"
+        );
+    }
+
     #[test]
     fn round_price_buy_never_rounds_up_to_one() {
         // Live failure mode: leader event 0.999 with tick 0.01 and a BUY
@@ -3564,7 +3622,7 @@ mod tests {
         reader.market_tick = Some(Decimal::new(1, 3));
         let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
         let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
-        assert_eq!(decision.limit_price, Decimal::new(8, 3));
+        assert_eq!(decision.limit_price, Decimal::new(7, 3));
         assert_eq!(decision.qty, Decimal::new(46747, 2));
         assert_eq!(decision.buy_budget, Some(Decimal::new(327, 2)));
         assert!(!decision.buy_shares_exact);
@@ -3575,10 +3633,10 @@ mod tests {
     #[tokio::test]
     async fn ratio_fak_market_tick_prices_band_budget_and_recovery() {
         for (size, price, abs, bps, minimum, limit, reference, qty, budget) in [
-            ("2337.354", "0.0064", "0.01", 0, "0.001", "0.017", "0.007", "467.47", "3.27"),
+            ("2337.354", "0.0064", "0.01", 0, "0.001", "0.016", "0.007", "467.47", "3.27"),
             ("375", "0.04", "0", 1000, "0.001", "0.044", "0.04", "75", "3"),
-            ("2337.354", "0.0064", "0", 1000, "0.01", "0.01", "0.007", "467.47", "3.27"),
-            ("2337.354", "0.0064", "0", 1000, "0.001", "0.008", "0.007", "467.47", "3.27"),
+            ("2337.354", "0.0064", "0", 1000, "0.01", "", "0.007", "467.47", "3.27"),
+            ("2337.354", "0.0064", "0", 1000, "0.001", "0.007", "0.007", "467.47", "3.27"),
         ] {
             let db = TestDb::new().await;
             seed_account_and_schedule(&db).await;
@@ -3591,6 +3649,10 @@ mod tests {
             reader.market_tick = Some(Decimal::new(1, 3));
             reader.fee_rate = Decimal::new(7, 2);
             let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
+            if limit.is_empty() {
+                assert!(matches!(outcome, SizingOutcome::Rejected("buy minimum price exceeds leader tolerance")));
+                continue;
+            }
             let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
             let d = |s: &str| s.parse::<Decimal>().unwrap();
             assert_eq!(decision.limit_price, d(limit));
