@@ -688,3 +688,32 @@ without requiring RPC history proofs. An account cannot enable it while enrolled
 in shared funding; there is no automatic conversion. Additive migrations
 0036–0038 install configuration, receipt watermarks and confirmation progress,
 but leave the mode disabled by default.
+
+## 零成交回执与预算读取的停机核对（FUND-12）
+
+2026-11-03 11:45 CST，只读核对 8.220.180.39 的 `8e1543a`／schema 41。
+服务在 05:46:07 CST 以状态码 21 停止，paused=1，未关闭对账事项为 0，
+暂停原因是 `persistent budget state is malformed`。不是累计限额耗尽。
+
+04:35:25 CST，固定金额 Leader 发出一笔 5 USDC 预算 FAK。HTTP 200，SDK 调用约 1646ms，
+没有 SDK 成交补查。持久化回执为 requested=5、accepted=5、filled=0、remaining=0；
+意图被终结为 completed，没有记入持仓，也没有 GTD 后备尝试。
+本地零成交回执不等于已独立证明交易所无成交；本轮 Data API 交叉查询失败，实际成交仍需核实。
+
+`finalize_receipt_with_conn` 将该笔 `persistent_budget_reservations.amount_usdc` 改为 0，
+状态仍为 `reserved`；`rolling_reserved_total` 则拒绝 `amount <= 0`。
+05:46:07 CST，另一市场的第二个意图已准备 FAK，但尚未写入提交标记，
+预算读取遇到这条零金额记录便熔断，第二笔没有跨过提交边界。
+当前资金读取与回执记账对合法零支出的处理不一致，修复前需补故障重放回归。
+
+同一次核对还发现首单 Leader 价格为 0.815726036948246，绝对容差 0.02，
+理论最高限价 0.835726036948246，实际 FAK 限价却被上取整为 0.84；
+价差约 2.4274 美分，超过配置的 2 美分。这里比较的是提交限价，不是实际成交滑点。
+
+03:37–05:46 CST 的窗口内，固定金额 Leader 共 10 个信号：8 个同市场同方向信号被拦截，
+1 个实际提交、1 个仅准备未提交。比例 Leader 只有 9 条超龄回填信号，全部拒绝，没有新有效
+下单样本；两者都没有 GTD 实盘样本。未发现同一事件重复意图或同一意图重复提交。
+配置文件与数据库中的固定 5 USDC、10% 比例／5 USDC 上限、期限和预算均一致。
+
+本轮没有修改生产配置、账本或服务，也没有恢复交易。匿名核对记录：
+`/Users/karabobo/.local/share/polycopy-observations/8.220.180.39/post-start-audit-20261103/summary.json`。

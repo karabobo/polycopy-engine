@@ -4,7 +4,7 @@ Iteration: consolidate panel documentation and remove obsolete project-origin te
 Repository records migrated on 2026-10-23. Latest deployment check: 2026-11-03.
 项目采用多服务器独立部署，以下状态分别对应各台服务器。
 `47.238.228.42`（`ali-47`）运行 `014e62a`，已于 2026-11-03 03:08 CST 部署 TEST-02 修复并恢复原跟单状态；
-`8.220.180.39`（`aliyun-8-220-180-39`）已部署 `8e1543a`，原账户使用新账本，两名指定 Leader 跟单已开启，分别固定 5 USDC 与 10% 比例（5 USDC 封顶），其余旧 Leader 禁用。
+`8.220.180.39`（`aliyun-8-220-180-39`）已部署 `8e1543a`，原账户使用新账本，两名 Leader 配置保留；05:46 CST 因零金额预算记录被判异常而熔断停止，待修复。
 详见 `@RELEASES.md` — “47.238.228.42 TEST-02 并发资金拒绝修复 — 2026-11-03 03:08 CST”及
 `@RELEASES.md` — “8.220.180.39 添加 10% 跟随对象并开启跟单 — 2026-11-03 03:37 CST”。
 
@@ -17,8 +17,9 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 
 | ID | Task / completion evidence | State | Owner | Branch / PR | Relevant reference / ADR |
 |---|---|---|---|---|---|
-| OPS-08 | 8.220.180.39 部署及运行 | 8e1543a／schema 41，原账户使用新账本；两名指定 Leader 已配置并开启，预热及运行核验通过，未关闭对账事项 0 | Codex | `codex/deploy-8-latest` | `@RELEASES.md` — “8.220.180.39 添加 10% 跟随对象并开启跟单 — 2026-11-03 03:37 CST” |
-| CONFIG-05 | 8.220.180.39 双 Leader 跟单规则 | 固定 5 USDC 与 10% 比例（5 USDC 封顶）；FAK 优先、一小时 GTD、2 美分价差；同市场同方向一次、5 秒时效；各 Leader 每 10 分钟 25 USDC，共用账户 24 小时 100 USDC。副本及正式核验通过，跟单已开启 | Codex | `codex/deploy-8-latest` | `@docs/LEADER_ORDER_EXPIRY.md` — “配置”；`@RELEASES.md` — “8.220.180.39 添加 10% 跟随对象并开启跟单 — 2026-11-03 03:37 CST” |
+| OPS-08 | 8.220.180.39 部署及运行 | 8e1543a／schema 41；03:37 CST 开启后于 05:46 CST 因预算状态异常熔断停止，未关闭对账事项 0；已完成只读定位，未恢复 | Codex | `codex/deploy-8-latest` | `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）” |
+| CONFIG-05 | 8.220.180.39 双 Leader 跟单规则 | 配置文件与数据库一致；固定金额 Leader 发出过一笔 FAK，本地回执为零成交，第二笔未提交即熔断；比例 Leader 仅有超龄回填，无实盘样本；限价上取整超过 2 美分，尚无 GTD 实盘样本 | Codex | `codex/deploy-8-latest` | `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）” |
+| FUND-12 | 零成交回执形成零预算记录，后续读取误判异常 | 只读定位完成：FAK 零回执写入 reserved=0，下一笔在提交前被 MalformedBudgetState 熔断；需核实首单实际成交并补回归修复。尚未修改生产或恢复运行 | Codex | `codex/deploy-8-latest` | `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）” |
 | FUND-11 | 修复 GTD 互补代币成交漏查造成的资金重复扣留 | PR #38 已合并 main；本地构建 0998c23 并部署，3 笔历史占用合计 26.448 USDC 已由后台确认及后续快照全部覆盖；配置不变，跟单已恢复。4 项回归、完整 972 项测试及严格 Clippy 通过；CI 复核见发布记录 | Codex | [PR #38](https://github.com/karabobo/polycopy-engine/pull/38) | `@docs/VENUE_CASH_CACHE_IMPLEMENTATION.md` — “GTD 互补代币成交与资金确认（FUND-11）” |
 | PERF-08 | 规划与派发解耦、短批次规划及积压持续唤醒 | PR #37 已合并 main，b33f988 已部署至 47.238.228.42；PR/main CI 全通过，13 个程序校验通过；无迁移，配置未变；2026-11-03 01:30 CST 启动、缓存就绪后恢复跟单，运行核验通过；延迟改善待自然样本验证 | Codex | [PR #37](https://github.com/karabobo/polycopy-engine/pull/37) | `@docs/CONCURRENT_EXECUTION.md` — “规划与派发解耦（PERF-08）”；`@RELEASES.md` — “47.238.228.42 PERF-08 部署（保留调查暂停） — 2026-11-03 01:20 CST” |
 | OPS-06 | 核对 47.238.228.42 的独立部署状态 | 已完成：f6079a6，13 个程序校验通过；引擎及通知运行，交易开启，单通道、schema 38；缓存持续刷新，订单尝试全部终态。与远端 main 仅文档差异；现有远程部署脚本仍固定指向 8.220.180.39，已明确标注 | Codex | | [`@RELEASES.md` · 47.238.228.42 部署状态核对 — 2026-11-02 04:27 CST](RELEASES.md#4723822842-部署状态核对--2026-11-02-0427-cst) |

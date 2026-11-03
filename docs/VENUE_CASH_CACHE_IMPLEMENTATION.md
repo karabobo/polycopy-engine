@@ -6,7 +6,7 @@ Implementation and acceptance for the venue cash cache. Current work is in
 `@docs/adr/0003-venue-cash-authority-for-latency.md` — “ADR 0003: Venue-authoritative cash snapshots for BUY latency”.
 
 `47.238.228.42` 运行 `014e62a`，执行及资金缓存已开启，FUND-11 历史重复占用已解除；
-`8.220.180.39` 已部署 `8e1543a`，新账本的资金缓存认证及暂停预热通过；两名指定 Leader 跟单运行，资金缓存持续刷新。详见
+`8.220.180.39` 已部署 `8e1543a`，新账本的资金缓存认证及暂停预热通过；2026-11-03 05:46 CST 因预算状态异常熔断停止；停机后的缓存停止刷新，不另判为缓存故障。详见
 `@RELEASES.md` — “47.238.228.42 TEST-02 并发资金拒绝修复 — 2026-11-03 03:08 CST”。
 
 ## Goal and scope
