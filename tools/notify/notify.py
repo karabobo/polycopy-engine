@@ -1103,6 +1103,46 @@ def check_budget(db, state: dict, sender) -> bool:
     return False
 
 
+# Completion advances even when the leader has no trades. A stale completion
+# therefore measures backfill lag, not trading activity or WS health.
+REST_LAG_ALERT_SECONDS = 120
+
+
+def check_feed_health(db, state: dict, sender, *, now: float, active: bool) -> bool:
+    if not active:
+        return False
+    rows = db.execute("""
+        SELECT lc.id, COALESCE(c.complete_through, lc.activation_at)
+        FROM leader_config lc JOIN leader_wallet_aliases a ON a.leader_id=lc.id
+        LEFT JOIN activity_rest_cursors c
+          ON c.leader_id=lc.id AND lower(c.address)=lower(a.address)
+        WHERE lc.enabled=1 AND a.enabled=1 AND lc.activation_at IS NOT NULL
+    """).fetchall()
+    from datetime import datetime
+    lagging = []
+    for leader_id, completed in rows:
+        try:
+            stamp = datetime.fromisoformat(completed.replace("Z", "+00:00")).timestamp()
+            lag = now - stamp
+        except (ValueError, TypeError, AttributeError):
+            lag = float("inf")
+        if lag > REST_LAG_ALERT_SECONDS:
+            lagging.append(leader_id)
+    lagging = sorted(set(lagging))
+    previous = state.get("rest_feed_lagging", [])
+    if lagging == previous:
+        return False
+    title = "REST 回填落后" if lagging else "当前无落后跟随对象"
+    detail = ("跟随对象 " + ", ".join(map(str, lagging)) +
+              " 的回填进度超过 120 秒未追上；请检查数据接口。WS 存活不代表回填正常。"
+              if lagging else "当前启用的跟随对象均无回填落后；这不代表发生了新交易。")
+    if not sender.send(_card(title, "orange" if lagging else "green",
+                             [_field("状态", detail, short=False)]), title):
+        return False
+    state["rest_feed_lagging"] = lagging
+    return True
+
+
 #: The database poll is cheap; spawning a process is not, and the engine
 #: stopping is not an event that needs two-second resolution.
 ENGINE_CHECK_SECONDS = 15.0
@@ -1214,6 +1254,8 @@ def main() -> int:
             if slow_due:
                 last_slow_check = now
                 dirty = check_budget(db, state, sender) or dirty
+                dirty = check_feed_health(db, state, sender, now=time.time(),
+                                          active=last_engine_state) or dirty
 
             if dirty:
                 save_state(state)

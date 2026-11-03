@@ -175,3 +175,16 @@ results are retained as operational evidence.
 Any query failure, uncertain submission, balance mismatch, or unresolved
 reconciliation case freezes the affected account/token. It is never repaired
 by restarting a service or by automatic resubmission.
+
+## 2026-11-03 信号源只读核验
+
+16:03–16:06 CST 核验 8.220.180.39：引擎与飞书通知均 active/running，未暂停、自动重启 0；规划队列、活动等待任务、非终态订单、未关闭对账事项、非零意图预留及未覆盖支出均为 0，现金缓存持续刷新。
+
+REST 回填并不正常：两名 Leader 的 `/activity` 返回 `410 Gone / Data API v1 has been retired`。本次保留日志中首条明确 410 为 12:35:59 CST，最近 30 分钟合计 60 次失败；回填游标未推进。此前仅凭进程存活和回填日志输出认定整体正常不成立。
+
+三条 WS 连接有新数据与 pong，无队列丢弃，但本进程 watched_frames/enqueued 均为 0。只读 curl 查询 `/v2/activity` 两个地址均 HTTP 200，返回钱包匹配；最新交易为 Leader2（内部 4）12:40:37 CST、Leader1（内部 5）05:46:07 CST，均早于 13:20 部署。因此部署后无新意图与查询到的最新交易时间一致，尚无证据证明部署后漏单。Gamma 预热另有请求失败，需继续定位。
+
+[官方 v2 文档](https://docs.polymarket.com/api-reference/data-api/overview)要求适配 data/pagination 响应封装、字段及游标分页，不能只替换地址。后续应迁移 REST，并补充信号源退化告警；现有进程存活告警未覆盖此故障。本轮只读诊断，未修改生产服务、策略或账本。
+
+
+OPS-09 本地修复：回填改读 v2 envelope 与 snake_case 字段，以不透明 cursor 翻页；不再依靠短页判断结束。保留既有窗口暂存、去重及信号有效期，未知/不一致分页拒绝推进完成游标。飞书新增回填落后与恢复提醒。生产部署结果另见 RELEASES。

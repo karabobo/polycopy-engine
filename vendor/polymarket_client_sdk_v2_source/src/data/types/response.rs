@@ -238,6 +238,7 @@ pub struct Trade {
 #[non_exhaustive]
 pub struct Activity {
     /// The user's proxy wallet address.
+    #[serde(alias = "proxy_wallet")]
     pub proxy_wallet: Address,
     /// Unix timestamp when the activity occurred.
     pub timestamp: i64,
@@ -245,6 +246,7 @@ pub struct Activity {
     /// Can be empty for some activity types (e.g., rewards, conversions).
     #[serde(default)]
     #[serde_as(as = "NoneAsEmptyString")]
+    #[serde(alias = "condition_id")]
     pub condition_id: Option<B256>,
     /// Type of activity (TRADE, SPLIT, MERGE, REDEEM, REWARD, CONVERSION).
     #[serde(rename = "type")]
@@ -252,19 +254,23 @@ pub struct Activity {
     /// Number of tokens involved in the activity.
     pub size: Decimal,
     /// USDC value of the activity.
+    #[serde(alias = "usdc_size")]
     pub usdc_size: Decimal,
     /// On-chain transaction hash.
+    #[serde(alias = "transaction_hash")]
     pub transaction_hash: B256,
     /// Price per token (for trades).
     pub price: Option<Decimal>,
     /// Outcome token asset identifier
     #[serde(default)]
     #[serde_as(as = "NoneAsEmptyString")]
+    #[serde(alias = "token_id")]
     pub asset: Option<U256>,
     /// Trade side (for trades only).
     #[serde(default, deserialize_with = "deserialize_optional_side")]
     pub side: Option<Side>,
     /// Outcome index (for trades).
+    #[serde(alias = "outcome_index")]
     pub outcome_index: Option<i32>,
     /// Market title/question.
     #[serde(default)]
@@ -281,6 +287,7 @@ pub struct Activity {
     /// Parent event URL slug.
     #[serde(default)]
     #[serde_as(as = "NoneAsEmptyString")]
+    #[serde(alias = "event_slug")]
     pub event_slug: Option<String>,
     /// Outcome name.
     #[serde(default)]
@@ -301,10 +308,12 @@ pub struct Activity {
     /// User's profile image URL.
     #[serde(default)]
     #[serde_as(as = "NoneAsEmptyString")]
+    #[serde(alias = "profile_image")]
     pub profile_image: Option<String>,
     /// User's optimized profile image URL.
     #[serde(default)]
     #[serde_as(as = "NoneAsEmptyString")]
+    #[serde(alias = "profile_image_optimized")]
     pub profile_image_optimized: Option<String>,
 }
 

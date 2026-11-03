@@ -43,6 +43,20 @@ use super::types::response::{
 };
 use crate::{Result, ToQueryParams as _};
 
+/// One cursor-paginated Data API v2 activity response.
+#[derive(Debug, serde::Deserialize)]
+pub struct ActivityPage {
+    pub data: Vec<Activity>,
+    pub pagination: ActivityPagination,
+}
+
+/// Required pagination metadata; malformed pages must not advance a watermark.
+#[derive(Debug, serde::Deserialize)]
+pub struct ActivityPagination {
+    pub has_more: bool,
+    pub next_cursor: Option<String>,
+}
+
 /// HTTP client for the Polymarket Data API.
 ///
 /// Provides methods for querying user positions, trades, activity, market holders,
@@ -163,6 +177,37 @@ impl Client {
     /// Returns an error if the request fails or the API returns an error response.
     pub async fn activity(&self, req: &ActivityRequest) -> Result<Vec<Activity>> {
         self.get("activity", req).await
+    }
+
+    /// Fetches a Data API v2 activity page, preserving filters across cursors.
+    /// Legacy offset pagination is deliberately not sent to v2.
+    pub async fn activity_page(
+        &self,
+        req: &ActivityRequest,
+        cursor: Option<&str>,
+    ) -> Result<ActivityPage> {
+        let mut query = serde_json::to_value(req)?;
+        let object = query
+            .as_object_mut()
+            .expect("activity request is an object");
+        object.remove("offset");
+        if let Some(cursor) = cursor {
+            object.insert("cursor".into(), cursor.into());
+        }
+        let page: ActivityPage = self.get("v2/activity", &query).await?;
+        let cursor_present = page
+            .pagination
+            .next_cursor
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+        if page.pagination.has_more != cursor_present
+            || page.pagination.next_cursor.as_deref() == Some("")
+        {
+            return Err(crate::error::Error::validation(
+                "inconsistent activity pagination",
+            ));
+        }
+        Ok(page)
     }
 
     /// Fetches top token holders for specified markets.

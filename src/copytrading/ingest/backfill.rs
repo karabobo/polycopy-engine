@@ -35,8 +35,7 @@ use super::{
 };
 
 const PAGE_LIMIT: i32 = 500;
-const MAX_PAGE_OFFSET: i32 = 5_000;
-// Split broad/dense windows early, before the venue's hard offset ceiling.
+// Split broad/dense windows early to bound staging work per poll.
 const SOFT_WINDOW_PAGES: i32 = 2;
 const MAX_WINDOW_SECONDS: u64 = 60;
 /// A small overlap before the high-water mark, so a trade landing right at
@@ -219,11 +218,16 @@ pub(super) async fn backfill_leader_with_hints(
     }
     // Preserve multiplicity from this completed fetch only. Never concatenate
     // reconnect messages, overlapping polls or partially staged pages.
-    let snapshot: Vec<_> = activities.iter().filter_map(|(a,_)| {
-        normalize_rest_activity(a).filter(|t|t.trader_address.eq_ignore_ascii_case(leader_address))
-            .map(|t|(t,a.usdc_size.to_string()))
-    }).collect();
-    super::groups::save_completed_snapshot(pool,leader_id,&snapshot).await
+    let snapshot: Vec<_> = activities
+        .iter()
+        .filter_map(|(a, _)| {
+            normalize_rest_activity(a)
+                .filter(|t| t.trader_address.eq_ignore_ascii_case(leader_address))
+                .map(|t| (t, a.usdc_size.to_string()))
+        })
+        .collect();
+    super::groups::save_completed_snapshot(pool, leader_id, &snapshot)
+        .await
         .map_err(BackfillError::Database)?;
     // A complete inclusive whole-second window owns every row at its end.
     // Resume at the next second within this fixed pass. Only a new pass adds
@@ -281,7 +285,9 @@ async fn fetch_window(
         observed_at,
     } = window;
     let mut activities = Vec::new();
-    let mut offset = 0;
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = std::collections::HashSet::new();
+    let mut pages = 0;
     loop {
         let request = ActivityRequest::builder()
             .user(user)
@@ -292,13 +298,13 @@ async fn fetch_window(
             .sort_direction(SortDirection::Asc)
             .limit(PAGE_LIMIT)
             .map_err(|_| BackfillError::InvalidLimit)?
-            .offset(offset)
-            .map_err(|_| BackfillError::InvalidOffset)?
             .build();
         let page = client
-            .activity(&request)
+            .activity_page(&request, cursor.as_deref())
             .await
             .map_err(|e| BackfillError::Fetch(e.to_string()))?;
+        let next_cursor = page.pagination.next_cursor;
+        let page = page.data;
         let received_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
         for activity in &page {
             if let ProcessOutcome::DatabaseError(error) = apply_rest_activity(
@@ -315,23 +321,25 @@ async fn fetch_window(
                 return Err(BackfillError::Database(error));
             }
         }
-        let count = page.len();
         activities.extend(
             page.into_iter()
                 .map(|activity| (activity, received_at.clone())),
         );
-        if count < PAGE_LIMIT as usize {
+        pages += 1;
+        if next_cursor.is_none() {
             break;
         }
-        if offset >= MAX_PAGE_OFFSET
-            || (start_unix < end_unix && offset + PAGE_LIMIT >= SOFT_WINDOW_PAGES * PAGE_LIMIT)
-        {
+        if start_unix < end_unix && pages >= SOFT_WINDOW_PAGES {
             return Err(BackfillError::PaginationLimit {
                 start_unix,
                 end_unix,
             });
         }
-        offset += PAGE_LIMIT;
+        let next = next_cursor.expect("continuation checked above");
+        if !seen_cursors.insert(next.clone()) {
+            return Err(BackfillError::Fetch("repeated activity cursor".into()));
+        }
+        cursor = Some(next);
     }
     Ok(activities)
 }

@@ -189,7 +189,12 @@ async fn rest_fixture_response(status: u16, body: &str) -> polymarket_client_sdk
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let body = body.to_owned();
+    let value: serde_json::Value = serde_json::from_str(body).unwrap();
+    let body = if status == 200 && value.is_array() {
+        v2_page(value, None).to_string()
+    } else {
+        body.to_owned()
+    };
     std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
@@ -418,6 +423,10 @@ async fn upgrade_replay_keeps_one_observation_for_the_same_source_and_fill() {
     assert_eq!(n, 1);
 }
 
+fn v2_page(rows: serde_json::Value, cursor: Option<&str>) -> serde_json::Value {
+    serde_json::json!({"data": rows,"pagination":{"has_more":cursor.is_some(),"next_cursor":cursor}})
+}
+
 fn activity_json(timestamp: i64) -> serde_json::Value {
     serde_json::json!({"proxyWallet":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","timestamp":timestamp,"conditionId":format!("0x{}","11".repeat(32)),"type":"TRADE","size":5,"usdcSize":2.5,"transactionHash":format!("0x{}","22".repeat(32)),"price":0.5,"asset":"980002","side":"BUY","outcomeIndex":0})
 }
@@ -445,7 +454,11 @@ async fn paged_rest_fixture(
             if index == 1 {
                 tokio::time::sleep(delay).await;
             }
-            let body = serde_json::to_string(&vec![activity_json(now); count]).unwrap();
+            let body = v2_page(
+                serde_json::json!(vec![activity_json(now); count]),
+                if index == 0 { Some("next-page") } else { None },
+            )
+            .to_string();
             let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
             let _ = socket.write_all(response.as_bytes()).await;
             if index == 0 {
@@ -532,7 +545,19 @@ async fn saturated_rest_ranges_split_and_checkpoint_instead_of_stalling_forever(
             let start = params["start"].parse::<i64>().unwrap();
             let end = params["end"].parse::<i64>().unwrap();
             let count = if end - start > 2 { 500 } else { 1 };
-            let body = serde_json::to_string(&vec![activity_json(end); count]).unwrap();
+            let body = v2_page(
+                serde_json::json!(vec![activity_json(end); count]),
+                if count == 500 {
+                    Some(if params.contains_key("cursor") {
+                        "third"
+                    } else {
+                        "second"
+                    })
+                } else {
+                    None
+                },
+            )
+            .to_string();
             let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
             let _ = socket.write_all(response.as_bytes()).await;
         }
@@ -733,4 +758,167 @@ async fn interrupted_distinct_page_tail_keeps_the_conservative_pass_time() {
         tail, earlier,
         "a received but unstaged tail cannot receive a fresh decision window on retry"
     );
+}
+
+#[tokio::test]
+async fn v2_activity_snake_case_and_envelope_are_ingested() {
+    use polycopy_engine::copytrading::ingest::backfill_leader;
+    let (pool, resolver, _) = fixture("v2-fields").await;
+    let address = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    resolver.reload([(address.into(), 1)]);
+    let mut row = activity_json(chrono::Utc::now().timestamp());
+    for (old, new) in [
+        ("proxyWallet", "proxy_wallet"),
+        ("conditionId", "condition_id"),
+        ("transactionHash", "transaction_hash"),
+        ("usdcSize", "usdc_size"),
+        ("outcomeIndex", "outcome_index"),
+        ("asset", "token_id"),
+    ] {
+        let v = row.as_object_mut().unwrap().remove(old).unwrap();
+        row[new] = v;
+    }
+    let client =
+        rest_fixture_response(200, &v2_page(serde_json::json!([row]), None).to_string()).await;
+    let summary = backfill_leader(&pool, &resolver, &client, 1, address)
+        .await
+        .unwrap();
+    assert_eq!(summary.ingested, 1);
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM leader_event_execution_queue")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(queued, 1);
+}
+
+#[tokio::test]
+async fn v2_short_page_continues_with_same_filters_and_encoded_cursor() {
+    use polycopy_engine::copytrading::ingest::backfill_leader;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (pool, resolver, _) = fixture("v2-short-page").await;
+    let address = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    resolver.reload([(address.into(), 1)]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = polymarket_client_sdk_v2::data::Client::new(&format!(
+        "http://{}",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let mut first_filters = None;
+        for index in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 8192];
+            let n = socket.read(&mut request).await.unwrap();
+            let text = String::from_utf8_lossy(&request[..n]);
+            let target = text.split_whitespace().nth(1).unwrap();
+            assert!(target.starts_with("/v2/activity?"));
+            assert!(!target.contains("offset="));
+            let filters: Vec<_> = target
+                .split('?')
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .filter(|p| !p.starts_with("cursor="))
+                .map(str::to_owned)
+                .collect();
+            if index == 0 {
+                first_filters = Some(filters);
+            } else {
+                assert_eq!(Some(filters), first_filters);
+                assert!(target.contains("cursor=opaque%2B%2F%3D"));
+            }
+            let rows = if index == 0 {
+                serde_json::json!([activity_json(chrono::Utc::now().timestamp())])
+            } else {
+                serde_json::json!([])
+            };
+            let body = v2_page(rows, if index == 0 { Some("opaque+/=") } else { None }).to_string();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        }
+    });
+    let summary = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        backfill_leader(&pool, &resolver, &client, 1, address),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    server.await.unwrap();
+    assert_eq!(summary.ingested, 1);
+}
+
+#[tokio::test]
+async fn v2_malformed_pagination_never_advances_completion() {
+    use polycopy_engine::copytrading::ingest::backfill_leader;
+    for pagination in [
+        serde_json::json!({"has_more":true,"next_cursor":null}),
+        serde_json::json!({"has_more":false,"next_cursor":""}),
+        serde_json::json!({"has_more":false,"next_cursor":"next"}),
+    ] {
+        let (pool, resolver, _) = fixture("v2-invalid-page").await;
+        let client = rest_fixture_response(
+            200,
+            &serde_json::json!({"data":[],"pagination":pagination}).to_string(),
+        )
+        .await;
+        let result = backfill_leader(
+            &pool,
+            &resolver,
+            &client,
+            1,
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .await;
+        assert!(result.is_err());
+        let pinned: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM activity_rest_cursors WHERE resume_from IS NOT NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(pinned, 1);
+    }
+}
+
+#[tokio::test]
+async fn v2_repeated_cursor_in_single_second_window_keeps_watermark() {
+    use polycopy_engine::copytrading::ingest::backfill_leader;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (pool, resolver, _) = fixture("v2-repeated-cursor").await;
+    let address = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let stamp = chrono::Utc::now().to_rfc3339();
+    sqlx::query("INSERT INTO activity_rest_cursors(leader_id,address,complete_through,resume_from,pass_end,pass_observed_at) VALUES(1,?,'2020-01-01T00:00:00Z',?,?,?)")
+        .bind(address).bind(&stamp).bind(&stamp).bind(&stamp).execute(&pool).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = polymarket_client_sdk_v2::data::Client::new(&format!(
+        "http://{}",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 8192];
+            let received = socket.read(&mut request).await.unwrap();
+            assert!(received > 0);
+            let body = v2_page(serde_json::json!([]), Some("same-cursor")).to_string();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        }
+    });
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        backfill_leader(&pool, &resolver, &client, 1, address),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    server.await.unwrap();
+    assert!(error.to_string().contains("repeated activity cursor"));
+    let completed: String =
+        sqlx::query_scalar("SELECT complete_through FROM activity_rest_cursors")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(completed, "2020-01-01T00:00:00Z");
 }

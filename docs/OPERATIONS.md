@@ -42,6 +42,7 @@ export TARGET_HOST=ali-47  # 选择 47.238.228.42；另一台使用 aliyun-8-220
 **Services:**
 - `polycopy-engine-persistent`: the trading engine.
 - `polycopy-engine-notify`: Feishu alerts.
+  通知器读取启用 Leader 的 REST 完成游标；引擎运行时落后超过 120 秒会提醒，追上后发送恢复提醒，发送失败下轮重试。该告警表示回填进度，不代表 WS 中断或 Leader 有新成交。
 - `polycopy-engine-book-sampler`: read-only, credential-free; installed only on `8.220.180.39` (currently stopped).
 
 All run as the `polycopy-engine` user.

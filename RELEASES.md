@@ -13,6 +13,12 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 8.220.180.39 开启飞书通知 — 2026-11-03 14:34 CST
+
+- 按用户要求启动 `polycopy-engine-notify`，核验 active/running、PID 664207、自动重启 0；三项飞书凭证均已配置，启动日志无发送或轮询错误。
+- 首次运行已初始化通知游标，从当前新账本位置开始监听，不补发历史记录。尚无新事件发送回执，本轮未发送测试消息。
+- 跟单引擎保持 active/running、PID 653793；版本、策略、账本和交易开关未改动。
+
 ## 8.220.180.39 main 本地构建部署 — 2026-11-03 13:20 CST
 
 - 按用户要求，将 main `8bee7c7c056f53c10913b82baae1867089ed4e74` 在本地构建并部署至 8.220.180.39；相对原 `f5c14f8`，加入 PR #41 的只读 FAK 诊断边界修正、测试及文档，执行策略不变。无新增迁移、依赖或 SDK 源码变更，无新增交易关键路径网络调用。47.238.228.42 未操作。

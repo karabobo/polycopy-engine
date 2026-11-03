@@ -141,7 +141,8 @@ async fn slow_rest_leader_does_not_delay_another_leaders_poll() {
                 } else {
                     first_started.notified().await;
                 }
-                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]").await.unwrap();
+                let body = r#"{"data":[],"pagination":{"has_more":false,"next_cursor":null}}"#;
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
             });
         }
         while responses.join_next().await.is_some() {}
@@ -161,10 +162,11 @@ async fn slow_rest_leader_does_not_delay_another_leaders_poll() {
         .await
         .expect("second leader completes before first is released");
     assert!(health.available(Duration::from_secs(9)));
-    let leaders: Vec<i64> = sqlx::query_scalar("SELECT leader_id FROM activity_rest_cursors WHERE resume_from IS NULL")
-        .fetch_all(&pool)
-        .await
-        .unwrap();
+    let leaders: Vec<i64> =
+        sqlx::query_scalar("SELECT leader_id FROM activity_rest_cursors WHERE resume_from IS NULL")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
     assert_eq!(leaders, vec![2]);
     release.send(()).unwrap();
     server.await.unwrap();

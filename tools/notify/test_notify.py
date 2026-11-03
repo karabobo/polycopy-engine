@@ -448,5 +448,40 @@ class DisplayNames(unittest.TestCase):
         self.assertEqual(notify.display_names("/nonexistent/trading-config.json"), {})
 
 
+
+
+
+class FeedHealthTests(unittest.TestCase):
+    def test_stalled_rest_alerts_once_and_recovers_without_trades(self):
+        db = notification_db()
+        db.execute("UPDATE leader_config SET enabled=1, activation_at='2026-01-01T00:00:00Z'")
+        db.execute("INSERT INTO leader_wallet_aliases(leader_id,address,enabled) VALUES(2,'synthetic',1)")
+        db.execute("INSERT INTO activity_rest_cursors(leader_id,address,complete_through) VALUES(2,'synthetic','2026-01-01T00:00:00Z')")
+        state, sender = {}, FakeSender()
+        now = 1767225900  # 2026-01-01 00:05 UTC
+        self.assertTrue(notify.check_feed_health(db,state,sender,now=now,active=True))
+        self.assertIn('回填落后',sender.titles()[0])
+        self.assertFalse(notify.check_feed_health(db,state,sender,now=now+1,active=True))
+        db.execute("UPDATE activity_rest_cursors SET complete_through='2026-01-01T00:05:00Z'")
+        self.assertTrue(notify.check_feed_health(db,state,sender,now=now+2,active=True))
+        self.assertIn('当前无落后跟随对象',sender.titles()[-1])
+
+    def test_stopped_engine_does_not_report_stale_feed(self):
+        db=notification_db();state={};sender=FakeSender()
+        db.execute("UPDATE leader_config SET enabled=1, activation_at='2020-01-01T00:00:00Z'")
+        db.execute("INSERT INTO leader_wallet_aliases(leader_id,address,enabled) VALUES(2,'synthetic',1)")
+        self.assertFalse(notify.check_feed_health(db,state,sender,now=1767225900,active=False))
+        self.assertEqual(sender.sent,[])
+
+    def test_failed_alert_is_retried(self):
+        db=notification_db();state={}
+        db.execute("UPDATE leader_config SET enabled=1, activation_at='2020-01-01T00:00:00Z'")
+        db.execute("INSERT INTO leader_wallet_aliases(leader_id,address,enabled) VALUES(2,'synthetic',1)")
+        class FailedSender:
+            def send(self,*args,**kwargs):return False
+        self.assertFalse(notify.check_feed_health(db,state,FailedSender(),now=1767225900,active=True))
+        self.assertNotIn('rest_feed_lagging',state)
+
+
 if __name__ == "__main__":
     unittest.main()
