@@ -94,9 +94,396 @@ pub(super) fn settled_receipt(
     receipt_from_submitted_envelope(envelope, maker, taker).map(Some)
 }
 
+/// Complete authenticated history is necessary but insufficient without a terminal order.
+/// The caller must corroborate these totals against the mature independent chain window.
+pub(super) fn confirmed_history(
+    envelope: &PreparedOrderEnvelope,
+    trades: &[AccountTrade],
+) -> Result<Option<(Decimal, Decimal)>, String> {
+    if envelope.order_type != "FAK" {
+        return Err("recovery requires FAK".into());
+    }
+    let limit = Decimal::from_str(&envelope.price).map_err(|_| "invalid signed limit")?;
+    let side = match envelope.side.as_str() {
+        "BUY" => AccountTradeSide::Buy,
+        "SELL" => AccountTradeSide::Sell,
+        _ => return Err("invalid side".into()),
+    };
+    let mut seen = HashMap::new();
+    let mut qty = Decimal::ZERO;
+    let mut principal = Decimal::ZERO;
+    for t in trades {
+        let maker_match = t
+            .maker_orders
+            .iter()
+            .any(|m| m.order_id == envelope.expected_taker_order_id);
+        if t.taker_order_id != envelope.expected_taker_order_id && !maker_match {
+            continue;
+        }
+        if maker_match
+            || t.role != AccountTradeRole::Taker
+            || t.token_id.to_string() != envelope.token_id
+            || t.side != side
+            || t.status != AccountTradeStatus::Confirmed
+            || t.trade_id.is_empty()
+            || t.size <= Decimal::ZERO
+            || t.price <= Decimal::ZERO
+            || t.price >= Decimal::ONE
+            || (side == AccountTradeSide::Buy && t.price > limit)
+            || (side == AccountTradeSide::Sell && t.price < limit)
+        {
+            return Err("delayed FAK history is pending or conflicting".into());
+        }
+        if let Some(old) = seen.insert(t.trade_id.as_str(), t) {
+            if old != t {
+                return Err("conflicting history duplicates".into());
+            }
+            continue;
+        }
+        qty = qty.checked_add(t.size).ok_or("fill quantity overflow")?;
+        principal = principal
+            .checked_add(
+                t.size
+                    .checked_mul(t.price)
+                    .ok_or("fill principal overflow")?,
+            )
+            .ok_or("fill principal overflow")?;
+    }
+    Ok((!seen.is_empty()).then_some((qty, principal)))
+}
+
+pub(super) fn corroborated_receipt(
+    envelope: &PreparedOrderEnvelope,
+    qty: Decimal,
+    principal: Decimal,
+    chain_qty: Decimal,
+    chain_principal: Decimal,
+) -> Result<OrderReceipt, String> {
+    if envelope.side != "BUY"
+        || qty <= Decimal::ZERO
+        || principal <= Decimal::ZERO
+        || qty != chain_qty
+        || principal != chain_principal
+    {
+        return Err("authenticated and chain fill totals disagree".into());
+    }
+    receipt_from_submitted_envelope(envelope, principal, qty)
+}
+
+/// Query failures do not suppress the independent complete-history read.
+pub(super) async fn recover<O, H, P, F>(
+    envelope: &PreparedOrderEnvelope,
+    submitted: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+    order: O,
+    history: H,
+    prove: P,
+) -> Result<Option<OrderReceipt>, String>
+where
+    O: std::future::Future<Output = Result<OpenOrderResponse, String>>,
+    H: std::future::Future<Output = Result<Vec<AccountTrade>, String>>,
+    P: FnOnce(Option<(Decimal, Decimal)>, chrono::DateTime<chrono::Utc>) -> F,
+    F: std::future::Future<Output = Result<OrderReceipt, String>>,
+{
+    if envelope.order_type != "FAK" || submitted > now {
+        return Err("invalid delayed FAK recovery input".into());
+    }
+    let (order, trades) = tokio::join!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), order),
+        history
+    );
+    let trades = trades?;
+    if let Ok(Ok(order)) = order {
+        // Live or conflicting venue evidence cannot be overridden by chain absence.
+        return settled_receipt(envelope, &order, &trades);
+    }
+    let settled = submitted
+        .checked_add_signed(chrono::Duration::minutes(30))
+        .ok_or("invalid settlement time")?;
+    if now < settled {
+        return Ok(None);
+    }
+    prove(confirmed_history(envelope, &trades)?, settled)
+        .await
+        .map(Some)
+}
+
+pub(super) async fn recover_chain(
+    envelope: &PreparedOrderEnvelope,
+    submitted: chrono::DateTime<chrono::Utc>,
+    settled: chrono::DateTime<chrono::Utc>,
+    history: Option<(Decimal, Decimal)>,
+    rpc: &super::gtd_chain_evidence::Rpc,
+    maker: &str,
+) -> Result<OrderReceipt, String> {
+    use super::gtd_chain_evidence::{FillScanRequest, ScanRequest};
+    let after = submitted
+        .checked_sub_signed(chrono::Duration::seconds(1))
+        .ok_or("invalid submission time")?;
+    let first = rpc
+        .first_block_at(
+            after
+                .timestamp()
+                .try_into()
+                .map_err(|_| "invalid submission timestamp")?,
+        )
+        .await?;
+    let end = u64::try_from(settled.timestamp())
+        .map_err(|_| "invalid settlement timestamp")?
+        .checked_add(u64::from(settled.timestamp_subsec_nanos() != 0))
+        .ok_or("settlement timestamp overflow")?;
+    let last = rpc.first_block_at(end).await?;
+    let receipt = match history {
+        Some((qty, principal)) => {
+            if envelope.side != "BUY" {
+                return Err("delayed SELL requires terminal venue evidence".into());
+            }
+            let proof = rpc
+                .prove_fills(FillScanRequest {
+                    order_hash: &envelope.expected_taker_order_id,
+                    maker,
+                    token: &envelope.token_id,
+                    start: first,
+                    end: last,
+                    submitted,
+                    settled,
+                    limit_price: Decimal::from_str(&envelope.price)
+                        .map_err(|_| "invalid signed limit")?,
+                })
+                .await?;
+            corroborated_receipt(envelope, qty, principal, proof.shares(), proof.usdc())?
+        }
+        None => {
+            rpc.prove_zero(ScanRequest {
+                order_hash: &envelope.expected_taker_order_id,
+                maker,
+                token: &envelope.token_id,
+                start: first,
+                end: last,
+                submitted,
+                settled,
+            })
+            .await?;
+            receipt_from_submitted_envelope(envelope, Decimal::ZERO, Decimal::ZERO)?
+        }
+    };
+    // A mature absence window is not a maximum venue settlement time. Any
+    // later (including unfinalized) fill vetoes release until histories agree.
+    rpc.require_no_later_fills(&envelope.expected_taker_order_id, last)
+        .await?;
+    Ok(receipt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn delayed_recovery_reads_history_after_lookup_failure_and_gates_chain_proofs() {
+        for mode in [
+            "404",
+            "timeout",
+            "confirmed",
+            "history-error",
+            "pending",
+            "live",
+            "immature",
+            "wrong-order",
+            "proof-error",
+        ] {
+            let (e, mut order, mut trades) = fixture();
+            let submitted = chrono::DateTime::from_timestamp(1700000000, 0).unwrap();
+            let now =
+                submitted + chrono::Duration::minutes(if mode == "immature" { 29 } else { 35 });
+            let read_history = std::cell::Cell::new(false);
+            let read_chain = std::cell::Cell::new(false);
+            if mode == "pending" {
+                trades[0].status = AccountTradeStatus::Mined;
+            }
+            if mode == "live" {
+                order.status = polymarket_client_sdk_v2::clob::types::OrderStatusType::Live;
+            }
+            if mode == "wrong-order" {
+                order.id = "wrong-order".into();
+            }
+            let result = recover(
+                &e,
+                submitted,
+                now,
+                async {
+                    if mode == "timeout" {
+                        return std::future::pending().await;
+                    }
+                    if matches!(mode, "live" | "wrong-order") {
+                        Ok(order)
+                    } else {
+                        Err("lookup failed".into())
+                    }
+                },
+                async {
+                    read_history.set(true);
+                    match mode {
+                        "history-error" => Err("pagination failed".into()),
+                        "confirmed" | "pending" => Ok(trades),
+                        _ => Ok(vec![]),
+                    }
+                },
+                |totals, end| {
+                    read_chain.set(true);
+                    assert_eq!(end, submitted + chrono::Duration::minutes(30));
+                    let receipt = if mode == "proof-error" {
+                        Err("RPC evidence unavailable".into())
+                    } else if let Some((q, p)) = totals {
+                        corroborated_receipt(&e, q, p, q, p)
+                    } else {
+                        receipt_from_submitted_envelope(&e, Decimal::ZERO, Decimal::ZERO)
+                    };
+                    std::future::ready(receipt)
+                },
+            )
+            .await;
+            assert!(read_history.get(), "{mode}");
+            assert_eq!(
+                read_chain.get(),
+                matches!(mode, "404" | "timeout" | "confirmed" | "proof-error"),
+                "{mode}"
+            );
+            match mode {
+                "404" | "timeout" => {
+                    assert_eq!(result.unwrap().unwrap().filled_qty(), Decimal::ZERO)
+                }
+                "confirmed" => assert_eq!(result.unwrap().unwrap().filled_qty(), Decimal::from(2)),
+                "live" | "immature" => assert!(result.unwrap().is_none()),
+                _ => assert!(result.is_err(), "{mode}"),
+            }
+        }
+    }
+
+    struct RecoveryRpc {
+        mode: &'static str,
+    }
+    #[async_trait::async_trait]
+    impl super::super::gtd_chain_evidence::RpcTransport for RecoveryRpc {
+        async fn call(
+            &self,
+            url: &str,
+            method: &str,
+            params: serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            use super::super::gtd_chain_evidence::TOPIC;
+            use serde_json::json;
+            let value = match method {
+                "eth_blockNumber" => json!(if self.mode == "immature" {
+                    "0x12c"
+                } else {
+                    "0x1f4"
+                }),
+                "eth_getBlockByNumber" => {
+                    let n = u64::from_str_radix(
+                        params[0].as_str().unwrap().trim_start_matches("0x"),
+                        16,
+                    )
+                    .unwrap();
+                    json!({"number":format!("0x{n:x}"),"timestamp":format!("0x{:x}",n*10),"hash":format!("0x{}","a".repeat(64))})
+                }
+                "eth_getLogs" => {
+                    if self.mode == "rpc-error" && url == "https://rpc-b" {
+                        return Err("read failed".into());
+                    }
+                    if self.mode == "timeout" {
+                        return std::future::pending().await;
+                    }
+                    let from = u64::from_str_radix(
+                        params[0]["fromBlock"]
+                            .as_str()
+                            .unwrap()
+                            .trim_start_matches("0x"),
+                        16,
+                    )
+                    .unwrap();
+                    let to = u64::from_str_radix(
+                        params[0]["toBlock"]
+                            .as_str()
+                            .unwrap()
+                            .trim_start_matches("0x"),
+                        16,
+                    )
+                    .unwrap();
+                    let control = params[0]["topics"].as_array().unwrap().len() == 1;
+                    let block = if self.mode == "late-finalized" {
+                        200
+                    } else {
+                        450
+                    };
+                    let late = matches!(self.mode, "late-finalized" | "late-unfinalized")
+                        && from <= block
+                        && block <= to;
+                    if control || late {
+                        json!([{"removed":false,"address":params[0]["address"],"blockNumber":format!("0x{:x}",if late{block}else{from}),
+                        "blockHash":format!("0x{}","a".repeat(64)),"transactionHash":format!("0x{}","b".repeat(64)),"logIndex":"0x0",
+                        "topics":[TOPIC,format!("0x{}",if late {"c"} else {"d"}.repeat(64))],"data":"0x"}])
+                    } else {
+                        json!([])
+                    }
+                }
+                _ => panic!("unexpected method"),
+            };
+            Ok(json!({"jsonrpc":"2.0","id":1,"result":value}))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_fak_production_chain_path_requires_maturity_complete_rpc_and_empty_later_tail()
+    {
+        for mode in [
+            "zero",
+            "immature",
+            "rpc-error",
+            "late-finalized",
+            "late-unfinalized",
+            "timeout",
+        ] {
+            let (mut e, _, _) = fixture();
+            e.expected_taker_order_id = format!("0x{}", "c".repeat(64));
+            let rpc = super::super::gtd_chain_evidence::Rpc {
+                transport: std::sync::Arc::new(RecoveryRpc { mode }),
+                endpoints: vec!["https://rpc-a".into(), "https://rpc-b".into()],
+            };
+            let submitted = chrono::DateTime::from_timestamp(100, 0).unwrap();
+            let settled = submitted + chrono::Duration::minutes(30);
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                recover(
+                    &e,
+                    submitted,
+                    settled + chrono::Duration::minutes(5),
+                    std::future::ready(Err("404".into())),
+                    std::future::ready(Ok(vec![])),
+                    |history, end| {
+                        recover_chain(
+                            &e,
+                            submitted,
+                            end,
+                            history,
+                            &rpc,
+                            "0x1111111111111111111111111111111111111111",
+                        )
+                    },
+                ),
+            )
+            .await;
+            if mode == "zero" {
+                assert_eq!(
+                    result.unwrap().unwrap().unwrap().filled_qty(),
+                    Decimal::ZERO
+                );
+            } else if mode == "timeout" {
+                assert!(result.is_err());
+            } else {
+                assert!(result.unwrap().is_err(), "{mode}");
+            }
+        }
+    }
+
     fn fixture() -> (PreparedOrderEnvelope, OpenOrderResponse, Vec<AccountTrade>) {
         let e = PreparedOrderEnvelope {
             token_id: "123456".into(),
@@ -222,5 +609,26 @@ mod tests {
         extra.trade_id = "unexpected".into();
         t.push(extra);
         assert!(settled_receipt(&e, &o, &t).unwrap().is_none());
+    }
+    #[test]
+    fn missing_order_recovery_requires_confirmed_history_and_equal_chain_totals() {
+        let (e, _, mut trades) = fixture();
+        let (q, p) = confirmed_history(&e, &trades).unwrap().unwrap();
+        assert_eq!(
+            corroborated_receipt(&e, q, p, q, p).unwrap().filled_qty(),
+            q
+        );
+        assert!(corroborated_receipt(&e, q, p, q + Decimal::ONE, p).is_err());
+        assert!(corroborated_receipt(&e, q, p, q, p + Decimal::ONE).is_err());
+        assert!(confirmed_history(&e, &[]).unwrap().is_none());
+        for state in [
+            AccountTradeStatus::Matched,
+            AccountTradeStatus::Mined,
+            AccountTradeStatus::Failed,
+            AccountTradeStatus::Unknown,
+        ] {
+            trades[0].status = state;
+            assert!(confirmed_history(&e, &trades).is_err());
+        }
     }
 }

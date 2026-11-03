@@ -1929,6 +1929,10 @@ pub async fn cancel_expired_intent(pool: &SqlitePool, intent_id: i64) -> Result<
     super::shared_funding::release_unsent_with_conn(&mut tx, intent_id)
         .await
         .map_err(ExecuteError::Database)?;
+    super::market_slots::release_if_unused(&mut tx, intent_id)
+        .await
+        .map_err(ExecuteError::Database)?;
+
     tx.commit()
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))
@@ -1939,7 +1943,10 @@ pub async fn reject_pre_submit_intent(
     intent_id: i64,
     reason: &str,
 ) -> Result<(), ExecuteError> {
-    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(|e|ExecuteError::Database(e.to_string()))?;
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| ExecuteError::Database(e.to_string()))?;
     sqlx::query(
         "UPDATE copy_intents SET status = 'rejected', rejection_reason = ?, reserved_qty = '0', \
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
@@ -1950,8 +1957,16 @@ pub async fn reject_pre_submit_intent(
     .execute(&mut *tx)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    super::shared_funding::release_unsent_with_conn(&mut tx,intent_id).await.map_err(ExecuteError::Database)?;
-    tx.commit().await.map_err(|e|ExecuteError::Database(e.to_string()))
+    super::shared_funding::release_unsent_with_conn(&mut tx, intent_id)
+        .await
+        .map_err(ExecuteError::Database)?;
+    super::market_slots::release_if_unused(&mut tx, intent_id)
+        .await
+        .map_err(ExecuteError::Database)?;
+
+    tx.commit()
+        .await
+        .map_err(|e| ExecuteError::Database(e.to_string()))
 }
 
 /// Closes one already-overdue intent only when the database proves that no
@@ -2062,6 +2077,10 @@ pub async fn cancel_expired_never_submitted_intent(
     super::shared_funding::release_unsent_with_conn(&mut tx, intent_id)
         .await
         .map_err(ExecuteError::Database)?;
+    super::market_slots::release_if_unused(&mut tx, intent_id)
+        .await
+        .map_err(ExecuteError::Database)?;
+
     tx.commit()
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
@@ -2133,6 +2152,7 @@ async fn sweep_expired_unsent_maker_replacements(pool: &SqlitePool, account_id: 
         sqlx::query("UPDATE post_only_repricing SET phase='stopped' WHERE intent_id=?").bind(id).execute(&mut *tx).await.map_err(err)?;
         sqlx::query("UPDATE shared_funding_holds SET amount='0',phase='released' WHERE intent_id=? AND phase='reserved'")
             .bind(id).execute(&mut *tx).await.map_err(err)?;
+        super::market_slots::release_if_unused(&mut tx, *id).await.map_err(ExecuteError::Database)?;
     }
     if !ids.is_empty() {
         sqlx::query("UPDATE shared_funding_accounts SET revision=revision+1 WHERE account_id=?").bind(account_id).execute(&mut *tx).await.map_err(err)?;
@@ -2226,6 +2246,9 @@ async fn finalize_receipt_transaction(
             "attempt cannot be finalized from its current state".to_owned(),
         ));
     }
+    super::market_slots::release_if_unused(&mut tx, intent_id)
+        .await
+        .map_err(ExecuteError::Database)?;
     if fail_before_commit {
         return Err(ExecuteError::Database(
             "injected pre-commit failure".to_owned(),
@@ -4101,6 +4124,103 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(attempt_after_replay, attempt_after_first);
+    }
+
+    async fn seed_market_slot(db: &TestDb, intent: i64) {
+        sqlx::query("INSERT INTO market_direction_order_locks(account_id,condition_id,token_id,intent_id) SELECT ci.account_id,e.condition_id,ci.token_id,ci.id FROM copy_intents ci JOIN leader_events e ON e.id=ci.event_id WHERE ci.id=?")
+            .bind(intent).execute(&**db).await.unwrap();
+    }
+
+    async fn market_slot_count(db: &TestDb, intent: i64) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM market_direction_order_locks WHERE intent_id=?")
+            .bind(intent)
+            .fetch_one(&**db)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn market_slot_released_with_pre_submit_terminal_decision() {
+        for expired in [false, true] {
+            let db = TestDb::new().await;
+            seed_account_and_schedule(&db).await;
+            seed_leader(&db, 1).await;
+            let id = seed_pending_intent(&db, 1, "123456", "BUY", "5", "0.50").await;
+            seed_market_slot(&db, id).await;
+            claim_or_resume_intent(&db, id).await.unwrap().unwrap();
+            if expired {
+                cancel_expired_intent(&db, id).await.unwrap();
+            } else {
+                reject_pre_submit_intent(&db, id, "below minimum")
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(market_slot_count(&db, id).await, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn market_slot_zero_receipt_release_is_atomic_and_replay_keeps_new_owner() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let id = seed_pending_intent(&db, 1, "123456", "BUY", "5", "0.50").await;
+        seed_market_slot(&db, id).await;
+        let claimed = claim_or_resume_intent(&db, id).await.unwrap().unwrap();
+        let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::from(100));
+        let SizingOutcome::Decision(decision) =
+            size_and_reserve(&db, &reader, &claimed).await.unwrap()
+        else {
+            panic!("sizing")
+        };
+        let budget = decision.buy_budget.unwrap();
+        let receipt = OrderReceipt::from_fak_buy_budget(budget, budget, Decimal::ZERO).unwrap();
+        let attempt = record_attempt(&db, &decision, 1, &receipt).await.unwrap();
+        sqlx::query("UPDATE order_attempts SET status='accepted' WHERE id=?")
+            .bind(attempt)
+            .execute(&*db)
+            .await
+            .unwrap();
+        assert!(
+            finalize_receipt_transaction(&db, id, attempt, &receipt, true)
+                .await
+                .is_err()
+        );
+        assert_eq!(market_slot_count(&db, id).await, 1);
+        finalize_receipt(&db, id, attempt, &receipt).await.unwrap();
+        assert_eq!(market_slot_count(&db, id).await, 0);
+        let next = seed_pending_intent(&db, 1, "123456", "BUY", "5", "0.50").await;
+        seed_market_slot(&db, next).await;
+        finalize_receipt_replay(&db, id, attempt, &receipt)
+            .await
+            .unwrap();
+        assert_eq!(market_slot_count(&db, next).await, 1);
+    }
+
+    #[tokio::test]
+    async fn market_slot_partial_fill_remains_consumed() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let id = seed_pending_intent(&db, 1, "123456", "BUY", "5", "0.50").await;
+        seed_market_slot(&db, id).await;
+        let claimed = claim_or_resume_intent(&db, id).await.unwrap().unwrap();
+        let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::from(100));
+        let SizingOutcome::Decision(decision) =
+            size_and_reserve(&db, &reader, &claimed).await.unwrap()
+        else {
+            panic!("sizing")
+        };
+        let budget = decision.buy_budget.unwrap();
+        let receipt = OrderReceipt::from_fak_buy_budget(budget, budget, Decimal::ONE).unwrap();
+        let attempt = record_attempt(&db, &decision, 1, &receipt).await.unwrap();
+        sqlx::query("UPDATE order_attempts SET status='accepted' WHERE id=?")
+            .bind(attempt)
+            .execute(&*db)
+            .await
+            .unwrap();
+        finalize_receipt(&db, id, attempt, &receipt).await.unwrap();
+        assert_eq!(market_slot_count(&db, id).await, 1);
     }
 
     #[tokio::test]

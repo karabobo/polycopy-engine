@@ -209,6 +209,17 @@ impl IntlClobCopyAdapter {
         Ok(())
     }
 
+    /// Non-blocking advisory lookup: missing, stale or contended means unknown.
+    /// Never invokes the client or waits behind a refresh.
+    pub(crate) fn cached_market_only(
+        &self,
+        condition: &str,
+    ) -> Option<polymarket_client_sdk_v2::clob::types::response::MarketResponse> {
+        let markets = self.markets.try_lock().ok()?;
+        let (fetched, market) = markets.get(condition)?;
+        (fetched.elapsed() < std::time::Duration::from_secs(60)).then(|| market.clone())
+    }
+
     /// Cache raw responses only. Expiry of the signed order is derived later.
     pub async fn cached_market(&self, condition: &str) -> Result<polymarket_client_sdk_v2::clob::types::response::MarketResponse, String> {
         let cache_start = std::time::Instant::now();
@@ -468,6 +479,54 @@ impl CopyExecution for IntlClobCopyAdapter {
             let trades = read.trades_between_unfiltered(&token, after, chrono::Utc::now()).await
                 .map_err(|e|e.to_string())?;
             super::delayed_fak::settled_receipt(&envelope, &order, &trades)
+        }
+    }
+
+    fn recover_delayed_fak(
+        &self,
+        envelope: &PreparedOrderEnvelope,
+        submitted: chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> impl std::future::Future<Output = Result<Option<OrderReceipt>, String>> + Send {
+        async move {
+            let token = OutcomeTokenId::from_str(&envelope.token_id)
+                .map_err(|_| "invalid delayed token")?;
+            let after = submitted
+                .checked_sub_signed(chrono::Duration::seconds(1))
+                .ok_or("invalid submission time")?;
+            super::delayed_fak::recover(
+                envelope,
+                submitted,
+                now,
+                async {
+                    self.client
+                        .order(&envelope.expected_taker_order_id)
+                        .await
+                        .map_err(|_| "exact order unavailable".into())
+                },
+                async {
+                    self.read
+                        .trades_between_unfiltered(&token, after, now)
+                        .await
+                        .map_err(|_| "delayed FAK complete history unavailable".into())
+                },
+                |history, settled| async move {
+                    let urls = std::env::var("POLYCOPY_GTD_CHAIN_RPCS")
+                        .map_err(|_| "delayed FAK chain RPCs are not configured")?;
+                    let rpc = crate::venue::gtd_chain_evidence::Rpc::new(
+                        urls.split(',').map(|s| s.trim().to_owned()).collect(),
+                    )?;
+                    let maker = self
+                        .funder
+                        .unwrap_or_else(|| self.signer.address())
+                        .to_string();
+                    super::delayed_fak::recover_chain(
+                        envelope, submitted, settled, history, &rpc, &maker,
+                    )
+                    .await
+                },
+            )
+            .await
         }
     }
 

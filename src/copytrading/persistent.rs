@@ -979,6 +979,8 @@ pub async fn resolve_exhausted_fak_no_match(
         if case.rows_affected() != 1 {
             return Err(PersistentError::UnresolvedRecovery);
         }
+        super::market_slots::release_if_unused(&mut conn, intent_id)
+            .await.map_err(PersistentError::Database)?;
         Ok(*case_id)
     }
     .await;
@@ -1099,6 +1101,8 @@ pub async fn resolve_exhausted_maker_only_crossing(
         if case.rows_affected() != 1 {
             return Err(PersistentError::UnresolvedRecovery);
         }
+        super::market_slots::release_if_unused(&mut conn, intent_id)
+            .await.map_err(PersistentError::Database)?;
         Ok(*case_id)
     }
     .await;
@@ -1225,6 +1229,7 @@ pub async fn resolve_chain_proven_gtd_no_fill(
             return Err(PersistentError::UnresolvedRecovery);
         }
         resolve_linked_strict_query_failure(&mut conn,account_id,intent_id,attempt_id,&now,&resolution).await?;
+        super::market_slots::release_if_unused(&mut conn,intent_id).await.map_err(PersistentError::Database)?;
         Ok(*case_id)
     }.await;
     match result {
@@ -1496,6 +1501,7 @@ pub async fn resolve_operator_confirmed_no_fill(
             &mut conn, account_id, intent_id, attempt_id, &now, &resolution,
         )
         .await?;
+        super::market_slots::release_if_unused(&mut conn,intent_id).await.map_err(PersistentError::Database)?;
         Ok(*case_id)
     }
     .await;
@@ -1752,6 +1758,7 @@ pub async fn restore_reservation_and_finalize_recovered_fill(
             &mut conn, account_id, intent_id, attempt_id, &now, &resolution,
         )
         .await?;
+        super::market_slots::release_if_unused(&mut conn,intent_id).await.map_err(PersistentError::Database)?;
         Ok(*case_id)
     }
     .await;
