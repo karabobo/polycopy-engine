@@ -4,9 +4,9 @@ Iteration: consolidate panel documentation and remove obsolete project-origin te
 Repository records migrated on 2026-10-23. Latest deployment check: 2026-11-03.
 项目采用多服务器独立部署，以下状态分别对应各台服务器。
 `47.238.228.42`（`ali-47`）保留 `014e62a`，已于 2026-11-03 13:10 CST 按用户要求暂停并停止引擎，等待滑点修复部署；
-`8.220.180.39`（`aliyun-8-220-180-39`）已部署 `f5c14f8`／schema 41，FUND-12 修复后于 2026-11-03 12:35 CST 恢复跟单；两个 Leader 的配置保持不变。
+`8.220.180.39`（`aliyun-8-220-180-39`）已部署 `8bee7c7`／schema 41，2026-11-03 13:20 CST 从 main 本地构建更新并恢复原运行状态；两个 Leader 的配置保持不变。
 详见 `@RELEASES.md` — “47.238.228.42 暂停运行待滑点修复部署 — 2026-11-03 13:10 CST”及
-`@RELEASES.md` — “8.220.180.39 FUND-12 故障修复与恢复 — 2026-11-03 12:35 CST”。
+`@RELEASES.md` — “8.220.180.39 main 本地构建部署 — 2026-11-03 13:20 CST”。
 
 The coordinator assigns tasks here. Update the corresponding row on assignment,
 substantive blocking/unblocking, merge completion or cancellation; keep ongoing
@@ -18,9 +18,9 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 | ID | Task / completion evidence | State | Owner | Branch / PR | Relevant reference / ADR |
 |---|---|---|---|---|---|
 | CONFIG-06 | leader1 改用固定滑点并修复买入限价向上取整越界 | 47.238.228.42 已设 abs=0.02、bps=0，leader2 和其他配置不变；BUY 严格上限修复已完成本地验证：3 项回归先失败后通过，完整 978 项测试和严格 Clippy 通过；修复提交 1e5af3b，远端 f5c14f8 已包含相同代码，本轮整合记录；47.238.228.42 已暂停停机，未部署。优先本地检查，减少 GitHub Actions | Codex | `codex/fix-strict-price-tolerance` | `@RELEASES.md` — “47.238.228.42 leader1 滑点调整为 2 美分 — 2026-11-03 03:35 CST”；`@docs/SHARED_FUNDING.md` — “买入滑点上限与价格步长” |
-| OPS-08 | 8.220.180.39 部署及运行 | f5c14f8／schema 41；FUND-12 本地构建部署，12:35 CST 恢复跟单；缓存正常，未关闭对账事项 0，配置不变 | Codex | `codex/deploy-8-latest` | `@RELEASES.md` — “8.220.180.39 FUND-12 故障修复与恢复 — 2026-11-03 12:35 CST” |
+| OPS-08 | 8.220.180.39 部署及运行 | 8bee7c7／schema 41；main 本地构建部署，13:20 CST 恢复原运行状态；缓存正常，未关闭对账事项 0，配置不变 | Codex | `codex/deploy-8-latest` | `@RELEASES.md` — “8.220.180.39 main 本地构建部署 — 2026-11-03 13:20 CST” |
 | CONFIG-05 | 8.220.180.39 双 Leader 跟单规则 | 固定 5 USDC 与 10%／5 USDC 上限配置保留，2 美分严格上限修复已部署；两个 Leader 的新版本自然提交与一小时 GTD 样本待观察 | Codex | [PR #41](https://github.com/karabobo/polycopy-engine/pull/41) | `@docs/SHARED_FUNDING.md` — “FUND-12 修复行为” |
-| FUND-12 | 零预算熔断、空 FAK 响应与价格上限修复 | f5c14f8 已本地构建部署并恢复；989 项测试、严格 Clippy 通过。认证历史与独立 RPC 核验首单无成交窗口，历史零支出保留，过期未提交意图已关闭。PR #41 已合并 main（13c9258）；两轮独立双人审查、991 项本地测试、严格 Clippy 与 PR CI 全通过；诊断补充未重新部署 | Codex | [PR #41](https://github.com/karabobo/polycopy-engine/pull/41) | `@docs/SHARED_FUNDING.md` — “FUND-12 修复行为” |
+| FUND-12 | 零预算熔断、空 FAK 响应与价格上限修复 | f5c14f8 已本地构建部署并恢复；989 项测试、严格 Clippy 通过。认证历史与独立 RPC 核验首单无成交窗口，历史零支出保留，过期未提交意图已关闭。PR #41 已合并 main（13c9258）；两轮独立双人审查、991 项本地测试、严格 Clippy 与 PR CI 全通过；诊断补充已随 main 8bee7c7 本地构建部署 | Codex | [PR #41](https://github.com/karabobo/polycopy-engine/pull/41) | `@docs/SHARED_FUNDING.md` — “FUND-12 修复行为” |
 | FUND-11 | 修复 GTD 互补代币成交漏查造成的资金重复扣留 | PR #38 已合并 main；本地构建 0998c23 并部署，3 笔历史占用合计 26.448 USDC 已由后台确认及后续快照全部覆盖；配置不变，跟单已恢复。4 项回归、完整 972 项测试及严格 Clippy 通过；CI 复核见发布记录 | Codex | [PR #38](https://github.com/karabobo/polycopy-engine/pull/38) | `@docs/VENUE_CASH_CACHE_IMPLEMENTATION.md` — “GTD 互补代币成交与资金确认（FUND-11）” |
 | PERF-08 | 规划与派发解耦、短批次规划及积压持续唤醒 | PR #37 已合并 main，b33f988 已部署至 47.238.228.42；PR/main CI 全通过，13 个程序校验通过；无迁移，配置未变；2026-11-03 01:30 CST 启动、缓存就绪后恢复跟单，运行核验通过；延迟改善待自然样本验证 | Codex | [PR #37](https://github.com/karabobo/polycopy-engine/pull/37) | `@docs/CONCURRENT_EXECUTION.md` — “规划与派发解耦（PERF-08）”；`@RELEASES.md` — “47.238.228.42 PERF-08 部署（保留调查暂停） — 2026-11-03 01:20 CST” |
 | OPS-06 | 核对 47.238.228.42 的独立部署状态 | 已完成：f6079a6，13 个程序校验通过；引擎及通知运行，交易开启，单通道、schema 38；缓存持续刷新，订单尝试全部终态。与远端 main 仅文档差异；现有远程部署脚本仍固定指向 8.220.180.39，已明确标注 | Codex | | [`@RELEASES.md` · 47.238.228.42 部署状态核对 — 2026-11-02 04:27 CST](RELEASES.md#4723822842-部署状态核对--2026-11-02-0427-cst) |
