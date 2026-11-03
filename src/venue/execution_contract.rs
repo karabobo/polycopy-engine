@@ -188,6 +188,16 @@ pub trait CopyExecution {
         async { Err("delayed FAK lookup unavailable".into()) }
     }
 
+    /// Recover against the original durable submission window; never submit.
+    fn recover_delayed_fak(
+        &self,
+        envelope: &PreparedOrderEnvelope,
+        _submitted: chrono::DateTime<chrono::Utc>,
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> impl std::future::Future<Output = Result<Option<OrderReceipt>, String>> + Send {
+        self.query_delayed_fak(envelope)
+    }
+
     fn submit_exact_envelope(
         &self,
         envelope: &PreparedOrderEnvelope,

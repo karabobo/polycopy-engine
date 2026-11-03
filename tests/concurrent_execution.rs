@@ -482,16 +482,26 @@ async fn lanes_never_run_two_intents_for_one_token_at_the_same_time() {
     );
     runner.run_rounds(4).await.expect("drain");
 
-    let concurrent_same_token = log
-        .submit_tokens()
-        .windows(2)
-        .filter(|pair| pair[0] == pair[1])
-        .count();
+    let windows = log.submit_windows.lock().unwrap();
     assert_eq!(
-        concurrent_same_token, 0,
-        "submits: {:?}",
-        log.submit_tokens()
+        windows
+            .iter()
+            .filter(|(token, _, _)| token == "900021")
+            .count(),
+        2
     );
+    // Adjacent submissions can be sequential; only overlapping time windows
+    // for the same token would violate the serialization contract.
+    for (i, (token, start, end)) in windows.iter().enumerate() {
+        for (other, other_start, other_end) in &windows[i + 1..] {
+            if token == other {
+                assert!(
+                    *end <= *other_start || *other_end <= *start,
+                    "same-token submissions overlapped"
+                );
+            }
+        }
+    }
 }
 
 /// L03: one intent, many wakeups. A repeat dispatch of an intent that is
@@ -2739,4 +2749,55 @@ async fn lifecycle_delayed_fak_keeps_runner_open_for_independent_orders() {
     assert_eq!(log.submit_count(),2,"pending FAK must never be submitted again");
     let paused:i64=sqlx::query_scalar("SELECT count(*) FROM persistent_execution_fuse WHERE paused_at IS NOT NULL")
         .fetch_one(&pool).await.unwrap();assert_eq!(paused,0);
+}
+
+#[tokio::test]
+async fn lifecycle_delayed_fak_cooldown_does_not_consume_gtd_poll_budget() {
+    use polycopy_engine::copytrading::orchestrate::list_runnable_intents_by_phase;
+    let pool = common::open_temp_db("delayed-fak-poll-budget").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let now = chrono::Utc::now();
+    let mut fak_ids = vec![];
+    for index in 0..3 {
+        let token = format!("{}", 950_010 + index);
+        let id = seed_intent(
+            &pool,
+            &token,
+            Side::Buy,
+            "10",
+            "0.50",
+            &format!("cooldown-{index}"),
+        )
+        .await;
+        common::make_maker_only_and_resting(&pool, id).await;
+        sqlx::query("UPDATE order_attempts SET last_polled_at=? WHERE intent_id=?")
+            .bind((now - chrono::Duration::seconds(if index < 2 { 2 } else { 1 })).to_rfc3339())
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        if index < 2 {
+            fak_ids.push(id);
+            sqlx::query("UPDATE order_attempts SET envelope_json=json_set(envelope_json,'$.order_type','FAK'),submission_started_at=? WHERE intent_id=?")
+                .bind((now-chrono::Duration::minutes(35)).to_rfc3339()).bind(id).execute(&pool).await.unwrap();
+        }
+    }
+    let (polls, hot) = list_runnable_intents_by_phase(&pool, 1).await.unwrap();
+    assert_eq!(polls.len(), 1);
+    assert!(fak_ids
+        .iter()
+        .all(|id| !hot.contains(id) && !polls.contains(id)));
+    let (venue, log) = FakeVenue::new(VenueScript::new("1000"));
+    let mut cfg = settings();
+    cfg.max_gtd_queries = 1;
+    let runner = Runner::new_standard(
+        pool,
+        cfg,
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue,
+    );
+    runner.run_round().await.unwrap();
+    assert!(log.lookups_for("950012") > 0);
 }

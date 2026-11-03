@@ -142,6 +142,11 @@ FAK 查询精确订单状态与提交后 30 分钟的认证成交记录；空结
 设置 `POLYCOPY_GTD_CHAIN_RPCS` 后还运行独立 RPC 的精确哈希缺席检查，说明见
 `@docs/SHARED_FUNDING.md` — “FUND-12 修复行为”。
 
+延迟 FAK 自动恢复同样读取引擎环境中的 `POLYCOPY_GTD_CHAIN_RPCS`；至少配置两个独立
+HTTPS Polygon RPC。部署后检查完整历史和链上读取是否成功；历史未决事项继续使用
+对账工具处理。证据与超时规则见 `@docs/SHARED_FUNDING.md` — “延迟 FAK 证据闭环（EXEC-07）”。
+
+
 The `reconcile-*`, `resolve-*`, `cancel-overdue-pre-submit`, `release-definitive-rejection`, `mark-attempt-gtd-uncertain`, `reconfigure` and `init-config` commands work differently from the fuse commands:
 - they take the engine lock, so **stop the engine first**;
 - they migrate the database before running;

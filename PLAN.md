@@ -4,7 +4,7 @@ Iteration: consolidate panel documentation and remove obsolete project-origin te
 Repository records migrated on 2026-10-23. Latest deployment check: 2026-11-03.
 项目采用多服务器独立部署，以下状态分别对应各台服务器。
 `47.238.228.42`（`ali-47`）保留 `014e62a`，已于 2026-11-03 13:10 CST 按用户要求暂停并停止引擎，等待滑点修复部署；
-`8.220.180.39`（`aliyun-8-220-180-39`）已部署 `010251e`／schema 41，2026-11-03 18:55 CST 完成 FAK 延迟受理修复、旧未决订单对账并恢复；两个 Leader 的配置保持不变。
+`8.220.180.39`（`aliyun-8-220-180-39`）已部署 `010251e`／schema 41；18:55 CST 恢复后，于 21:07 CST 再次因 DELAYED 30 分钟未决熔断，当前暂停；两个 Leader 的配置保持不变。详见 EXEC-06 排查。
 详见 `@RELEASES.md` — “47.238.228.42 暂停运行待滑点修复部署 — 2026-11-03 13:10 CST”及
 `@RELEASES.md` — “8.220.180.39 FAK 延迟受理修复与恢复 — 2026-11-03 18:55 CST”。
 
@@ -17,6 +17,9 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 
 | ID | Task / completion evidence | State | Owner | Branch / PR | Relevant reference / ADR |
 |---|---|---|---|---|---|
+| EXEC-08 | 无成交名额释放、BUY/SELL 分离和 GTD 可用性 | 本地完成：无成交事务释放/历史回收、BUY/SELL 分离及缓存 GTD 预判；1036 项完整 Rust 测试、严格 Clippy、默认/ingest 编译通过，双独立审查均 95 分通过；回归含资金切换义务与晚成交；进入 CI 与发布流程，尚未部署 | Codex | `codex/fix-delayed-reconciliation` | `@docs/MARKET_ENTRY_LIFECYCLE.md` — “名额生命周期” |
+| EXEC-07 | 延迟 FAK 自动对账闭环 | 本地修复完成：完整历史、双 RPC 成熟证据及后续成交否决、45 分钟确认等待、冷却候选隔离和幂等释放；1012 项完整 Rust 测试、严格 Clippy、默认/ingest 编译通过，双独立审查 95/96 分通过；进入 CI 与发布流程，尚未部署 | Codex | `codex/fix-delayed-reconciliation` | `@docs/SHARED_FUNDING.md` — “延迟 FAK 证据闭环（EXEC-07）” |
+| EXEC-06 | 8.220.180.39 全链路复查：信号→FAK→GTD→对账与市场去重 | 排查完成：21:07 再次因 DELAYED 30 分钟未决熔断；只读双 RPC 缺席核验通过但未写账本。确认市场锁永久占位、比例单 GTD 最小量不满足等缺口；现有 5 组定向测试通过，待修复 | Codex | `codex/audit-order-lifecycle` | `@docs/ORDER_LIFECYCLE_AUDIT_2026_11_03.md` — “已确认的问题与影响” |
 | EXEC-05 | FAK DELAYED 受理后持续查单，不立即账户熔断 | 已部署 `010251e` 到 8.220.180.39；18:55 CST 对账后恢复，预留已释放、配置不变。回归先失败后通过，完整 1005 项测试、严格 Clippy、默认/ingest 编译及双独立审查通过；新版本 DELAYED 自然样本待出现 | Codex | `codex/fix-delayed-fak` | `@docs/SHARED_FUNDING.md` — “FAK 延迟受理恢复（EXEC-05）” |
 | CONFIG-06 | leader1 改用固定滑点并修复买入限价向上取整越界 | 47.238.228.42 已设 abs=0.02、bps=0，leader2 和其他配置不变；BUY 严格上限修复已完成本地验证：3 项回归先失败后通过，完整 978 项测试和严格 Clippy 通过；修复提交 1e5af3b，远端 f5c14f8 已包含相同代码，本轮整合记录；47.238.228.42 已暂停停机，未部署。优先本地检查，减少 GitHub Actions | Codex | `codex/fix-strict-price-tolerance` | `@RELEASES.md` — “47.238.228.42 leader1 滑点调整为 2 美分 — 2026-11-03 03:35 CST”；`@docs/SHARED_FUNDING.md` — “买入滑点上限与价格步长” |
 | OPS-09 | 8.220.180.39 信号源健康排查 | 2026-11-03 16:06 CST：引擎/通知运行，队列与资金无积压；REST /activity 自日志 12:35:59 起返回 410（v1 退役），30 分钟内两名 Leader 合计失败 60 次。只读 curl 验证 v2 可用，最新交易均早于本轮部署；v2 字段及游标分页修复、回填落后/恢复告警已实现；完整 Rust 995 项、SDK 65 项、通知 30 项及严格 Clippy 通过，两轮独立双人审查通过，包含重复游标回归；6571a61 已于 16:42 CST 本地构建部署，两个回填游标追上，11 条历史信号按时效拒绝，未增加订单 | Codex | `codex/fix-data-v2` | `@docs/SERVER_DEPLOYMENT.md` — “2026-11-03 信号源只读核验” |

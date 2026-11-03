@@ -153,19 +153,9 @@ async fn plan_batch(
         .await
         .map_err(|error| PlanError::Database(error.to_string()))?;
 
-        // Persist an immutable account/market-direction gate before this event
-        // can be made runnable. A later signal for the same outcome, including
-        // one from another Leader, becomes an auditable rejection; the
-        // opposite outcome token remains independently eligible.
-        //
-        // Per-leader opt-out: when `decision.allow_repeated_market_direction`
-        // is true, this leader's events skip both the INSERT and the
-        // rejection-on-second-signal logic. The opt-out is a real safety
-        // backstop removal (see migrations/0018) and is leader-scoped so
-        // other leaders keep their first-wins gate intact. The combined
-        // condition `is_none() && inserted == 1 && !allow_repeated` matches
-        // the original `is_none() && inserted == 1` for every leader that
-        // does not opt out -- nothing about the default behaviour changes.
+        // BUY entry slots are shared across Leaders; SELL exits do not take
+        // them. Signal claims remain immutable even after a no-fill slot is
+        // released, so old rejected signals cannot become new orders.
         // Claim and intent live in the same transaction, including rejected
         // intents. A restart/replay cannot recycle a consumed group credit.
         sqlx::query("INSERT OR IGNORE INTO signal_group_claims(account_id,group_id,slot,intent_id) \
@@ -177,6 +167,7 @@ async fn plan_batch(
         let market_limit_rejected = if decision.rejection_reason.is_none()
             && inserted.rows_affected() == 1
             && !decision.allow_repeated_market_direction
+            && event.side == "BUY"
         {
             let intent_id: i64 = sqlx::query_scalar(
                 "SELECT id FROM copy_intents WHERE event_id = ? AND account_id = ?",
@@ -186,18 +177,12 @@ async fn plan_batch(
             .fetch_one(&mut *tx)
             .await
             .map_err(|error| PlanError::Database(error.to_string()))?;
-            let lock = sqlx::query(
-                "INSERT OR IGNORE INTO market_direction_order_locks \
-                 (account_id, condition_id, token_id, intent_id) VALUES (?, ?, ?, ?)",
+            let claimed = super::market_slots::claim_buy(
+                &mut tx, account_id, &event.condition_id, &event.token_id, intent_id,
             )
-            .bind(account_id)
-            .bind(&event.condition_id)
-            .bind(&event.token_id)
-            .bind(intent_id)
-            .execute(&mut *tx)
             .await
-            .map_err(|error| PlanError::Database(error.to_string()))?;
-            if lock.rows_affected() == 1 {
+            .map_err(PlanError::Database)?;
+            if claimed {
                 false
             } else {
                 let rejected = sqlx::query(
@@ -1024,6 +1009,71 @@ mod tests {
             .await
             .expect("market-direction lock must be queryable");
         assert_eq!(locks, 1);
+    }
+
+    #[tokio::test]
+    async fn market_slot_sell_exit_bypasses_buy_lock_and_keeps_event_dedup() {
+        let db = TestDb::new().await;
+        seed_account_and_leader(&db).await;
+        seed_policy(&db, 3600, "1").await;
+        let now = chrono::Utc::now().to_rfc3339();
+        insert_event(&db, "5", &now).await;
+        let sell = insert_event(&db, "5", &now).await;
+        sqlx::query("UPDATE leader_events SET side='SELL' WHERE id=?")
+            .bind(sell).execute(&*db).await.unwrap();
+        let summary = plan_next_batch(&db, 1).await.unwrap();
+        assert_eq!(summary.pending, 2, "a BUY entry must not reject its SELL exit");
+        sqlx::query("INSERT INTO leader_event_execution_queue(account_id,event_id) VALUES (1,?)")
+            .bind(sell).execute(&*db).await.unwrap();
+        plan_next_batch(&db, 1).await.unwrap();
+        let intents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM copy_intents")
+            .fetch_one(&*db).await.unwrap();
+        let locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM market_direction_order_locks")
+            .fetch_one(&*db).await.unwrap();
+        assert_eq!((intents, locks), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn market_slot_sell_does_not_claim_entry_and_buy_gate_is_account_wide() {
+        let db = TestDb::new().await;
+        seed_account_and_leader(&db).await;
+        seed_two_leaders_with_repeat_policy(&db, false, false).await;
+        let now = chrono::Utc::now().to_rfc3339();
+        let sell = insert_event(&db, "5", &now).await;
+        sqlx::query("UPDATE leader_events SET side='SELL' WHERE id=?")
+            .bind(sell).execute(&*db).await.unwrap();
+        assert_eq!(plan_next_batch(&db, 1).await.unwrap().pending, 1);
+        let locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM market_direction_order_locks")
+            .fetch_one(&*db).await.unwrap();
+        assert_eq!(locks, 0);
+        insert_event(&db, "5", &now).await;
+        let other_leader = insert_event(&db, "5", &now).await;
+        sqlx::query("UPDATE leader_events SET leader_id=2 WHERE id=?")
+            .bind(other_leader).execute(&*db).await.unwrap();
+        let summary = plan_next_batch(&db, 1).await.unwrap();
+        assert_eq!((summary.pending, summary.rejected), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn market_slot_reclaims_terminal_no_order_without_replaying_old_rejection() {
+        let db = TestDb::new().await;
+        seed_account_and_leader(&db).await;
+        seed_policy(&db, 3600, "1").await;
+        let now = chrono::Utc::now().to_rfc3339();
+        let first = insert_event(&db, "5", &now).await;
+        let rejected = insert_event(&db, "5", &now).await;
+        assert_eq!(plan_next_batch(&db, 1).await.unwrap().rejected, 1);
+        sqlx::query("UPDATE copy_intents SET status='cancelled', reserved_qty='0' WHERE event_id=?")
+            .bind(first).execute(&*db).await.unwrap();
+        let fresh = insert_event(&db, "5", &now).await;
+        let summary = plan_next_batch(&db, 1).await.unwrap();
+        assert_eq!(summary.pending, 1, "safe historical no-order lock is reusable by a new signal");
+        sqlx::query("INSERT INTO leader_event_execution_queue(account_id,event_id) VALUES (1,?)")
+            .bind(rejected).execute(&*db).await.unwrap();
+        plan_next_batch(&db, 1).await.unwrap();
+        let statuses: Vec<(i64, String)> = sqlx::query_as("SELECT event_id,status FROM copy_intents ORDER BY id")
+            .fetch_all(&*db).await.unwrap();
+        assert_eq!(statuses, vec![(first, "cancelled".into()), (rejected, "rejected".into()), (fresh, "pending".into())]);
     }
 
     #[tokio::test]

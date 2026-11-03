@@ -1,7 +1,7 @@
 //! Accepted FAK orders are polled without re-entering submission or fallback.
 use super::*;
 
-const SETTLEMENT_WAIT: chrono::Duration = chrono::Duration::minutes(30);
+const SETTLEMENT_WAIT: chrono::Duration = chrono::Duration::minutes(45);
 
 pub(crate) enum AcceptedFetch {
     Fak(FakFetch),
@@ -27,6 +27,15 @@ pub(crate) async fn fetch_any<E: CopyExecution>(
         .map(AcceptedFetch::Gtd))
 }
 
+pub(super) fn poll_is_due(submitted: Option<&str>, last: Option<&str>, now: DateTime<Utc>) -> bool {
+    let submitted = submitted.and_then(|s| DateTime::parse_from_rfc3339(s).ok());
+    let last = last.and_then(|s| DateTime::parse_from_rfc3339(s).ok());
+    !submitted.is_some_and(|s| now.signed_duration_since(s) >= chrono::Duration::minutes(30))
+        || !last.is_some_and(|s| {
+            now >= s && now.signed_duration_since(s) < chrono::Duration::seconds(60)
+        })
+}
+
 pub(crate) async fn fetch<E: CopyExecution>(
     pool: &SqlitePool,
     execution: &E,
@@ -38,12 +47,31 @@ pub(crate) async fn fetch<E: CopyExecution>(
     if attempt.status != "accepted" || attempt.envelope.order_type != "FAK" {
         return Ok(None);
     }
-    let observation = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        execution.query_delayed_fak(&attempt.envelope),
+    let (submitted, last): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT submission_started_at,last_polled_at FROM order_attempts WHERE id=?",
     )
+    .bind(attempt.id)
+    .fetch_one(pool)
     .await
-    .unwrap_or_else(|_| Err("delayed FAK query timed out".into()));
+    .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e.to_string())))?;
+    let now = Utc::now();
+    if !poll_is_due(submitted.as_deref(), last.as_deref(), now) {
+        return Ok(None);
+    }
+    let submitted = submitted
+        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+        .map(|s| s.with_timezone(&Utc));
+    let mature =
+        submitted.is_some_and(|s| now.signed_duration_since(s) >= chrono::Duration::minutes(30));
+    let observation = match submitted {
+        Some(started) if started <= now => tokio::time::timeout(
+            std::time::Duration::from_secs(if mature { 120 } else { 5 }),
+            execution.recover_delayed_fak(&attempt.envelope, started, now),
+        )
+        .await
+        .unwrap_or_else(|_| Err("delayed FAK query timed out".into())),
+        _ => Err("invalid delayed FAK submission time".into()),
+    };
     Ok(Some(FakFetch {
         intent_id,
         attempt_id: attempt.id,

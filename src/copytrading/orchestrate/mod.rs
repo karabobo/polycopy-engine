@@ -4,6 +4,7 @@
 
 pub(crate) mod post_only_repricing;
 pub(crate) mod delayed_fak;
+mod gtd_eligibility;
 
 use chrono::{DateTime, Utc};
 use crate::copytrading::book_observation::{observe_book, BookObservation};
@@ -177,6 +178,12 @@ pub trait EnvelopeFactory {
         &self,
         decision: &SizedDecision,
     ) -> impl std::future::Future<Output = Result<PreparedOrderEnvelope, String>> + Send;
+
+    /// Cache-only advisory minimum. A cold, stale or contended cache is unknown;
+    /// implementations must never fetch metadata or wait for a cache refresh.
+    fn cached_gtd_minimum_order_size(&self, _condition_id: &str) -> Option<Decimal> {
+        None
+    }
 
     /// Reads a fresh ask sweep only for the single explicit no-FAK retry.
     /// The default is fail-closed so test or alternate factories cannot
@@ -372,20 +379,14 @@ impl From<crate::copytrading::persistent::PersistentError> for OrchestrateError 
 /// bypass the runnable-work reconciliation filter so a locked GTD fails
 /// closed instead of disappearing while new work proceeds.
 ///
-/// Every intent with an accepted GTD attempt belongs in the poll bucket;
-/// the cooldown is now a sort order, not a filter. Excluding a freshly
-/// polled intent from the polls list would put it back into the hot
-/// queue, where `walk_existing_attempt` re-issues the lookup from the
-/// submission path and silently doubles the per-round query budget
-/// (`max_gtd_queries`). The runner still throttles poll dispatches via
-/// `polls_are_due` and `poll_room`, so the orchestrator's only job is
-/// to surface every candidate; the runner picks the next two per tick.
+/// All accepted attempts are excluded from hot work. Mature FAK cooldowns
+/// are filtered only after that exclusion, before they consume poll slots.
 pub async fn list_runnable_intents_by_phase(
     pool: &SqlitePool,
     account_id: i64,
 ) -> Result<(Vec<i64>, Vec<i64>), OrchestrateError> {
-    let polls: Vec<i64> = sqlx::query_scalar(
-        "SELECT ci.id FROM copy_intents ci JOIN order_attempts oa ON oa.intent_id = ci.id \
+    let candidates: Vec<(i64, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT ci.id, json_extract(oa.envelope_json, '$.order_type'), oa.submission_started_at, oa.last_polled_at FROM copy_intents ci JOIN order_attempts oa ON oa.intent_id = ci.id \
          WHERE ci.account_id = ? AND ci.status = 'in_progress' \
            AND oa.status = 'accepted' \
            AND json_extract(oa.envelope_json, '$.order_type') IN ('GTD', 'FAK') \
@@ -397,10 +398,19 @@ pub async fn list_runnable_intents_by_phase(
     .fetch_all(pool)
     .await
     .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+    let all_polls: Vec<i64> = candidates.iter().map(|row| row.0).collect();
     let work = list_runnable_intents(pool, account_id)
         .await?
         .into_iter()
-        .filter(|id| !polls.contains(id))
+        .filter(|id| !all_polls.contains(id))
+        .collect();
+    let now = Utc::now();
+    let polls = candidates
+        .into_iter()
+        .filter(|(_, kind, submitted, last)| {
+            kind != "FAK" || delayed_fak::poll_is_due(submitted.as_deref(), last.as_deref(), now)
+        })
+        .map(|row| row.0)
         .collect();
     Ok((polls, work))
 }
@@ -1421,6 +1431,8 @@ async fn poll_resting_gtd(
     crate::copytrading::persistent::release_pre_boundary_failure_with_conn(
         &mut tx, attempt.id, "GTD ended with zero fill",
     ).await?;
+    super::market_slots::release_if_unused(&mut tx,intent_id).await
+        .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?;
     tx.commit()
         .await
         .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
@@ -1584,6 +1596,26 @@ async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>
             "post-only GTD retry is missing its persisted fixed-share decision",
         ));
     };
+    // Recovery may have a repriced mutable quantity. Only the immutable first
+    // FAK is an upper bound for all subsequent maker attempts.
+    let original_qty: Option<String> = if retry_claimed.side == super::execute::Side::Buy {
+        sqlx::query_scalar(
+            "SELECT json_extract(envelope_json, '$.size') FROM order_attempts WHERE intent_id=? AND json_extract(envelope_json, '$.order_type')='FAK' ORDER BY attempt_number LIMIT 1",
+        ).bind(claimed.intent_id).fetch_optional(pool).await
+            .map_err(|error| ExecuteError::Database(error.to_string()))?
+    } else { None };
+    let original_qty = original_qty.map(|qty| qty.parse::<Decimal>()
+        .map_err(|_| ExecuteError::InvalidDecimal("original FAK size"))).transpose()?;
+    let eligibility = if retry_claimed.side == super::execute::Side::Buy {
+        gtd_eligibility::cached_eligibility(envelopes, &retry_claimed.condition_id, original_qty)
+    } else {
+        gtd_eligibility::GtdEligibility::Unknown
+    };
+    if let Some(reason) = eligibility.reason() {
+        reject_pre_submit_intent(pool, claimed.intent_id, &reason).await?;
+        return Ok(OrchestrateOutcome::Rejected);
+    }
+    let target_qty = original_qty.unwrap_or(target_qty);
     let market_span = super::timing::span(super::timing::Stage::FallbackMarket);
     let market_result = market_spec_for_intent(pool, envelopes, &retry_claimed, &retry_claimed.condition_id).await;
     drop(market_span);
@@ -1883,7 +1915,14 @@ async fn submit_with_fallback_book<E: CopyExecution, F: EnvelopeFactory>(
     pool: &SqlitePool, execution: &E, marker: &impl SubmitAttemptMarker,
     envelopes: &F, claimed: &ClaimedIntent, attempt: AttemptRow, now: DateTime<Utc>,
 ) -> Result<(OrchestrateOutcome, Option<Result<BookObservation, String>>), OrchestrateError> {
-    let eligible = attempt.envelope.order_type == "FAK" && claimed.side == super::execute::Side::Buy;
+    let mut eligible = attempt.envelope.order_type == "FAK" && claimed.side == super::execute::Side::Buy;
+    if eligible {
+        let eligibility = gtd_eligibility::cached_eligibility(
+            envelopes, &claimed.condition_id, attempt.envelope.size.parse::<Decimal>().ok(),
+        );
+        eligibility.log(claimed.intent_id);
+        eligible = !matches!(eligibility, gtd_eligibility::GtdEligibility::FakOnly { .. });
+    }
     let mut book = None;
     let read = async {
         if eligible {
@@ -2510,6 +2549,10 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
                 target_shares,
             )
         })
+    }
+
+    fn cached_gtd_minimum_order_size(&self, condition_id: &str) -> Option<Decimal> {
+        self.cached_market_only(condition_id).map(|market| market.minimum_order_size)
     }
 
     fn market_spec_until_close<'a>(
