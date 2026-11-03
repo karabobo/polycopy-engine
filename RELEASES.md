@@ -13,6 +13,17 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 8.220.180.39 FUND-12 故障修复与恢复 — 2026-11-03 12:35 CST
+
+- 按用户“检查并修复”的要求部署 `f5c14f8b7a266410b6afb8df0ed5cb7183b51c50`（`codex/deploy-8-latest`，已推送，尚未合并 main）。仅操作 8.220.180.39，47.238.228.42 未改动。
+- 修复三处预算读取对合法零支出的误判；FAK 延迟状态或空成交金额进入原有查单恢复，明确无匹配拒绝仍转 GTD；BUY tick 向下取整以遵守原价格容差。账户、两个 Leader、5 USDC／10% 定量、2 美分容差、一小时 GTD、去重、时效和滚动限额保持原配置。
+- 回归先复现失败再通过，完整 989 项 Rust 测试、严格 Clippy、默认和独立 ingest 编译通过。全仓格式检查仍有既有差异，起点为 `src/bin/book_sampler.rs`；本次未运行远端 CI。无迁移、依赖或 SDK 源码改动，schema 41 保持。正常提交不新增网络调用，FAK 未确定响应使用已有认证成交查询。
+- 首笔旧 FAK 的认证成交查询在提交后 30 分钟内无精确匹配，订单状态接口不可用；两个独立 Polygon RPC 完成区块 96630845–96632046 的精确哈希缺席、非空对照、区块一致性及终局性检查。没有补记或补发该笔，原零支出审计行保留。
+- 写前备份 `polycopy-20261103T043137Z-pre-fund12-release.sqlite` 完整性检查通过，配置及 systemd 单元已归档。使用持锁的 `persistent_control cancel-overdue-pre-submit` 关闭唯一已过期、未跨过提交边界的意图；未手改数据库，原旧账本哈希保持。
+- 13 个程序全部在本地构建，远端 SHA-256、动态库及无参数探针通过；包 SHA-256 `e652f577e013e2710db252ff90d18da068fb6efa366dcd009c943e85db036f53`。原发布目录保留，`current` 原子切换。暂停预热后确认缓存序号推进，再于 12:35:58 CST 恢复准入。
+- 12:36:04 CST 核验 active/running、PID 647390、自动重启 0、paused=0、未关闭对账事项 0；缓存年龄 408ms，序号 3550。配置文件指纹及两名 Leader 数据库策略均保持不变。12:36:20 CST 再核对总预留份数为 0、未覆盖现金占用为 0，日志 ERROR／WARN 均为 0；核验时没有新版本自然提交，未发测试订单。
+- 远端操作记录 `/var/lib/polycopy-engine/deployments/fund12-f5c14f8/`；本地匿名记录 `/Users/karabobo/.local/share/polycopy-observations/8.220.180.39/FUND-12-f5c14f8/`；本地产物 `/Users/karabobo/.local/share/polycopy-artifacts/fund12-release/`，本地发布标签 `prod-20261103-f5c14f8`。
+
 ## 8.220.180.39 添加 10% 跟随对象并开启跟单 — 2026-11-03 03:37 CST
 
 - 按用户要求开启跟单，并重新启用用户指定的原跟随对象，按其成交份数的 10% 定量、单笔本金上限 5 USDC；原固定金额 Leader 仍使用 5 USDC 本金预算。仅这两个跟随对象启用，其他旧 Leader 保持禁用。
