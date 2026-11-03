@@ -13,6 +13,16 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 8.220.180.39 FAK 延迟受理修复与恢复 — 2026-11-03 18:55 CST
+
+- 发布 `010251ef6853e48c4f5b01482e2957c29e7c899b`，已推送 main、本地构建并部署到 8.220.180.39。FAK 成功返回精确订单 ID 的 `DELAYED` 后转为 accepted 只读轮询，保留原签名身份及预留，不立即账户熔断、不重提或回退。终态与完整 CONFIRMED 成交证据一致后结算；原提交时间起 30 分钟仍无终态时转对账。见 `@docs/SHARED_FUNDING.md` — “FAK 延迟受理恢复（EXEC-05）”。
+- 18:20 CST 旧版因 DELAYED 归为 transport uncertain 而退出。该笔订单在完整认证历史中无精确匹配，两个独立 Polygon RPC 的精确哈希缺席扫描通过，区间 `96663831..96665033` 覆盖提交后 30 分钟并满足 128 个确认。18:54 CST 使用现有 `reconcile-uncertain --confirm-no-fill` 事务化工具关闭事项；原尝试记为 rejected，预留为 released_operator_no_fill，没有补发原订单。
+- 切换前备份 `polycopy-20261103T104237Z-pre-delayed-fak-010251e.sqlite` 完整性通过，SHA256 `af3129819d28564a146a960d2bf16bf52f8aa63088f8d477f1c937bbd6350231`；对账写入前和切换前另有备份，配置归档及证明保存在 `/var/lib/polycopy-engine/deployments/main-010251e/`。旧账本及旧版本保留。
+- 13 个 Linux x86-64/glibc 2.35 程序的提交标记、SHA256、加载器/依赖检查通过，上传包 SHA256 `5e94d2981c83f0403ef01ecb63223f37da90ba3913604385e8a4ffa2cba51e15`。本地产物 `/Users/karabobo/.local/share/polycopy-artifacts/delayed-fak/`；匿名记录 `/Users/karabobo/.local/share/polycopy-observations/8.220.180.39/EXEC-05-010251e/`。
+- 18:55:06 CST 缓存预热后恢复：引擎 PID 699083、通知 PID 681271，均 active/running、自动重启 0；schema 41、paused=0、open_cases=0。18:55:29 检查非零意图预留及未覆盖支出均为 0，缓存年龄 1695ms。两名 Leader 的 REST 游标推进到 18:55:14（检查时落后 2.47 秒），catchup_pending=false、规划队列 0、恢复后 REST 错误 0。
+- 账户、两个 Leader 的策略和环境文件指纹均不变；无迁移、SDK 或依赖变化。资金结算继续使用原子回执流程，新增网络调用仅用于已受理 FAK 的后续轮询，不增加正常成功 FAK 的提交关键路径调用。未操作 47.238.228.42。
+- 回归先失败后通过，完整 Rust 1005 项、严格 Clippy 和默认/ingest 功能组合编译通过；两份独立最终审查通过。沿用本地验证，本轮未运行 CI；全量 rustfmt 检查仍有既有格式差异，新增模块已格式化。没有发测试订单；恢复及缓存/回填已验证，新版本 DELAYED 的自然生产样本尚未出现。
+
 ## 8.220.180.39 REST v2 修复部署 — 2026-11-03 16:42 CST
 
 - 修复 `6571a61bd602892a5f7654ab494728c8349302c1` 已推送 main 并本地构建部署，仅更新 8.220.180.39。REST 回填改用 Data API v2 的响应封装、snake_case 字段与 cursor 分页；保留窗口暂存、重复事件去重及原信号有效期。飞书通知新增回填落后超过 120 秒及当前无落后对象提示，发送失败重试。
