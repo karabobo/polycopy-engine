@@ -746,3 +746,9 @@ FAK 可通过 `POLYCOPY_GTD_CHAIN_RPCS` 指定两个独立 RPC，检查提交后
 
 合并审查补充：FAK 只读诊断的扫描终点按整秒向上取整，覆盖完整毫秒边界；
 精确查单出现非零撮合量或订单身份冲突时，拒绝输出缺席检查通过。新增离线回归覆盖这两项判断。
+
+2026-11-03，[PR #41](https://github.com/karabobo/polycopy-engine/pull/41) 经两轮独立双人审查合并 main，
+提交 `13c9258`。修复了首轮指出的扫描端点毫秒截断及精确查单冲突问题；
+完整 991 项本地测试、严格 Clippy 和 [PR CI 三组检查](https://github.com/karabobo/polycopy-engine/actions/runs/41581585068) 通过。
+完整诊断 CLI 的模拟网络及数据库不变端到端测试为非阻断后续，新增判断已有离线回归。
+本轮仅审查与合并，生产仍为 `f5c14f8`，未重新部署诊断补充。
