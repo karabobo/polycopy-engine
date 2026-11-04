@@ -77,7 +77,7 @@ pub use crate::venue::types::{OrderId, VenueOrderState};
 /// receipt lookup before any lot can change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LostSubmissionRecoveryOutcome {
-    Recovered { order_id: OrderId },
+    Recovered { order_id: OrderId, matched_qty: Decimal },
     NeedsReconcile,
 }
 
@@ -271,8 +271,35 @@ pub async fn mark_attempt_rejected(
     intent_id: i64,
     attempt_id: i64,
     failure_detail: &str,
-) -> Result<(), ReconcileError> {
+) -> Result<bool, ReconcileError> {
     let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
+    let valid: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM order_attempts WHERE id=? AND intent_id=? \
+         AND status IN ('submitting','prepared'))",
+    )
+    .bind(attempt_id)
+    .bind(intent_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if !valid {
+        return Err(ReconcileError::InvalidAttemptTransition);
+    }
+    if super::user_feedback::has_execution_evidence(&mut tx, attempt_id)
+        .await
+        .map_err(ReconcileError::Database)?
+    {
+        open_reconciliation_case_with_conn(
+            &mut tx,
+            intent_id,
+            Some(attempt_id),
+            "unknown_submission",
+            "HTTP rejection conflicts with durable execution evidence",
+        )
+        .await?;
+        tx.commit().await.map_err(db_err)?;
+        return Ok(false);
+    }
     let result = sqlx::query(
         "UPDATE order_attempts \
          SET status = 'rejected', failure_detail = ?, \
@@ -302,7 +329,7 @@ pub async fn mark_attempt_rejected(
     .await
     .map_err(ReconcileError::Database)?;
     tx.commit().await.map_err(db_err)?;
-    Ok(())
+    Ok(true)
 }
 
 struct PendingTradeHistoryRecovery {
@@ -588,9 +615,9 @@ where
         };
 
     match lookup_prepared_fak_in_trade_history(reader, &pending.envelope, pending.window).await {
-        Ok(TradeHistoryLookup::Recovered { order_id, .. }) => {
+        Ok(TradeHistoryLookup::Recovered { order_id, filled_qty, .. }) => {
             match persist_recovered_order_id(pool, intent_id, attempt_id, &order_id).await {
-                Ok(()) => Ok(LostSubmissionRecoveryOutcome::Recovered { order_id }),
+                Ok(()) => Ok(LostSubmissionRecoveryOutcome::Recovered { order_id, matched_qty: filled_qty }),
                 Err(error @ ReconcileError::Database(_)) => Err(error),
                 Err(error) => {
                     open_reconciliation_case(
@@ -716,11 +743,21 @@ pub async fn open_reconciliation_case(
     detail: &str,
 ) -> Result<(), ReconcileError> {
     let mut tx = pool.begin().await.map_err(db_err)?;
+    open_reconciliation_case_with_conn(&mut tx, intent_id, order_attempt_id, case_type, detail).await?;
+    tx.commit().await.map_err(db_err)
+}
 
+async fn open_reconciliation_case_with_conn(
+    conn: &mut sqlx::SqliteConnection,
+    intent_id: i64,
+    order_attempt_id: Option<i64>,
+    case_type: &str,
+    detail: &str,
+) -> Result<(), ReconcileError> {
     let (account_id, token_id): (i64, String) =
         sqlx::query_as("SELECT account_id, token_id FROM copy_intents WHERE id = ?")
             .bind(intent_id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *conn)
             .await
             .map_err(db_err)?;
 
@@ -728,7 +765,7 @@ pub async fn open_reconciliation_case(
         "UPDATE copy_intents SET status = 'needs_reconcile', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
     )
     .bind(intent_id)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await
     .map_err(db_err)?;
 
@@ -743,7 +780,7 @@ pub async fn open_reconciliation_case(
         .bind(detail)
         .bind(order_attempt_id)
         .bind(intent_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await
         .map_err(db_err)?;
     }
@@ -765,11 +802,11 @@ pub async fn open_reconciliation_case(
     .bind(intent_id)
     .bind(order_attempt_id)
     .bind(case_type)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await
     .map_err(db_err)?;
 
-    tx.commit().await.map_err(db_err)
+    Ok(())
 }
 
 /// Atomically opens a `local_submission_failure` reconciliation case AND
@@ -1998,7 +2035,8 @@ mod tests {
         assert_eq!(
             outcome,
             LostSubmissionRecoveryOutcome::Recovered {
-                order_id: OrderId("order-a".to_owned())
+                order_id: OrderId("order-a".to_owned()),
+                matched_qty: Decimal::new(5_288_460, 6),
             }
         );
 
@@ -2987,7 +3025,8 @@ mod tests {
         assert_eq!(
             outcome,
             LostSubmissionRecoveryOutcome::Recovered {
-                order_id: OrderId("order-a".to_owned())
+                order_id: OrderId("order-a".to_owned()),
+                matched_qty: Decimal::new(5_288_460, 6),
             }
         );
 

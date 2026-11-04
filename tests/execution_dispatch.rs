@@ -281,6 +281,16 @@ async fn e_runner_and_feedback_repair_share_one_query_budget() {
         .execute(&pool)
         .await
         .unwrap();
+    let next_check: i64 = sqlx::query_scalar("SELECT next_check_ms FROM user_feedback_rechecks")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(next_check > chrono::Utc::now().timestamp_millis());
+    // Advance the queue clock without waiting for the real retry cooldown.
+    sqlx::query("UPDATE user_feedback_rechecks SET next_check_ms=0")
+        .execute(&pool)
+        .await
+        .unwrap();
     assert!(
         user_feedback::repair_one(&pool, 1, &registry, venue.as_ref())
             .await
@@ -384,4 +394,111 @@ async fn e_commit_wakes_idle_dispatch_without_an_ingest_signal() {
         dispatched,
         "committed work must not wait for the 60-second fallback timer"
     );
+}
+
+#[tokio::test]
+async fn pr43_ws_match_advances_repeated_buy_without_settlement_and_failed_stays_blocked() {
+    use polycopy_engine::{
+        copytrading::user_feedback,
+        venue::user_stream::{EventKind, TradeState, UserEvent},
+    };
+    for identity_conflict in [false, true] {
+        let (pool, a, b) = pair(Side::Buy, false).await;
+        let raw=serde_json::json!({"token_id":"900001","side":"BUY","price":"0.5","size":"10","buy_budget_usdc":"5","buy_shares_exact":true,"salt":1,"order_type":"FAK","expected_taker_order_id":"synthetic-ws-order","signed_order_json":"{}"}).to_string();
+        sqlx::query("UPDATE order_attempts SET envelope_json=? WHERE intent_id=?")
+            .bind(raw)
+            .bind(a)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!list_runnable_intents_by_phase(&pool, 1)
+            .await
+            .unwrap()
+            .1
+            .contains(&b));
+        let mut event = UserEvent {
+            order_id: "synthetic-ws-order".into(),
+            market: "market".into(),
+            token: "900001".into(),
+            side: "BUY".into(),
+            price: common::dec("0.5"),
+            event: EventKind::Trade {
+                trade_id: "synthetic-trade".into(),
+                state: TradeState::Matched,
+                quantity: common::dec("2"),
+            },
+        };
+        user_feedback::enqueue(&pool, 1, &[event.clone()])
+            .await
+            .unwrap();
+        user_feedback::apply_pending(&pool, 1).await.unwrap();
+        assert!(
+            list_runnable_intents_by_phase(&pool, 1)
+                .await
+                .unwrap()
+                .1
+                .contains(&b),
+            "validated WS match is execution evidence even while REST settlement is pending"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM position_lots")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+        let held: String = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id=?")
+            .bind(a)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(held, "10");
+        if identity_conflict {
+            // A prepared continuation has its own finalized predecessor, which
+            // excludes it from fresh-work selection but must not bypass the marker.
+            sqlx::query("INSERT INTO order_attempts(intent_id,attempt_number,envelope_json,status,requested_qty) VALUES(?,1,'{}','finalized','10')")
+                .bind(b)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        // Simulate preparation after dispatch but before a failed WS delivery.
+        let prepared: i64 = sqlx::query_scalar(
+            "INSERT INTO order_attempts(intent_id,attempt_number,envelope_json,status,requested_qty)
+             VALUES(?,?,'{}','prepared','10') RETURNING id",
+        )
+        .bind(b)
+        .bind(if identity_conflict { 2 } else { 1 })
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if let EventKind::Trade { state, quantity, .. } = &mut event.event {
+            if identity_conflict {
+                *state = TradeState::Confirmed;
+                *quantity = common::dec("3");
+            } else {
+                *state = TradeState::Failed;
+            }
+        }
+        user_feedback::enqueue(&pool, 1, &[event]).await.unwrap();
+        use polycopy_engine::copytrading::reconcile::{mark_attempt_submitting, ReconcileError};
+        assert!(matches!(
+            mark_attempt_submitting(&pool, b, prepared, chrono::Utc::now()).await,
+            Err(ReconcileError::Database(message)) if message.contains("execution evidence requires a wait")
+        ));
+        let status: String = sqlx::query_scalar("SELECT status FROM order_attempts WHERE id=?")
+            .bind(prepared)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "prepared");
+        user_feedback::apply_pending(&pool, 1).await.unwrap();
+        assert!(matches!(
+            mark_attempt_submitting(&pool, b, prepared, chrono::Utc::now()).await,
+            Err(ReconcileError::Database(message)) if message.contains("execution evidence requires a wait")
+        ));
+        if !identity_conflict {
+            assert!(!list_runnable_intents_by_phase(&pool, 1).await.unwrap().1.contains(&b));
+        }
+    }
 }

@@ -320,6 +320,13 @@ pub async fn mark_submitting_with_conn(
     attempt_id: i64,
     now_ms: i64,
 ) -> Result<(), String> {
+    if super::execution_dependencies::waiting_at_submit(conn, intent_id).await? {
+        return Err(super::execution_dependencies::WAIT.into());
+    }
+    use super::orchestrate::post_only_repricing;
+    if post_only_repricing::conflicting_canceled_attempt(conn, intent_id).await?.is_some() {
+        return Err(post_only_repricing::REPLACEMENT_CONFLICT.into());
+    }
     if !super::orchestrate::continuation::zero_still_valid(conn, intent_id).await? {
         return Err(super::orchestrate::continuation::CONFLICT.into());
     }

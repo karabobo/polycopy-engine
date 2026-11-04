@@ -123,7 +123,8 @@ pub(crate) fn record_with_conn<'a>(
                     .is_some_and(|(a, b)| a < b))
             || (feedback.execution == ExecutionState::Rejected
                 && (old_matched.is_some_and(|n| n > Decimal::ZERO)
-                    || old_confirmed > Decimal::ZERO))
+                    || old_confirmed > Decimal::ZERO
+                    || old.as_ref().is_some_and(|s| s.execution_state == "matched")))
         {
             return Err("execution feedback contradicts recorded fill; reconcile required".into());
         }
@@ -142,8 +143,8 @@ pub(crate) fn record_with_conn<'a>(
                     .into(),
             );
         }
-        // Later execution-only deliveries cannot undo settled facts. Stage C will
-        // add trade-member failure/retry evidence rather than infer it from totals.
+        // Later execution-only deliveries cannot undo settled facts. Per-member
+        // failure/retry evidence is maintained by the user-feedback projection.
         let stale = old
             .as_ref()
             .is_some_and(|s| s.settlement_state == "confirmed" || s.execution_state == "rejected")
@@ -177,12 +178,14 @@ pub(crate) fn record_with_conn<'a>(
         }
         if !stale {
             // Preserve a known match across delayed/accepted/unknown observations.
-            let state =
-                if feedback.confirmed_qty.is_none() && matched.is_some_and(|n| n > Decimal::ZERO) {
-                    "matched"
-                } else {
-                    state
-                };
+            let state = if feedback.confirmed_qty.is_none()
+                && (matched.is_some_and(|n| n > Decimal::ZERO)
+                    || old.as_ref().is_some_and(|s| s.execution_state == "matched"))
+            {
+                "matched"
+            } else {
+                state
+            };
             sqlx::query("INSERT INTO order_execution_state(attempt_id,execution_state,settlement_state,matched_qty,confirmed_qty,source,updated_at) VALUES(?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(attempt_id) DO UPDATE SET execution_state=excluded.execution_state,settlement_state=excluded.settlement_state,matched_qty=excluded.matched_qty,confirmed_qty=excluded.confirmed_qty,source=excluded.source,updated_at=excluded.updated_at")
             .bind(attempt_id).bind(state).bind(settlement).bind(matched.map(|n|n.normalize().to_string()))
             .bind(confirmed.normalize().to_string()).bind(source).execute(&mut *conn).await.map_err(|e|e.to_string())?;

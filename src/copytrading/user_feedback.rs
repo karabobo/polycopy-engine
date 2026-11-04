@@ -14,8 +14,8 @@ fn db_err(e: sqlx::Error) -> String {
 }
 
 async fn queue(conn: &mut SqliteConnection, attempt: i64) -> Result<(), String> {
-    sqlx::query("INSERT INTO user_feedback_rechecks(attempt_id) VALUES(?) ON CONFLICT(attempt_id) DO UPDATE SET generation=generation+1,next_check_ms=0")
-        .bind(attempt).execute(conn).await.map_err(db_err)?;
+    sqlx::query("INSERT INTO user_feedback_rechecks(attempt_id,next_check_ms) VALUES(?,?) ON CONFLICT(attempt_id) DO UPDATE SET generation=generation+1,next_check_ms=MIN(next_check_ms,excluded.next_check_ms)")
+        .bind(attempt).bind(chrono::Utc::now().timestamp_millis()).execute(conn).await.map_err(db_err)?;
     Ok(())
 }
 
@@ -69,9 +69,38 @@ pub async fn enqueue(pool: &SqlitePool, account: i64, events: &[UserEvent]) -> R
         if !valid {
             return Err("user feedback conflicts with signed order identity".into());
         }
+        let conflict = match &event.event {
+            EventKind::Trade {
+                trade_id, quantity, ..
+            } => {
+                let prior: Vec<String> = sqlx::query_scalar(
+                    "SELECT payload_json FROM user_feedback_inbox WHERE attempt_id=? \
+                     AND json_extract(payload_json,'$.event.trade_id')=?",
+                )
+                .bind(attempt)
+                .bind(trade_id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                let mut conflict = false;
+                for payload in prior {
+                    let earlier: UserEvent = serde_json::from_str(&payload)
+                        .map_err(|_| "invalid durable user feedback")?;
+                    if let EventKind::Trade { quantity: old, .. } = earlier.event {
+                        conflict |= earlier.price != event.price || old != *quantity;
+                    }
+                }
+                conflict
+            }
+            EventKind::Order { .. } => false,
+        };
         let payload = serde_json::to_string(event).map_err(|_| "event encoding failed")?;
-        count+=sqlx::query("INSERT INTO user_feedback_inbox(account_id,attempt_id,event_key,payload_json) VALUES(?,?,?,?) ON CONFLICT(attempt_id,event_key) DO NOTHING")
-            .bind(account).bind(attempt).bind(&payload).bind(&payload).execute(&mut *tx).await.map_err(db_err)?.rows_affected();
+        count += sqlx::query(
+            "INSERT INTO user_feedback_inbox(account_id,attempt_id,event_key,payload_json,conflict) \
+             VALUES(?,?,?,?,?) ON CONFLICT(attempt_id,event_key) DO NOTHING",
+        )
+        .bind(account).bind(attempt).bind(&payload).bind(&payload).bind(conflict)
+        .execute(&mut *tx).await.map_err(db_err)?.rows_affected();
     }
     tx.commit().await.map_err(db_err)?;
     Ok(count)
@@ -122,12 +151,48 @@ pub async fn apply_pending(pool: &SqlitePool, account: i64) -> Result<u64, Strin
             sqlx::query("INSERT INTO user_trade_members(attempt_id,trade_id,identity_json,matched,mined,retrying,confirmed,failed,conflict) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(attempt_id,trade_id) DO UPDATE SET matched=MAX(matched,excluded.matched),mined=MAX(mined,excluded.mined),retrying=MAX(retrying,excluded.retrying),confirmed=MAX(confirmed,excluded.confirmed),failed=MAX(failed,excluded.failed),conflict=MAX(conflict,excluded.conflict)")
                 .bind(attempt).bind(trade_id).bind(identity).bind(flags[0]).bind(flags[1]).bind(flags[2]).bind(flags[3]).bind(flags[4]).bind(conflict).execute(&mut *tx).await.map_err(db_err)?;
         }
+        project_execution(&mut tx, *attempt).await?;
         queue(&mut tx, *attempt).await?;
         sqlx::query("UPDATE user_feedback_inbox SET applied_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),conflict=? WHERE id=?")
             .bind(conflict).bind(id).execute(&mut *tx).await.map_err(db_err)?;
     }
     tx.commit().await.map_err(db_err)?;
     Ok(rows.len() as u64)
+}
+
+/// Execution evidence only: trade members retain quantities; this projection
+/// never writes confirmed inventory or releases the existing reservation.
+async fn project_execution(conn: &mut SqliteConnection, attempt: i64) -> Result<(), String> {
+    let row: Option<(i64, String)> =
+        sqlx::query_as("SELECT intent_id,status FROM order_attempts WHERE id=?")
+            .bind(attempt)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    let Some((intent, status)) = row else {
+        return Ok(());
+    };
+    if !matches!(status.as_str(), "accepted" | "submitting" | "uncertain") {
+        return Ok(());
+    }
+    let (known, conflict): (bool, bool) = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM user_trade_members WHERE attempt_id=? AND (matched=1 OR mined=1 OR confirmed=1)),EXISTS(SELECT 1 FROM user_trade_members WHERE attempt_id=? AND (failed=1 OR conflict=1))")
+        .bind(attempt).bind(attempt).fetch_one(&mut *conn).await.map_err(db_err)?;
+    if conflict {
+        sqlx::query("UPDATE order_execution_state SET execution_state='unknown',source='user_ws',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE attempt_id=? AND settlement_state!='confirmed'")
+            .bind(attempt).execute(conn).await.map_err(db_err)?;
+    } else if known {
+        // Preserve per-member quantities rather than turn a provisional total
+        // into an irreversible confirmed-fill lower bound.
+        super::feedback::record_with_conn(
+            conn,
+            intent,
+            attempt,
+            "user_ws",
+            super::feedback::Feedback::state(super::feedback::ExecutionState::Matched),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Missing messages have no replay cursor in this protocol. Every reconnect,
@@ -138,7 +203,10 @@ pub async fn schedule_repair(pool: &SqlitePool, account: i64) -> Result<(), Stri
     let attempts:Vec<i64>=sqlx::query_scalar("SELECT a.id FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id WHERE i.account_id=? AND a.submission_started_at IS NOT NULL AND (a.status IN ('submitting','accepted','uncertain') OR a.updated_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 day'))")
         .bind(account).fetch_all(&mut *tx).await.map_err(db_err)?;
     for a in attempts {
-        queue(&mut tx, a).await?;
+        // A sweep must not promote already-served rows ahead of older work.
+        // Pending generations retain their queue position, including retries.
+        sqlx::query("INSERT INTO user_feedback_rechecks(attempt_id,next_check_ms) VALUES(?,?) ON CONFLICT(attempt_id) DO UPDATE SET generation=generation+1,next_check_ms=CASE WHEN generation>checked_generation THEN next_check_ms ELSE excluded.next_check_ms END")
+            .bind(a).bind(chrono::Utc::now().timestamp_millis()).execute(&mut *tx).await.map_err(db_err)?;
     }
     tx.commit().await.map_err(db_err)
 }
@@ -198,6 +266,9 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
     else {
         return Ok(false);
     };
+    // Reserve the retry cooldown before touching the venue so one failing
+    // entry cannot remain the oldest due entry after an error.
+    acknowledge(pool, attempt, generation, false).await?;
     super::timing::instrument(pool, intent, async {
         let Some(mut owner) = registry.try_claim_intent(intent) else {
             acknowledge(pool, attempt, generation, false).await?;
@@ -213,11 +284,21 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
                 // and query errors are not zero-fill evidence; periodic repair
                 // revisits these terminal attempts within the lookback window.
                 crate::venue::telemetry::checkpoint("user_feedback_query_start");
-                let remote = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    venue.query_prepared_envelope(&envelope),
-                )
-                .await;
+                let lookup = async {
+                    if envelope.order_type == "GTD" {
+                        venue
+                            .order_for_receipt(&crate::venue::types::OrderId(
+                                envelope.expected_taker_order_id.clone(),
+                            ))
+                            .await
+                            .map(|state| (Some(state.size_matched), Some(state)))
+                    } else {
+                        venue.query_prepared_envelope(&envelope).await.map(|receipt| {
+                            (receipt.map(|receipt| receipt.filled_qty()), None)
+                        })
+                    }
+                };
+                let remote = tokio::time::timeout(Duration::from_secs(5), lookup).await;
                 crate::venue::telemetry::checkpoint("user_feedback_query_return");
                 let token_guard = registry.token_guard(account, &token);
                 let _token = token_guard.lock().await;
@@ -234,9 +315,24 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
                 let accounted: Decimal = accounted
                     .parse()
                     .map_err(|_| "invalid accounted quantity")?;
-                let remote_conflict =
-                    matches!(remote, Ok(Ok(Some(ref receipt))) if receipt.filled_qty() > accounted);
-                let check = verify_settled_quantity(&mut tx, attempt, accounted, true).await;
+                let mut remote_conflict = false;
+                let mut exact_gtd = None;
+                if let Ok(Ok((matched, order))) = remote {
+                    remote_conflict = matched.is_some_and(|qty| qty > accounted);
+                    if let Some(state) = order {
+                        use crate::venue::types::GtdSettlement;
+                        remote_conflict |= state.order_id.0 != envelope.expected_taker_order_id
+                            || state.gtd_settlement == GtdSettlement::Failed;
+                        if state.gtd_settlement.is_confirmed() {
+                            exact_gtd = Some(state.gtd_settlement);
+                        }
+                    }
+                }
+                let check = if let Some(settlement) = exact_gtd {
+                    verify_gtd_members(&mut tx, attempt, accounted, &settlement).await
+                } else {
+                    verify_settled_quantity(&mut tx, attempt, accounted, true).await
+                };
                 tx.rollback().await.map_err(db_err)?;
                 if remote_conflict || !matches!(check, Ok(true)) {
                     super::reconcile::open_reconciliation_case(
@@ -268,6 +364,16 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
         enum Observation {
             Fak(Option<crate::venue::OrderReceipt>),
             Gtd(super::orchestrate::GtdStatusFetch),
+        }
+        // Direct-maker replacement requires the runner's balance, envelope and
+        // admission marker. Its existing poll owns cancel/confirm/replace as
+        // one protocol; this read-only worker must never terminalize it early.
+        let runner_owned: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM post_only_repricing WHERE intent_id=? AND phase!='stopped')")
+            .bind(intent).fetch_one(pool).await.map_err(db_err)?;
+        if envelope.order_type == "GTD" && runner_owned {
+            acknowledge(pool, attempt, generation, true).await?;
+            owner.committed();
+            return Ok(true);
         }
         let read = async {
             if envelope.order_type == "FAK" {
@@ -325,11 +431,11 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
                 | super::orchestrate::OrchestrateOutcome::Rejected
                 | super::orchestrate::OrchestrateOutcome::NotClaimed)
         );
+        acknowledge(pool, attempt, generation, complete).await?;
         let outcome = result.map_err(|e| e.to_string())?;
         if !matches!(outcome, super::orchestrate::OrchestrateOutcome::NotClaimed) {
             owner.committed();
         }
-        acknowledge(pool, attempt, generation, complete).await?;
         Ok(true)
     })
     .await
@@ -417,25 +523,114 @@ pub fn start(
 #[cfg(test)]
 mod tests;
 
-/// Check *all* committed inbox facts, including not-yet-projected messages, in
-/// the accounting transaction. REST lag cannot erase a known trade obligation.
+/// A rejection may not discard a durably observed match.
+pub(crate) async fn has_execution_evidence(
+    conn: &mut SqliteConnection,
+    attempt: i64,
+) -> Result<bool, String> {
+    let snapshot: Option<(Option<String>, String, String)> = sqlx::query_as(
+        "SELECT matched_qty,confirmed_qty,execution_state FROM order_execution_state WHERE attempt_id=?",
+    )
+    .bind(attempt)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if let Some((matched, confirmed, state)) = snapshot {
+        if state == "matched" {
+            return Ok(true);
+        }
+        for quantity in matched.iter().chain(std::iter::once(&confirmed)) {
+            if quantity
+                .parse::<Decimal>()
+                .map_err(|_| "invalid execution quantity")?
+                > Decimal::ZERO
+            {
+                return Ok(true);
+            }
+        }
+    }
+    let payloads: Vec<String> =
+        sqlx::query_scalar("SELECT payload_json FROM user_feedback_inbox WHERE attempt_id=?")
+            .bind(attempt)
+            .fetch_all(conn)
+            .await
+            .map_err(db_err)?;
+    for payload in payloads {
+        let event: UserEvent =
+            serde_json::from_str(&payload).map_err(|_| "invalid durable user feedback")?;
+        if match event.event {
+            EventKind::Order { matched, .. } => matched.is_some_and(|q| q > Decimal::ZERO),
+            EventKind::Trade { .. } => true,
+        } {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Check all committed inbox facts and the HTTP quantity floor in the
+/// accounting transaction, including evidence that has yet to be projected.
 pub(crate) async fn verify_settled_quantity(
     conn: &mut SqliteConnection,
     attempt: i64,
     filled: Decimal,
     terminal: bool,
 ) -> Result<bool, String> {
+    verify_settlement(conn, attempt, filled, terminal, None).await
+}
+
+/// A terminal GTD receipt must cover all known WS trade members.
+pub(crate) async fn verify_gtd_members(
+    conn: &mut SqliteConnection,
+    attempt: i64,
+    filled: Decimal,
+    settlement: &crate::venue::types::GtdSettlement,
+) -> Result<bool, String> {
+    use crate::venue::types::GtdSettlement;
+    let members: &[_] = match settlement {
+        GtdSettlement::Confirmed => &[],
+        GtdSettlement::ConfirmedMembers(members) => members,
+        _ => return Ok(false),
+    };
+    verify_settlement(conn, attempt, filled, true, Some(members)).await
+}
+
+async fn verify_settlement(
+    conn: &mut SqliteConnection,
+    attempt: i64,
+    filled: Decimal,
+    terminal: bool,
+    confirmed_members: Option<&[(String, Decimal)]>,
+) -> Result<bool, String> {
     use std::collections::BTreeMap;
-    let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT payload_json FROM user_feedback_inbox WHERE attempt_id=? ORDER BY id",
+    type SettlementRow = (Option<String>, bool, Option<String>, Option<String>);
+    let rows: Vec<SettlementRow> = sqlx::query_as(
+        "SELECT u.payload_json, COALESCE(json_extract(a.envelope_json,'$.order_type')='GTD',0), \
+         x.matched_qty, x.confirmed_qty FROM order_attempts a \
+         LEFT JOIN user_feedback_inbox u ON a.id=u.attempt_id \
+         LEFT JOIN order_execution_state x ON x.attempt_id=a.id WHERE a.id=? ORDER BY u.id",
     )
     .bind(attempt)
     .fetch_all(&mut *conn)
     .await
     .map_err(db_err)?;
+    if let Some((_, _, matched, confirmed)) = rows.first() {
+        for raw in confirmed.iter().chain(matched.iter().filter(|_| terminal)) {
+            if raw
+                .parse::<Decimal>()
+                .map_err(|_| "invalid execution quantity")?
+                > filled
+            {
+                return Ok(false);
+            }
+        }
+    }
     let mut members: BTreeMap<String, (String, Decimal, bool, bool)> = BTreeMap::new();
     let mut order_matched = Decimal::ZERO;
-    for payload in rows {
+    for (payload, gtd, _, _) in rows {
+        let Some(payload) = payload else {
+            continue;
+        };
         let event: UserEvent =
             serde_json::from_str(&payload).map_err(|_| "invalid durable user feedback")?;
         if let EventKind::Order {
@@ -451,6 +646,13 @@ pub(crate) async fn verify_settled_quantity(
             quantity,
         } = event.event
         {
+            if confirmed_members.is_some_and(|members| {
+                !members
+                    .iter()
+                    .any(|(id, qty)| *id == trade_id && *qty == quantity)
+            }) {
+                return Ok(false);
+            }
             let identity = serde_json::to_string(&(
                 event.order_id,
                 event.market,
@@ -464,13 +666,13 @@ pub(crate) async fn verify_settled_quantity(
                 members
                     .entry(trade_id)
                     .or_insert((identity.clone(), quantity, false, false));
-            if entry.0 != identity {
-                return Err("conflicting user trade identity; reconcile required".into());
+            if entry.0 != identity || (gtd && state == TradeState::Failed) {
+                return Ok(false);
             }
             entry.2 |= state == TradeState::Confirmed;
             entry.3 |= state == TradeState::Failed;
             if entry.2 && entry.3 {
-                return Err("conflicting user trade terminal states; reconcile required".into());
+                return Ok(false);
             }
         }
     }

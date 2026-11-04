@@ -710,3 +710,278 @@ async fn user_feedback_before_http_ack_is_durable_but_does_not_double_settle() {
     assert_eq!(lots, 1);
     assert_eq!(venue.venue.submit_count.load(Ordering::SeqCst), 1);
 }
+
+
+struct RecoveredSellHistory;
+#[async_trait]
+impl StrictTradeHistoryReader for RecoveredSellHistory {
+    async fn trades_for_token_between(
+        &self,
+        token: &OutcomeTokenId,
+        after: DateTime<Utc>,
+        before: DateTime<Utc>,
+    ) -> Result<Vec<AccountTrade>, StrictTradeHistoryError> {
+        let mut rows = RecoveredHistory
+            .trades_for_token_between(token, after, before)
+            .await?;
+        rows[0].side = crate::venue::intl_clob::AccountTradeSide::Sell;
+        rows[0].status = crate::venue::intl_clob::AccountTradeStatus::Confirmed;
+        Ok(rows)
+    }
+}
+
+#[tokio::test]
+async fn pr43_uncertain_sell_uses_confirmed_receipt_without_gtd_marker_or_resubmit() {
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    sqlx::query(
+        "INSERT INTO position_lots(account_id,leader_id,token_id,qty) VALUES(1,1,'123456','10')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let id = seed_pending_sell(&db).await;
+    let venue = FakeVenue::transport_error();
+    assert_eq!(
+        execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::from(100)),
+            &venue,
+            &venue,
+            &EmptyHistory,
+            id,
+            Utc::now()
+        )
+        .await
+        .unwrap(),
+        OrchestrateOutcome::Uncertain
+    );
+    *venue.order_lookup_result.lock().unwrap() = Some(Ok(VenueOrderState {
+        order_id: OrderId("0xdead0".into()),
+        status: "MATCHED".into(),
+        size_matched: Decimal::from(5),
+        gtd_settlement: crate::venue::types::GtdSettlement::Unverified,
+    }));
+    *venue.query_receipt_result.lock().unwrap() = Some(Ok(Some(
+        OrderReceipt::new(
+            Decimal::from(5),
+            Decimal::from(5),
+            Decimal::from(5),
+            Decimal::ZERO,
+        )
+        .unwrap(),
+    )));
+    let outcome = execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::from(100)),
+        &venue,
+        &venue,
+        &RecoveredSellHistory,
+        id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        OrchestrateOutcome::Filled {
+            filled_qty: Decimal::from(5)
+        }
+    );
+    let lots: String = sqlx::query_scalar("SELECT qty FROM position_lots")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(lots.parse::<Decimal>().unwrap(), Decimal::from(5));
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
+    assert_eq!(venue.prepare_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL"
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn pr43_recovered_sell_without_confirmed_receipt_keeps_inventory_and_reservation() {
+    for missing in [
+        Ok(None),
+        Err("synthetic query failure".to_owned()),
+        Ok(Some(OrderReceipt::new(
+            Decimal::from(5), Decimal::from(5), Decimal::ZERO, Decimal::ZERO,
+        ).unwrap())),
+        Ok(Some(OrderReceipt::new(
+            Decimal::from(5), Decimal::from(5), Decimal::ONE, Decimal::ZERO,
+        ).unwrap())),
+    ] {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        sqlx::query("INSERT INTO position_lots(account_id,leader_id,token_id,qty) VALUES(1,1,'123456','10')").execute(&db.pool).await.unwrap();
+        let id = seed_pending_sell(&db).await;
+        let venue = FakeVenue::transport_error();
+        execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::from(100)),
+            &venue,
+            &venue,
+            &EmptyHistory,
+            id,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        *venue.query_receipt_result.lock().unwrap() = Some(missing);
+        let result = execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::from(100)),
+            &venue,
+            &venue,
+            &RecoveredSellHistory,
+            id,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, OrchestrateOutcome::NeedsReconcile(_)));
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT qty FROM position_lots")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap(),
+            "10"
+        );
+        let held: String = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id=?")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert!(held.parse::<Decimal>().unwrap() > Decimal::ZERO);
+        assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn pr43_conflicting_fak_receipt_has_a_finite_settlement_wait() {
+    use crate::{copytrading::user_feedback as feed, venue::user_stream::TradeState};
+    for websocket in [true, false] {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let id = seed_pending_buy(&db).await;
+        let venue = FakeVenue::succeeding(Decimal::from(2));
+        *venue.submit_result.lock().unwrap() = Err(SubmitError::Delayed("accepted".into()));
+        execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::from(100)),
+            &venue,
+            &venue,
+            &EmptyHistory,
+            id,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let a = load_latest_attempt(&db, id).await.unwrap().unwrap();
+        if websocket {
+            feed::enqueue(&db, 1, &[stream_event(&db, id, TradeState::Confirmed).await])
+                .await
+                .unwrap();
+        } else {
+            use crate::copytrading::feedback::{self, ExecutionState, Feedback};
+            let mut tx = db.pool.begin().await.unwrap();
+            feedback::record_with_conn(
+                &mut tx,
+                id,
+                a.id,
+                "http_ack",
+                Feedback {
+                    execution: ExecutionState::Matched,
+                    matched_qty: Some(Decimal::ONE),
+                    confirmed_qty: None,
+                    principal: None,
+                },
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let zero = OrderReceipt::from_fak_buy_shares(Decimal::from(5), Decimal::from(5), Decimal::ZERO)
+            .unwrap();
+        let fetched = || delayed_fak::FakFetch {
+            intent_id: id,
+            attempt_id: a.id,
+            observation: Ok(Some(zero.clone())),
+        };
+        assert_eq!(
+            delayed_fak::apply(&db, fetched(), Utc::now())
+                .await
+                .unwrap(),
+            OrchestrateOutcome::Resting
+        );
+        assert!(matches!(
+            delayed_fak::apply(&db, fetched(), Utc::now() + chrono::Duration::minutes(46))
+                .await
+                .unwrap(),
+            OrchestrateOutcome::NeedsReconcile(_)
+        ));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL"
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+            1
+        );
+        let held: String = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id=?")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert!(held.parse::<Decimal>().unwrap() > Decimal::ZERO);
+    }
+}
+
+#[tokio::test]
+async fn pr43_periodic_sweep_cannot_starve_unvisited_repairs() {
+    use crate::copytrading::user_feedback as feed;
+    let (db, id, attempt, venue) = pending_match_fixture().await;
+    // Terminal attempts with no new fill: all are eligible for the periodic safety sweep.
+    sqlx::query("UPDATE order_attempts SET status='finalized',accounted_filled_qty='0' WHERE id=?")
+        .bind(attempt)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let raw: String = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE id=?")
+        .bind(attempt)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    for n in 2..=12 {
+        sqlx::query("INSERT INTO order_attempts(intent_id,attempt_number,envelope_json,status,requested_qty,submission_started_at) VALUES(?,?,?,'finalized','5',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").bind(id).bind(n).bind(&raw).execute(&db.pool).await.unwrap();
+    }
+    *venue.0.query_receipt_result.lock().unwrap() = Some(Ok(None));
+    let registry = std::sync::Arc::new(crate::copytrading::registry::ExecutionRegistry::new());
+    for _ in 0..3 {
+        feed::schedule_repair(&db, 1).await.unwrap();
+        for _ in 0..5 {
+            feed::repair_one(&db, 1, &registry, &venue).await.unwrap();
+        }
+    }
+    let visited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM user_feedback_rechecks WHERE checked_generation>0",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        visited, 12,
+        "new sweeps must not promote completed low ids over old pending work"
+    );
+}

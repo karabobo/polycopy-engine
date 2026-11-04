@@ -203,7 +203,7 @@ async fn warmed_signing_client_builds_and_signs_without_network_calls() {
 #[tokio::test]
 async fn gtd_settlement_authenticated_poll_consumes_all_unfiltered_pages_and_keeps_errors() {
     use crate::venue::types::GtdSettlement;
-    for (status, expected) in [("CONFIRMED", Some(GtdSettlement::Confirmed)),
+    for (status, expected) in [("CONFIRMED", Some(GtdSettlement::ConfirmedMembers(vec![("a".into(), 3.into()), ("b".into(), 2.into())]))),
         ("FAILED", Some(GtdSettlement::Failed)), ("MATCHED", Some(GtdSettlement::Pending)),
         ("MINED", Some(GtdSettlement::Pending)), ("RETRYING", Some(GtdSettlement::Pending)),
         ("HTTP_ERROR", None)] {

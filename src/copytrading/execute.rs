@@ -2220,7 +2220,17 @@ pub async fn finalize_receipt(
     attempt_id: i64,
     receipt: &OrderReceipt,
 ) -> Result<(), ExecuteError> {
-    finalize_receipt_transaction(pool, intent_id, attempt_id, receipt, false).await
+    finalize_receipt_transaction(pool, intent_id, attempt_id, receipt, None, false).await
+}
+
+pub(crate) async fn finalize_gtd_receipt(
+    pool: &SqlitePool,
+    intent_id: i64,
+    attempt_id: i64,
+    receipt: &OrderReceipt,
+    settlement: &crate::venue::types::GtdSettlement,
+) -> Result<(), ExecuteError> {
+    finalize_receipt_transaction(pool, intent_id, attempt_id, receipt, Some(settlement), false).await
 }
 
 async fn finalize_receipt_transaction(
@@ -2228,16 +2238,21 @@ async fn finalize_receipt_transaction(
     intent_id: i64,
     attempt_id: i64,
     receipt: &OrderReceipt,
+    gtd_settlement: Option<&crate::venue::types::GtdSettlement>,
     fail_before_commit: bool,
 ) -> Result<(), ExecuteError> {
     let started = std::time::Instant::now();
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
 
     let acquired = std::time::Instant::now();
-    finalize_receipt_with_conn(&mut tx, intent_id, attempt_id, receipt).await?;
+    if let Some(settlement) = gtd_settlement {
+        finalize_gtd_receipt_with_conn(&mut tx, intent_id, attempt_id, receipt, settlement).await?;
+    } else {
+        finalize_receipt_with_conn(&mut tx, intent_id, attempt_id, receipt).await?;
+    }
 
     let updated = sqlx::query(
         "UPDATE order_attempts SET status = 'finalized', \
@@ -2295,7 +2310,7 @@ pub async fn finalize_receipt_replay(
     attempt_id: i64,
     receipt: &OrderReceipt,
 ) -> Result<(), ExecuteError> {
-    finalize_receipt_transaction(pool, intent_id, attempt_id, receipt, false).await
+    finalize_receipt_transaction(pool, intent_id, attempt_id, receipt, None, false).await
 }
 
 pub(crate) async fn finalize_receipt_with_conn(
@@ -2315,6 +2330,31 @@ pub(crate) async fn finalize_receipt_with_conn(
     {
         return Err(ExecuteError::SettlementPending);
     }
+    record_confirmed_receipt(conn, intent_id, attempt_id, receipt).await
+}
+
+pub(crate) async fn finalize_gtd_receipt_with_conn(
+    conn: &mut sqlx::SqliteConnection,
+    intent_id: i64,
+    attempt_id: i64,
+    receipt: &OrderReceipt,
+    settlement: &crate::venue::types::GtdSettlement,
+) -> Result<(), ExecuteError> {
+    if !super::user_feedback::verify_gtd_members(conn, attempt_id, receipt.filled_qty(), settlement)
+        .await
+        .map_err(ExecuteError::Database)?
+    {
+        return Err(ExecuteError::SettlementPending);
+    }
+    record_confirmed_receipt(conn, intent_id, attempt_id, receipt).await
+}
+
+async fn record_confirmed_receipt(
+    conn: &mut sqlx::SqliteConnection,
+    intent_id: i64,
+    attempt_id: i64,
+    receipt: &OrderReceipt,
+) -> Result<(), ExecuteError> {
     super::feedback::record_with_conn(
         conn,
         intent_id,
@@ -4239,7 +4279,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            finalize_receipt_transaction(&db, id, attempt, &receipt, true)
+            finalize_receipt_transaction(&db, id, attempt, &receipt, None, true)
                 .await
                 .is_err()
         );
@@ -4303,7 +4343,7 @@ mod tests {
             .await
             .unwrap();
 
-        let error = finalize_receipt_transaction(&db, intent, attempt_id, &receipt, true)
+        let error = finalize_receipt_transaction(&db, intent, attempt_id, &receipt, None, true)
             .await
             .expect_err("injected pre-commit failure");
         assert!(error.to_string().contains("injected pre-commit failure"));

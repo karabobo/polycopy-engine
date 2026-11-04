@@ -1,6 +1,6 @@
 //! Durable dependencies between separate intents. No network or money writes.
 use rust_decimal::Decimal;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::HashSet;
 
 #[derive(sqlx::FromRow)]
@@ -18,6 +18,30 @@ pub async fn waiting(pool: &SqlitePool, intent: i64) -> Result<bool, String> {
     Ok(blocked(pool, "i.id=?", intent).await?.contains(&intent))
 }
 
+pub(crate) async fn waiting_at_submit(
+    conn: &mut SqliteConnection,
+    intent: i64,
+) -> Result<bool, String> {
+    let query = format!(
+        "SELECT EXISTS(SELECT 1 FROM copy_intents i JOIN copy_intents p \
+         ON p.account_id=i.account_id AND p.token_id=i.token_id AND p.id<i.id \
+         JOIN order_attempts a ON a.intent_id=p.id WHERE i.id=? \
+         AND a.status IN ('submitting','uncertain','accepted') AND ({WS_BLOCKER}))"
+    );
+    sqlx::query_scalar(&query)
+        .bind(intent)
+        .fetch_one(conn)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+const WS_BLOCKER: &str =
+    "EXISTS(SELECT 1 FROM user_trade_members u WHERE u.attempt_id=a.id AND (u.failed=1 OR u.conflict=1)) \
+     OR EXISTS(SELECT 1 FROM user_feedback_inbox u WHERE u.attempt_id=a.id AND u.applied_at IS NULL \
+     AND (u.conflict=1 OR json_extract(u.payload_json,'$.event.state')='failed'))";
+
+pub(crate) const WAIT: &str = "earlier order execution evidence requires a wait";
+
 pub async fn blocked_for_account(pool: &SqlitePool, account: i64) -> Result<HashSet<i64>, String> {
     blocked(pool, "i.account_id=?", account).await
 }
@@ -29,7 +53,8 @@ async fn blocked(pool: &SqlitePool, filter: &str, value: i64) -> Result<HashSet<
          LEFT JOIN order_execution_state x ON x.attempt_id=a.id \
          WHERE p.account_id=i.account_id AND p.token_id=i.token_id AND p.id<i.id \
          AND a.status IN ('submitting','uncertain','accepted') \
-         AND (a.status IN ('submitting','uncertain') OR COALESCE(x.execution_state,'legacy') IN ('submitting','unknown','delayed') \
+         AND ({WS_BLOCKER} \
+         OR a.status IN ('submitting','uncertain') OR COALESCE(x.execution_state,'legacy') IN ('submitting','unknown','delayed') \
          OR (COALESCE(json_extract(a.envelope_json,'$.order_type'),'')!='GTD' AND COALESCE(x.execution_state,'legacy') NOT IN ('matched','closed')))) AS unknown, \
          EXISTS(SELECT 1 FROM copy_intents p JOIN leader_events pe ON pe.id=p.event_id \
          JOIN order_attempts a ON a.intent_id=p.id \
