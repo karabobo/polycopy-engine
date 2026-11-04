@@ -2656,6 +2656,15 @@ async fn funding_regression_runner_recovers_existing_orders_while_new_orders_sta
 /// submit, without waiting for either the scan timer or the first reply.
 #[tokio::test]
 async fn runner_notification_dispatches_before_the_in_flight_scan_timer() {
+    check_dispatch_wakeup(false).await;
+}
+
+#[tokio::test]
+async fn result_commit_dispatches_before_the_in_flight_scan_timer() {
+    check_dispatch_wakeup(true).await;
+}
+
+async fn check_dispatch_wakeup(committed_result: bool) {
     struct NotifiedWakeup(tokio::sync::Notify);
     impl RunnerWakeup for NotifiedWakeup {
         fn execution_available(&self) -> bool { true }
@@ -2689,6 +2698,7 @@ async fn runner_notification_dispatches_before_the_in_flight_scan_timer() {
         Arc::new(polycopy_engine::copytrading::orchestrate::StandardSubmitAttemptMarker { gate: Some(gate.clone()) }),
         wakeup.clone(), gate.clone(),
     );
+    let registry = runner.registry();
     let gate = runner.gate();
     let task = tokio::spawn(async move { runner.run_with_observer(|_| {}).await });
     tokio::time::timeout(Duration::from_secs(3), started.notified()).await.expect("first submit");
@@ -2700,7 +2710,7 @@ async fn runner_notification_dispatches_before_the_in_flight_scan_timer() {
     let shards: Vec<i64> = sqlx::query_scalar("SELECT shard_id FROM copy_intents ORDER BY id")
         .fetch_all(&pool).await.unwrap();
     assert_ne!(shards[0], shards[1], "the new signal has an idle lane");
-    wakeup.0.notify_one();
+    if committed_result { registry.notify_committed(); } else { wakeup.0.notify_one(); }
     let immediate = tokio::time::timeout(Duration::from_secs(3), started.notified()).await;
     release.notify_one();
     // Let the receipt/apply phases finish before closing admission; a stop

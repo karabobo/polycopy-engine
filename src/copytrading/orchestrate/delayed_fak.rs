@@ -1,4 +1,4 @@
-//! Accepted FAK orders are polled without re-entering submission or fallback.
+//! Poll accepted FAKs; proved zero-fill records a durable GTD continuation.
 use super::*;
 
 const SETTLEMENT_WAIT: chrono::Duration = chrono::Duration::minutes(45);
@@ -112,7 +112,16 @@ pub(crate) async fn apply(
         .await
         .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e.to_string())))?;
     if let Ok(Some(receipt)) = fetched.observation {
-        finalize_receipt(pool, fetched.intent_id, attempt.id, &receipt).await?;
+        match continuation::record_zero(pool, fetched.intent_id, attempt.id, &receipt, now).await {
+            Ok(Some(outcome)) => return Ok(outcome),
+            Err(ExecuteError::SettlementPending) => return Ok(OrchestrateOutcome::Resting),
+            Ok(None) => {}
+            Err(error) => return Err(error.into()),
+        }
+        match finalize_receipt(pool, fetched.intent_id, attempt.id, &receipt).await {
+            Err(ExecuteError::SettlementPending) => return Ok(OrchestrateOutcome::Resting),
+            result => result?,
+        }
         return Ok(OrchestrateOutcome::Filled {
             filled_qty: receipt.filled_qty(),
         });

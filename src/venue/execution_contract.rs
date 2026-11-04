@@ -153,6 +153,15 @@ fn default_fak_order_type() -> String {
     "FAK".to_owned()
 }
 
+/// Execution acknowledgement and settlement are separate facts. A matched
+/// amount is provisional; only Settled may enter confirmed position accounting.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubmissionFeedback {
+    Accepted,
+    Matched(OrderReceipt),
+    Settled(OrderReceipt),
+}
+
 /// Venue boundary for execution and recovery. Submission and authenticated
 /// cancellation write to the venue; position, order and receipt queries read.
 /// Cancellation defaults to unavailable for alternate adapters.
@@ -196,6 +205,16 @@ pub trait CopyExecution {
         _now: chrono::DateTime<chrono::Utc>,
     ) -> impl std::future::Future<Output = Result<Option<OrderReceipt>, String>> + Send {
         self.query_delayed_fak(envelope)
+    }
+
+    /// Compatibility for adapters whose receipt is already settlement evidence.
+    /// Live adapters returning provisional matches must override this method.
+    fn submit_feedback(
+        &self,
+        envelope: &PreparedOrderEnvelope,
+    ) -> impl std::future::Future<Output = Result<SubmissionFeedback, SubmitError>> + Send {
+        let submitted = self.submit_exact_envelope(envelope);
+        async move { submitted.await.map(SubmissionFeedback::Settled) }
     }
 
     fn submit_exact_envelope(

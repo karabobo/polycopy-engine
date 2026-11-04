@@ -269,6 +269,8 @@ async fn request<Response: DeserializeOwned>(
 /// Observable HTTP boundaries; send-to-headers includes connection and server time.
 #[derive(Debug, Default, Clone)]
 pub struct HttpRequestTiming {
+    pub transport_started: Option<std::time::Instant>,
+    pub transport_returned: Option<std::time::Instant>,
     pub send_to_headers: Option<std::time::Duration>,
     pub body_read_decode: Option<std::time::Duration>,
     pub typed_decode: Option<std::time::Duration>,
@@ -295,8 +297,11 @@ async fn request_with_timing<Response: DeserializeOwned>(
     }
 
     let start = std::time::Instant::now();
+    timing.transport_started = Some(start);
     let response = client.execute(request).await;
-    timing.send_to_headers = Some(start.elapsed());
+    let returned = std::time::Instant::now();
+    timing.transport_returned = Some(returned);
+    timing.send_to_headers = Some(returned.duration_since(start));
     let response = response?;
     let status_code = response.status();
     timing.status_code = Some(status_code.as_u16());
@@ -377,7 +382,13 @@ mod tests {
             .unwrap();
         assert_eq!(value, serde_json::json!({"value": 7}));
         assert_eq!(timing.status_code, Some(200));
-        assert!(timing.send_to_headers.is_some());
+        assert_eq!(
+            timing
+                .transport_returned
+                .unwrap()
+                .duration_since(timing.transport_started.unwrap()),
+            timing.send_to_headers.unwrap()
+        );
         assert!(timing.body_read_decode.unwrap() >= std::time::Duration::from_millis(40));
         assert!(timing.typed_decode.is_some());
         server.join().unwrap();

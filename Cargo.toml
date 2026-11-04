@@ -33,6 +33,8 @@ ingest = [
     "tokio/net",
 ]
 execute = [
+    "polymarket_client_sdk_v2/ws",
+    "dep:tokio-tungstenite",
     "db",
     "intl_clob",
     "tokio/rt-multi-thread",

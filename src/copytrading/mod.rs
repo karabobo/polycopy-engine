@@ -23,6 +23,12 @@ pub mod setup;
 pub mod execute;
 
 #[cfg(feature = "execute")]
+pub mod feedback;
+
+#[cfg(feature = "execute")]
+pub(crate) mod execution_dependencies;
+
+#[cfg(feature = "execute")]
 pub mod timing;
 
 #[cfg(feature = "copy_run")]
@@ -156,3 +162,6 @@ pub use persistent::{
 
 #[cfg(feature = "execute")]
 pub mod funding_retention_plan;
+
+#[cfg(feature = "execute")]
+pub mod user_feedback;

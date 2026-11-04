@@ -93,6 +93,7 @@ bearing: a test that violates the rule deadlocks rather than passes slowly.
   执行任务，再推进一个规划切片，随后派发新增意图及到期 GTD 查询。
   网络请求在独立执行任务中等待，规划无需等待其响应。完成结果优先于下一次积压唤醒处理。
 * 规划积压持续推进；没有积压或提示时，按 `tick` 兜底扫描。通知丢失不会丢失持久化工作。
+* 实时回报应用提交后也唤醒派发器；后台补查与轮询共用查询容量。后继订单依赖与现金缓存并发见 `@docs/EXECUTION_FEEDBACK.md` — “派发与并发（阶段 E）”。
 * Each lane builds its own short-lived collateral cache. A cache shared by
   all workers would serve a figure the account has since moved past.
 * The execution ceiling is read from the persisted `execution_schedule`. It
@@ -251,6 +252,12 @@ read-sequence watermarks in `@src/copytrading/funds.rs`
 the current source has no reader/writer for that table. Preserve the tables
 and applied migration checksums.
 
+## 用户回报后台补查（EXEC-09 C）
+
+常驻引擎的认证用户 WS 将回报写入收件箱，独立补查任务复用 runner 的意图所有权及 token/market 锁。先查网络，再加锁应用现有结算事务；收件箱投影不等待网络查询。此任务集合与原 GTD 查询集合分别受 `max_gtd_queries` 限制，合计容量是两组之和；热执行通道、同 token 提交串行规则和资金模式保持原配置。
+
+C 不解除后继任务依赖；D 将市场名额冲突区分为未决等待与确认成交拒绝，规则见 `@docs/EXECUTION_FEEDBACK.md` — “D：零成交续接与市场名额等待”。重连、迟到消息和终态比较细节见 `@docs/EXECUTION_FEEDBACK.md` — “连接与补查”；后续统一容量和派发工作见 `@specs/REFACTOR_LATEST.md` — “实施路径”。
+
 ## GTD queries
 
 `fetch_accepted_gtd_status` performs no write at all: it returns the intent,
@@ -374,15 +381,16 @@ existing intents; it is also read only at startup.
 option and restores legacy scheduling at the next start. Apply/export/panel
 preview include it; the engine reads it only at startup. It is separate from
 persisted lane count and never changes existing shard identities. Enhanced
-scheduling requires a shared-funding account; unenrolled accounts retain the
-legacy scheduler. Configuration does not enroll or activate funding.
+scheduling requires shared-funding authority or an enabled venue cash cache.
+Accounts using neither keep the legacy scheduler. Configuration does not enroll
+or activate funding; cache freshness remains an admission check.
 
 Enhanced dispatch counts active hot operations, not busy shard IDs. It selects
 the oldest eligible ID per token, orders independent heads by deadline and skips
 contended token/market guards without spawning lock waiters. Guards transfer to
 the worker and remain through accounting. The same guards protect polling.
-Due GTD lookup tasks retain their independent bound (`max_gtd_queries`, currently
-2 in the binary); they are not charged against hot-operation capacity. A hot
+Periodic lookups and user-feedback repair share one bound (`max_gtd_queries`,
+currently 2 in the binary); they are not charged against hot-operation capacity. A hot
 operation can internally overlap metadata/book requests, so the configured
 number is an operation bound, not a global HTTP semaphore. FAK fallback and
 post-only replacement remain sequential within an intent.

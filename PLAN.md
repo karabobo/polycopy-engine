@@ -17,6 +17,7 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 
 | ID | Task / completion evidence | State | Owner | Branch / PR | Relevant reference / ADR |
 |---|---|---|---|---|---|
+| EXEC-09 | 执行回报与结算拆分 A–F、双单计时及飞书通知 | A–F 本地实现：执行/结算分离、实时回报、续接、结果唤醒及四路预热；1092 项 Rust、48 项 Python、严格 Clippy、默认及 copy_run 编译通过，57 场景离线矩阵完成。百笔本地开销及多单续接仍超预算，生产 300ms 未验证；全仓 fmt 有既有差异。本地提交，未部署，G 待实施 | Codex | `codex/execution-feedback-pipeline` | `@docs/EXECUTION_FEEDBACK.md` — “本轮实现范围” |
 | EXEC-08 | 无成交名额释放、BUY/SELL 分离和 GTD 可用性 | 已通过 PR #42 合并并本地构建部署 `19d5b83` 到 8.220.180.39；无成交事务释放/历史回收、BUY/SELL 分离及缓存 GTD 预判完成；1036 项测试、严格 Clippy、双独立审查和 PR/main CI 通过。配置不变，保留停机，待自然样本 | Codex | `codex/fix-delayed-reconciliation` | `@docs/MARKET_ENTRY_LIFECYCLE.md` — “名额生命周期” |
 | EXEC-07 | 延迟 FAK 自动对账闭环 | 已通过 PR #42 合并并部署 `19d5b83` 到 8.220.180.39；完整历史、成熟双 RPC 证据和后续成交否决、45 分钟等待及冷却隔离完成；RPC 读取端点已配置。1036 项完整测试和 PR/main CI 通过；原未决事项与暂停保留 | Codex | `codex/fix-delayed-reconciliation` | `@docs/SHARED_FUNDING.md` — “延迟 FAK 证据闭环（EXEC-07）” |
 | EXEC-06 | 8.220.180.39 全链路复查：信号→FAK→GTD→对账与市场去重 | 排查完成：21:07 再次因 DELAYED 30 分钟未决熔断；只读双 RPC 缺席核验通过但未写账本。确认市场锁永久占位、比例单 GTD 最小量不满足等缺口；现有 5 组定向测试通过；优先级 1–3 由 EXEC-07/08 交付，同步/异步结算口径统一仍待后续处理 | Codex | `codex/audit-order-lifecycle` | `@docs/ORDER_LIFECYCLE_AUDIT_2026_11_03.md` — “已确认的问题与影响” |

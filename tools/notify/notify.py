@@ -233,9 +233,10 @@ def intent_rows(db: sqlite3.Connection, after_id: int, watching: list[int]) -> l
         "       e.price, e.leader_id, e.side,"
         "       (SELECT a.envelope_json FROM order_attempts a"
         "        WHERE a.intent_id = i.id ORDER BY a.id DESC LIMIT 1),"
-        "       (SELECT a.accounted_filled_qty FROM order_attempts a"
-        "        WHERE a.intent_id = i.id AND a.accounted_filled_qty > 0"
-        "        ORDER BY a.id DESC LIMIT 1),"
+        "       COALESCE((SELECT a.accounted_filled_qty FROM order_attempts a"
+        "        WHERE a.intent_id = i.id AND CAST(a.accounted_filled_qty AS NUMERIC) > 0"
+        "        ORDER BY a.id DESC LIMIT 1), (SELECT a.accounted_filled_qty FROM order_attempts a"
+        "        WHERE a.intent_id = i.id ORDER BY a.id DESC LIMIT 1)),"
         "       (SELECT a.status FROM order_attempts a"
         "        WHERE a.intent_id = i.id ORDER BY a.id DESC LIMIT 1),"
         "       (SELECT json_group_array(payload) FROM (SELECT o.payload FROM leader_event_observations o WHERE o.leader_event_id=e.id"
@@ -470,6 +471,7 @@ class Sender:
             return False
         if not self._allowed():
             return False
+        started = time.monotonic()
         token = self.token()
         if not token:
             return False
@@ -495,8 +497,11 @@ class Sender:
                 token = self.token()
                 if token:
                     answer = _post_json(MESSAGE_URL, body, token)
-                    return answer.get("code") == 0
+                    ok = answer.get("code") == 0
+                    log(f"notification_delivery success={int(ok)} elapsed_ms={(time.monotonic() - started) * 1000:.1f} retry=1")
+                    return ok
             return False
+        log(f"notification_delivery success=1 elapsed_ms={(time.monotonic() - started) * 1000:.1f} retry=0")
         return True
 
     def list_chats(self) -> list[tuple[str, str]]:
@@ -539,6 +544,10 @@ REASON_TEXT = {
         "本账户的买入尚未在场馆可见,leader 卖出先到",
     "market direction already has a copy order for this account":
         "该市场同方向已有跟单，跳过重复信号；不限制反方向",
+    "market direction already has a confirmed fill for this account":
+        "该市场同方向已有确认成交，按一次入场规则跳过",
+    "market entry wait expired":
+        "等待前单结果期间信号已过期，未下单",
     "fixed-share buy budget exceeds available collateral":
         "可用资金不足，无法按固定股数下单（需计入手续费及现有预留）",
     "size_ratio buy budget exceeds available collateral":
@@ -765,12 +774,24 @@ def outcome_kind(intent: dict) -> str:
 
     status = intent["status"]
     gtd = intent["order_type"] == "GTD"
+    if status == "pending" and intent.get("reason") == "waiting for prior market direction order":
+        return "entry_waiting"
     if status in ("completed", "partially_filled"):
+        try:
+            quantity = Decimal(str(intent.get("filled_qty")))
+            if not quantity.is_finite() or quantity < 0:
+                return "result_unknown"
+        except InvalidOperation:
+            return "result_unknown"
+        if quantity == 0:
+            return "maker_expired" if gtd else "fak_unfilled"
         return "maker_filled" if gtd else "fak_filled"
     if status in TERMINAL:
         if intent["reason"].startswith(GTD_EXPIRED_REASON):
             return "maker_expired"
         return "not_copied"
+    if not gtd and intent["attempt_status"] == "accepted":
+        return "fak_pending"
     if gtd and intent["attempt_status"] == "accepted":
         return "resting"
     return "pending"
@@ -820,6 +841,38 @@ def fak_card(intent: dict, label: str, short_address: str) -> dict[str, Any]:
         _field("比 Leader 价", _versus_leader(effective, intent["leader_price"]) if effective else "-"),
     ]
     return _card("FAK 吃单跟单成交", "green", fields, intent.get("event_slug", ""))
+
+
+def fak_pending_card(intent: dict, label: str, short_address: str) -> dict[str, Any]:
+    return _card("FAK 已受理 · 等待结果确认", "orange", [
+        _field("Leader", _who(intent, label, short_address), short=False),
+        *_intent_context_fields(intent),
+        _field("状态", "交易所已受理，成交结果尚未确认；资金仍预留。确认后另发结果通知。", short=False),
+    ], intent.get("event_slug", ""))
+
+
+def entry_waiting_card(intent: dict, label: str, short_address: str) -> dict[str, Any]:
+    return _card("等待前单结果 · 尚未下单", "orange", [
+        _field("Leader", _who(intent, label, short_address), short=False),
+        *_intent_context_fields(intent),
+        _field("状态", "同方向前单尚未结束。本信号未预留资金；前单确认零成交且本信号仍有效时再尝试入场。", short=False),
+    ], intent.get("event_slug", ""))
+
+
+def fak_unfilled_card(intent: dict, label: str, short_address: str) -> dict[str, Any]:
+    return _card("FAK 已结束 · 未成交", "grey", [
+        _field("Leader", _who(intent, label, short_address), short=False),
+        *_intent_context_fields(intent),
+        _field("已确认成交股数", "0"),
+    ], intent.get("event_slug", ""))
+
+
+def result_unknown_card(intent: dict, label: str, short_address: str) -> dict[str, Any]:
+    return _card("订单已结束 · 成交数量待核对", "orange", [
+        _field("Leader", _who(intent, label, short_address), short=False),
+        *_intent_context_fields(intent),
+        _field("状态", "账本未提供有效的已确认成交数量。", short=False),
+    ], intent.get("event_slug", ""))
 
 
 def resting_card(intent: dict, label: str, short_address: str) -> dict[str, Any]:
@@ -912,6 +965,8 @@ def refusal_category(raw: str) -> str:
 
 CARD_FOR_KIND = {
     "fak_filled": fak_card,
+    "fak_unfilled": fak_unfilled_card,
+    "result_unknown": result_unknown_card,
     "resting": resting_card,
     "maker_filled": maker_filled_card,
     "maker_expired": maker_expired_card,
@@ -1042,6 +1097,9 @@ def process_events(db, state: dict, sender, names: dict[str, str]) -> bool:
 def process_intents(db, state: dict, sender, names: dict[str, str]) -> bool:
     watching = [int(i) for i in state.get("watching", [])]
     rested = {int(i) for i in state.get("rested", [])}
+    fak_pending = {int(i) for i in state.get("fak_pending", [])}
+    entry_waiting = {int(i) for i in state.get("entry_waiting", [])}
+    budget_counted = {int(i) for i in state.get("budget_counted", [])}
     intents = intent_rows(db, state["intent_cursor"], watching)
     still_watching = []
     for intent in intents:
@@ -1052,6 +1110,16 @@ def process_intents(db, state: dict, sender, names: dict[str, str]) -> bool:
         label = names.get(label, label)
         if not is_settled(intent):
             still_watching.append(intent["id"])
+            if kind == "entry_waiting" and intent["id"] not in entry_waiting:
+                if sender.send(entry_waiting_card(intent, label, short),
+                               f"intent {intent['id']} entry_waiting",
+                               dedup=f"polycopy-in-{intent['id']}-entry-waiting"):
+                    entry_waiting.add(intent["id"])
+            if kind == "fak_pending" and intent["id"] not in fak_pending:
+                if sender.send(fak_pending_card(intent, label, short),
+                               f"intent {intent['id']} fak_pending",
+                               dedup=f"polycopy-in-{intent['id']}-fak-pending"):
+                    fak_pending.add(intent["id"])
             if kind == "resting" and intent["id"] not in rested:
                 sender.send(
                     resting_card(intent, label, short),
@@ -1063,15 +1131,21 @@ def process_intents(db, state: dict, sender, names: dict[str, str]) -> bool:
         # Reached exactly once: an id is either newly past the cursor or
         # still on the watch list, never both, and a settled one leaves it.
         rested.discard(intent["id"])
-        if is_account_budget_refusal(intent["reason"]):
+        if is_account_budget_refusal(intent["reason"]) and intent["id"] not in budget_counted:
             if not state.get("budget_high"):
                 check_budget(db, state, sender)
             state["budget_skipped"] = int(state.get("budget_skipped", 0)) + 1
-        sender.send(
+            budget_counted.add(intent["id"])
+        delivered = sender.send(
             CARD_FOR_KIND.get(kind, not_copied_card)(intent, label, short),
             f"intent {intent['id']} {kind}",
             dedup=f"polycopy-in-{intent['id']}-{intent['status']}",
         )
+        if not delivered:
+            still_watching.append(intent["id"])
+    state["budget_counted"] = sorted(budget_counted & set(still_watching))
+    state["fak_pending"] = sorted(fak_pending & set(still_watching))
+    state["entry_waiting"] = sorted(entry_waiting & set(still_watching))
     state["watching"] = still_watching
     state["rested"] = sorted(rested & set(still_watching))
     return bool(intents)

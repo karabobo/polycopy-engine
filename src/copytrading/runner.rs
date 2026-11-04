@@ -449,6 +449,7 @@ where
         wakeup: Arc<dyn RunnerWakeup>,
         gate: Arc<SupervisorGate>,
     ) -> Self {
+        let registry = Arc::new(ExecutionRegistry::with_query_limit(settings.max_gtd_queries));
         Self {
             deps: Arc::new(LaneDeps {
                 pool,
@@ -458,7 +459,7 @@ where
                 envelopes,
                 history,
                 marker,
-                registry: Arc::new(ExecutionRegistry::new()),
+                registry,
                 gate,
             }),
             wakeup,
@@ -644,7 +645,7 @@ where
                 Schedule::Rounds(limit) => {
                     wait_unless_retry(
                         report.skip_wait,
-                        self.wakeup.wait_for_work(self.deps.settings.tick),
+                        self.wait_for_work(),
                     )
                     .await;
                     if cycles >= limit {
@@ -654,11 +655,18 @@ where
                 Schedule::UntilStop => {
                     wait_unless_retry(
                         report.skip_wait,
-                        self.wakeup.wait_for_work(self.deps.settings.tick),
+                        self.wait_for_work(),
                     )
                     .await;
                 }
             }
+        }
+    }
+
+    async fn wait_for_work(&self) {
+        tokio::select! {
+            _ = self.deps.registry.wait_for_commit() => {},
+            _ = self.wakeup.wait_for_work(self.deps.settings.tick) => {},
         }
     }
 
@@ -965,12 +973,16 @@ where
             if budget > 0 {
                 state.last_polls = Some(now);
                 for intent_id in selection.polls.iter().copied().take(budget) {
+                    let Some(permit) = self.deps.registry.try_claim_query() else { break; };
                     let deps = Arc::clone(&self.deps);
                     // A poll can own the sole SQLite connection while an
                     // async query is pending. It must keep running when the
                     // scheduler awaits its own DB work (supervision, dispatch
                     // or another completion), or neither side can progress.
-                    let task = tokio::spawn(async move { poll_owned(deps, intent_id).await });
+                    let task = tokio::spawn(async move {
+                        let _permit = permit;
+                        poll_owned(deps, intent_id).await
+                    });
                     let abort_on_drop = AbortPollOnDrop(task.abort_handle());
                     state
                         .polls
@@ -1007,17 +1019,19 @@ where
 
     /// Whether the bounded enhanced scheduler applies to this account.
     ///
-    /// It applies only when the operator configured a capacity *and* the
-    /// account holds shared-funding authority. The shared ledger is what makes
-    /// several independent operations safe to fund at the same time; an
-    /// account without it keeps the legacy lane scheduling whatever the
-    /// capacity says.
+    /// An explicit capacity requires atomic cash admission, supplied by either
+    /// venue cash cache or shared funding. Freshness is checked during sizing
+    /// and again at the submit marker; enabling scheduling does not warm cash.
     async fn enhanced_scheduling(&self) -> Result<bool, RunnerError> {
         let Some(capacity) = self.deps.settings.max_inflight_orders else {
             return Ok(false);
         };
         if capacity == 0 {
             return Ok(false);
+        }
+        if super::venue_cash_cache::load_settings(&self.deps.pool, self.deps.settings.account_id)
+            .await.map_err(RunnerError::Other)?.is_some() {
+            return Ok(true);
         }
         super::shared_funding::is_enrolled(&self.deps.pool, self.deps.settings.account_id)
             .await
@@ -1177,6 +1191,7 @@ where
                     Step::Poll { intent_id, result }
                 }
                 _ = tokio::task::yield_now(), if state.planning_pending => Step::Redispatch,
+                _ = self.deps.registry.wait_for_commit() => Step::Redispatch,
                 _ = &mut wakeup => Step::Redispatch,
                 _ = &mut supervise_tick => Step::Supervise,
             }
@@ -1624,44 +1639,62 @@ where
     H: StrictTradeHistoryReader + Send + Sync + 'static,
     M: SubmitAttemptMarker + Send + Sync + 'static,
 {
-    let Some(owner) = deps.registry.try_claim_intent(intent_id) else {
-        return Ok(OrchestrateOutcome::NotClaimed);
-    };
-    let identity = load_intent_identity(&deps.pool, owner.intent_id()).await?;
-    let outcome = match identity {
-        Some(identity) => {
-            let fetched = super::orchestrate::delayed_fak::fetch_any(
-                &deps.pool,
-                deps.execution.as_ref(),
-                intent_id,
-            )
-            .await?;
-            match fetched {
-                None => Ok(OrchestrateOutcome::NotClaimed),
-                Some(fetched) => {
-                    let token_guard =
-                        deps.registry.token_guard(identity.account_id, &identity.token_id);
-                    let _token = token_guard.lock().await;
-                    let market_guard = deps.registry.market_guard(
-                        identity.account_id,
-                        identity.leader_id,
-                        &identity.condition_id,
-                    );
-                    let _market = market_guard.lock().await;
-                    match fetched {
-                        super::orchestrate::delayed_fak::AcceptedFetch::Fak(fetched) =>
-                            super::orchestrate::delayed_fak::apply(&deps.pool, fetched, Utc::now()).await,
-                        super::orchestrate::delayed_fak::AcceptedFetch::Gtd(fetched) =>
-                            super::orchestrate::post_only_repricing::apply_with_repricing(
-                                &deps.pool, deps.balance.as_ref(), deps.execution.as_ref(),
-                                deps.envelopes.as_ref(), deps.marker.as_ref(), fetched, Utc::now()).await,
+    super::timing::instrument(&deps.pool, intent_id, async {
+        let Some(owner) = deps.registry.try_claim_intent(intent_id) else {
+            return Ok(OrchestrateOutcome::NotClaimed);
+        };
+        let identity = load_intent_identity(&deps.pool, owner.intent_id()).await?;
+        let outcome = match identity {
+            Some(identity) => {
+                let fetched = super::orchestrate::delayed_fak::fetch_any(
+                    &deps.pool,
+                    deps.execution.as_ref(),
+                    intent_id,
+                )
+                .await?;
+                match fetched {
+                    None => Ok(OrchestrateOutcome::NotClaimed),
+                    Some(fetched) => {
+                        let token_guard = deps
+                            .registry
+                            .token_guard(identity.account_id, &identity.token_id);
+                        let _token = token_guard.lock().await;
+                        let market_guard = deps.registry.market_guard(
+                            identity.account_id,
+                            identity.leader_id,
+                            &identity.condition_id,
+                        );
+                        let _market = market_guard.lock().await;
+                        match fetched {
+                            super::orchestrate::delayed_fak::AcceptedFetch::Fak(fetched) => {
+                                super::orchestrate::delayed_fak::apply(
+                                    &deps.pool,
+                                    fetched,
+                                    Utc::now(),
+                                )
+                                .await
+                            }
+                            super::orchestrate::delayed_fak::AcceptedFetch::Gtd(fetched) => {
+                                super::orchestrate::post_only_repricing::apply_with_repricing(
+                                    &deps.pool,
+                                    deps.balance.as_ref(),
+                                    deps.execution.as_ref(),
+                                    deps.envelopes.as_ref(),
+                                    deps.marker.as_ref(),
+                                    fetched,
+                                    Utc::now(),
+                                )
+                                .await
+                            }
+                        }
                     }
                 }
             }
-        }
-        None => Ok(OrchestrateOutcome::NotClaimed),
-    };
-    outcome
+            None => Ok(OrchestrateOutcome::NotClaimed),
+        };
+        outcome
+    })
+    .await
 }
 
 struct IntentIdentity {

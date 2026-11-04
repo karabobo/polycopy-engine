@@ -60,3 +60,6 @@ pub mod market_close;
 
 #[cfg(feature = "execute")]
 mod delayed_fak;
+
+#[cfg(feature = "execute")]
+pub mod user_stream;

@@ -1903,6 +1903,23 @@ impl<K: Kind> Client<Authenticated<K>> {
         &self,
         order: SignedOrder,
     ) -> (Result<PostOrderResponse>, PostOrderTimings) {
+        self.post_order_timed(order, true).await
+    }
+
+    /// Return the POST acknowledgement without polling settlement transaction
+    /// hashes. The signed order and HTTP request are identical to post_order.
+    pub async fn post_order_ack_with_timing(
+        &self,
+        order: SignedOrder,
+    ) -> (Result<PostOrderResponse>, PostOrderTimings) {
+        self.post_order_timed(order, false).await
+    }
+
+    async fn post_order_timed(
+        &self,
+        order: SignedOrder,
+        resolve_settlement: bool,
+    ) -> (Result<PostOrderResponse>, PostOrderTimings) {
         let mut timing = PostOrderTimings::default();
         let result = async {
             let build_start = Instant::now();
@@ -1924,7 +1941,7 @@ impl<K: Kind> Client<Authenticated<K>> {
             .await;
             self.invalidate_version_if_mismatch(&result).await;
             let response = result?;
-            if defer_exec {
+            if defer_exec || !resolve_settlement {
                 return Ok(response);
             }
             Ok(self.resolve_transaction_hashes(response, &mut timing).await)

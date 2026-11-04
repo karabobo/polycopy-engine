@@ -211,6 +211,15 @@ pub async fn mark_attempt_submitting(
     if result.rows_affected() != 1 {
         return Err(ReconcileError::InvalidAttemptTransition);
     }
+    super::feedback::record_with_conn(
+        &mut tx,
+        intent_id,
+        attempt_id,
+        "submit_marker",
+        super::feedback::Feedback::state(super::feedback::ExecutionState::Submitting),
+    )
+    .await
+    .map_err(ReconcileError::Database)?;
     tx.commit().await.map_err(db_err)?;
     Ok(())
 }
@@ -223,6 +232,7 @@ pub async fn mark_attempt_uncertain_after_submission_error(
     attempt_id: i64,
     failure_detail: &str,
 ) -> Result<(), ReconcileError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
     let result = sqlx::query(
         "UPDATE order_attempts \
          SET status = 'uncertain', failure_detail = ?, \
@@ -232,7 +242,7 @@ pub async fn mark_attempt_uncertain_after_submission_error(
     .bind(failure_detail)
     .bind(attempt_id)
     .bind(intent_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(db_err)?;
 
@@ -240,6 +250,16 @@ pub async fn mark_attempt_uncertain_after_submission_error(
         return Err(ReconcileError::InvalidAttemptTransition);
     }
 
+    super::feedback::record_with_conn(
+        &mut tx,
+        intent_id,
+        attempt_id,
+        "transport",
+        super::feedback::Feedback::state(super::feedback::ExecutionState::Unknown),
+    )
+    .await
+    .map_err(ReconcileError::Database)?;
+    tx.commit().await.map_err(db_err)?;
     Ok(())
 }
 
@@ -269,7 +289,18 @@ pub async fn mark_attempt_rejected(
     if result.rows_affected() != 1 {
         return Err(ReconcileError::InvalidAttemptTransition);
     }
-    super::shared_funding::rejected_with_conn(&mut tx,intent_id,attempt_id).await.map_err(ReconcileError::Database)?;
+    super::shared_funding::rejected_with_conn(&mut tx, intent_id, attempt_id)
+        .await
+        .map_err(ReconcileError::Database)?;
+    super::feedback::record_with_conn(
+        &mut tx,
+        intent_id,
+        attempt_id,
+        "rejection",
+        super::feedback::Feedback::state(super::feedback::ExecutionState::Rejected),
+    )
+    .await
+    .map_err(ReconcileError::Database)?;
     tx.commit().await.map_err(db_err)?;
     Ok(())
 }

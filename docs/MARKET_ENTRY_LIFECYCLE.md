@@ -29,6 +29,14 @@
 旧 SELL 占位可被清理，但不能掩盖同键历史 BUY 的成交或未决义务。
 不会重放已拒绝或过期的旧信号；原信号组 claim 和所有订单、成交、对账记录保留。
 
+## 等待前单结果（EXEC-09 D，尚未部署）
+
+规划同方向 BUY 时，前单未决与已有确认成交分别处理：前单未决保存为 `pending` 加 `market_entry_waits`，不预留资金、不生成订单；已确认成交继续按一次入场规则拒绝。
+
+等待项保留原决策截止时间，过期关闭。前单零成交且全部义务释放后，同方向最早仍有效的等待项取得名额；取消等待不撤销原信号组 claim。Leader 的 repeat opt-out 和 SELL 规则不变。候选选择每轮最多检查 32 项，跨市场轮转；入场领取与等待移除原子提交，数据库重开后可继续处理。
+
+迁移 0044 及 FAK 续接、资金事务和离线回归见 `@docs/EXECUTION_FEEDBACK.md` — “D：零成交续接与市场名额等待”。
+
 ## BUY 与 SELL
 
 SELL 退出不读取或创建 BUY 入场名额，BUY 的历史成交也不再因此阻挡 SELL 规划。
@@ -56,7 +64,7 @@ GTD 最小量放大数量。恢复和重试重新检查当前缓存，原始 FAK
 终结与原子结算见 `@src/copytrading/execute.rs` 和 `@src/copytrading/persistent.rs`。
 GTD 缓存预判见 `@src/copytrading/orchestrate/gtd_eligibility.rs`。
 
-本轮无需迁移数据库，不修改 SDK 或生产配置。下单关键路径不增加网络调用；
+原 PR #42 无需迁移数据库、不修改 SDK 或生产配置；EXEC-09 D 的迁移另见上节。下单关键路径不增加网络调用；
 历史锁回收增加同一市场键下的本地数据库核验。离线回归覆盖名额释放与回滚、旧回执重放、
 部分成交保留、跨 Leader 名额、BUY/SELL 分离、历史锁及资金义务、重复信号、GTD 缓存未知和最小量变化。
 部署情况见 `@RELEASES.md` — “Production releases”。
