@@ -45,6 +45,11 @@ pub(crate) async fn claim_buy(
     token_id: &str,
     intent_id: i64,
 ) -> Result<bool, String> {
+    let earlier: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM market_entry_waits w JOIN copy_intents i ON i.id=w.intent_id JOIN leader_events e ON e.id=i.event_id WHERE i.account_id=? AND e.condition_id=? AND i.token_id=? AND i.id<? AND i.status='pending' AND i.decision_deadline_at>strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
+        .bind(account_id).bind(condition_id).bind(token_id).bind(intent_id).fetch_one(&mut *conn).await.map_err(db_err)?;
+    if earlier {
+        return Ok(false);
+    }
     let slot: Option<Slot> = sqlx::query_as(
         "SELECT account_id, condition_id, token_id, intent_id \
          FROM market_direction_order_locks \
@@ -84,6 +89,81 @@ pub(crate) async fn claim_buy(
     .map_err(db_err)?
     .rows_affected()
         == 1)
+}
+
+/// Distinguish confirmed entry from an unresolved predecessor. Decimal values
+/// stay exact; a missing/corrupt quantity never becomes zero-fill evidence.
+pub(crate) async fn has_confirmed_entry(
+    conn: &mut SqliteConnection,
+    account: i64,
+    condition: &str,
+    token: &str,
+) -> Result<bool, String> {
+    let rows:Vec<(String,Option<String>)>=sqlx::query_as("SELECT a.accounted_filled_qty,a.receipt_json FROM copy_intents i JOIN leader_events e ON e.id=i.event_id JOIN order_attempts a ON a.intent_id=i.id WHERE i.account_id=? AND e.condition_id=? AND i.token_id=? AND i.side='BUY' AND CASE WHEN json_valid(i.config_snapshot_json) THEN COALESCE(json_extract(i.config_snapshot_json,'$.allow_repeated_market_direction'),0) ELSE 0 END!=1")
+        .bind(account).bind(condition).bind(token).fetch_all(conn).await.map_err(db_err)?;
+    Ok(rows.into_iter().any(|(qty, receipt)| {
+        qty.parse::<Decimal>().is_ok_and(|n| n > Decimal::ZERO)
+            || receipt
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v.get("filled").and_then(|x| x.as_str()).map(str::to_owned))
+                .and_then(|q| q.parse::<Decimal>().ok())
+                .is_some_and(|n| n > Decimal::ZERO)
+    }))
+}
+
+/// Pending waiters own no money or signed order. Original deadlines and FIFO
+/// order survive restart. Only the first eligible waiter acquires the slot.
+#[cfg(feature = "execute")]
+pub(crate) async fn refresh_waiters(pool: &sqlx::SqlitePool, account: i64) -> Result<(), String> {
+    // Empty fast path takes no writer lock. A bounded, rotating batch prevents
+    // unresolved markets at the head from starving unrelated waiters.
+    let ids:Vec<i64>=sqlx::query_scalar("SELECT i.id FROM market_entry_waits w JOIN copy_intents i ON i.id=w.intent_id WHERE i.account_id=? AND i.status='pending' ORDER BY w.checks,i.id LIMIT 32")
+        .bind(account).fetch_all(pool).await.map_err(db_err)?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
+    for id in ids {
+        let row:Option<(String,String,Option<String>)>=sqlx::query_as("SELECT e.condition_id,i.token_id,i.decision_deadline_at FROM market_entry_waits w JOIN copy_intents i ON i.id=w.intent_id JOIN leader_events e ON e.id=i.event_id WHERE i.id=? AND i.account_id=? AND i.status='pending'")
+            .bind(id).bind(account).fetch_optional(&mut *tx).await.map_err(db_err)?;
+        let Some((condition, token, deadline)) = row else {
+            continue;
+        };
+        sqlx::query("UPDATE market_entry_waits SET checks=checks+1 WHERE intent_id=?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let unsent:bool=sqlx::query_scalar("SELECT reserved_qty='0' AND NOT EXISTS(SELECT 1 FROM order_attempts WHERE intent_id=?) FROM copy_intents WHERE id=?")
+            .bind(id).bind(id).fetch_one(&mut *tx).await.map_err(db_err)?;
+        if !unsent {
+            return Err("market waiter unexpectedly owns an execution obligation".into());
+        }
+        let expired = !deadline
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+            .is_some_and(|d| d > chrono::Utc::now());
+        let filled = has_confirmed_entry(&mut tx, account, &condition, &token).await?;
+        if expired || filled {
+            sqlx::query("UPDATE copy_intents SET status=?,rejection_reason=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND status='pending'")
+                .bind(if expired {"cancelled"} else {"rejected"})
+                .bind(if expired {"market entry wait expired"} else {"market direction already has a confirmed fill for this account"})
+                .bind(id).execute(&mut *tx).await.map_err(db_err)?;
+        } else if !claim_buy(&mut tx, account, &condition, &token, id).await? {
+            continue;
+        } else {
+            sqlx::query("UPDATE copy_intents SET rejection_reason=NULL WHERE id=?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        }
+        sqlx::query("DELETE FROM market_entry_waits WHERE intent_id=?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+    }
+    tx.commit().await.map_err(db_err)
 }
 
 #[derive(FromRow)]
@@ -142,7 +222,9 @@ async fn history_unused(
     .fetch_all(&mut *conn)
     .await
     .map_err(db_err)?;
-    if !entries.iter().any(|entry| entry.id == slot.intent_id) {
+    if incoming_intent != Some(slot.intent_id)
+        && !entries.iter().any(|entry| entry.id == slot.intent_id)
+    {
         return Ok(false);
     }
     let open_cases: i64 = sqlx::query_scalar(
@@ -161,6 +243,25 @@ async fn history_unused(
         if Some(entry.id) == incoming_intent {
             continue;
         }
+        let waiting: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM market_entry_waits WHERE intent_id=?)")
+                .bind(entry.id)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(db_err)?;
+        if waiting && entry.status == "pending" && exact_zero(&entry.reserved_qty) {
+            let unsent: bool = sqlx::query_scalar(
+                "SELECT NOT EXISTS(SELECT 1 FROM order_attempts WHERE intent_id=?)",
+            )
+            .bind(entry.id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db_err)?;
+            if unsent {
+                continue;
+            }
+        }
+
         if entry.token_id != slot.token_id
             || entry.event_token != slot.token_id
             || entry.side != entry.event_side
@@ -199,6 +300,8 @@ async fn history_unused(
 
 #[derive(FromRow)]
 struct Attempt {
+    #[cfg_attr(not(feature = "execute"), allow(dead_code))]
+    id: i64,
     status: String,
     filled_qty: Option<String>,
     accounted_filled_qty: String,
@@ -211,7 +314,7 @@ async fn entry_unused(
     intent_status: &str,
 ) -> Result<bool, String> {
     let attempts: Vec<Attempt> = sqlx::query_as(
-        "SELECT status, filled_qty, accounted_filled_qty, receipt_json \
+        "SELECT id, status, filled_qty, accounted_filled_qty, receipt_json \
          FROM order_attempts WHERE intent_id=?",
     )
     .bind(intent_id)
@@ -222,6 +325,13 @@ async fn entry_unused(
         return Ok(false);
     }
     for attempt in attempts {
+        #[cfg(feature = "execute")]
+        if !super::user_feedback::verify_settled_quantity(conn, attempt.id, Decimal::ZERO, true)
+            .await?
+        {
+            return Ok(false);
+        }
+
         if !matches!(attempt.status.as_str(), "rejected" | "finalized")
             || !exact_zero(&attempt.accounted_filled_qty)
             || attempt

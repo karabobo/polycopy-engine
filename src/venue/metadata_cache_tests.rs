@@ -203,7 +203,7 @@ async fn warmed_signing_client_builds_and_signs_without_network_calls() {
 #[tokio::test]
 async fn gtd_settlement_authenticated_poll_consumes_all_unfiltered_pages_and_keeps_errors() {
     use crate::venue::types::GtdSettlement;
-    for (status, expected) in [("CONFIRMED", Some(GtdSettlement::Confirmed)),
+    for (status, expected) in [("CONFIRMED", Some(GtdSettlement::ConfirmedMembers(vec![("a".into(), 3.into()), ("b".into(), 2.into())]))),
         ("FAILED", Some(GtdSettlement::Failed)), ("MATCHED", Some(GtdSettlement::Pending)),
         ("MINED", Some(GtdSettlement::Pending)), ("RETRYING", Some(GtdSettlement::Pending)),
         ("HTTP_ERROR", None)] {
@@ -260,4 +260,46 @@ async fn gtd_settlement_authenticated_poll_consumes_all_unfiltered_pages_and_kee
         assert!(requests[2].contains("next_cursor=second"));
         match expected {Some(evidence)=>assert_eq!(result.unwrap().gtd_settlement,evidence),None=>assert!(result.is_err())}
     }
+}
+
+#[tokio::test]
+async fn cloned_sdk_clients_reuse_a_keep_alive_connection_for_uncached_reads() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "no loopback connection"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) => panic!("loopback accept failed: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        for _ in 0..2 {
+            let request =
+                read_request_headers(&mut stream).expect("both requests on the same socket");
+            assert!(String::from_utf8_lossy(&request).starts_with("GET /time "));
+            let body = "1700000000";
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",body.len()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+    let client = Client::new(&host, Config::default()).unwrap();
+    let clone = client.clone();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(4), client.server_time()).await;
+    tokio::task::yield_now().await;
+    let second = tokio::time::timeout(std::time::Duration::from_secs(4), clone.server_time()).await;
+    server.join().unwrap();
+    assert_eq!(first.unwrap().unwrap(), second.unwrap().unwrap());
 }

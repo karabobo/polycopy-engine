@@ -1,0 +1,354 @@
+use super::*;
+use crate::copytrading::db::open_and_migrate;
+use std::sync::atomic::{AtomicU64, Ordering};
+static NEXT: AtomicU64 = AtomicU64::new(0);
+struct Fixture {
+    pool: SqlitePool,
+    path: std::path::PathBuf,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+async fn fixture() -> Fixture {
+    let path = std::env::temp_dir().join(format!(
+        "user-feedback-{}-{}.sqlite",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let pool = open_and_migrate(&path).await.unwrap();
+    sqlx::raw_sql("INSERT INTO accounts(id,label,signing_address,signature_type) VALUES(1,'test','synthetic-signer','eoa'); INSERT INTO leader_config(id,label) VALUES(1,'leader'); INSERT INTO leader_events(id,canonical_event_key,leader_id,condition_id,token_id,outcome_index,side,size,price,occurred_at,observed_at) VALUES(1,'event',1,'market','1001',0,'BUY','10','0.5','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z'); INSERT INTO copy_intents(id,event_id,account_id,leader_id,token_id,side,config_snapshot_json,config_snapshot_hash,shard_scheme_version,lane_count,shard_id,status,reserved_qty) VALUES(1,1,1,1,'1001','BUY','{}','policy',1,1,0,'in_progress','10');")
+ .execute(&pool).await.unwrap();
+    let raw=serde_json::json!({"token_id":"1001","side":"BUY","price":"0.5","size":"10","buy_budget_usdc":"5","buy_shares_exact":true,"salt":1,"order_type":"FAK","expected_taker_order_id":"synthetic-order","signed_order_json":"{}"}).to_string();
+    sqlx::query("INSERT INTO order_attempts(id,intent_id,attempt_number,envelope_json,status,requested_qty,submission_started_at) VALUES(1,1,1,?,'accepted','10',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").bind(raw).execute(&pool).await.unwrap();
+    Fixture { pool, path }
+}
+fn trade(state: TradeState) -> UserEvent {
+    UserEvent {
+        order_id: "synthetic-order".into(),
+        market: "market".into(),
+        token: "1001".into(),
+        side: "BUY".into(),
+        price: Decimal::new(5, 1),
+        event: EventKind::Trade {
+            trade_id: "trade-1".into(),
+            state,
+            quantity: Decimal::from(2),
+        },
+    }
+}
+
+#[tokio::test]
+async fn duplicate_failed_and_out_of_order_members_do_not_release_or_create_money() {
+    let f = fixture().await;
+    for state in [
+        TradeState::Matched,
+        TradeState::Retrying,
+        TradeState::Failed,
+        TradeState::Matched,
+    ] {
+        enqueue(&f.pool, 1, &[trade(state)]).await.unwrap();
+        apply_pending(&f.pool, 1).await.unwrap();
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM user_feedback_inbox")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 3);
+    let flags: (bool, bool, bool) =
+        sqlx::query_as("SELECT matched,retrying,failed FROM user_trade_members")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(flags, (true, true, true));
+    let reserved: String = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(reserved, "10");
+    let lots: i64 = sqlx::query_scalar("SELECT count(*) FROM position_lots")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(lots, 0);
+    enqueue(&f.pool, 1, &[trade(TradeState::Confirmed)])
+        .await
+        .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    let conflict: bool = sqlx::query_scalar("SELECT conflict FROM user_trade_members")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(conflict);
+}
+#[tokio::test]
+async fn inbox_survives_restart_and_apply_failure_rolls_back_projection_and_ack() {
+    let f = fixture().await;
+    enqueue(&f.pool, 1, &[trade(TradeState::Confirmed)])
+        .await
+        .unwrap();
+    f.pool.close().await;
+    let pool = open_and_migrate(&f.path).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_repair BEFORE INSERT ON user_feedback_rechecks BEGIN SELECT RAISE(ABORT,'injected crash'); END").execute(&pool).await.unwrap();
+    assert!(apply_pending(&pool, 1).await.is_err());
+    let row:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM user_feedback_inbox WHERE applied_at IS NULL),(SELECT count(*) FROM user_trade_members)").fetch_one(&pool).await.unwrap();
+    assert_eq!(row, (1, 0));
+    sqlx::query("DROP TRIGGER fail_repair")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(apply_pending(&pool, 1).await.unwrap(), 1);
+    assert_eq!(apply_pending(&pool, 1).await.unwrap(), 0);
+    pool.close().await;
+}
+#[tokio::test]
+async fn account_identity_missing_data_and_changed_member_cannot_be_silently_merged() {
+    let f = fixture().await;
+    assert_eq!(
+        enqueue(&f.pool, 99, &[trade(TradeState::Matched)])
+            .await
+            .unwrap(),
+        0
+    );
+    let mut wrong = trade(TradeState::Matched);
+    wrong.token = "1002".into();
+    assert!(enqueue(&f.pool, 1, &[wrong]).await.is_err());
+    enqueue(&f.pool, 1, &[trade(TradeState::Matched)])
+        .await
+        .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    let mut changed = trade(TradeState::Confirmed);
+    changed.price = Decimal::new(4, 1);
+    enqueue(&f.pool, 1, &[changed]).await.unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT conflict FROM user_trade_members")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap()
+    );
+}
+#[tokio::test]
+async fn gap_repairs_all_attempts_and_new_event_cannot_be_acked_by_old_fetch() {
+    let f = fixture().await;
+    schedule_repair(&f.pool, 1).await.unwrap();
+    let before: i64 = sqlx::query_scalar("SELECT generation FROM user_feedback_rechecks")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    enqueue(&f.pool, 1, &[trade(TradeState::Confirmed)])
+        .await
+        .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    acknowledge(&f.pool, 1, before, true).await.unwrap();
+    let pending: bool =
+        sqlx::query_scalar("SELECT generation>checked_generation FROM user_feedback_rechecks")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert!(pending);
+}
+
+#[tokio::test]
+async fn cancellation_with_matched_amount_cannot_release_as_zero_even_before_projection() {
+    let f = fixture().await;
+    let mut event = trade(TradeState::Matched);
+    event.event = EventKind::Order {
+        state: "cancellation".into(),
+        matched: Some(Decimal::from(2)),
+        original: Some(Decimal::from(10)),
+    };
+    enqueue(&f.pool, 1, &[event]).await.unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    assert!(!verify_settled_quantity(&mut tx, 1, Decimal::ZERO, true)
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn confirmed_then_stale_pending_is_order_independent_and_failed_member_is_not_recounted() {
+    let f = fixture().await;
+    for state in [
+        TradeState::Confirmed,
+        TradeState::Mined,
+        TradeState::Retrying,
+        TradeState::Matched,
+    ] {
+        enqueue(&f.pool, 1, &[trade(state)]).await.unwrap();
+        apply_pending(&f.pool, 1).await.unwrap();
+    }
+    let flags: (bool, bool, bool) =
+        sqlx::query_as("SELECT confirmed,failed,conflict FROM user_trade_members")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(flags, (true, false, false));
+    let mut other = trade(TradeState::Failed);
+    if let EventKind::Trade { trade_id, .. } = &mut other.event {
+        *trade_id = "failed-member".into();
+    }
+    enqueue(&f.pool, 1, &[other]).await.unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    assert!(verify_settled_quantity(&mut tx, 1, Decimal::from(2), true)
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn decimal_scale_changes_do_not_create_a_trade_identity_conflict() {
+    let f = fixture().await;
+    let mut event = trade(TradeState::Confirmed);
+    enqueue(&f.pool, 1, std::slice::from_ref(&event))
+        .await
+        .unwrap();
+    event.price = "0.50".parse().unwrap();
+    if let EventKind::Trade { quantity, .. } = &mut event.event {
+        *quantity = "2.00".parse().unwrap();
+    }
+    enqueue(&f.pool, 1, &[event]).await.unwrap();
+    let mut conn = f.pool.acquire().await.unwrap();
+    assert!(
+        verify_settled_quantity(&mut conn, 1, Decimal::from(2), true)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn pr43_ws_execution_survives_later_http_ack_duplicate_and_restart() {
+    use crate::copytrading::feedback::{self, ExecutionState, Feedback};
+    let f = fixture().await;
+    sqlx::query("UPDATE order_attempts SET status='submitting'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    enqueue(&f.pool, 1, &[trade(TradeState::Matched)])
+        .await
+        .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    feedback::record_with_conn(
+        &mut tx,
+        1,
+        1,
+        "http",
+        Feedback::state(ExecutionState::Delayed),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    enqueue(&f.pool, 1, &[trade(TradeState::Matched)])
+        .await
+        .unwrap();
+    assert_eq!(apply_pending(&f.pool, 1).await.unwrap(), 0);
+    f.pool.close().await;
+    let pool = open_and_migrate(&f.path).await.unwrap();
+    let state = feedback::snapshot(&pool, 1).await.unwrap().unwrap();
+    assert_eq!(state.execution_state, "matched");
+    assert_eq!(state.confirmed_qty, "0");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT reserved_qty FROM copy_intents")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        "10"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM position_lots")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn pr43_ws_projection_and_ack_roll_back_together() {
+    let f = fixture().await;
+    enqueue(&f.pool, 1, &[trade(TradeState::Mined)])
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER fail_ack BEFORE UPDATE ON user_feedback_inbox BEGIN SELECT RAISE(ABORT,'injected ack failure'); END").execute(&f.pool).await.unwrap();
+    assert!(apply_pending(&f.pool, 1).await.is_err());
+    let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM order_execution_state),(SELECT count(*) FROM user_trade_members),(SELECT count(*) FROM user_feedback_inbox WHERE applied_at IS NULL)").fetch_one(&f.pool).await.unwrap();
+    assert_eq!(counts, (0, 0, 1));
+    sqlx::query("DROP TRIGGER fail_ack")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    assert_eq!(
+        crate::copytrading::feedback::snapshot(&f.pool, 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .execution_state,
+        "matched"
+    );
+}
+
+#[tokio::test]
+async fn pr43_sweep_during_fetch_keeps_generation_and_queue_age() {
+    let f = fixture().await;
+    schedule_repair(&f.pool, 1).await.unwrap();
+    let before: (i64, i64) =
+        sqlx::query_as("SELECT generation,next_check_ms FROM user_feedback_rechecks")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    schedule_repair(&f.pool, 1).await.unwrap();
+    let after: (i64, i64) =
+        sqlx::query_as("SELECT generation,next_check_ms FROM user_feedback_rechecks")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(after, (before.0 + 1, before.1));
+    acknowledge(&f.pool, 1, before.0, true).await.unwrap();
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT generation>checked_generation FROM user_feedback_rechecks"
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap());
+}
+
+#[tokio::test]
+async fn pr43_rejection_preserves_obligation_with_durable_ws_execution() {
+    use crate::copytrading::reconcile::mark_attempt_rejected;
+    for projected in [false, true] {
+        let f = fixture().await;
+        sqlx::query("UPDATE order_attempts SET status='submitting'")
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        enqueue(&f.pool, 1, &[trade(TradeState::Matched)])
+            .await
+            .unwrap();
+        if projected {
+            apply_pending(&f.pool, 1).await.unwrap();
+            enqueue(&f.pool, 1, &[trade(TradeState::Failed)])
+                .await
+                .unwrap();
+            apply_pending(&f.pool, 1).await.unwrap();
+        }
+        assert!(!mark_attempt_rejected(&f.pool, 1, 1, "synthetic HTTP rejection")
+            .await
+            .unwrap());
+        let state: (String, String, String) = sqlx::query_as(
+            "SELECT a.status,i.status,i.reserved_qty FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id",
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(state, ("uncertain".into(), "needs_reconcile".into(), "10".into()));
+        let cases: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM reconciliation_cases WHERE order_attempt_id=1 AND resolved_at IS NULL",
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(cases, 1);
+    }
+}

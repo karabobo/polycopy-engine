@@ -1156,3 +1156,216 @@ async fn gtd_settlement_cancel_accounting_failure_rolls_back_before_replay() {
     .unwrap();
     assert_eq!(old_cash, held);
 }
+
+
+#[tokio::test]
+async fn pr43_user_feedback_keeps_cancel_pending_for_runner_replacement() {
+    let (db, id, venue) = fixture().await;
+    let start = Utc::now();
+    step(&db, id, &venue, start).await;
+    *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(52, 2)));
+    step(&db, id, &venue, start + chrono::Duration::seconds(3)).await;
+    assert_eq!(venue.cancel_count.load(Ordering::SeqCst), 1);
+    venue.set_order_status("CANCELED");
+    crate::copytrading::user_feedback::schedule_repair(&db, 1)
+        .await
+        .unwrap();
+    let registry = std::sync::Arc::new(crate::copytrading::registry::ExecutionRegistry::new());
+    crate::copytrading::user_feedback::repair_one(&db, 1, &registry, &venue)
+        .await
+        .unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id=?")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        status, "in_progress",
+        "read-only repair cannot terminate a pending replacement"
+    );
+    step(&db, id, &venue, start + chrono::Duration::seconds(3)).await;
+    assert_eq!(fallback_pricing_orders(&db, id).await.len(), 2);
+}
+
+#[tokio::test]
+async fn pr43_gtd_conflicting_confirmed_snapshot_reaches_settlement_deadline() {
+    use crate::{
+        copytrading::user_feedback,
+        venue::user_stream::{EventKind, TradeState, UserEvent},
+    };
+    for positive in [false, true] {
+        let (db, id, venue) = fixture().await;
+        step(&db, id, &venue, Utc::now()).await;
+        let a = load_latest_attempt(&db, id).await.unwrap().unwrap();
+        let market:String=sqlx::query_scalar("SELECT e.condition_id FROM leader_events e JOIN copy_intents i ON i.event_id=e.id WHERE i.id=?").bind(id).fetch_one(&db.pool).await.unwrap();
+        let event = UserEvent {
+            order_id: a.envelope.expected_taker_order_id.clone(),
+            market,
+            token: a.envelope.token_id.clone(),
+            side: "BUY".into(),
+            price: a.envelope.price.parse().unwrap(),
+            event: EventKind::Trade {
+                trade_id: "synthetic-stale-gtd".into(),
+                state: TradeState::Confirmed,
+                quantity: Decimal::ONE,
+            },
+        };
+        user_feedback::enqueue(&db, 1, &[event]).await.unwrap();
+        venue.set_order_status("CANCELED");
+        if positive {
+            settlement_observation(
+                &db,
+                id,
+                &venue,
+                "CANCELED",
+                crate::venue::types::GtdSettlement::ConfirmedMembers(vec![(
+                    "different-rest-member".into(),
+                    Decimal::from(3),
+                )]),
+            )
+            .await;
+        }
+        let expiry = DateTime::parse_from_rfc3339(a.envelope.expires_at.as_ref().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        let fetched = fetch_accepted_gtd_status(&db, &venue, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            apply_gtd_status(&db, fetched, expiry + chrono::Duration::minutes(6))
+                .await
+                .unwrap(),
+            OrchestrateOutcome::NeedsReconcile(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn pr43_cancel_replacement_waits_for_ws_members_and_reconciles_at_deadline() {
+    use crate::{
+        copytrading::user_feedback,
+        venue::user_stream::{EventKind, TradeState, UserEvent},
+    };
+    for (states, disjoint_rest_member) in [
+        (&[TradeState::Matched][..], false),
+        (&[TradeState::Confirmed][..], false),
+        (&[TradeState::Failed][..], false),
+        (&[TradeState::Confirmed, TradeState::Failed][..], false),
+        (&[TradeState::Confirmed][..], true),
+    ] {
+        let (db, id, venue) = fixture().await;
+        let start = Utc::now();
+        step(&db, id, &venue, start).await;
+        *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(52, 2)));
+        step(&db, id, &venue, start + chrono::Duration::seconds(3)).await;
+        let a = load_latest_attempt(&db, id).await.unwrap().unwrap();
+        let market:String=sqlx::query_scalar("SELECT e.condition_id FROM leader_events e JOIN copy_intents i ON i.event_id=e.id WHERE i.id=?").bind(id).fetch_one(&db.pool).await.unwrap();
+        for state in states {
+            let event = UserEvent {
+                order_id: a.envelope.expected_taker_order_id.clone(),
+                market: market.clone(),
+                token: a.envelope.token_id.clone(),
+                side: "BUY".into(),
+                price: a.envelope.price.parse().unwrap(),
+                event: EventKind::Trade {
+                    trade_id: "synthetic-cancel-conflict".into(),
+                    state: state.clone(),
+                    quantity: Decimal::ONE,
+                },
+            };
+            user_feedback::enqueue(&db, 1, &[event]).await.unwrap();
+        }
+        venue.set_order_status("CANCELED");
+        if disjoint_rest_member {
+            // A smaller WS fill can be disjoint from a larger REST receipt.
+            settlement_observation(
+                &db,
+                id,
+                &venue,
+                "CANCELED",
+                crate::venue::types::GtdSettlement::ConfirmedMembers(vec![(
+                    "different-rest-member".into(),
+                    Decimal::from(3),
+                )]),
+            )
+            .await;
+        }
+        assert_eq!(
+            step(&db, id, &venue, start + chrono::Duration::seconds(3)).await,
+            OrchestrateOutcome::Resting
+        );
+        assert_eq!(
+            venue.submit_count.load(Ordering::SeqCst),
+            1,
+            "known members must veto replacement before stale zero is trusted"
+        );
+        let expiry = DateTime::parse_from_rfc3339(a.envelope.expires_at.as_ref().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(matches!(
+            step(&db, id, &venue, expiry + chrono::Duration::minutes(6)).await,
+            OrchestrateOutcome::NeedsReconcile(_)
+        ));
+        assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn pr43_replacement_marker_rechecks_late_old_order_feedback() {
+    use crate::venue::user_stream::{EventKind, TradeState, UserEvent};
+    let (db, id, venue) = fixture().await;
+    let start = Utc::now();
+    step(&db, id, &venue, start).await;
+    request_cancel(&db, id, &venue, start).await;
+    let old = load_latest_attempt(&db, id).await.unwrap().unwrap();
+    let market: String = sqlx::query_scalar(
+        "SELECT e.condition_id FROM leader_events e JOIN copy_intents i ON i.event_id=e.id WHERE i.id=?",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let event = UserEvent {
+        order_id: old.envelope.expected_taker_order_id.clone(),
+        market,
+        token: old.envelope.token_id.clone(),
+        side: old.envelope.side.clone(),
+        price: old.envelope.price.parse().unwrap(),
+        event: EventKind::Trade {
+            trade_id: "late-synthetic-fill".into(),
+            state: TradeState::Confirmed,
+            quantity: Decimal::ONE,
+        },
+    };
+    let payload = serde_json::to_string(&event).unwrap().replace('\'', "''");
+    // Insert the same durable inbox row as enqueue, after the replacement
+    // envelope is stored and before either submission marker can run.
+    sqlx::query(&format!(
+        "CREATE TRIGGER inject_late_fill AFTER INSERT ON order_attempts WHEN NEW.intent_id={id}
+         AND NEW.attempt_number=2 BEGIN INSERT INTO user_feedback_inbox
+         (account_id,attempt_id,event_key,payload_json) VALUES(1,{},'{payload}','{payload}'); END",
+        old.id
+    ))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // The strict REST receipt accounts for two units. A previously unseen
+    // one-unit WS member could be disjoint even though 1 <= 2.
+    venue.with_size_matched(Decimal::from(2));
+    venue.set_order_status("CANCELED");
+    assert!(matches!(
+        step(&db, id, &venue, start + chrono::Duration::seconds(4)).await,
+        OrchestrateOutcome::NeedsReconcile(_)
+    ));
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
+    assert_eq!(load_latest_attempt(&db, id).await.unwrap().unwrap().status, "prepared");
+    let attempt: i64 = sqlx::query_scalar(
+        "SELECT order_attempt_id FROM reconciliation_cases WHERE intent_id=? AND resolved_at IS NULL",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(attempt, old.id);
+}

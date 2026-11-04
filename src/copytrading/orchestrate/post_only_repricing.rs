@@ -191,10 +191,16 @@ pub async fn apply_with_repricing<
                 && s.cancel_ack_ms
                     .is_some_and(|ack| fetched.observed_at.timestamp_millis() > ack)
             {
+                super::record_gtd_poll(pool, attempt.id, now).await?;
                 if let Some(outcome) = defer_unsettled_gtd(pool, id, &attempt, &observation, now).await? {
                     return Ok(outcome);
                 }
-                confirm_cancel(pool, &claimed, &attempt, &s, &observation).await?;
+                match confirm_cancel(pool, &claimed, &attempt, &s, &observation).await {
+                    Err(OrchestrateError::Execute(ExecuteError::SettlementPending)) => {
+                        return gtd_settlement_wait(pool, id, &attempt, now, false).await;
+                    }
+                    result => result?,
+                }
                 return Ok(resume_ready(
                     pool, balance, execution, envelopes, marker, &claimed, now,
                 )
@@ -202,6 +208,7 @@ pub async fn apply_with_repricing<
                 .unwrap_or(OrchestrateOutcome::NotClaimed));
             }
             if canceled && s.cancel_ack_ms.is_some() {
+                super::record_gtd_poll(pool, attempt.id, now).await?;
                 return Ok(OrchestrateOutcome::Resting);
             }
             sqlx::query("UPDATE post_only_repricing SET phase='stopped' WHERE intent_id=?")
@@ -303,7 +310,11 @@ async fn confirm_cancel(
             "cancellation state changed".into(),
         ));
     }
-    super::super::execute::finalize_receipt_with_conn(&mut tx, id, attempt.id, &receipt).await?;
+    // The current order is terminal even though the intent will continue.
+    super::super::execute::finalize_gtd_receipt_with_conn(
+        &mut tx, id, attempt.id, &receipt, &observed.gtd_settlement,
+    )
+    .await?;
     sqlx::query("UPDATE order_attempts SET status='finalized',filled_qty=?,venue_status=? WHERE id=? AND status='accepted'")
         .bind(observed.size_matched.to_string()).bind(&observed.status).bind(attempt.id).execute(&mut *tx).await.map_err(db)?;
     let filled: Vec<String> =
@@ -323,8 +334,11 @@ async fn confirm_cancel(
         ));
     }
     // Transfer, never release, the old order's unused funding obligation.
-    sqlx::query("INSERT INTO post_only_cancel_holds(attempt_id,intent_id,account_id,amount) SELECT ?,intent_id,account_id,amount FROM shared_funding_holds WHERE intent_id=?")
-        .bind(attempt.id).bind(id).execute(&mut *tx).await.map_err(db)?;
+    sqlx::query("INSERT INTO post_only_cancel_holds(attempt_id,intent_id,account_id,amount,feedback_inbox_id)
+        SELECT ?,intent_id,account_id,amount,
+          COALESCE((SELECT MAX(id) FROM user_feedback_inbox WHERE attempt_id=?),0)
+        FROM shared_funding_holds WHERE intent_id=?")
+        .bind(attempt.id).bind(attempt.id).bind(id).execute(&mut *tx).await.map_err(db)?;
     sqlx::query("UPDATE shared_funding_holds SET amount='0',phase='reserved' WHERE intent_id=?")
         .bind(id)
         .execute(&mut *tx)
@@ -526,4 +540,27 @@ pub(super) async fn resume_ready<
     Ok(Some(
         submit_prepared(pool, execution, marker, id, attempt, now).await?,
     ))
+}
+
+
+pub(crate) const REPLACEMENT_CONFLICT: &str = "canceled GTD evidence changed before replacement";
+
+/// Check every finalized maker attempt under the same write lock as the new
+/// submission marker, including when recovering a prepared replacement.
+pub(crate) async fn conflicting_canceled_attempt(
+    conn: &mut sqlx::SqliteConnection,
+    intent: i64,
+) -> Result<Option<i64>, String> {
+    // A new member can be disjoint from the REST receipt even when its
+    // quantity is smaller than the quantity already accounted.
+    sqlx::query_scalar(
+        "SELECT h.attempt_id FROM order_attempts a JOIN post_only_cancel_holds h ON h.attempt_id=a.id \
+         WHERE a.intent_id=? AND EXISTS(SELECT 1 FROM user_feedback_inbox u \
+         WHERE u.attempt_id=h.attempt_id AND u.id>h.feedback_inbox_id) \
+         ORDER BY h.attempt_id LIMIT 1",
+    )
+    .bind(intent)
+    .fetch_optional(conn)
+    .await
+    .map_err(|e| e.to_string())
 }

@@ -1,25 +1,63 @@
 //! Advisory metadata warming; no signing or execution-ledger mutations.
-use std::{collections::BTreeSet, time::Duration};
-use sqlx::SqlitePool;
 use crate::venue::intl_clob_exec::IntlClobCopyAdapter;
+use futures_util::{stream::FuturesUnordered, StreamExt};
+use sqlx::SqlitePool;
+use std::{
+    collections::{BTreeSet, HashSet},
+    time::Duration,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 const RECENT_WINDOWS_SQL: &str = "SELECT o.payload FROM leader_events e INDEXED BY leader_events_occurred_at JOIN leader_event_observations o ON e.id = o.leader_event_id JOIN leader_config l ON l.id = e.leader_id WHERE l.enabled = 1 AND e.occurred_at >= ? ORDER BY e.occurred_at DESC LIMIT 1000";
 
 /// Bounded queue. Dropping a hint is safe: execution performs normal lookups.
-pub fn spawn_ingest_warmer(adapter: IntlClobCopyAdapter) -> (tokio::sync::mpsc::Sender<String>, tokio::task::JoinHandle<()>) {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+pub fn spawn_ingest_warmer(
+    adapter: IntlClobCopyAdapter,
+) -> (
+    tokio::sync::mpsc::Sender<String>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
     let task = tokio::spawn(async move {
-        while let Some(token) = rx.recv().await {
-            warm(&adapter, &token).await;
-        }
+        run_ingest_warmer(rx, move |token| {
+            let adapter = adapter.clone();
+            async move { warm(&adapter, &token).await }
+        })
+        .await;
     });
     (tx, task)
 }
 
+async fn run_ingest_warmer<F, Fut>(mut rx: tokio::sync::mpsc::Receiver<String>, warm: F)
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    const CAPACITY: usize = 4;
+    let mut running = FuturesUnordered::new();
+    let mut tokens = HashSet::new();
+    let mut closed = false;
+    loop {
+        tokio::select! {
+            Some(token) = running.next(), if !running.is_empty() => { tokens.remove(&token); },
+            token = rx.recv(), if !closed && running.len() < CAPACITY => {
+                match token {
+                    Some(token) if tokens.insert(token.clone()) => {
+                        let job = warm(token.clone());
+                        running.push(async move { job.await; token });
+                    }
+                    Some(_) => {},
+                    None => closed = true,
+                }
+            }
+            else => break,
+        }
+    }
+}
+
 async fn warm(adapter: &IntlClobCopyAdapter, token: &str) {
     match tokio::time::timeout(TIMEOUT, adapter.warm_token_metadata(token)).await {
-        Ok(Ok(())) => {},
+        Ok(Ok(())) => {}
         Ok(Err(error)) => eprintln!("metadata prefetch failed: {error}"),
         Err(_) => eprintln!("metadata prefetch timed out"),
     }
@@ -116,6 +154,52 @@ async fn discover_market(http: &reqwest::Client, slug: &str) -> Result<Vec<serde
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn slow_token_does_not_serialize_other_warms_and_duplicates_share_capacity() {
+        use std::sync::{Arc, Mutex};
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let arrivals = Arc::new(Mutex::new(Vec::new()));
+        let task_gate = gate.clone();
+        let calls = arrivals.clone();
+        let task = tokio::spawn(run_ingest_warmer(rx, move |token| {
+            let gate = task_gate.clone();
+            let calls = calls.clone();
+            async move {
+                calls.lock().unwrap().push(token);
+                gate.acquire().await.unwrap().forget();
+            }
+        }));
+        for token in ["a", "a", "b", "c", "d", "e"] {
+            tx.send(token.into()).await.unwrap();
+        }
+        drop(tx);
+        let progressed = tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                if arrivals.lock().unwrap().len() == 4 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        let before = arrivals.lock().unwrap().clone();
+        gate.add_permits(8);
+        task.await.unwrap();
+        assert!(progressed, "one slow token held the prefetch queue");
+        assert_eq!(before.len(), 4, "bounded metadata concurrency");
+        assert_eq!(
+            arrivals
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|x| *x == "a")
+                .count(),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn discovery_uses_enabled_recent_leaders_and_never_writes() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)

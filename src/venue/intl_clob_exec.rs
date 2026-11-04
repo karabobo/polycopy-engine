@@ -17,7 +17,7 @@ use polymarket_client_sdk_v2::{
 };
 
 use crate::venue::{
-    execution_contract::{CopyExecution, PreparedOrderEnvelope, SubmitError},
+    execution_contract::{CopyExecution, PreparedOrderEnvelope, SubmissionFeedback, SubmitError},
     intl_clob::{IntlClobReadAdapter, OutcomeTokenId, StrictTokenBalanceReader},
     signed_order::reconstruct_signed_order,
     trade_history_recovery::{
@@ -309,35 +309,69 @@ pub fn receipt_from_submitted_envelope(
     }
 }
 
+fn feedback_from_post_response(
+    envelope: &PreparedOrderEnvelope,
+    response: &polymarket_client_sdk_v2::clob::types::response::PostOrderResponse,
+) -> Result<SubmissionFeedback, SubmitError> {
+    use polymarket_client_sdk_v2::clob::types::OrderStatusType;
+    if !response.success {
+        return Err(SubmitError::Rejected(
+            response.error_msg.clone().unwrap_or_default(),
+        ));
+    }
+    if response.order_id.is_empty()
+        || response.order_id != envelope.expected_taker_order_id
+        || response.making_amount < Decimal::ZERO
+        || response.taking_amount < Decimal::ZERO
+    {
+        return Err(SubmitError::Transport(
+            "submission identity or quantities invalid".into(),
+        ));
+    }
+    if envelope.order_type == "FAK" && response.status == OrderStatusType::Delayed {
+        return Err(SubmitError::Delayed(
+            "exact FAK accepted with DELAYED status".into(),
+        ));
+    }
+    if response.status == OrderStatusType::Matched {
+        if response.making_amount <= Decimal::ZERO || response.taking_amount <= Decimal::ZERO {
+            return Err(SubmitError::Transport(
+                "matched response lacks positive amounts".into(),
+            ));
+        }
+        return receipt_from_submitted_envelope(
+            envelope,
+            response.making_amount,
+            response.taking_amount,
+        )
+        .map(SubmissionFeedback::Matched)
+        .map_err(SubmitError::Transport);
+    }
+    if envelope.order_type == "GTD" {
+        return Ok(SubmissionFeedback::Accepted);
+    }
+    Err(SubmitError::Transport(format!(
+        "FAK execution unresolved: status={}",
+        response.status
+    )))
+}
+
+// Legacy receipt consumers cannot mistake a match for confirmed settlement.
+#[cfg(test)]
 fn receipt_from_post_response(
     envelope: &PreparedOrderEnvelope,
     response: &polymarket_client_sdk_v2::clob::types::response::PostOrderResponse,
 ) -> Result<OrderReceipt, SubmitError> {
-    if !response.success {
-        return Err(SubmitError::Rejected(response.error_msg.clone().unwrap_or_default()));
+    match feedback_from_post_response(envelope, response)? {
+        SubmissionFeedback::Matched(_) => {
+            Err(SubmitError::Delayed("matched, settlement pending".into()))
+        }
+        SubmissionFeedback::Accepted => {
+            receipt_from_submitted_envelope(envelope, Decimal::ZERO, Decimal::ZERO)
+                .map_err(SubmitError::Transport)
+        }
+        SubmissionFeedback::Settled(receipt) => Ok(receipt),
     }
-    if envelope.order_type == "FAK"
-        && response.status == polymarket_client_sdk_v2::clob::types::OrderStatusType::Delayed
-        && response.order_id == envelope.expected_taker_order_id
-        && !response.order_id.is_empty()
-        && response.making_amount >= Decimal::ZERO
-        && response.taking_amount >= Decimal::ZERO
-    {
-        return Err(SubmitError::Delayed("exact FAK accepted with DELAYED status".into()));
-    }
-    // Acceptance is not a settled zero-fill receipt. Delayed matching and empty
-    // amounts must retain the attempt and its funds for exact-order recovery.
-    if envelope.order_type == "FAK"
-        && (response.status != polymarket_client_sdk_v2::clob::types::OrderStatusType::Matched
-            || response.making_amount <= Decimal::ZERO
-            || response.taking_amount <= Decimal::ZERO)
-    {
-        return Err(SubmitError::Transport(
-            format!("FAK accepted without final positive fill amounts: status={}", response.status),
-        ));
-    }
-    receipt_from_submitted_envelope(envelope, response.making_amount, response.taking_amount)
-        .map_err(SubmitError::Transport)
 }
 
 /// Classifies an SDK `post_order` error. HTTP 4xx is a definitive rejection;
@@ -417,9 +451,13 @@ impl CopyExecution for IntlClobCopyAdapter {
         &self,
         envelope: &PreparedOrderEnvelope,
     ) -> impl std::future::Future<Output = Result<Option<OrderReceipt>, String>> + Send {
+        let strict_fak = self.query_delayed_fak(envelope);
         let read = self.read.clone();
         let envelope = envelope.clone();
         async move {
+            if envelope.order_type == "FAK" {
+                return strict_fak.await;
+            }
             let now = chrono::Utc::now();
             let window = TradeHistoryWindow::new(now - chrono::Duration::hours(24), now)
                 .map_err(|error| error.to_string())?;
@@ -534,13 +572,50 @@ impl CopyExecution for IntlClobCopyAdapter {
         &self,
         envelope: &PreparedOrderEnvelope,
     ) -> impl std::future::Future<Output = Result<OrderReceipt, SubmitError>> + Send {
+        async move {
+            match self.submit_feedback(envelope).await? {
+                SubmissionFeedback::Matched(_) => {
+                    Err(SubmitError::Delayed("matched, settlement pending".into()))
+                }
+                SubmissionFeedback::Accepted => {
+                    receipt_from_submitted_envelope(envelope, Decimal::ZERO, Decimal::ZERO)
+                        .map_err(SubmitError::Transport)
+                }
+                SubmissionFeedback::Settled(receipt) => Ok(receipt),
+            }
+        }
+    }
+
+    fn submit_feedback(
+        &self,
+        envelope: &PreparedOrderEnvelope,
+    ) -> impl std::future::Future<Output = Result<SubmissionFeedback, SubmitError>> + Send {
         let client = self.client.clone();
         let envelope = envelope.clone();
         async move {
             let signed_order = reconstruct_signed_order(&envelope.signed_order_json)
                 .map_err(SubmitError::Local)?;
             let sdk_start = std::time::Instant::now();
-            let (response, timing) = client.post_order_with_timing(signed_order).await;
+            let (response, timing) = client.post_order_ack_with_timing(signed_order).await;
+            if let Some(at) = timing.http.transport_started {
+                crate::venue::telemetry::record_at(
+                    "http_transport_start",
+                    at,
+                    std::time::Duration::ZERO,
+                    &[],
+                );
+            }
+            if let Some(at) = timing.http.transport_returned {
+                crate::venue::telemetry::record_at(
+                    "http_transport_return",
+                    at,
+                    std::time::Duration::ZERO,
+                    &[(
+                        "has_response",
+                        u128::from(timing.http.status_code.is_some()),
+                    )],
+                );
+            }
             let mut fields = vec![
                 ("resolve_requested", u128::from(timing.resolve_requested)),
                 ("resolve_queries", u128::from(timing.resolve_query_count)),
@@ -562,7 +637,7 @@ impl CopyExecution for IntlClobCopyAdapter {
                 Ok(response) => response,
                 Err(error) => return Err(classify_sdk_submit_error(&error)),
             };
-            receipt_from_post_response(&envelope, &response)
+            feedback_from_post_response(&envelope, &response)
         }
     }
 }
@@ -894,7 +969,12 @@ mod tests {
 
     #[test]
     fn fak_post_response_preserves_matched_fill_and_explicit_rejection() {
-        let receipt = receipt_from_post_response(&envelope("BUY", "5"), &post_response("matched", "1", "2")).unwrap();
+        let SubmissionFeedback::Matched(receipt) =
+            feedback_from_post_response(&envelope("BUY", "5"), &post_response("matched", "1", "2"))
+                .unwrap()
+        else {
+            panic!("provisional match expected")
+        };
         assert_eq!(receipt.filled_qty(), Decimal::from(2));
         assert_eq!(receipt.executed_principal(), Some(Decimal::ONE));
         let mut rejected = post_response("unmatched", "0", "0");
@@ -904,6 +984,26 @@ mod tests {
         let mut gtd = envelope("BUY", "5");
         gtd.order_type = "GTD".into();
         assert!(receipt_from_post_response(&gtd, &post_response("live", "0", "0")).is_ok());
+    }
+
+    #[test]
+    fn matched_response_must_name_the_persisted_order() {
+        let mut response = post_response("matched", "1", "2");
+        response.order_id = "synthetic-other-order".into();
+        assert!(matches!(
+            feedback_from_post_response(&envelope("BUY", "5"), &response),
+            Err(SubmitError::Transport(_))
+        ));
+    }
+
+    #[test]
+    fn matched_http_response_is_not_a_confirmed_settlement_receipt() {
+        let result =
+            receipt_from_post_response(&envelope("BUY", "5"), &post_response("matched", "1", "2"));
+        assert!(
+            matches!(result, Err(SubmitError::Delayed(_))),
+            "MATCHED must retain an obligation until settlement evidence arrives"
+        );
     }
 
     #[test]

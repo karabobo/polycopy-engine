@@ -184,10 +184,27 @@ async fn plan_batch(
             .map_err(PlanError::Database)?;
             if claimed {
                 false
+            } else if !super::market_slots::has_confirmed_entry(
+                &mut tx,
+                account_id,
+                &event.condition_id,
+                &event.token_id,
+            )
+            .await
+            .map_err(PlanError::Database)?
+            {
+                sqlx::query("INSERT INTO market_entry_waits(intent_id) VALUES(?)")
+                    .bind(intent_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| PlanError::Database(e.to_string()))?;
+                sqlx::query("UPDATE copy_intents SET rejection_reason='waiting for prior market direction order' WHERE id=?")
+                    .bind(intent_id).execute(&mut *tx).await.map_err(|e|PlanError::Database(e.to_string()))?;
+                false
             } else {
                 let rejected = sqlx::query(
                     "UPDATE copy_intents SET status = 'rejected', \
-                     rejection_reason = 'market direction already has a copy order for this account', \
+                     rejection_reason = 'market direction already has a confirmed fill for this account', \
                      decision_deadline_at = NULL, \
                      updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
                      WHERE id = ? AND status = 'pending'",
@@ -982,7 +999,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_second_signal_in_the_same_market_is_a_durable_rejection() {
+    async fn a_second_signal_in_the_same_market_waits_without_taking_funds() {
         let db = TestDb::new().await;
         seed_account_and_leader(&db).await;
         seed_policy(&db, 3600, "1").await;
@@ -990,25 +1007,37 @@ mod tests {
         insert_event(&db, "5", &now).await;
         insert_event(&db, "5", &now).await;
 
-        let summary = plan_next_batch(&db, 1).await.expect("planning must succeed");
-        assert_eq!(summary, PlanSummary { processed: 2, pending: 1, rejected: 1 });
-        let intents: Vec<(String, Option<String>)> = sqlx::query_as(
-            "SELECT status, rejection_reason FROM copy_intents ORDER BY id",
-        )
-        .fetch_all(&*db)
-        .await
-        .expect("intents must be queryable");
+        let summary = plan_next_batch(&db, 1)
+            .await
+            .expect("planning must succeed");
+        assert_eq!(
+            summary,
+            PlanSummary {
+                processed: 2,
+                pending: 2,
+                rejected: 0
+            }
+        );
+        let intents: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT status, rejection_reason FROM copy_intents ORDER BY id")
+                .fetch_all(&*db)
+                .await
+                .expect("intents must be queryable");
         assert_eq!(intents[0].0, "pending");
-        assert_eq!(intents[1].0, "rejected");
+        assert_eq!(intents[1].0, "pending");
         assert_eq!(
             intents[1].1.as_deref(),
-            Some("market direction already has a copy order for this account"),
+            Some("waiting for prior market direction order"),
         );
         let locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM market_direction_order_locks")
             .fetch_one(&*db)
             .await
             .expect("market-direction lock must be queryable");
         assert_eq!(locks, 1);
+        let waiter:(String,Option<String>,i64)=sqlx::query_as("SELECT i.reserved_qty,i.decision_deadline_at,(SELECT COUNT(*) FROM order_attempts a WHERE a.intent_id=i.id) FROM market_entry_waits w JOIN copy_intents i ON i.id=w.intent_id").fetch_one(&*db).await.unwrap();
+        assert_eq!(waiter.0, "0");
+        assert!(waiter.1.is_some());
+        assert_eq!(waiter.2, 0);
     }
 
     #[tokio::test]
@@ -1049,9 +1078,12 @@ mod tests {
         insert_event(&db, "5", &now).await;
         let other_leader = insert_event(&db, "5", &now).await;
         sqlx::query("UPDATE leader_events SET leader_id=2 WHERE id=?")
-            .bind(other_leader).execute(&*db).await.unwrap();
+            .bind(other_leader)
+            .execute(&*db)
+            .await
+            .unwrap();
         let summary = plan_next_batch(&db, 1).await.unwrap();
-        assert_eq!((summary.pending, summary.rejected), (1, 1));
+        assert_eq!((summary.pending, summary.rejected), (2, 0));
     }
 
     #[tokio::test]
@@ -1062,18 +1094,35 @@ mod tests {
         let now = chrono::Utc::now().to_rfc3339();
         let first = insert_event(&db, "5", &now).await;
         let rejected = insert_event(&db, "5", &now).await;
-        assert_eq!(plan_next_batch(&db, 1).await.unwrap().rejected, 1);
-        sqlx::query("UPDATE copy_intents SET status='cancelled', reserved_qty='0' WHERE event_id=?")
-            .bind(first).execute(&*db).await.unwrap();
+        assert_eq!(plan_next_batch(&db, 1).await.unwrap().pending, 2);
+        // Model an already-expired waiting signal; later planning must not replay it.
+        sqlx::query("UPDATE copy_intents SET status='cancelled',decision_deadline_at='2000-01-01T00:00:00.000Z' WHERE event_id=?").bind(rejected).execute(&*db).await.unwrap();
+        sqlx::query(
+            "UPDATE copy_intents SET status='cancelled', reserved_qty='0' WHERE event_id=?",
+        )
+        .bind(first)
+        .execute(&*db)
+        .await
+        .unwrap();
         let fresh = insert_event(&db, "5", &now).await;
         let summary = plan_next_batch(&db, 1).await.unwrap();
         assert_eq!(summary.pending, 1, "safe historical no-order lock is reusable by a new signal");
         sqlx::query("INSERT INTO leader_event_execution_queue(account_id,event_id) VALUES (1,?)")
             .bind(rejected).execute(&*db).await.unwrap();
         plan_next_batch(&db, 1).await.unwrap();
-        let statuses: Vec<(i64, String)> = sqlx::query_as("SELECT event_id,status FROM copy_intents ORDER BY id")
-            .fetch_all(&*db).await.unwrap();
-        assert_eq!(statuses, vec![(first, "cancelled".into()), (rejected, "rejected".into()), (fresh, "pending".into())]);
+        let statuses: Vec<(i64, String)> =
+            sqlx::query_as("SELECT event_id,status FROM copy_intents ORDER BY id")
+                .fetch_all(&*db)
+                .await
+                .unwrap();
+        assert_eq!(
+            statuses,
+            vec![
+                (first, "cancelled".into()),
+                (rejected, "cancelled".into()),
+                (fresh, "pending".into())
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1102,24 +1151,6 @@ mod tests {
 
     #[tokio::test]
     async fn allow_repeated_market_direction_is_a_leader_scoped_opt_out() {
-        // The market_direction_order_locks safety backstop is account-wide,
-        // but the opt-out is leader-scoped: leader 1 keeps the backstop on
-        // (second same-direction signal becomes a durable rejection), while
-        // leader 2 opts out (every repeated same-direction signal becomes
-        // a new pending intent). One batch exercises both leaders' policies
-        // in isolation, so the test cannot be fooled by a global flag or
-        // a leaky read.
-        //
-        // Why the assertion is shape-specific: leader 2's two same-direction
-        // events both become pending intents AND each event persists a
-        // copy_intents row, so the leader-2 count of pending == 2; leader
-        // 1's two same-direction events produce one pending + one
-        // market-direction-limited rejection, so leader 1's pending == 1
-        // and rejected == 1. The market_direction_order_locks table holds
-        // exactly one row per (account, condition, token, direction): for
-        // leader 1 that's 1 (the lock), for leader 2 that's 0 (no lock
-        // taken because of the opt-out). That last assertion is the one
-        // that catches the silent regression of the leader-scoping.
         let db = TestDb::new().await;
         seed_account_and_leader(&db).await;
         seed_two_leaders_with_repeat_policy(&db, false, true).await;
@@ -1141,11 +1172,17 @@ mod tests {
             .expect("leader 2 event re-tagging must succeed");
 
         // cursor starts at 0; planning 4 events.
-        let summary = plan_next_batch(&db, 1).await.expect("planning must succeed");
+        let summary = plan_next_batch(&db, 1)
+            .await
+            .expect("planning must succeed");
         assert_eq!(
             summary,
-            PlanSummary { processed: 4, pending: 3, rejected: 1 },
-            "leader 1: 1 pending + 1 rejected; leader 2: 2 pending (no backstop)",
+            PlanSummary {
+                processed: 4,
+                pending: 4,
+                rejected: 0
+            },
+            "leader 1: one runnable and one waiting; leader 2: both runnable",
         );
 
         // The pending rows must come from both leaders, not all from one.
@@ -1168,10 +1205,10 @@ mod tests {
         .fetch_one(&*db)
         .await
         .unwrap();
-        assert_eq!(leader_1_pending, 1, "leader 1: first event wins the lock");
+        assert_eq!(leader_1_pending, 2, "leader 1: first event wins the lock");
         assert_eq!(
-            leader_1_rejected, 1,
-            "leader 1: second same-direction signal must be rejected by the backstop",
+            leader_1_rejected, 0,
+            "leader 1: second signal waits for the first outcome",
         );
         assert_eq!(
             leader_2_pending, 2,
@@ -1193,6 +1230,13 @@ mod tests {
             lock_count, 1,
             "exactly one lock exists -- leader 1's first event; leader 2's opt-out took none",
         );
+        let waits: Vec<i64> = sqlx::query_scalar(
+            "SELECT i.leader_id FROM market_entry_waits w JOIN copy_intents i ON i.id=w.intent_id",
+        )
+        .fetch_all(&*db)
+        .await
+        .unwrap();
+        assert_eq!(waits, vec![1]);
         let _ = (l1_e1, l1_e2); // silence unused-bind warnings if any
     }
 
@@ -1626,4 +1670,9 @@ mod tests {
         assert_eq!(p.size_ratio.as_deref(), Some("0.2"));
     }
 
+    #[cfg(feature = "execute")]
+    mod entry_wait_tests {
+        use super::*;
+        include!("plan_market_wait_tests.rs");
+    }
 }

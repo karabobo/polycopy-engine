@@ -18,12 +18,19 @@ pub struct OrderId(pub String);
 
 /// Settlement evidence for a GTD order's complete matched quantity.
 /// Order status alone never establishes this evidence.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GtdSettlement {
     Unverified,
     Pending,
     Failed,
     Confirmed,
+    ConfirmedMembers(Vec<(String, Decimal)>),
+}
+
+impl GtdSettlement {
+    pub fn is_confirmed(&self) -> bool {
+        matches!(self, Self::Confirmed | Self::ConfirmedMembers(_))
+    }
 }
 
 /// Order lifecycle and matched exposure; settlement is a separate fact.

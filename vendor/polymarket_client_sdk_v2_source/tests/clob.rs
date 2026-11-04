@@ -1831,6 +1831,40 @@ mod authenticated {
     }
 
     #[tokio::test]
+    async fn post_ack_returns_without_settlement_resolution() -> anyhow::Result<()> {
+        let server = MockServer::start();
+        let client = create_authenticated(&server).await?;
+        ensure_requirements(&server, token_1(), TickSize::Hundredth);
+        let order_mock = server.mock(|when, then| {
+            when.method(POST).path("/order");
+            then.status(StatusCode::OK).json_body(json!({
+                "makingAmount":"1", "takingAmount":"2", "orderID":"synthetic-order",
+                "status":"matched", "success":true, "tradeIDs":["synthetic-trade"]
+            }));
+        });
+        let trades_mock = server.mock(|when, then| {
+            when.method(GET).path("/data/trades");
+            then.status(StatusCode::OK)
+                .json_body(trades_page(&[trade_json(
+                    "synthetic-trade",
+                    "MINED",
+                    "0x1111111111111111111111111111111111111111111111111111111111111111",
+                )]));
+        });
+        let signer = LocalSigner::from_str(PRIVATE_KEY)?.with_chain_id(Some(POLYGON));
+        let order = client.sign(&signer, SignableOrder::default()).await?;
+        let (response, timing) = client.post_order_ack_with_timing(order).await;
+        let response = response?;
+        assert!(!timing.resolve_requested);
+        assert!(response.transaction_hashes.is_empty());
+        assert_eq!(response.trade_ids, vec!["synthetic-trade"]);
+        assert!(timing.http.transport_started.is_some());
+        order_mock.assert_calls(1);
+        trades_mock.assert_calls(0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn post_order_timings_separate_post_from_trade_resolution() -> anyhow::Result<()> {
         let server = MockServer::start();
         let client = create_authenticated(&server).await?;

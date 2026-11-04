@@ -96,6 +96,18 @@ def notice_event(db, event_id, *, realtime=False, queued=False, status=None, rea
 
 
 class ExecutionSources(unittest.TestCase):
+    def test_zero_accounted_quantity_survives_database_projection(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        notice_event(db, 1, status="completed")
+        db.execute("INSERT INTO order_attempts (id,intent_id,attempt_number,envelope_json,status,requested_qty,accounted_filled_qty) VALUES (1,1,1,?, 'finalized','10','0')",
+                   (json.dumps({"order_type": "FAK"}),))
+        row = notify.intent_rows(db, 0, [])[0]
+        self.assertEqual(row["filled_qty"], "0")
+        self.assertEqual(notify.outcome_kind(row), "fak_unfilled")
+        row["filled_qty"] = None
+        self.assertEqual(notify.outcome_kind(row), "result_unknown")
+
     def test_real_rest_debug_payload_keeps_market_metadata_and_escaped_text(self):
         db = notification_db()
         self.addCleanup(db.close)
@@ -295,9 +307,9 @@ class Kinds(unittest.TestCase):
     def test_each_order_path_gets_its_own_card(self):
         self.assertEqual(notify.outcome_kind(intent()), "resting")
         self.assertEqual(notify.outcome_kind(intent(attempt_status="submitting")), "pending")
-        self.assertEqual(notify.outcome_kind(intent(status="completed", attempt_status="finalized")), "maker_filled")
+        self.assertEqual(notify.outcome_kind(intent(status="completed", attempt_status="finalized", filled_qty="10")), "maker_filled")
         self.assertEqual(
-            notify.outcome_kind(intent(status="completed", order_type="FAK", attempt_status="finalized")),
+            notify.outcome_kind(intent(status="completed", order_type="FAK", attempt_status="finalized", filled_qty="10")),
             "fak_filled",
         )
         self.assertEqual(
@@ -348,6 +360,50 @@ class Flow(unittest.TestCase):
         self.assertEqual(sender.titles()[-1], "挂单成交")
         self.assertEqual(state["watching"], [])
         self.assertEqual(state["rested"], [])
+
+    def test_market_wait_is_announced_once_then_expires_without_fill_claim(self):
+        sender, state = FakeSender(), {"intent_cursor": 0, "watching": []}
+        self.rows = [intent(status="pending", attempt_status="", order_type="", reason="waiting for prior market direction order")]
+        notify.process_intents(None, state, sender, {})
+        notify.process_intents(None, state, sender, {})
+        self.assertEqual(sender.titles(), ["等待前单结果 · 尚未下单"])
+        self.assertEqual(state["watching"], [1])
+        self.rows = [intent(status="cancelled", attempt_status="", order_type="", reason="market entry wait expired")]
+        notify.process_intents(None, state, sender, {})
+        self.assertEqual(state["watching"], [])
+        self.assertEqual(state["entry_waiting"], [])
+        self.assertIn("信号已过期", json.dumps(sender.sent[-1][2], ensure_ascii=False))
+
+    def test_fak_acceptance_is_not_silent_and_zero_fill_is_not_a_fill(self):
+        sender, state = FakeSender(), {"intent_cursor": 0, "watching": []}
+        self.rows = [intent(order_type="FAK")]
+        notify.process_intents(None, state, sender, {})
+        notify.process_intents(None, state, sender, {})
+        self.assertEqual(sender.titles(), ["FAK 已受理 · 等待结果确认"])
+        self.rows = [intent(order_type="FAK", status="completed", attempt_status="finalized", filled_qty="0")]
+        notify.process_intents(None, state, sender, {})
+        self.assertEqual(sender.titles()[-1], "FAK 已结束 · 未成交")
+        self.assertNotIn("花费", json.dumps(sender.sent[-1][2], ensure_ascii=False))
+        self.assertEqual(state["watching"], [])
+
+    def test_failed_pending_and_final_notifications_are_retried(self):
+        sender, state = FakeSender(), {"intent_cursor": 0, "watching": []}
+        original = sender.send
+        sender.send = lambda *args, **kwargs: False
+        self.rows = [intent(order_type="FAK")]
+        notify.process_intents(None, state, sender, {})
+        self.assertEqual(state["fak_pending"], [])
+        sender.send = original
+        notify.process_intents(None, state, sender, {})
+        self.assertEqual(len(sender.sent), 1)
+        self.rows = [intent(order_type="FAK", status="completed", attempt_status="finalized", filled_qty="2")]
+        sender.send = lambda *args, **kwargs: False
+        notify.process_intents(None, state, sender, {})
+        self.assertEqual(state["watching"], [1])
+        sender.send = original
+        notify.process_intents(None, state, sender, {})
+        self.assertEqual(sender.titles()[-1], "FAK 吃单跟单成交")
+        self.assertEqual(state["watching"], [])
 
     def test_account_refusal_is_visible_even_below_the_nearly_full_warning_mark(self):
         db = budget_db(cap="100")

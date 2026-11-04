@@ -297,6 +297,9 @@ pub struct MakerOrder {
     pub owner: ApiKey,
     /// Price of maker order
     pub price: Decimal,
+    /// Explicit maker side; older messages may omit it. Never infer from the taker.
+    #[serde(default)]
+    pub side: Option<Side>,
 }
 
 #[non_exhaustive]
@@ -311,6 +314,8 @@ pub enum TradeMessageType {
 #[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub enum TradeMessageStatus {
+    #[serde(alias = "matched_not_broadcasted", alias = "MATCHED_NOT_BROADCASTED")]
+    MatchedNotBroadcasted,
     #[serde(alias = "matched", alias = "MATCHED")]
     Matched,
     #[serde(alias = "mined", alias = "MINED")]
@@ -526,11 +531,11 @@ pub fn parse_if_interested(
                 }
 
                 serde_json::from_value(elem.clone())
-                    .inspect_err(|err| {
+                    .inspect_err(|_err| {
                         #[cfg(feature = "tracing")]
                         warn!(
                             event_type = %event_type,
-                            error = %err,
+                            error = %_err,
                             "Skipping unknown/invalid WS event in batch"
                         );
                     })

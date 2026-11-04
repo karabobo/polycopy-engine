@@ -220,6 +220,7 @@ pub(crate) fn mark_sell() {
 /// order reports its first attempt and its cumulative cost separately instead
 /// of as one number.
 pub(crate) fn submit_started() {
+    crate::venue::telemetry::checkpoint("submit_call");
     let _ = CURRENT.try_with(|cell| {
         let mut timing = cell.borrow_mut();
         timing.submit_attempts.push(Duration::ZERO);
@@ -228,6 +229,7 @@ pub(crate) fn submit_started() {
 }
 
 pub(crate) fn submit_replied() {
+    crate::venue::telemetry::checkpoint("submit_return");
     let _ = CURRENT.try_with(|cell| cell.borrow_mut().reply_at = Some(Utc::now()));
 }
 
@@ -287,19 +289,29 @@ pub fn line_without_observations(intent_id: i64) -> String {
     IntentTiming::default().line(intent_id, Duration::ZERO, None)
 }
 
-pub(crate) async fn instrument<T>(pool: &sqlx::SqlitePool, intent_id: i64, work: impl Future<Output = T>) -> T {
+pub(crate) async fn instrument<T>(
+    pool: &sqlx::SqlitePool,
+    intent_id: i64,
+    work: impl Future<Output = T>,
+) -> T {
     CURRENT.scope(RefCell::new(IntentTiming::default()), async {
         let start = Instant::now();
-        let (result, venue_trace) = crate::venue::telemetry::capture(work).await;
+        let (result, venue_trace) = crate::venue::telemetry::capture(async {
+            crate::venue::telemetry::checkpoint("execution_start");
+            let result = work.await;
+            crate::venue::telemetry::checkpoint("execution_end");
+            result
+        }).await;
         let total = start.elapsed();
         let dispatch = DISPATCH.try_with(|marks| *marks).ok();
         // Resolve diagnostic identity only after execution; never add a query
         // before submitting. Timing failure cannot change the intent outcome.
-        if CURRENT.with(|cell| {
+        let print_legacy = CURRENT.with(|cell| {
             let mut timing = cell.borrow_mut();
             timing.queue = dispatch.and_then(|d| d.market_acquired.checked_duration_since(d.guards_started));
             timing.side.is_some()
-        }) {
+        });
+        if print_legacy {
             let identity: Option<(String, i64)> = sqlx::query_as(
                 "SELECT e.canonical_event_key, i.account_id FROM leader_events e JOIN copy_intents i ON i.event_id = e.id WHERE i.id = ?",
             ).bind(intent_id).fetch_optional(pool).await.ok().flatten();
@@ -333,6 +345,12 @@ pub(crate) async fn instrument<T>(pool: &sqlx::SqlitePool, intent_id: i64, work:
                         index + 1, measurement.operation, measurement.elapsed_us);
                 }
             });
+        }
+        for measurement in &venue_trace {
+            let timestamp = measurement.monotonic_ns.map(|n|n.to_string()).unwrap_or_else(||"unavailable".into());
+            let fields = measurement.fields.iter().map(|(k,v)|format!("{k}={v}")).collect::<Vec<_>>().join(" ");
+            eprintln!("intent {intent_id} execution_boundary: scope={} process_epoch_ns={} stage={} monotonic_ns={} elapsed_us={} {fields}",
+                measurement.scope_id, measurement.process_epoch_ns, measurement.operation, timestamp, measurement.elapsed_us);
         }
         result
     }).await

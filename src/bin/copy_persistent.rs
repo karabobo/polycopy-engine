@@ -384,6 +384,13 @@ mod live {
             gate,
         );
 
+        let _user_feedback = polycopy_engine::copytrading::user_feedback::start(
+            pool.clone(),
+            config.account_id,
+            runner.registry(),
+            adapter.clone(),
+            runner.settings().max_gtd_queries,
+        );
         runner.run_with_observer(render).await
     }
 

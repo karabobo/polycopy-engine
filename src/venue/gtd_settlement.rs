@@ -26,7 +26,7 @@ pub(super) fn verify_order_trades(
         return GtdSettlement::Unverified;
     }
     let mut seen: HashMap<&str, &AccountTrade> = HashMap::new();
-    let mut members = HashSet::new();
+    let mut members = HashMap::new();
     let mut total = Decimal::ZERO;
     let mut pending = false;
     let mut failed = false;
@@ -55,7 +55,7 @@ pub(super) fn verify_order_trades(
         {
             return GtdSettlement::Unverified;
         }
-        members.insert(trade.trade_id.as_str());
+        members.insert(trade.trade_id.as_str(), fill.matched_amount);
         total += fill.matched_amount;
         match trade.status {
             AccountTradeStatus::Confirmed => {}
@@ -71,13 +71,23 @@ pub(super) fn verify_order_trades(
     if failed {
         return GtdSettlement::Failed;
     }
-    if expected != members || total != order.size_matched {
+    if expected.len() != members.len()
+        || !expected.iter().all(|id| members.contains_key(id))
+        || total != order.size_matched
+    {
         return GtdSettlement::Unverified;
     }
     if pending {
         GtdSettlement::Pending
-    } else {
+    } else if members.is_empty() {
         GtdSettlement::Confirmed
+    } else {
+        let mut members: Vec<_> = members
+            .into_iter()
+            .map(|(id, qty)| (id.to_owned(), qty))
+            .collect();
+        members.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        GtdSettlement::ConfirmedMembers(members)
     }
 }
 
@@ -127,7 +137,7 @@ mod tests {
         let b = trade("b", 2, AccountTradeStatus::Confirmed);
         assert_eq!(
             verify_order_trades(&order(), &[a.clone(), b, a]),
-            GtdSettlement::Confirmed
+            GtdSettlement::ConfirmedMembers(vec![("a".into(), 3.into()), ("b".into(), 2.into())])
         );
     }
     #[test]

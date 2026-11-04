@@ -13,10 +13,9 @@
 //! flight, without ever letting dependent work (same token, or same
 //! same-market lot group) overlap.
 //!
-//! Every enhanced-mode test needs the account to hold shared-funding
-//! authority: the shared ledger is what makes several independent operations
-//! safe to fund at once, so an account without it keeps the legacy lane
-//! scheduling whatever the capacity says.
+//! Enhanced mode requires atomic cash admission. The original PERF-03 tests
+//! enroll shared funding; EXEC-09 E also covers the existing venue cash cache.
+//! Accounts with neither authority keep legacy lane scheduling.
 //!
 //! Test groups:
 //!
@@ -321,7 +320,7 @@ async fn a01_an_account_without_shared_funding_authority_keeps_the_legacy_schedu
     assert_eq!(
         log.max_live_submits.load(Ordering::SeqCst),
         1,
-        "an account without shared-funding authority keeps one operation per shard"
+        "an account without shared funding or a cash cache keeps one operation per shard"
     );
 }
 
@@ -1432,4 +1431,130 @@ async fn harness_an_idle_run_reports_no_submits() {
     assert_eq!(log.submit_count(), 0);
     let counter: AtomicUsize = AtomicUsize::new(0);
     assert_eq!(counter.load(Ordering::SeqCst), 0);
+}
+
+// Cash-cache authority uses the configured cap without changing persisted lanes.
+#[tokio::test]
+async fn e_cash_cache_independent_submissions_use_configured_capacity() {
+    use polycopy_engine::copytrading::venue_cash_cache;
+    let pool = common::open_temp_db("e-cache-capacity").await;
+    seed_account_and_schedule(&pool, 1).await;
+    sqlx::query("UPDATE accounts SET venue_cash_cache_enabled=1 WHERE id=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let request = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .unwrap();
+    venue_cash_cache::adopt_snapshot(
+        &pool,
+        1,
+        &request,
+        dec("1000"),
+        dec("1000"),
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    .unwrap();
+    for (token, condition) in [
+        ("900001", "market-a"),
+        ("900002", "market-b"),
+        ("900003", "market-c"),
+    ] {
+        seed_intent_in_condition(&pool, token, Side::Buy, "10", "0.50", token, condition).await;
+    }
+    let (venue, log, gates) = gated_venue(&["900001", "900002", "900003"]);
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_max_inflight_orders(2),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    let handle = tokio::spawn(async move { runner.run_rounds(4).await });
+    let overlapping = tokio::time::timeout(Duration::from_secs(3), async {
+        while log.submit_arrivals.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let before_release = log.submit_arrivals.load(Ordering::SeqCst);
+    for gate in gates.values() {
+        gate.add_permits(10);
+    }
+    handle.await.unwrap().unwrap();
+    assert!(
+        overlapping,
+        "cash cache must admit two independent submissions before either reply"
+    );
+    assert_eq!(before_release, 2, "third submission must wait for capacity");
+    assert_eq!(log.max_live_submits.load(Ordering::SeqCst), 2);
+    assert_eq!(log.strict_balance_reads.load(Ordering::SeqCst), 0);
+    let lanes: i64 = sqlx::query_scalar("SELECT lane_count FROM execution_schedule WHERE id=1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(lanes, 1);
+}
+
+#[tokio::test]
+async fn e_cash_cache_concurrent_fixed_buys_cannot_spend_the_same_balance() {
+    use polycopy_engine::copytrading::venue_cash_cache;
+    let pool = common::open_temp_db("e-cache-race").await;
+    seed_account_and_schedule(&pool, 1).await;
+    common::set_fixed_share_policy(&pool, "10").await;
+    sqlx::query("UPDATE accounts SET venue_cash_cache_enabled=1 WHERE id=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let request = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .unwrap();
+    venue_cash_cache::adopt_snapshot(
+        &pool,
+        1,
+        &request,
+        dec("6"),
+        dec("6"),
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    .unwrap();
+    for (token, condition) in [("900001", "market-a"), ("900002", "market-b")] {
+        seed_intent_in_condition(&pool, token, Side::Buy, "10", "0.50", token, condition).await;
+    }
+    let (venue, log, gates) = gated_venue(&["900001", "900002"]);
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_max_inflight_orders(2),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    let handle = tokio::spawn(async move { runner.run_rounds(4).await });
+    let started = tokio::time::timeout(Duration::from_secs(3), async {
+        while log.submit_arrivals.load(Ordering::SeqCst) < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let concurrent_arrivals = log.submit_arrivals.load(Ordering::SeqCst);
+    for gate in gates.values() {
+        gate.add_permits(10);
+    }
+    handle.await.unwrap().unwrap();
+    assert!(started.is_ok());
+    assert_eq!(concurrent_arrivals, 1);
+    assert_eq!(log.submit_arrivals.load(Ordering::SeqCst), 1);
+    assert_eq!(log.strict_balance_reads.load(Ordering::SeqCst), 0);
+    let reservations: Vec<String> = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(reservations.iter().all(|q| dec(q) == dec("0")));
 }

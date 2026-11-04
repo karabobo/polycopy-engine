@@ -4669,6 +4669,7 @@ async fn an_explicit_initial_fak_no_match_goes_directly_to_post_only_gtd() {
     assert!(gtd.post_only);
     assert!(gtd.expires_at.is_some());
     venue.set_order_status("LIVE");
+    venue.with_size_matched(Decimal::ZERO);
     assert_eq!(
         execute_one_intent(
             &db,
@@ -6901,7 +6902,7 @@ async fn delayed_fak_allows_finality_after_thirty_minute_evidence_window() {
 }
 
 #[tokio::test]
-async fn delayed_fak_zero_settlement_releases_reservation_once_without_gtd() {
+async fn expired_delayed_fak_zero_settlement_releases_reservation_once_without_gtd() {
     let db = TestDb::new().await;
     seed_account_and_schedule(&db).await;
     seed_leader(&db, 1).await;
@@ -6923,13 +6924,18 @@ async fn delayed_fak_zero_settlement_releases_reservation_once_without_gtd() {
         OrderReceipt::from_fak_buy_shares(Decimal::from(5), Decimal::from(5), Decimal::ZERO)
             .unwrap(),
     )));
+    sqlx::query(
+        "UPDATE copy_intents SET decision_deadline_at='2000-01-01T00:00:00.000Z' WHERE id=?",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let result = delayed_fak::fetch(&db, &venue, id).await.unwrap().unwrap();
     let replay = delayed_fak::fetch(&db, &venue, id).await.unwrap().unwrap();
     assert_eq!(
         delayed_fak::apply(&db, result, Utc::now()).await.unwrap(),
-        OrchestrateOutcome::Filled {
-            filled_qty: Decimal::ZERO
-        }
+        OrchestrateOutcome::Expired
     );
     assert_eq!(
         delayed_fak::apply(&db, replay, Utc::now()).await.unwrap(),
@@ -7065,3 +7071,9 @@ async fn market_slot_gtd_zero_retains_shared_hold_until_evidence_retires_it() {
             .unwrap()
     );
 }
+
+#[path = "feedback_tests.rs"]
+mod feedback_tests;
+
+#[path = "continuation_tests.rs"]
+mod continuation_tests;

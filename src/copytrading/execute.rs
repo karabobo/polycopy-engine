@@ -160,7 +160,7 @@ pub async fn claim_or_resume_intent(
     let claimed: Option<IntentRow> = sqlx::query_as(
         "UPDATE copy_intents SET status = 'in_progress', \
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
-         WHERE id = ? AND status = 'pending' \
+         WHERE id = ? AND status = 'pending' AND NOT EXISTS(SELECT 1 FROM market_entry_waits w WHERE w.intent_id=copy_intents.id) \
          RETURNING account_id, leader_id, token_id, side, decision_deadline_at, \
          planned_qty, planned_price, planned_notional_usdc",
     )
@@ -2042,6 +2042,7 @@ pub async fn cancel_expired_never_submitted_intent(
         "SELECT EXISTS(SELECT 1 FROM copy_intents i WHERE i.id = ? AND i.status = 'in_progress' \
          AND i.decision_deadline_at IS NOT NULL AND i.decision_deadline_at <= ? \
          AND NOT EXISTS(SELECT 1 FROM order_attempts a WHERE a.intent_id = i.id \
+            AND NOT (a.status='finalized' AND a.filled_qty='0' AND a.accounted_filled_qty='0' AND EXISTS(SELECT 1 FROM fak_gtd_continuations c WHERE c.fak_attempt_id=a.id)) \
             AND (a.status IN ('submitting', 'uncertain', 'accepted', 'finalized') \
                  OR a.submission_started_at IS NOT NULL)))",
     )
@@ -2050,7 +2051,11 @@ pub async fn cancel_expired_never_submitted_intent(
     .fetch_one(&mut *tx)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    if eligible == 0 {
+    if eligible == 0
+        || !super::orchestrate::continuation::zero_still_valid(&mut tx, intent_id)
+            .await
+            .map_err(ExecuteError::Database)?
+    {
         tx.rollback()
             .await
             .map_err(|error| ExecuteError::Database(error.to_string()))?;
@@ -2102,6 +2107,7 @@ pub async fn sweep_expired_never_submitted_intents(
         "SELECT i.id FROM copy_intents i WHERE i.account_id = ? AND i.status = 'in_progress' \
          AND i.decision_deadline_at IS NOT NULL AND i.decision_deadline_at <= ? \
          AND NOT EXISTS(SELECT 1 FROM order_attempts a WHERE a.intent_id = i.id \
+            AND NOT (a.status='finalized' AND a.filled_qty='0' AND a.accounted_filled_qty='0' AND EXISTS(SELECT 1 FROM fak_gtd_continuations c WHERE c.fak_attempt_id=a.id)) \
             AND (a.status IN ('submitting', 'uncertain', 'accepted', 'finalized') \
                  OR a.submission_started_at IS NOT NULL))",
     )
@@ -2214,7 +2220,17 @@ pub async fn finalize_receipt(
     attempt_id: i64,
     receipt: &OrderReceipt,
 ) -> Result<(), ExecuteError> {
-    finalize_receipt_transaction(pool, intent_id, attempt_id, receipt, false).await
+    finalize_receipt_transaction(pool, intent_id, attempt_id, receipt, None, false).await
+}
+
+pub(crate) async fn finalize_gtd_receipt(
+    pool: &SqlitePool,
+    intent_id: i64,
+    attempt_id: i64,
+    receipt: &OrderReceipt,
+    settlement: &crate::venue::types::GtdSettlement,
+) -> Result<(), ExecuteError> {
+    finalize_receipt_transaction(pool, intent_id, attempt_id, receipt, Some(settlement), false).await
 }
 
 async fn finalize_receipt_transaction(
@@ -2222,14 +2238,21 @@ async fn finalize_receipt_transaction(
     intent_id: i64,
     attempt_id: i64,
     receipt: &OrderReceipt,
+    gtd_settlement: Option<&crate::venue::types::GtdSettlement>,
     fail_before_commit: bool,
 ) -> Result<(), ExecuteError> {
+    let started = std::time::Instant::now();
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
 
-    finalize_receipt_with_conn(&mut tx, intent_id, attempt_id, receipt).await?;
+    let acquired = std::time::Instant::now();
+    if let Some(settlement) = gtd_settlement {
+        finalize_gtd_receipt_with_conn(&mut tx, intent_id, attempt_id, receipt, settlement).await?;
+    } else {
+        finalize_receipt_with_conn(&mut tx, intent_id, attempt_id, receipt).await?;
+    }
 
     let updated = sqlx::query(
         "UPDATE order_attempts SET status = 'finalized', \
@@ -2255,9 +2278,24 @@ async fn finalize_receipt_transaction(
         ));
     }
 
+    let committing = std::time::Instant::now();
     tx.commit()
         .await
-        .map_err(|error| ExecuteError::Database(error.to_string()))
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    crate::venue::telemetry::record(
+        "settlement_commit",
+        started.elapsed(),
+        &[
+            ("attempt_id", attempt_id as u128),
+            ("db_wait_us", acquired.duration_since(started).as_micros()),
+            (
+                "db_apply_us",
+                committing.duration_since(acquired).as_micros(),
+            ),
+            ("db_commit_us", committing.elapsed().as_micros()),
+        ],
+    );
+    Ok(())
 }
 
 /// Transaction-aware variant used by operator recovery so restoring a budget
@@ -2272,7 +2310,7 @@ pub async fn finalize_receipt_replay(
     attempt_id: i64,
     receipt: &OrderReceipt,
 ) -> Result<(), ExecuteError> {
-    finalize_receipt_transaction(pool, intent_id, attempt_id, receipt, false).await
+    finalize_receipt_transaction(pool, intent_id, attempt_id, receipt, None, false).await
 }
 
 pub(crate) async fn finalize_receipt_with_conn(
@@ -2281,6 +2319,60 @@ pub(crate) async fn finalize_receipt_with_conn(
     attempt_id: i64,
     receipt: &OrderReceipt,
 ) -> Result<(), ExecuteError> {
+    if !super::user_feedback::verify_settled_quantity(
+        conn,
+        attempt_id,
+        receipt.filled_qty(),
+        receipt.remaining_qty() == Decimal::ZERO,
+    )
+    .await
+    .map_err(ExecuteError::Database)?
+    {
+        return Err(ExecuteError::SettlementPending);
+    }
+    record_confirmed_receipt(conn, intent_id, attempt_id, receipt).await
+}
+
+pub(crate) async fn finalize_gtd_receipt_with_conn(
+    conn: &mut sqlx::SqliteConnection,
+    intent_id: i64,
+    attempt_id: i64,
+    receipt: &OrderReceipt,
+    settlement: &crate::venue::types::GtdSettlement,
+) -> Result<(), ExecuteError> {
+    if !super::user_feedback::verify_gtd_members(conn, attempt_id, receipt.filled_qty(), settlement)
+        .await
+        .map_err(ExecuteError::Database)?
+    {
+        return Err(ExecuteError::SettlementPending);
+    }
+    record_confirmed_receipt(conn, intent_id, attempt_id, receipt).await
+}
+
+async fn record_confirmed_receipt(
+    conn: &mut sqlx::SqliteConnection,
+    intent_id: i64,
+    attempt_id: i64,
+    receipt: &OrderReceipt,
+) -> Result<(), ExecuteError> {
+    super::feedback::record_with_conn(
+        conn,
+        intent_id,
+        attempt_id,
+        "settlement",
+        super::feedback::Feedback {
+            execution: if receipt.remaining_qty() > Decimal::ZERO {
+                super::feedback::ExecutionState::Matched
+            } else {
+                super::feedback::ExecutionState::Closed
+            },
+            matched_qty: Some(receipt.filled_qty()),
+            confirmed_qty: Some(receipt.filled_qty()),
+            principal: receipt.executed_principal(),
+        },
+    )
+    .await
+    .map_err(ExecuteError::Database)?;
 
     let row: (i64, i64, String, String, String) = sqlx::query_as(
         "SELECT ci.account_id, ci.leader_id, ci.token_id, ci.side, oa.accounted_filled_qty FROM copy_intents ci JOIN order_attempts oa ON oa.id = ? AND oa.intent_id=ci.id WHERE ci.id = ?",
@@ -2399,10 +2491,11 @@ pub(crate) async fn finalize_receipt_with_conn(
         "completed"
     };
     sqlx::query(
-        "UPDATE copy_intents SET status = ?, reserved_qty = '0', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND NOT EXISTS (SELECT 1 FROM order_attempts newer WHERE newer.intent_id=copy_intents.id AND newer.id>?) AND NOT EXISTS (SELECT 1 FROM post_only_repricing p WHERE p.intent_id=copy_intents.id AND p.phase='ready' AND p.cancel_attempt_id=?)",
+        "UPDATE copy_intents SET status = ?, reserved_qty = '0', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND NOT EXISTS (SELECT 1 FROM order_attempts newer WHERE newer.intent_id=copy_intents.id AND newer.id>?) AND NOT EXISTS (SELECT 1 FROM post_only_repricing p WHERE p.intent_id=copy_intents.id AND p.phase='ready' AND p.cancel_attempt_id=?) AND NOT EXISTS(SELECT 1 FROM fak_gtd_continuations c WHERE c.intent_id=copy_intents.id AND c.fak_attempt_id=?)",
     )
     .bind(intent_status)
     .bind(intent_id)
+    .bind(attempt_id)
     .bind(attempt_id)
     .bind(attempt_id)
     .execute(&mut *conn)
@@ -2414,6 +2507,7 @@ pub(crate) async fn finalize_receipt_with_conn(
 
 #[derive(Debug)]
 pub enum ExecuteError {
+    SettlementPending,
     Database(String),
     Submission(String),
     InvalidSide,
@@ -2424,6 +2518,9 @@ pub enum ExecuteError {
 impl fmt::Display for ExecuteError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SettlementPending => {
+                write!(formatter, "settlement query trails durable user feedback")
+            }
             Self::Database(error) => write!(formatter, "database error: {error}"),
             Self::Submission(error) => write!(formatter, "submission error: {error}"),
             Self::InvalidSide => write!(formatter, "invalid side stored on copy_intents"),
@@ -4182,7 +4279,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            finalize_receipt_transaction(&db, id, attempt, &receipt, true)
+            finalize_receipt_transaction(&db, id, attempt, &receipt, None, true)
                 .await
                 .is_err()
         );
@@ -4246,7 +4343,7 @@ mod tests {
             .await
             .unwrap();
 
-        let error = finalize_receipt_transaction(&db, intent, attempt_id, &receipt, true)
+        let error = finalize_receipt_transaction(&db, intent, attempt_id, &receipt, None, true)
             .await
             .expect_err("injected pre-commit failure");
         assert!(error.to_string().contains("injected pre-commit failure"));

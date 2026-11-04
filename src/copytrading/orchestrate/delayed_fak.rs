@@ -1,4 +1,4 @@
-//! Accepted FAK orders are polled without re-entering submission or fallback.
+//! Poll accepted FAKs; proved zero-fill records a durable GTD continuation.
 use super::*;
 
 const SETTLEMENT_WAIT: chrono::Duration = chrono::Duration::minutes(45);
@@ -112,13 +112,57 @@ pub(crate) async fn apply(
         .await
         .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e.to_string())))?;
     if let Ok(Some(receipt)) = fetched.observation {
-        finalize_receipt(pool, fetched.intent_id, attempt.id, &receipt).await?;
+        match continuation::record_zero(pool, fetched.intent_id, attempt.id, &receipt, now).await {
+            Ok(Some(outcome)) => return Ok(outcome),
+            Err(ExecuteError::SettlementPending) => {
+                return settlement_wait(
+                    pool,
+                    fetched.intent_id,
+                    attempt.id,
+                    submitted.as_deref(),
+                    now,
+                )
+                .await
+            }
+            Ok(None) => {}
+            Err(error) => return Err(error.into()),
+        }
+        match finalize_receipt(pool, fetched.intent_id, attempt.id, &receipt).await {
+            Err(ExecuteError::SettlementPending) => {
+                return settlement_wait(
+                    pool,
+                    fetched.intent_id,
+                    attempt.id,
+                    submitted.as_deref(),
+                    now,
+                )
+                .await
+            }
+            result => result?,
+        }
         return Ok(OrchestrateOutcome::Filled {
             filled_qty: receipt.filled_qty(),
         });
     }
+    settlement_wait(
+        pool,
+        fetched.intent_id,
+        attempt.id,
+        submitted.as_deref(),
+        now,
+    )
+    .await
+}
+
+async fn settlement_wait(
+    pool: &SqlitePool,
+    intent: i64,
+    attempt: i64,
+    submitted: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<OrchestrateOutcome, OrchestrateError> {
     let within_wait = submitted
-        .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
         .is_some_and(|started| {
             now >= started && now.signed_duration_since(started) < SETTLEMENT_WAIT
         });
@@ -127,8 +171,8 @@ pub(crate) async fn apply(
     }
     open_reconciliation_case(
         pool,
-        fetched.intent_id,
-        Some(attempt.id),
+        intent,
+        Some(attempt),
         "unknown_submission",
         "accepted FAK has no confirmed terminal receipt after settlement wait",
     )

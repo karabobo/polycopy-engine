@@ -37,7 +37,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore};
 
 /// `(account_id, token_id)`. Execution and accounting for one token are
 /// serialized regardless of leader, shard or lane.
@@ -54,16 +54,47 @@ type MarketGuards = BTreeMap<MarketResource, Arc<AsyncMutex<()>>>;
 /// One instance per engine process, shared by every lane and by the poll
 /// scheduler. Cloning an `Arc<ExecutionRegistry>` is the intended way to give
 /// a worker access to it.
-#[derive(Default)]
 pub struct ExecutionRegistry {
     intents: Mutex<HashSet<i64>>,
     tokens: Mutex<TokenGuards>,
     markets: Mutex<MarketGuards>,
+    ledger_changed: Notify,
+    queries: Arc<Semaphore>,
+}
+
+impl Default for ExecutionRegistry {
+    fn default() -> Self {
+        Self::with_query_limit(2)
+    }
 }
 
 impl ExecutionRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_query_limit(limit: usize) -> Self {
+        Self {
+            intents: Mutex::default(),
+            tokens: Mutex::default(),
+            markets: Mutex::default(),
+            ledger_changed: Notify::new(),
+            queries: Arc::new(Semaphore::new(limit.max(1))),
+        }
+    }
+
+    /// Only a hint: the dispatcher re-reads committed state and admission gates.
+    pub fn notify_committed(&self) {
+        self.ledger_changed.notify_one();
+    }
+
+    pub async fn wait_for_commit(&self) {
+        self.ledger_changed.notified().await;
+    }
+
+    /// One budget shared by periodic polling and authenticated feedback repair.
+    pub fn try_claim_query(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.queries).try_acquire_owned().ok()
     }
 
     /// Takes exclusive in-flight ownership of `intent_id`.
@@ -73,7 +104,10 @@ impl ExecutionRegistry {
     /// hot execution of the same intent. The caller must not treat that as an
     /// error: the work is already under way and is in the ledger.
     pub fn try_claim_intent(self: &Arc<Self>, intent_id: i64) -> Option<IntentOwner> {
-        let mut intents = self.intents.lock().unwrap_or_else(|error| error.into_inner());
+        let mut intents = self
+            .intents
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if !intents.insert(intent_id) {
             return None;
         }
@@ -81,13 +115,17 @@ impl ExecutionRegistry {
         Some(IntentOwner {
             intent_id,
             registry: Arc::clone(self),
+            changed: false,
         })
     }
 
     /// Releases ownership without waiting for the owner's future to finish.
     /// Used only on an explicit hand-off, never as a normal path.
     pub fn release_intent(&self, intent_id: i64) {
-        let mut intents = self.intents.lock().unwrap_or_else(|error| error.into_inner());
+        let mut intents = self
+            .intents
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         intents.remove(&intent_id);
     }
 
@@ -102,7 +140,10 @@ impl ExecutionRegistry {
     /// `Arc<AsyncMutex>` is returned to every caller, so the map grows with
     /// distinct tokens, not with the number of workers.
     pub fn token_guard(&self, account_id: i64, token_id: &str) -> Arc<AsyncMutex<()>> {
-        let mut tokens = self.tokens.lock().unwrap_or_else(|error| error.into_inner());
+        let mut tokens = self
+            .tokens
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         Arc::clone(
             tokens
                 .entry((account_id, token_id.to_owned()))
@@ -134,9 +175,15 @@ impl ExecutionRegistry {
 pub struct IntentOwner {
     intent_id: i64,
     registry: Arc<ExecutionRegistry>,
+    changed: bool,
 }
 
 impl IntentOwner {
+    /// Set after a successful ledger transaction. Wake after ownership releases.
+    pub fn committed(&mut self) {
+        self.changed = true;
+    }
+
     pub fn intent_id(&self) -> i64 {
         self.intent_id
     }
@@ -145,6 +192,9 @@ impl IntentOwner {
 impl Drop for IntentOwner {
     fn drop(&mut self) {
         self.registry.release_intent(self.intent_id);
+        if self.changed {
+            self.registry.notify_committed();
+        }
     }
 }
 
@@ -157,6 +207,50 @@ impl std::fmt::Debug for IntentOwner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn e_commit_wakes_after_owner_release_and_uncommitted_work_is_silent() {
+        let registry = Arc::new(ExecutionRegistry::new());
+        {
+            let _owner = registry.try_claim_intent(1).unwrap();
+        }
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            registry.wait_for_commit()
+        )
+        .await
+        .is_err());
+        let mut owner = registry.try_claim_intent(1).unwrap();
+        owner.committed();
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            registry.wait_for_commit()
+        )
+        .await
+        .is_err());
+        drop(owner);
+        // The hint survives until a waiter arrives, including scheduler busy time.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            registry.wait_for_commit(),
+        )
+        .await
+        .unwrap();
+        assert!(!registry.owns_intent(1));
+    }
+
+    #[test]
+    fn e_background_query_permits_are_shared_and_returned_on_drop() {
+        let registry = Arc::new(ExecutionRegistry::with_query_limit(2));
+        let poll = registry.try_claim_query().unwrap();
+        let repair = Arc::clone(&registry).try_claim_query().unwrap();
+        assert!(registry.try_claim_query().is_none());
+        drop(poll);
+        let next = registry.try_claim_query().unwrap();
+        assert!(registry.try_claim_query().is_none());
+        drop((repair, next));
+        assert!(registry.try_claim_query().is_some());
+    }
 
     #[test]
     fn a_second_claimant_of_a_live_intent_is_refused() {
@@ -177,7 +271,10 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &other_token));
         let market = registry.market_guard(1, 1, "0xcond");
         assert!(Arc::ptr_eq(&market, &registry.market_guard(1, 1, "0xcond")));
-        assert!(!Arc::ptr_eq(&market, &registry.market_guard(1, 2, "0xcond")));
+        assert!(!Arc::ptr_eq(
+            &market,
+            &registry.market_guard(1, 2, "0xcond")
+        ));
     }
 
     #[tokio::test]

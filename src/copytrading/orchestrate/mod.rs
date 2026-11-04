@@ -2,12 +2,13 @@
 //! claim/size/prepare/submit primitives. Tests use fakes; they never contact
 //! the venue.
 
-pub(crate) mod post_only_repricing;
+pub(crate) mod continuation;
 pub(crate) mod delayed_fak;
 mod gtd_eligibility;
+pub(crate) mod post_only_repricing;
 
-use chrono::{DateTime, Utc};
 use crate::copytrading::book_observation::{observe_book, BookObservation};
+use chrono::{DateTime, Utc};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use crate::copytrading::gate::SupervisorGate;
@@ -20,7 +21,7 @@ use crate::copytrading::VenueOrderState;
 use crate::{
     copytrading::{
         execute::{
-            cancel_expired_intent, claim_or_resume_intent, finalize_receipt, next_attempt_number,
+            cancel_expired_intent, claim_or_resume_intent, finalize_gtd_receipt, finalize_receipt, next_attempt_number,
             open_reconciliation_case as open_execute_case, reject_pre_submit_intent,
             reprice_fixed_share_buy_after_no_fak, size_and_reserve, ClaimedIntent, ExecuteError,
             SizedDecision, SizingOutcome,
@@ -399,11 +400,10 @@ pub async fn list_runnable_intents_by_phase(
     .await
     .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
     let all_polls: Vec<i64> = candidates.iter().map(|row| row.0).collect();
-    let work = list_runnable_intents(pool, account_id)
-        .await?
-        .into_iter()
-        .filter(|id| !all_polls.contains(id))
-        .collect();
+    let blocked = super::execution_dependencies::blocked_for_account(pool, account_id)
+        .await.map_err(ExecuteError::Database)?;
+    let work = list_runnable_intents(pool, account_id).await?.into_iter()
+        .filter(|id| !all_polls.contains(id) && !blocked.contains(id)).collect();
     let now = Utc::now();
     let polls = candidates
         .into_iter()
@@ -419,9 +419,12 @@ pub async fn list_runnable_intents(
     pool: &SqlitePool,
     account_id: i64,
 ) -> Result<Vec<i64>, OrchestrateError> {
+    super::market_slots::refresh_waiters(pool, account_id)
+        .await
+        .map_err(ExecuteError::Database)?;
     sqlx::query_scalar(
         "SELECT ci.id FROM copy_intents ci \
-         WHERE ci.account_id = ? AND ci.status IN ('pending', 'in_progress') \
+         WHERE ci.account_id = ? AND ci.status IN ('pending', 'in_progress') AND NOT EXISTS(SELECT 1 FROM market_entry_waits w WHERE w.intent_id=ci.id) \
            AND NOT EXISTS ( \
                SELECT 1 FROM copy_intents blocked \
                WHERE blocked.account_id = ci.account_id \
@@ -560,15 +563,22 @@ pub async fn apply_gtd_status(
     // re-query it before its cooldown has elapsed. The apply half is the
     // authoritative point: a fetch that the orchestrator drops (e.g. on
     // attempt-identity mismatch) does not deserve a cooldown credit.
-    sqlx::query(
-        "UPDATE order_attempts SET last_polled_at = ? WHERE id = ?",
-    )
-    .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-    .bind(attempt.id)
-    .execute(pool)
-    .await
-    .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+    record_gtd_poll(pool, attempt.id, now).await?;
     poll_resting_gtd(pool, fetched, attempt, now).await
+}
+
+async fn record_gtd_poll(
+    pool: &SqlitePool,
+    attempt: i64,
+    now: DateTime<Utc>,
+) -> Result<(), OrchestrateError> {
+    sqlx::query("UPDATE order_attempts SET last_polled_at = ? WHERE id = ?")
+        .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .bind(attempt)
+        .execute(pool)
+        .await
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -909,9 +919,21 @@ where
     H: StrictTradeHistoryReader,
     M: SubmitAttemptMarker,
 {
-    super::timing::instrument(pool, intent_id, execute_instrumented_intent(
-        pool, balance_reader, execution, envelopes, trade_history, marker, intent_id, now,
-    )).await
+    super::timing::instrument(
+        pool,
+        intent_id,
+        Box::pin(execute_instrumented_intent(
+            pool,
+            balance_reader,
+            execution,
+            envelopes,
+            trade_history,
+            marker,
+            intent_id,
+            now,
+        )),
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -936,6 +958,18 @@ where
         return Ok(OrchestrateOutcome::Blocked(
             "account/token needs reconciliation",
         ));
+    }
+
+    let waiting: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM market_entry_waits WHERE intent_id=?)")
+            .bind(intent_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| ExecuteError::Database(e.to_string()))?;
+    if waiting || super::execution_dependencies::waiting(pool, intent_id)
+        .await.map_err(ExecuteError::Database)? {
+        crate::venue::telemetry::checkpoint("execution_dependency_wait");
+        return Ok(OrchestrateOutcome::NotAdmitted);
     }
 
     let account: i64 = sqlx::query_scalar("SELECT account_id FROM copy_intents WHERE id=?")
@@ -1022,6 +1056,17 @@ where
             return Ok(OrchestrateOutcome::NotAdmitted);
         }
         SizingOutcome::Rejected(reason) => {
+            if matches!(reason,
+                "same-market balancing buy budget exceeds available collateral"
+                | "fixed tier buy budget exceeds available collateral"
+                | "fixed tier buy principal plus fee exceeds available collateral"
+                | "size_ratio buy budget exceeds available collateral"
+                | "fixed-share buy budget exceeds available collateral"
+                | "concurrent reservations consumed the available collateral") && super::execution_dependencies::cash_may_be_released(pool, claimed.intent_id)
+                .await.map_err(ExecuteError::Database)? {
+                crate::venue::telemetry::checkpoint("pending_cash_wait");
+                return Ok(OrchestrateOutcome::NotAdmitted);
+            }
             reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
             return Ok(OrchestrateOutcome::Rejected);
         }
@@ -1156,6 +1201,28 @@ where
     H: StrictTradeHistoryReader,
     M: SubmitAttemptMarker,
 {
+    if attempt.envelope.order_type == "FAK"
+        && attempt.status == "finalized"
+        && continuation::scheduled(pool, claimed.intent_id).await?
+    {
+        if !super::shared_funding::admission_open(pool, claimed.account_id)
+            .await
+            .map_err(ExecuteError::Database)?
+        {
+            return Ok(OrchestrateOutcome::NotAdmitted);
+        }
+        return submit_post_only_gtd_after_initial_no_fak(
+            pool,
+            balance_reader,
+            execution,
+            envelopes,
+            marker,
+            claimed,
+            now,
+            None,
+        )
+        .await;
+    }
     if attempt.envelope.order_type == "FAK" && attempt.status == "accepted" {
         return match delayed_fak::fetch(pool, execution, claimed.intent_id).await? {
             Some(fetched) => delayed_fak::apply(pool, fetched, now).await,
@@ -1278,20 +1345,46 @@ async fn defer_unsettled_gtd(
     now: DateTime<Utc>,
 ) -> Result<Option<OrchestrateOutcome>, OrchestrateError> {
     use crate::venue::types::GtdSettlement;
-    if state.gtd_settlement == GtdSettlement::Confirmed {
+    if state.gtd_settlement.is_confirmed() {
         return Ok(None);
     }
-    let retry_until = attempt.envelope.expires_at.as_deref()
+    gtd_settlement_wait(
+        pool,
+        intent_id,
+        attempt,
+        now,
+        state.gtd_settlement == GtdSettlement::Failed,
+    )
+    .await
+    .map(Some)
+}
+
+async fn gtd_settlement_wait(
+    pool: &SqlitePool,
+    intent_id: i64,
+    attempt: &AttemptRow,
+    now: DateTime<Utc>,
+    failed: bool,
+) -> Result<OrchestrateOutcome, OrchestrateError> {
+    let retry_until = attempt
+        .envelope
+        .expires_at
+        .as_deref()
         .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
         .and_then(|expiry| expiry.checked_add_signed(chrono::Duration::minutes(5)));
-    if state.gtd_settlement != GtdSettlement::Failed
-        && retry_until.is_some_and(|deadline| now < deadline)
-    {
-        return Ok(Some(OrchestrateOutcome::Resting));
+    if !failed && retry_until.is_some_and(|deadline| now < deadline) {
+        return Ok(OrchestrateOutcome::Resting);
     }
-    mark_attempt_gtd_lookup_failed(pool, intent_id, attempt.id,
-        "GTD matched quantity lacks complete confirmed settlement; preserve obligations").await?;
-    Ok(Some(OrchestrateOutcome::NeedsReconcile("GTD settlement unresolved")))
+    mark_attempt_gtd_lookup_failed(
+        pool,
+        intent_id,
+        attempt.id,
+        "GTD matched quantity lacks complete confirmed settlement; preserve obligations",
+    )
+    .await?;
+    Ok(OrchestrateOutcome::NeedsReconcile(
+        "GTD settlement unresolved",
+    ))
 }
 
 async fn poll_resting_gtd(
@@ -1351,9 +1444,43 @@ async fn poll_resting_gtd(
     // In particular, another order's cancellation must never release this
     // reservation or authorize a replacement.
     if state.order_id.0 != attempt.envelope.expected_taker_order_id {
-        mark_attempt_gtd_lookup_failed(pool, intent_id, attempt.id,
-            "GTD status order identity does not match the signed envelope").await?;
-        return Ok(OrchestrateOutcome::NeedsReconcile("GTD status order identity mismatch"));
+        mark_attempt_gtd_lookup_failed(
+            pool,
+            intent_id,
+            attempt.id,
+            "GTD status order identity does not match the signed envelope",
+        )
+        .await?;
+        return Ok(OrchestrateOutcome::NeedsReconcile(
+            "GTD status order identity mismatch",
+        ));
+    }
+    if state.size_matched >= Decimal::ZERO {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e.to_string())))?;
+        super::feedback::record_with_conn(
+            &mut tx,
+            intent_id,
+            attempt.id,
+            "order_query",
+            super::feedback::Feedback {
+                execution: if state.size_matched > Decimal::ZERO {
+                    super::feedback::ExecutionState::Matched
+                } else {
+                    super::feedback::ExecutionState::Accepted
+                },
+                matched_qty: Some(state.size_matched),
+                confirmed_qty: None,
+                principal: None,
+            },
+        )
+        .await
+        .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?;
+        tx.commit()
+            .await
+            .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e.to_string())))?;
     }
     if !is_terminal_gtd_status(&state.status) {
         sqlx::query(
@@ -1380,7 +1507,10 @@ async fn poll_resting_gtd(
             .map_err(|_| OrchestrateError::Receipt("invalid GTD envelope size".to_owned()))?;
         let receipt = OrderReceipt::new(requested, requested, state.size_matched, Decimal::ZERO)
             .map_err(|error| OrchestrateError::Receipt(error.to_string()))?;
-        finalize_receipt(pool, intent_id, attempt.id, &receipt).await?;
+        match finalize_gtd_receipt(pool, intent_id, attempt.id, &receipt, &state.gtd_settlement).await {
+            Err(ExecuteError::SettlementPending) => return gtd_settlement_wait(pool, intent_id, &attempt, now, false).await,
+            result => result?,
+        }
         return Ok(OrchestrateOutcome::Filled {
             filled_qty: state.size_matched,
         });
@@ -1405,9 +1535,30 @@ async fn poll_resting_gtd(
     // No submission ambiguity remains, so release its reservation atomically
     // with the terminal local state rather than treating it as a failed FAK.
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+    if !super::user_feedback::verify_gtd_members(&mut tx, attempt.id, Decimal::ZERO, &state.gtd_settlement)
+        .await
+        .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?
+    {
+        tx.rollback().await.map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e.to_string())))?;
+        return gtd_settlement_wait(pool, intent_id, &attempt, now, false).await;
+    }
+    super::feedback::record_with_conn(
+        &mut tx,
+        intent_id,
+        attempt.id,
+        "order_query",
+        super::feedback::Feedback {
+            execution: super::feedback::ExecutionState::Closed,
+            matched_qty: Some(Decimal::ZERO),
+            confirmed_qty: Some(Decimal::ZERO),
+            principal: Some(Decimal::ZERO),
+        },
+    )
+    .await
+    .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?;
     sqlx::query(
         "UPDATE order_attempts SET status = 'finalized', venue_status = ?, filled_qty = '0', \
          failure_detail = 'GTD expired or cancelled without a fill', \
@@ -1589,6 +1740,15 @@ async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>
     let Some(retry_claimed) = claim_or_resume_intent(pool, claimed.intent_id).await? else {
         return Ok(Some(OrchestrateOutcome::NotClaimed));
     };
+    if !retry_claimed
+        .decision_deadline_at
+        .as_deref()
+        .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
+        .is_some_and(|v| v > Utc::now())
+    {
+        cancel_expired_intent(pool, claimed.intent_id).await?;
+        return Ok(Some(OrchestrateOutcome::Expired));
+    }
     let outcome = async {
     let Some((target_qty, _, _)) = retry_claimed.existing_decision else {
         open_execute_case(pool, claimed, "post-only GTD retry is missing its persisted fixed-share decision").await?;
@@ -1784,8 +1944,13 @@ where
     B: StrictAccountBalanceReader,
     F: EnvelopeFactory,
 {
-    if claimed.side == super::execute::Side::Buy && no_fak_rejection_count(pool, claimed.intent_id).await? > 0 {
-        return match prepare_fallback_gtd(pool, balance_reader, envelopes, claimed, now, None).await? {
+    if claimed.side == super::execute::Side::Buy
+        && (no_fak_rejection_count(pool, claimed.intent_id).await? > 0
+            || continuation::scheduled(pool, claimed.intent_id).await?)
+    {
+        return match prepare_fallback_gtd(pool, balance_reader, envelopes, claimed, now, None)
+            .await?
+        {
             None => Ok(RetryPreparation::Prepared),
             Some(OrchestrateOutcome::Expired) => Ok(RetryPreparation::Expired),
             Some(OrchestrateOutcome::NeedsReconcile(reason)) => Err(OrchestrateError::Prepare(reason.into())),
@@ -1988,6 +2153,33 @@ where
         .mark_submitting(pool, intent_id, attempt.id, now)
         .await
     {
+        let reason = match &error {
+            OrchestrateError::Persistent(crate::copytrading::persistent::PersistentError::Database(s))
+            | OrchestrateError::Reconcile(ReconcileError::Database(s)) => s.as_str(),
+            _ => "",
+        };
+        if reason == super::execution_dependencies::WAIT {
+            return Ok(OrchestrateOutcome::NotAdmitted);
+        }
+        if matches!(reason, continuation::CONFLICT | post_only_repricing::REPLACEMENT_CONFLICT) {
+            let (conflicting_attempt, detail) = if reason == post_only_repricing::REPLACEMENT_CONFLICT {
+                let mut conn = pool.acquire().await.map_err(|e| ExecuteError::Database(e.to_string()))?;
+                let old_attempt = post_only_repricing::conflicting_canceled_attempt(&mut conn, intent_id)
+                    .await.map_err(ExecuteError::Database)?;
+                (old_attempt, post_only_repricing::REPLACEMENT_CONFLICT)
+            } else {
+                (Some(attempt.id), continuation::CONFLICT)
+            };
+            open_reconciliation_case(
+                pool,
+                intent_id,
+                conflicting_attempt,
+                "unknown_submission",
+                detail,
+            )
+            .await?;
+            return Ok(OrchestrateOutcome::NeedsReconcile(detail));
+        }
         // The supervisor or the funding ledger closed admission while this
         // intent was in flight -- most often because the realtime link dropped,
         // the circuit breaker opened, the health lease expired, or another
@@ -2051,7 +2243,11 @@ where
             // line that satisfies the ops panel's important-only filter
             // (which keys on the token "rejected").
             let reason = error.to_string();
-            mark_attempt_rejected(pool, intent_id, attempt.id, &reason).await?;
+            if !mark_attempt_rejected(pool, intent_id, attempt.id, &reason).await? {
+                return Ok(OrchestrateOutcome::NeedsReconcile(
+                    "rejection conflicts with execution evidence",
+                ));
+            }
             reject_pre_submit_intent(pool, intent_id, &reason).await?;
             return Ok(OrchestrateOutcome::Rejected);
         }
@@ -2060,7 +2256,7 @@ where
     super::timing::submit_started();
     let submit_span = super::timing::span(super::timing::Stage::Submit);
     let submit = async {
-        let reply = execution.submit_exact_envelope(&attempt.envelope).await;
+        let reply = execution.submit_feedback(&attempt.envelope).await;
         drop(submit_span);
         super::timing::submit_replied();
         reply
@@ -2088,33 +2284,67 @@ where
             submit.await
         }
     };
+    use super::feedback::{ExecutionState, Feedback};
+    use crate::venue::execution_contract::SubmissionFeedback;
     match reply {
-        Ok(receipt) => {
+        Ok(SubmissionFeedback::Matched(receipt)) => {
+            accept_feedback(
+                pool,
+                intent_id,
+                attempt.id,
+                Feedback {
+                    execution: ExecutionState::Matched,
+                    matched_qty: Some(receipt.filled_qty()),
+                    confirmed_qty: None,
+                    principal: receipt.executed_principal(),
+                },
+            )
+            .await?;
+            Ok(OrchestrateOutcome::Resting)
+        }
+        Ok(SubmissionFeedback::Accepted) => {
             mark_attempt_accepted(pool, intent_id, attempt.id).await?;
+            Ok(OrchestrateOutcome::Resting)
+        }
+        Ok(SubmissionFeedback::Settled(receipt)) => {
             if attempt.envelope.order_type == "GTD" {
-                // A post-only GTD may remain on book. Never finalize from the
-                // submit response: every later fill is accounted from a
-                // strict order-status poll against this immutable envelope.
+                mark_attempt_accepted(pool, intent_id, attempt.id).await?;
                 return Ok(OrchestrateOutcome::Resting);
             }
-            finalize_receipt(pool, intent_id, attempt.id, &receipt).await?;
+            // A confirmed receipt and accepted/finalized state commit together.
+            match finalize_receipt(pool, intent_id, attempt.id, &receipt).await {
+                Err(ExecuteError::SettlementPending) => return Ok(OrchestrateOutcome::Resting),
+                result => result?,
+            }
             Ok(OrchestrateOutcome::Filled {
                 filled_qty: receipt.filled_qty(),
             })
         }
         Err(SubmitError::Delayed(_)) if attempt.envelope.order_type == "FAK" => {
-            mark_attempt_accepted(pool, intent_id, attempt.id).await?;
+            accept_feedback(
+                pool,
+                intent_id,
+                attempt.id,
+                Feedback::state(ExecutionState::Delayed),
+            )
+            .await?;
             Ok(OrchestrateOutcome::Resting)
         }
         Err(SubmitError::Delayed(detail) | SubmitError::Transport(detail)) => {
             mark_attempt_uncertain_after_submission_error(pool, intent_id, attempt.id, &detail)
                 .await?;
+            crate::venue::telemetry::checkpoint("uncertain_commit");
             Ok(OrchestrateOutcome::Uncertain)
         }
         Err(SubmitError::Rejected(detail)) => {
-            mark_attempt_rejected(pool, intent_id, attempt.id, &detail).await?;
+            if !mark_attempt_rejected(pool, intent_id, attempt.id, &detail).await? {
+                return Ok(OrchestrateOutcome::NeedsReconcile(
+                    "rejection conflicts with execution evidence",
+                ));
+            }
             release_pre_boundary_failure(pool, attempt.id, "venue definitively rejected order")
                 .await?;
+            crate::venue::telemetry::checkpoint("rejection_commit");
             // A precision/amount rejection of a post-only GTD is not a
             // moving-book condition. Retrying the same invalid quantity with
             // another signature can exhaust the account-wide retry budget.
@@ -2247,7 +2477,50 @@ where
         LostSubmissionRecoveryOutcome::NeedsReconcile => {
             Ok(OrchestrateOutcome::NeedsReconcile("lost submission"))
         }
-        LostSubmissionRecoveryOutcome::Recovered { order_id } => {
+        LostSubmissionRecoveryOutcome::Recovered { order_id, matched_qty } => {
+            if attempt.envelope.order_type == "FAK" && attempt.envelope.side == "SELL" {
+                // The adapter's GTD settlement marker does not describe a FAK.
+                // Use the exact signed envelope's confirmed trade receipt.
+                match execution.query_delayed_fak(&attempt.envelope).await {
+                    Ok(Some(receipt)) if receipt.filled_qty() >= matched_qty
+                        && receipt.remaining_qty() == Decimal::ZERO => {
+                        match finalize_receipt(pool, intent_id, attempt.id, &receipt).await {
+                            Ok(()) => {
+                                return Ok(OrchestrateOutcome::Filled {
+                                    filled_qty: receipt.filled_qty(),
+                                })
+                            }
+                            Err(ExecuteError::SettlementPending) => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(detail) => {
+                        open_reconciliation_case(
+                            pool,
+                            intent_id,
+                            Some(attempt.id),
+                            "strict_query_failure",
+                            &detail,
+                        )
+                        .await?;
+                        return Ok(OrchestrateOutcome::NeedsReconcile(
+                            "strict FAK receipt lookup failed",
+                        ));
+                    }
+                }
+                open_reconciliation_case(
+                    pool,
+                    intent_id,
+                    Some(attempt.id),
+                    "unknown_submission",
+                    "recovered FAK SELL lacks a consistent confirmed receipt",
+                )
+                .await?;
+                return Ok(OrchestrateOutcome::NeedsReconcile(
+                    "FAK settlement unresolved",
+                ));
+            }
             let state = match execution.order_for_receipt(&order_id).await {
                 Ok(state) => state,
                 Err(detail) => {
@@ -2281,7 +2554,26 @@ where
                     ));
                 }
             };
-            finalize_receipt(pool, intent_id, attempt.id, &receipt).await?;
+            let result = if attempt.envelope.order_type == "GTD" {
+                finalize_gtd_receipt(pool, intent_id, attempt.id, &receipt, &state.gtd_settlement)
+                    .await
+            } else {
+                finalize_receipt(pool, intent_id, attempt.id, &receipt).await
+            };
+            match result {
+                Err(ExecuteError::SettlementPending) => {
+                    open_reconciliation_case(
+                        pool,
+                        intent_id,
+                        Some(attempt.id),
+                        "unknown_submission",
+                        "recovered order receipt conflicts with durable execution evidence",
+                    )
+                    .await?;
+                    return Ok(OrchestrateOutcome::NeedsReconcile("recovered settlement unresolved"));
+                }
+                result => result?,
+            }
             Ok(OrchestrateOutcome::Filled {
                 filled_qty: receipt.filled_qty(),
             })
@@ -2319,7 +2611,10 @@ where
         }
     };
     if let Some(receipt) = receipt {
-        finalize_receipt(pool, intent_id, attempt.id, &receipt).await?;
+        match finalize_receipt(pool, intent_id, attempt.id, &receipt).await {
+            Err(ExecuteError::SettlementPending) => return Ok(OrchestrateOutcome::Resting),
+            result => result?,
+        }
         return Ok(OrchestrateOutcome::Filled {
             filled_qty: receipt.filled_qty(),
         });
@@ -2347,11 +2642,10 @@ fn receipt_from_terminal_order_state(
             state.status, state.order_id.0
         ));
     }
-    if envelope.order_type == "GTD"
-        && (state.order_id.0 != envelope.expected_taker_order_id
-            || state.gtd_settlement != crate::venue::types::GtdSettlement::Confirmed)
+    if state.order_id.0 != envelope.expected_taker_order_id
+        || !state.gtd_settlement.is_confirmed()
     {
-        return Err("GTD recovery lacks exact-order confirmed settlement".into());
+        return Err("order recovery lacks exact-order confirmed settlement".into());
     }
     if state.size_matched <= Decimal::ZERO {
         return Err(format!(
@@ -2469,21 +2763,55 @@ async fn mark_attempt_accepted(
     intent_id: i64,
     attempt_id: i64,
 ) -> Result<(), OrchestrateError> {
-    let result = sqlx::query(
-        "UPDATE order_attempts SET status = 'accepted', \
-         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
-         WHERE id = ? AND intent_id = ? AND status IN ('submitting', 'accepted')",
+    accept_feedback(
+        pool,
+        intent_id,
+        attempt_id,
+        super::feedback::Feedback::state(super::feedback::ExecutionState::Accepted),
     )
-    .bind(attempt_id)
-    .bind(intent_id)
-    .execute(pool)
     .await
-    .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+}
+
+async fn accept_feedback(
+    pool: &SqlitePool,
+    intent_id: i64,
+    attempt_id: i64,
+    feedback: super::feedback::Feedback,
+) -> Result<(), OrchestrateError> {
+    let started = std::time::Instant::now();
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e.to_string())))?;
+    let acquired = std::time::Instant::now();
+    let result = sqlx::query("UPDATE order_attempts SET status='accepted', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND intent_id=? AND status IN ('submitting','accepted')")
+        .bind(attempt_id).bind(intent_id).execute(&mut *tx).await
+        .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e.to_string())))?;
     if result.rows_affected() != 1 {
         return Err(OrchestrateError::Reconcile(
             ReconcileError::InvalidAttemptTransition,
         ));
     }
+    super::feedback::record_with_conn(&mut tx, intent_id, attempt_id, "submit", feedback)
+        .await
+        .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?;
+    let committing = std::time::Instant::now();
+    tx.commit()
+        .await
+        .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e.to_string())))?;
+    crate::venue::telemetry::record(
+        "execution_commit",
+        started.elapsed(),
+        &[
+            ("attempt_id", attempt_id as u128),
+            ("db_wait_us", acquired.duration_since(started).as_micros()),
+            (
+                "db_apply_us",
+                committing.duration_since(acquired).as_micros(),
+            ),
+            ("db_commit_us", committing.elapsed().as_micros()),
+        ],
+    );
     Ok(())
 }
 
