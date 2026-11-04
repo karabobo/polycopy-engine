@@ -293,6 +293,28 @@ where
     recover_gtd_maker_order_from_trades(envelope, maker_order_id, window, &trades)
 }
 
+/// [`lookup_gtd_maker_fill_in_trade_history`] that also returns the exact
+/// trade members it counted, as `(trade_id, matched shares)`. The operator
+/// recovery path needs them to compare REST against durable WS feedback by
+/// trade identity, not only by total shares.
+pub async fn lookup_gtd_maker_fill_members_in_trade_history<R>(
+    reader: &R,
+    envelope: &PreparedOrderEnvelope,
+    maker_order_id: &str,
+    window: TradeHistoryWindow,
+) -> Result<(TradeHistoryLookup, Vec<(String, Decimal)>), TradeHistoryRecoveryError>
+where
+    R: StrictTradeHistoryReader + ?Sized,
+{
+    let token_id = OutcomeTokenId::from_str(&envelope.token_id)
+        .map_err(|_| TradeHistoryRecoveryError::InvalidTokenId)?;
+    let trades = reader
+        .trades_between_unfiltered(&token_id, window.after(), window.before())
+        .await
+        .map_err(TradeHistoryRecoveryError::Query)?;
+    recover_gtd_maker_order_members(envelope, maker_order_id, window, &trades)
+}
+
 /// Matches a GTD/post-only envelope against authenticated trade history
 /// without making a network request. Unlike a FAK taker fill, a GTD maker
 /// order's match key is read from `order_attempts.venue_order_id`, populated
@@ -318,6 +340,17 @@ pub fn recover_gtd_maker_order_from_trades(
     window: TradeHistoryWindow,
     trades: &[AccountTrade],
 ) -> Result<TradeHistoryLookup, TradeHistoryRecoveryError> {
+    recover_gtd_maker_order_members(envelope, maker_order_id, window, trades).map(|(lookup, _)| lookup)
+}
+
+/// [`recover_gtd_maker_order_from_trades`] plus the per-trade members it
+/// counted, in trade order, as `(trade_id, matched shares)`.
+pub fn recover_gtd_maker_order_members(
+    envelope: &PreparedOrderEnvelope,
+    maker_order_id: &str,
+    window: TradeHistoryWindow,
+    trades: &[AccountTrade],
+) -> Result<(TradeHistoryLookup, Vec<(String, Decimal)>), TradeHistoryRecoveryError> {
     if envelope.order_type != "GTD" {
         return Err(TradeHistoryRecoveryError::UnsupportedOrderType);
     }
@@ -347,6 +380,7 @@ pub fn recover_gtd_maker_order_from_trades(
     let mut seen_by_trade_id: HashMap<&str, &AccountTrade> = HashMap::new();
     let mut filled_qty = Decimal::ZERO;
     let mut maker_notional_usdc = Decimal::ZERO;
+    let mut members: Vec<(String, Decimal)> = Vec::new();
 
     for trade in trades {
         if let Some(previous) = seen_by_trade_id.insert(&trade.trade_id, trade) {
@@ -394,16 +428,23 @@ pub fn recover_gtd_maker_order_from_trades(
 
             filled_qty += fill.matched_amount;
             maker_notional_usdc += executed_usdc;
+            match members.iter_mut().find(|(id, _)| *id == trade.trade_id) {
+                Some((_, qty)) => *qty += fill.matched_amount,
+                None => members.push((trade.trade_id.clone(), fill.matched_amount)),
+            }
         }
     }
 
     if filled_qty == Decimal::ZERO {
-        Ok(TradeHistoryLookup::NotFound)
+        Ok((TradeHistoryLookup::NotFound, members))
     } else {
-        Ok(TradeHistoryLookup::Recovered {
-            order_id: OrderId(maker_order_id.to_owned()),
-            filled_qty,
-            maker_notional_usdc,
-        })
+        Ok((
+            TradeHistoryLookup::Recovered {
+                order_id: OrderId(maker_order_id.to_owned()),
+                filled_qty,
+                maker_notional_usdc,
+            },
+            members,
+        ))
     }
 }

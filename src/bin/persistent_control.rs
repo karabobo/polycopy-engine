@@ -34,7 +34,7 @@ async fn main() {
         resolve_exhausted_maker_only_crossing,
         resolve_no_virtual_lot_sell_case,
         resolve_operator_confirmed_no_fill,
-        resolve_pre_submit_balance_case, restore_reservation_and_finalize_recovered_fill,
+        resolve_pre_submit_balance_case,
         resume_persistent_fuse, OperatorUncertainLookup,
         PersistentRuntimeConfig,
     };
@@ -501,17 +501,19 @@ async fn main() {
                         order_id,
                         filled_qty,
                         maker_notional_usdc,
+                        trade_members,
                     } => {
                         eprintln!(
                             "strict recovered fill: attempt_id={attempt_id} venue_order_id={} filled_qty={filled_qty} maker_notional_usdc={maker_notional_usdc}; accounting atomically",
                             order_id.0
                         );
-                        let case_id = restore_reservation_and_finalize_recovered_fill(
+                        let case_id = polycopy_engine::copytrading::persistent::restore_reservation_and_finalize_recovered_fill_with_members(
                             &pool,
                             account_id,
                             attempt_id,
                             filled_qty,
                             maker_notional_usdc,
+                            trade_members.as_deref(),
                         )
                         .await?;
                         println!(

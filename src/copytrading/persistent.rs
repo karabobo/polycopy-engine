@@ -1602,6 +1602,35 @@ pub async fn restore_reservation_and_finalize_recovered_fill(
     filled_qty: Decimal,
     maker_notional_usdc: Decimal,
 ) -> Result<i64, PersistentError> {
+    restore_reservation_and_finalize_recovered_fill_with_members(
+        pool,
+        account_id,
+        attempt_id,
+        filled_qty,
+        maker_notional_usdc,
+        None,
+    )
+    .await
+}
+
+/// [`restore_reservation_and_finalize_recovered_fill`] with the exact REST
+/// trade members `(trade_id, shares)` behind `filled_qty`.
+///
+/// Inside the same transaction that accounts the fill, the durable WS
+/// feedback for the attempt is checked with the automated path's rules:
+/// with members (GTD), every WS trade member must appear in REST with the
+/// same identity and quantity (`verify_gtd_members`); without members, the
+/// WS quantity floor and failure/conflict identity checks still apply
+/// (`verify_settled_quantity`). Equal share totals with different trade IDs
+/// therefore refuse rather than close the case.
+pub async fn restore_reservation_and_finalize_recovered_fill_with_members(
+    pool: &SqlitePool,
+    account_id: i64,
+    attempt_id: i64,
+    filled_qty: Decimal,
+    maker_notional_usdc: Decimal,
+    rest_members: Option<&[(String, Decimal)]>,
+) -> Result<i64, PersistentError> {
     if filled_qty <= Decimal::ZERO || maker_notional_usdc <= Decimal::ZERO {
         return Err(PersistentError::UnresolvedRecovery);
     }
@@ -1671,6 +1700,42 @@ pub async fn restore_reservation_and_finalize_recovered_fill(
         if receipt.filled_qty() != filled_qty {
             eprintln!("recovered-fill recovery failed: recovered receipt fill disagrees with strict history");
             return Err(PersistentError::UnresolvedRecovery);
+        }
+        if let Some(members) = rest_members {
+            let total = members
+                .iter()
+                .try_fold(Decimal::ZERO, |sum, (_, qty)| sum.checked_add(*qty))
+                .ok_or(PersistentError::UnresolvedRecovery)?;
+            if total != filled_qty || members.iter().any(|(id, qty)| id.is_empty() || *qty <= Decimal::ZERO) {
+                eprintln!("recovered-fill recovery failed: REST trade members do not add up to the recovered fill");
+                return Err(PersistentError::UnresolvedRecovery);
+            }
+        }
+        let feedback = match rest_members {
+            Some(members) => {
+                super::user_feedback::verify_gtd_members(
+                    &mut conn,
+                    attempt_id,
+                    filled_qty,
+                    &crate::venue::types::GtdSettlement::ConfirmedMembers(members.to_vec()),
+                )
+                .await
+            }
+            None => {
+                super::user_feedback::verify_settled_quantity(&mut conn, attempt_id, filled_qty, true)
+                    .await
+            }
+        };
+        match feedback {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!("recovered-fill recovery failed: durable WS trade feedback conflicts with the REST trade members (trade identity, quantity or failure); case left open");
+                return Err(PersistentError::UnresolvedRecovery);
+            }
+            Err(error) => {
+                eprintln!("recovered-fill recovery failed: could not verify durable WS trade feedback: {error}");
+                return Err(PersistentError::UnresolvedRecovery);
+            }
         }
 
         let cases: Vec<(i64, String)> = sqlx::query_as(
@@ -3579,6 +3644,100 @@ mod tests {
         let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NULL")
             .bind(intent_id).fetch_one(&*db).await.unwrap();
         assert_eq!(open, 1);
+    }
+
+    /// Regression: `reconcile-fill` must not close a GTD case when REST and
+    /// durable WS feedback report the same share total under different trade
+    /// IDs. The automated path refuses this; the operator path now does too.
+    #[tokio::test]
+    async fn reconcile_fill_refuses_gtd_rest_members_that_conflict_with_ws_trade_ids() {
+        use crate::venue::user_stream::{EventKind, TradeState, UserEvent};
+        let db = TestDb::new().await;
+        seed_base(&db).await;
+        let now = Utc::now();
+        let submitted = now - chrono::Duration::minutes(90);
+        let expires = now - chrono::Duration::minutes(60);
+        let (intent_id, attempt_id) = seed_attempt(
+            &db, "gtd-member-conflict", "2", now + chrono::Duration::seconds(60),
+        ).await;
+        let mut envelope: PreparedOrderEnvelope = serde_json::from_str(
+            &sqlx::query_scalar::<_, String>("SELECT envelope_json FROM order_attempts WHERE id = ?")
+                .bind(attempt_id).fetch_one(&db.pool).await.unwrap(),
+        ).unwrap();
+        envelope.order_type = "GTD".to_owned();
+        envelope.post_only = true;
+        envelope.buy_shares_exact = true;
+        envelope.price = "0.50".to_owned();
+        envelope.expires_at = Some(expires.to_rfc3339_opts(SecondsFormat::Millis, true));
+        sqlx::query("UPDATE copy_intents SET planned_notional_usdc = '2' WHERE id = ?")
+            .bind(intent_id).execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE order_attempts SET envelope_json = ? WHERE id = ?")
+            .bind(serde_json::to_string(&envelope).unwrap()).bind(attempt_id)
+            .execute(&db.pool).await.unwrap();
+        let config = PersistentRuntimeConfig::from_values(1, true, "1", "5", "50", 86_400, 1, 60).unwrap();
+        reserve_budget_and_mark_submitting(&db, &config, intent_id, attempt_id, submitted)
+            .await.expect("reserve");
+        sqlx::query("UPDATE order_attempts SET status = 'uncertain' WHERE id = ?")
+            .bind(attempt_id).execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE copy_intents SET status = 'needs_reconcile' WHERE id = ?")
+            .bind(intent_id).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO reconciliation_cases (account_id, token_id, intent_id, order_attempt_id, case_type) VALUES (1, '123456', ?, ?, 'unknown_submission')")
+            .bind(intent_id).bind(attempt_id).execute(&db.pool).await.unwrap();
+        let qty = Decimal::from(2);
+        let principal = Decimal::ONE;
+        // Durable WS feedback: one confirmed member, trade "ws-trade", 2 shares.
+        let ws = UserEvent {
+            order_id: envelope.expected_taker_order_id.clone(),
+            market: "market".into(),
+            token: envelope.token_id.clone(),
+            side: envelope.side.clone(),
+            price: Decimal::new(5, 1),
+            event: EventKind::Trade {
+                trade_id: "ws-trade".into(),
+                state: TradeState::Confirmed,
+                quantity: qty,
+            },
+        };
+        sqlx::query("INSERT INTO user_feedback_inbox(account_id,attempt_id,event_key,payload_json) VALUES(1,?,'ws-trade:confirmed',?)")
+            .bind(attempt_id).bind(serde_json::to_string(&ws).unwrap())
+            .execute(&db.pool).await.unwrap();
+
+        // REST reports the same total under a different trade ID.
+        let rest = vec![("rest-trade".to_owned(), qty)];
+        assert_eq!(
+            restore_reservation_and_finalize_recovered_fill_with_members(
+                &db, 1, attempt_id, qty, principal, Some(rest.as_slice()),
+            ).await,
+            Err(PersistentError::UnresolvedRecovery),
+            "equal totals with different trade IDs must not close the case"
+        );
+        let status: String = sqlx::query_scalar("SELECT status FROM order_attempts WHERE id = ?")
+            .bind(attempt_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(status, "uncertain");
+        let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NULL")
+            .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(open, 1);
+        let lots: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM position_lots")
+            .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(lots, 0, "a refused recovery writes no position");
+
+        // Members that do not add up to the recovered fill are refused too.
+        let short = vec![("ws-trade".to_owned(), Decimal::ONE)];
+        assert_eq!(
+            restore_reservation_and_finalize_recovered_fill_with_members(
+                &db, 1, attempt_id, qty, principal, Some(short.as_slice()),
+            ).await,
+            Err(PersistentError::UnresolvedRecovery)
+        );
+
+        // The matching member set is accepted and closes the case once.
+        let matching = vec![("ws-trade".to_owned(), qty)];
+        restore_reservation_and_finalize_recovered_fill_with_members(
+            &db, 1, attempt_id, qty, principal, Some(matching.as_slice()),
+        ).await.expect("REST members agree with WS feedback");
+        let status: String = sqlx::query_scalar("SELECT status FROM order_attempts WHERE id = ?")
+            .bind(attempt_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(status, "finalized");
     }
 
     #[tokio::test]

@@ -700,6 +700,43 @@ pub async fn record_confirmation_with_conn(
     confirmed_cumulative: Decimal,
     version: i64,
 ) -> Result<(), String> {
+    record_bounded_confirmation_with_conn(
+        conn,
+        account_id,
+        attempt_id,
+        confirmed_cumulative,
+        version,
+        QuantityCoverage::Unknown,
+    )
+    .await
+}
+
+/// Whether authenticated confirmed members cover the quantity a spend was
+/// booked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuantityCoverage {
+    /// The booked quantity is not known (legacy rows): the amount-only rule
+    /// applies, exactly as before.
+    Unknown,
+    /// Confirmed members cover less than the booked quantity. The spend can
+    /// never be fully confirmed, whatever the amount.
+    Partial,
+    /// Confirmed members cover exactly the booked quantity. The spend is
+    /// fully confirmed, and a booked amount above the confirmed amount (for
+    /// example a maker order booked at its signed limit that executed at a
+    /// better price) is released down to the confirmed amount.
+    Complete,
+}
+
+/// [`record_confirmation_with_conn`] with an explicit quantity verdict.
+pub async fn record_bounded_confirmation_with_conn(
+    conn: &mut SqliteConnection,
+    account_id: i64,
+    attempt_id: i64,
+    confirmed_cumulative: Decimal,
+    version: i64,
+    coverage: QuantityCoverage,
+) -> Result<(), String> {
     if confirmed_cumulative < Decimal::ZERO {
         return Err("venue cash confirmation must not be negative".into());
     }
@@ -725,32 +762,57 @@ pub async fn record_confirmation_with_conn(
         return Ok(());
     };
     let confirmed = parse_decimal(&confirmed)?;
-    if confirmed_cumulative <= confirmed {
-        // An older or equal confirmation is a no-op: it never lowers the
-        // confirmed amount and never raises the retirement floor.
-        return Ok(());
-    }
-    // The confirmation covers the recorded spend only when it reaches the
-    // whole of it. A partial confirmation leaves the rest outstanding, and
-    // the background worker keeps looking for the missing members.
-    let spend = sqlx::query_as::<_, (String, String)>(
-        "SELECT principal_usdc, fee_usdc FROM venue_cash_pending_spends WHERE id = ?",
+    let spend = sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT principal_usdc, fee_usdc, fully_confirmed FROM venue_cash_pending_spends WHERE id = ?",
     )
     .bind(id)
     .fetch_one(&mut *conn)
     .await
     .map_err(db)?;
-    let recorded = parse_decimal(&spend.0)? + parse_decimal(&spend.1)?;
-    let fully_confirmed = if confirmed_cumulative >= recorded { 1i64 } else { 0i64 };
+    let principal = parse_decimal(&spend.0)?;
+    let fee = parse_decimal(&spend.1)?;
+    let recorded = principal + fee;
+    // A complete-quantity confirmation below the booked amount releases the
+    // over-reservation: the venue debited only the confirmed amount, so the
+    // booked spend shrinks to it. This applies once, even when the confirmed
+    // amount equals an earlier partial confirmation.
+    let release = coverage == QuantityCoverage::Complete
+        && confirmed_cumulative < recorded
+        && spend.2 == 0;
+    if confirmed_cumulative <= confirmed && !release {
+        // An older or equal confirmation is a no-op: it never lowers the
+        // confirmed amount and never raises the retirement floor.
+        return Ok(());
+    }
+    // The confirmation covers the recorded spend only when it reaches the
+    // whole of it -- and, when the booked quantity is known, only when the
+    // confirmed members cover all of it. A partial confirmation leaves the
+    // rest outstanding, and the background worker keeps looking for the
+    // missing members.
+    let fully_confirmed = match coverage {
+        QuantityCoverage::Complete => 1i64,
+        QuantityCoverage::Partial => 0i64,
+        QuantityCoverage::Unknown => i64::from(confirmed_cumulative >= recorded),
+    };
+    let confirmed_cumulative = confirmed_cumulative.max(confirmed);
+    let (principal, fee) = if release {
+        // Keep the fee ceiling where it fits; the principal absorbs the rest.
+        let fee = fee.min(confirmed_cumulative);
+        (confirmed_cumulative - fee, fee)
+    } else {
+        (principal, fee)
+    };
     sqlx::query(
         "UPDATE venue_cash_pending_spends SET confirmed_usdc = ?, confirmed_version = ?, \
-         fully_confirmed = ?, retire_seq_floor = ?, \
+         fully_confirmed = ?, retire_seq_floor = ?, principal_usdc = ?, fee_usdc = ?, \
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
     )
     .bind(confirmed_cumulative.to_string())
     .bind(version.max(confirmed_version))
     .bind(fully_confirmed)
     .bind(existing_floor.max(floor))
+    .bind(principal.to_string())
+    .bind(fee.to_string())
     .bind(id)
     .execute(&mut *conn)
     .await

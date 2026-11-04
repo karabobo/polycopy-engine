@@ -16,8 +16,8 @@ use crate::venue::intl_clob::{
 };
 
 use super::{
-    adopt_snapshot, issue_snapshot_request, record_confirmation_with_conn, record_failure,
-    Adoption, VenueCashCacheSettings,
+    adopt_snapshot, issue_snapshot_request, record_bounded_confirmation_with_conn,
+    record_failure, Adoption, QuantityCoverage, VenueCashCacheSettings,
 };
 
 /// The process-wide wake signal for the venue cash worker.
@@ -43,6 +43,14 @@ pub const CONFIRMATION_BATCH_SIZE: usize = 16;
 
 /// How long one confirmation pass may wait for the venue's trade history.
 pub const CONFIRMATION_DEADLINE_MS: u64 = 5_000;
+
+/// How long one snapshot refresh may wait for the venue's balance/allowance.
+///
+/// The worker runs refresh and confirmation in one sequential loop, so an
+/// unbounded balance request would stop every later refresh and every
+/// confirmation pass; once the last snapshot aged out, BUY admission would
+/// stay closed for the whole account. The same bound as trade history applies.
+pub const SNAPSHOT_DEADLINE_MS: u64 = CONFIRMATION_DEADLINE_MS;
 
 /// The guard that keeps one background worker alive for one account.
 ///
@@ -130,11 +138,26 @@ pub async fn refresh_once<B: StrictAccountBalanceReader>(
     reader: &B,
 ) -> Result<Decimal, String> {
     let request = issue_snapshot_request(pool, account_id).await?;
-    let (balance, allowance) = reader
-        .collateral_snapshot_strict()
-        .await
-        .map_err(|error| format!("venue collateral snapshot failed: {error}"))?;
+    // A timed-out request is abandoned, never adopted: its sequence was
+    // persisted above, so the next refresh issues a newer one and a late
+    // answer to this one has nowhere to land.
+    let observed = tokio::time::timeout(
+        std::time::Duration::from_millis(SNAPSHOT_DEADLINE_MS),
+        reader.collateral_snapshot_strict(),
+    )
+    .await;
     let now_ms = chrono::Utc::now().timestamp_millis();
+    let (balance, allowance) = match observed {
+        Ok(Ok(snapshot)) => snapshot,
+        Ok(Err(error)) => return Err(format!("venue collateral snapshot failed: {error}")),
+        Err(_) => {
+            let reason = format!(
+                "venue collateral snapshot timed out after {SNAPSHOT_DEADLINE_MS} ms"
+            );
+            let _ = record_failure(pool, account_id, &reason, now_ms).await;
+            return Err(reason);
+        }
+    };
     match adopt_snapshot(pool, account_id, &request, balance, allowance, now_ms).await? {
         Adoption::Applied { retired_usdc } => Ok(retired_usdc),
         Adoption::Rejected(reason) => {
@@ -181,13 +204,45 @@ pub fn evaluate_trade_confirmation(
     expected_order_id: &str,
     side: AccountTradeSide,
 ) -> TradeConfirmation {
+    evaluate_bounded_confirmation(trades, expected_order_id, side, None).verdict
+}
+
+/// The confirmation verdict together with the facts needed to decide whether
+/// it may retire money: the confirmed quantity, and whether any member of
+/// this order traded at a price its signed limit forbids.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedConfirmation {
+    pub verdict: TradeConfirmation,
+    /// Sum of the confirmed members' own matched quantities.
+    pub confirmed_qty: Decimal,
+    /// A member of this order traded outside its signed limit. Such evidence
+    /// contradicts the order and must never confirm a deduction.
+    pub price_conflict: bool,
+}
+
+/// [`evaluate_trade_confirmation`] with the order's signed limit applied to
+/// every member of the exact order (BUY: price must not exceed the limit;
+/// SELL: price must not be below it). `None` skips only the limit check.
+pub fn evaluate_bounded_confirmation(
+    trades: &[AccountTrade],
+    expected_order_id: &str,
+    side: AccountTradeSide,
+    limit: Option<Decimal>,
+) -> BoundedConfirmation {
+    let outcome = |verdict, confirmed_qty, price_conflict| BoundedConfirmation {
+        verdict,
+        confirmed_qty,
+        price_conflict,
+    };
     if expected_order_id.is_empty() {
-        return TradeConfirmation::NotFound;
+        return outcome(TradeConfirmation::NotFound, Decimal::ZERO, false);
     }
     let mut principal = Decimal::ZERO;
+    let mut quantity = Decimal::ZERO;
     let mut members = 0usize;
     let mut pending = false;
     let mut failed = false;
+    let mut price_conflict = false;
     let mut seen = std::collections::BTreeMap::new();
     for trade in trades {
         // Taker side: this account's own order id.
@@ -211,59 +266,73 @@ pub fn evaluate_trade_confirmation(
             continue;
         }
         if trade.trade_id.is_empty() {
-            return TradeConfirmation::NotFound;
+            return outcome(TradeConfirmation::NotFound, Decimal::ZERO, price_conflict);
         }
         // Pagination/reconnect overlap must not multiply settlement evidence.
         let evidence = (trade.status, trade.size, trade.price,
             maker_members.first().map(|fill| (fill.matched_amount, fill.price)));
         if let Some(previous) = seen.insert(&trade.trade_id, evidence) {
             if previous != evidence {
-                return TradeConfirmation::NotFound;
+                return outcome(TradeConfirmation::NotFound, Decimal::ZERO, price_conflict);
             }
             continue;
         }
+        let (matched_amount, price) = if maker_match {
+            (maker_members[0].matched_amount, maker_members[0].price)
+        } else {
+            (trade.size, trade.price)
+        };
+        if let Some(limit) = limit {
+            // Same tolerance as strict GTD recovery: the venue reports a
+            // maker's effective price as executed USDC (6 dp) / shares, so a
+            // one-atomic-unit rounding artifact is not a limit breach.
+            let executed = (price * matched_amount)
+                .round_dp_with_strategy(6, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+            let at_limit = matched_amount * limit;
+            let atom = Decimal::new(1, 6);
+            let outside = match side {
+                AccountTradeSide::Buy => executed > at_limit + atom,
+                AccountTradeSide::Sell => executed + atom < at_limit,
+                AccountTradeSide::Unknown => true,
+            };
+            price_conflict |= outside;
+        }
         match trade.status {
             AccountTradeStatus::Confirmed => {
-                let matched_amount = if maker_match {
-                    maker_members[0].matched_amount
-                } else {
-                    trade.size
-                };
-                let price = if maker_match {
-                    maker_members[0].price
-                } else {
-                    trade.price
-                };
                 if matched_amount <= Decimal::ZERO || price <= Decimal::ZERO {
-                    return TradeConfirmation::NotFound;
+                    return outcome(TradeConfirmation::NotFound, Decimal::ZERO, price_conflict);
                 }
                 principal += matched_amount * price;
+                quantity += matched_amount;
                 members += 1;
             }
             AccountTradeStatus::Matched
             | AccountTradeStatus::Mined
             | AccountTradeStatus::Retrying => pending = true,
             AccountTradeStatus::Failed => failed = true,
-            AccountTradeStatus::Unknown => return TradeConfirmation::NotFound,
+            AccountTradeStatus::Unknown => {
+                return outcome(TradeConfirmation::NotFound, Decimal::ZERO, price_conflict)
+            }
         }
     }
     if failed {
-        return TradeConfirmation::Failed;
+        return outcome(TradeConfirmation::Failed, quantity, price_conflict);
     }
     if members == 0 {
-        return if pending {
+        let verdict = if pending {
             TradeConfirmation::Pending
         } else {
             TradeConfirmation::NotFound
         };
+        return outcome(verdict, quantity, price_conflict);
     }
-    if pending {
-        // Some members are confirmed and some are not. The order is not
-        // fully settled, so only the confirmed part may ever be retired --
-        // and only once the venue itself confirms the rest.
-        return TradeConfirmation::Confirmed { principal, members };
-    }
-    TradeConfirmation::Confirmed { principal, members }
+    // Some members may still be pending. Only the confirmed part may ever be
+    // retired -- and only once the venue itself confirms the rest.
+    outcome(
+        TradeConfirmation::Confirmed { principal, members },
+        quantity,
+        price_conflict,
+    )
 }
 
 /// Confirms the outstanding pending spends of one account with authenticated
@@ -356,9 +425,50 @@ where
         }) {
             continue;
         }
-        let (confirmed, members) = match evaluate_trade_confirmation(&observed, &order_id, side) {
+        // The signed limit bounds every member of this exact order. A member
+        // outside it contradicts the order: it confirms nothing, so a
+        // mispriced record can never cover the order's pending principal.
+        let (signed_price, filled_qty, accounted_qty): (Option<String>, Option<String>, String) =
+            sqlx::query_as(
+                "SELECT CAST(json_extract(envelope_json,'$.price') AS TEXT), filled_qty, \
+                 accounted_filled_qty FROM order_attempts WHERE id = ?",
+            )
+            .bind(attempt_id)
+            .fetch_one(pool)
+            .await
+            .map_err(db)?;
+        let limit = match signed_price.as_deref().map(super::parse_decimal).transpose() {
+            Ok(limit) => limit,
+            Err(_) => continue,
+        };
+        let bounded = evaluate_bounded_confirmation(&observed, &order_id, side, limit);
+        if bounded.price_conflict {
+            continue;
+        }
+        let (confirmed, members) = match bounded.verdict {
             TradeConfirmation::Confirmed { principal, members } if members > 0 => (principal, members),
             _ => continue,
+        };
+        // The quantity the local spend was booked for. Unknown (zero) keeps
+        // the legacy amount-only rule; a known quantity must be met exactly
+        // before the spend counts as fully confirmed, and confirmed members
+        // beyond it are contradictory evidence.
+        let filled_qty = match filled_qty.as_deref() {
+            Some(raw) => super::parse_decimal(raw)?,
+            None => Decimal::ZERO,
+        };
+        let booked_qty = filled_qty.max(super::parse_decimal(&accounted_qty)?);
+        let coverage = if booked_qty > Decimal::ZERO {
+            if bounded.confirmed_qty > booked_qty {
+                continue;
+            }
+            if bounded.confirmed_qty == booked_qty {
+                QuantityCoverage::Complete
+            } else {
+                QuantityCoverage::Partial
+            }
+        } else {
+            QuantityCoverage::Unknown
         };
         let mut conn = pool
             .begin_with("BEGIN IMMEDIATE")
@@ -374,12 +484,13 @@ where
             .bind(attempt_id).fetch_one(&mut *conn).await.map_err(db)?;
         let fee = confirmed_taker_fee(&observed, &order_id, side, &policy.0, policy.1, &policy.2)
             .unwrap_or(Decimal::ZERO).min(super::parse_decimal(&policy.3)?);
-        let recorded = record_confirmation_with_conn(
+        let recorded = record_bounded_confirmation_with_conn(
             &mut conn,
             account_id,
             attempt_id,
             confirmed.checked_add(fee).ok_or("confirmed cash overflow")?,
             members as i64,
+            coverage,
         )
         .await;
         recorded?;

@@ -91,6 +91,10 @@ pub enum OperatorUncertainLookup {
         order_id: OrderId,
         filled_qty: Decimal,
         maker_notional_usdc: Decimal,
+        /// GTD only: the exact REST trade members `(trade_id, shares)` the
+        /// totals were built from. `reconcile-fill` checks them against the
+        /// durable WS feedback before accounting. `None` for FAK.
+        trade_members: Option<Vec<(String, Decimal)>>,
     },
     NotFound,
 }
@@ -439,19 +443,26 @@ where
     let pending =
         load_pending_trade_history_recovery(pool, intent_id, attempt_id, queried_at).await?;
 
-    let lookup = if pending.envelope.order_type == "GTD" {
+    let (lookup, trade_members) = if pending.envelope.order_type == "GTD" {
         let maker_order_id = pending
             .venue_order_id
             .as_deref()
             .filter(|id| !id.trim().is_empty())
             .ok_or(ReconcileError::MissingVenueOrderId)?;
-        lookup_gtd_maker_fill_in_trade_history(reader, &pending.envelope, maker_order_id, pending.window)
-            .await
-            .map_err(|error| ReconcileError::StrictTradeHistoryLookup(error.to_string()))?
+        let (lookup, members) = crate::venue::trade_history_recovery::lookup_gtd_maker_fill_members_in_trade_history(
+            reader,
+            &pending.envelope,
+            maker_order_id,
+            pending.window,
+        )
+        .await
+        .map_err(|error| ReconcileError::StrictTradeHistoryLookup(error.to_string()))?;
+        (lookup, Some(members))
     } else {
-        lookup_prepared_fak_in_trade_history(reader, &pending.envelope, pending.window)
+        let lookup = lookup_prepared_fak_in_trade_history(reader, &pending.envelope, pending.window)
             .await
-            .map_err(|error| ReconcileError::StrictTradeHistoryLookup(error.to_string()))?
+            .map_err(|error| ReconcileError::StrictTradeHistoryLookup(error.to_string()))?;
+        (lookup, None)
     };
 
     match lookup {
@@ -463,6 +474,7 @@ where
             order_id,
             filled_qty,
             maker_notional_usdc,
+            trade_members,
         }),
         TradeHistoryLookup::NotFound => Ok(OperatorUncertainLookup::NotFound),
     }
@@ -745,6 +757,46 @@ pub async fn open_reconciliation_case(
     let mut tx = pool.begin().await.map_err(db_err)?;
     open_reconciliation_case_with_conn(&mut tx, intent_id, order_attempt_id, case_type, detail).await?;
     tx.commit().await.map_err(db_err)
+}
+
+/// Records a reconciliation case against a superseded attempt without moving
+/// its intent to `needs_reconcile`.
+///
+/// Use this when late evidence contradicts an attempt that is no longer the
+/// intent's latest attempt while a newer attempt is still live. Blocking the
+/// whole intent would strand the newer order: GTD polling and user-feedback
+/// repair only serve `in_progress` intents, and the operator recovery
+/// commands only accept `uncertain` attempts. The open case still blocks new
+/// work on the account/token (see `list_runnable_intents`) and stays visible
+/// to the operator, while the intent's own live attempt keeps its normal
+/// poll/repair path (`token_has_open_reconciliation_lock` ignores cases on
+/// the intent itself).
+pub async fn open_superseded_attempt_case(
+    pool: &SqlitePool,
+    intent_id: i64,
+    order_attempt_id: i64,
+    case_type: &str,
+    detail: &str,
+) -> Result<(), ReconcileError> {
+    sqlx::query(
+        "INSERT INTO reconciliation_cases (account_id, token_id, intent_id, order_attempt_id, case_type, detail) \
+         SELECT account_id, token_id, id, ?, ?, ? FROM copy_intents WHERE id = ? \
+         AND NOT EXISTS ( \
+             SELECT 1 FROM reconciliation_cases \
+             WHERE intent_id = ? AND order_attempt_id IS ? AND case_type = ? AND resolved_at IS NULL \
+         )",
+    )
+    .bind(order_attempt_id)
+    .bind(case_type)
+    .bind(detail)
+    .bind(intent_id)
+    .bind(intent_id)
+    .bind(order_attempt_id)
+    .bind(case_type)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(())
 }
 
 async fn open_reconciliation_case_with_conn(
@@ -2783,6 +2835,7 @@ mod tests {
                 order_id: OrderId(gtd.expected_taker_order_id.clone()),
                 filled_qty: Decimal::new(2, 0),
                 maker_notional_usdc: Decimal::new(98, 2),
+                trade_members: Some(vec![("trade-a".to_owned(), Decimal::new(2, 0))]),
             }
         );
     }

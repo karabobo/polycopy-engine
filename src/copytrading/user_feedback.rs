@@ -335,15 +335,43 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
                 };
                 tx.rollback().await.map_err(db_err)?;
                 if remote_conflict || !matches!(check, Ok(true)) {
-                    super::reconcile::open_reconciliation_case(
-                        pool,
-                        intent,
-                        Some(attempt),
-                        "unknown_submission",
-                        "user feedback or REST repair conflicts with terminal accounting",
+                    // A late contradiction on a superseded attempt must not
+                    // strand the intent's newer live attempt (for example a
+                    // GTD continuation after a zero-fill FAK): record the
+                    // case against the old attempt and keep the intent
+                    // in_progress so its live order stays pollable/repairable.
+                    // Re-read both under the token/market guards held above.
+                    let (latest, current_intent_status): (i64, String) = sqlx::query_as(
+                        "SELECT a.id, i.status FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id \
+                         WHERE a.intent_id=? ORDER BY a.attempt_number DESC LIMIT 1",
                     )
+                    .bind(intent)
+                    .fetch_one(pool)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(db_err)?;
+                    const DETAIL: &str =
+                        "user feedback or REST repair conflicts with terminal accounting";
+                    if latest != attempt && current_intent_status == "in_progress" {
+                        super::reconcile::open_superseded_attempt_case(
+                            pool,
+                            intent,
+                            attempt,
+                            "unknown_submission",
+                            DETAIL,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    } else {
+                        super::reconcile::open_reconciliation_case(
+                            pool,
+                            intent,
+                            Some(attempt),
+                            "unknown_submission",
+                            DETAIL,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    }
                     owner.committed();
                 }
             }

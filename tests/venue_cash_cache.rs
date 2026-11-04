@@ -1463,3 +1463,197 @@ async fn cancelling_paused_startup_stops_worker_and_retains_obligations() {
     assert_eq!(view.held,d("21"));
     assert!(polycopy_engine::copytrading::ensure_fuse_clear(&pool,1).await.is_err());
 }
+
+/// A venue whose first balance request never answers; later ones do.
+struct HangOnceVenue {
+    inner: FixedVenue,
+    hung: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl StrictTokenBalanceReader for HangOnceVenue {
+    async fn position_for_token_strict(
+        &self,
+        token_id: &OutcomeTokenId,
+    ) -> Result<Decimal, StrictPositionError> {
+        self.inner.position_for_token_strict(token_id).await
+    }
+}
+
+#[async_trait::async_trait]
+impl StrictAccountBalanceReader for HangOnceVenue {
+    async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
+        if !self.hung.swap(true, Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        self.inner.collateral_balance_strict().await
+    }
+
+    async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError> {
+        self.inner.collateral_allowance_strict().await
+    }
+}
+
+/// Regression: one balance request that never returns must not stall the
+/// worker. The refresh gives up at its deadline, records the failure, adopts
+/// nothing, and the next refresh issues a new request and restores admission.
+#[tokio::test]
+async fn regression_a_hung_balance_request_times_out_and_the_next_refresh_recovers() {
+    let pool = temp_pool("hung-balance").await;
+    seed(&pool, true).await;
+    let venue = HangOnceVenue {
+        inner: FixedVenue::new("100", "100"),
+        hung: std::sync::atomic::AtomicBool::new(false),
+    };
+    let bound = std::time::Duration::from_millis(
+        venue_cash_cache::worker::SNAPSHOT_DEADLINE_MS + 3_000,
+    );
+    let first = tokio::time::timeout(bound, venue_cash_cache::worker::refresh_once(&pool, 1, &venue))
+        .await
+        .expect("a hung balance request must not hang the refresh");
+    let error = first.expect_err("a timed-out snapshot is never adopted");
+    assert!(error.contains("timed out"), "unexpected error: {error}");
+    let reason: Option<String> = sqlx::query_scalar(
+        "SELECT last_failure_reason FROM venue_cash_cache_state WHERE account_id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(reason.unwrap_or_default().contains("timed out"));
+    assert!(
+        !matches!(
+            admission(&pool, 1, None, chrono::Utc::now().timestamp_millis()).await,
+            Some(CacheAdmission::Ready(_))
+        ),
+        "nothing was adopted from the abandoned request"
+    );
+
+    tokio::time::timeout(bound, venue_cash_cache::worker::refresh_once(&pool, 1, &venue))
+        .await
+        .expect("second refresh must not hang")
+        .expect("the next refresh issues a fresh request and adopts it");
+    match admission(&pool, 1, None, chrono::Utc::now().timestamp_millis())
+        .await
+        .expect("admission")
+    {
+        CacheAdmission::Ready(view) => assert_eq!(view.available, d("100")),
+        other => panic!("unexpected admission: {other:?}"),
+    }
+}
+
+/// A GTD BUY booked at its signed limit (40 shares x 0.50 = 20 USDC).
+async fn gtd_spend_fixture(tag: &str, order: &str) -> (SqlitePool, i64) {
+    let pool = temp_pool(tag).await;
+    let intent = seed(&pool, true).await;
+    venue_cash_cache::bootstrap(&pool, 1, chrono::Utc::now().timestamp_millis())
+        .await
+        .unwrap();
+    let attempt = seed_attempt(&pool, intent, order).await;
+    sqlx::query(
+        "UPDATE order_attempts SET envelope_json=?, filled_qty='40', accounted_filled_qty='40' WHERE id=?",
+    )
+    .bind(r#"{"order_type":"GTD","price":"0.50"}"#)
+    .bind(attempt)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    venue_cash_cache::record_spend_with_conn(&mut tx, 1, attempt, intent, Some(order), d("20"), d("0"))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    (pool, attempt)
+}
+
+fn gtd_maker_trade(trade_id: &str, order: &str, price: &str, qty: &str) -> AccountTrade {
+    AccountTrade {
+        trade_id: trade_id.into(),
+        role: AccountTradeRole::Maker,
+        side: AccountTradeSide::Sell,
+        maker_orders: vec![AccountTradeMakerFill {
+            order_id: order.into(),
+            asset_id: OutcomeTokenId::from_str("900001").unwrap(),
+            side: AccountTradeSide::Buy,
+            price: d(price),
+            matched_amount: d(qty),
+        }],
+        ..review_trade("counterparty-order", price, qty)
+    }
+}
+
+async fn spend_state(pool: &SqlitePool, attempt: i64) -> (Decimal, Decimal, i64) {
+    let (principal, confirmed, full): (String, String, i64) = sqlx::query_as(
+        "SELECT principal_usdc, confirmed_usdc, fully_confirmed FROM venue_cash_pending_spends WHERE attempt_id=?",
+    )
+    .bind(attempt)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (d(&principal), d(&confirmed), full)
+}
+
+/// Regression: a member priced above the BUY limit (25 x 0.80 = 20) must
+/// not cover the 40 x 0.50 pending principal.
+#[tokio::test]
+async fn regression_gtd_member_above_limit_confirms_nothing() {
+    let (pool, attempt) = gtd_spend_fixture("gtd-over-limit", "gtd-over-limit").await;
+    let history = ReviewHistory(vec![gtd_maker_trade("t-1", "gtd-over-limit", "0.80", "25")]);
+    venue_cash_cache::worker::confirm_outstanding_once(&pool, 1, &history)
+        .await
+        .unwrap();
+    assert_eq!(spend_state(&pool, attempt).await, (d("20"), d("0"), 0));
+}
+
+/// Regression: confirmed members short of the booked quantity can confirm
+/// only their own principal and never mark the spend fully confirmed.
+#[tokio::test]
+async fn regression_gtd_members_short_of_booked_quantity_stay_partial() {
+    let (pool, attempt) = gtd_spend_fixture("gtd-short", "gtd-short").await;
+    let history = ReviewHistory(vec![gtd_maker_trade("t-1", "gtd-short", "0.50", "30")]);
+    venue_cash_cache::worker::confirm_outstanding_once(&pool, 1, &history)
+        .await
+        .unwrap();
+    assert_eq!(spend_state(&pool, attempt).await, (d("20"), d("15"), 0));
+    // Members beyond the booked quantity are contradictory and confirm nothing new.
+    let over = ReviewHistory(vec![
+        gtd_maker_trade("t-1", "gtd-short", "0.50", "30"),
+        gtd_maker_trade("t-2", "gtd-short", "0.50", "20"),
+    ]);
+    venue_cash_cache::worker::confirm_outstanding_once(&pool, 1, &over)
+        .await
+        .unwrap();
+    assert_eq!(spend_state(&pool, attempt).await, (d("20"), d("15"), 0));
+}
+
+/// Regression: a complete fill at a better price (40 x 0.40 = 16) fully
+/// confirms and releases the 4 USDC booked above the actual spend, so a
+/// later snapshot leaves nothing held.
+#[tokio::test]
+async fn regression_gtd_complete_fill_below_limit_releases_the_difference() {
+    let (pool, attempt) = gtd_spend_fixture("gtd-better", "gtd-better").await;
+    let history = ReviewHistory(vec![gtd_maker_trade("t-1", "gtd-better", "0.40", "40")]);
+    venue_cash_cache::worker::confirm_outstanding_once(&pool, 1, &history)
+        .await
+        .unwrap();
+    assert_eq!(spend_state(&pool, attempt).await, (d("16"), d("16"), 1));
+    // Replaying the same evidence is a no-op.
+    venue_cash_cache::worker::confirm_outstanding_once(&pool, 1, &history)
+        .await
+        .unwrap();
+    assert_eq!(spend_state(&pool, attempt).await, (d("16"), d("16"), 1));
+    let venue = FixedVenue::new("100", "100");
+    venue_cash_cache::worker::refresh_once(&pool, 1, &venue)
+        .await
+        .expect("refresh");
+    match admission(&pool, 1, None, chrono::Utc::now().timestamp_millis())
+        .await
+        .expect("admission")
+    {
+        CacheAdmission::Ready(view) => assert_eq!(
+            view.available,
+            d("100"),
+            "no residual hold may remain after a complete confirmation"
+        ),
+        other => panic!("unexpected admission: {other:?}"),
+    }
+}
