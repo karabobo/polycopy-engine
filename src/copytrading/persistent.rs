@@ -1843,6 +1843,197 @@ pub async fn restore_reservation_and_finalize_recovered_fill_with_members(
     }
 }
 
+/// An intent stranded by a late contradiction on a superseded FAK attempt
+/// before `open_superseded_attempt_case` existed: the intent was moved to
+/// `needs_reconcile` while its newer GTD attempt stayed `accepted`, so the
+/// GTD dropped out of polling and user-feedback repair, and no operator
+/// command accepted it (they require an `uncertain` attempt).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrandedGtdIntent {
+    pub intent_id: i64,
+    pub gtd_attempt_id: i64,
+    pub superseded_attempt_ids: Vec<i64>,
+    pub case_ids: Vec<i64>,
+}
+
+/// Lists every intent of the account that has exactly the stranded shape.
+/// Read-only.
+pub async fn find_stranded_gtd_intents(
+    pool: &SqlitePool,
+    account_id: i64,
+) -> Result<Vec<StrandedGtdIntent>, PersistentError> {
+    let mut conn = pool.acquire().await.map_err(db_err)?;
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM copy_intents WHERE account_id = ? AND status = 'needs_reconcile' ORDER BY id",
+    )
+    .bind(account_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    let mut found = Vec::new();
+    for intent_id in ids {
+        if let Some(stranded) = stranded_gtd_shape(&mut conn, account_id, intent_id).await? {
+            found.push(stranded);
+        }
+    }
+    Ok(found)
+}
+
+/// The full safety predicate, evaluated on one connection. Every condition
+/// must hold; anything else is not this failure mode and is left alone:
+///
+/// * the intent belongs to the account and is `needs_reconcile`;
+/// * its latest attempt is a GTD that is still `accepted`;
+/// * it has at least one open reconciliation case, and every open case is
+///   tied to an earlier, terminal (`finalized`/`rejected`/`error`) FAK
+///   attempt of the same intent -- no case on the GTD itself and no
+///   attempt-less case;
+/// * no attempt of the intent is `submitting` or `uncertain`.
+async fn stranded_gtd_shape(
+    conn: &mut sqlx::SqliteConnection,
+    account_id: i64,
+    intent_id: i64,
+) -> Result<Option<StrandedGtdIntent>, PersistentError> {
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ? AND account_id = ?")
+            .bind(intent_id)
+            .bind(account_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    if status.as_deref() != Some("needs_reconcile") {
+        return Ok(None);
+    }
+    let latest: Option<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, status, json_extract(envelope_json, '$.order_type') FROM order_attempts \
+         WHERE intent_id = ? ORDER BY attempt_number DESC LIMIT 1",
+    )
+    .bind(intent_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    let Some((gtd_attempt_id, gtd_status, gtd_type)) = latest else {
+        return Ok(None);
+    };
+    if gtd_status != "accepted" || gtd_type.as_deref() != Some("GTD") {
+        return Ok(None);
+    }
+    let unsettled: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM order_attempts WHERE intent_id = ? AND status IN ('submitting','uncertain')",
+    )
+    .bind(intent_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if unsettled != 0 {
+        return Ok(None);
+    }
+    type CaseRow = (i64, Option<i64>, Option<String>, Option<String>);
+    let cases: Vec<CaseRow> = sqlx::query_as(
+        "SELECT rc.id, rc.order_attempt_id, oa.status, json_extract(oa.envelope_json, '$.order_type') \
+         FROM reconciliation_cases rc \
+         LEFT JOIN order_attempts oa ON oa.id = rc.order_attempt_id AND oa.intent_id = rc.intent_id \
+         WHERE rc.account_id = ? AND rc.intent_id = ? AND rc.resolved_at IS NULL ORDER BY rc.id",
+    )
+    .bind(account_id)
+    .bind(intent_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if cases.is_empty() {
+        return Ok(None);
+    }
+    let mut case_ids = Vec::new();
+    let mut superseded = Vec::new();
+    for (case_id, attempt_id, attempt_status, order_type) in cases {
+        let Some(attempt_id) = attempt_id else {
+            return Ok(None);
+        };
+        let terminal = matches!(attempt_status.as_deref(), Some("finalized" | "rejected" | "error"));
+        if attempt_id == gtd_attempt_id || !terminal || order_type.as_deref() != Some("FAK") {
+            return Ok(None);
+        }
+        case_ids.push(case_id);
+        if !superseded.contains(&attempt_id) {
+            superseded.push(attempt_id);
+        }
+    }
+    Ok(Some(StrandedGtdIntent {
+        intent_id,
+        gtd_attempt_id,
+        superseded_attempt_ids: superseded,
+        case_ids,
+    }))
+}
+
+/// Puts one stranded intent back where the fixed code would have left it:
+/// intent `in_progress`, GTD still `accepted`, and the superseded FAK
+/// case(s) still open. The open case keeps blocking new work on the token
+/// and stays visible; only the GTD's own polling and repair resume.
+///
+/// The predicate is re-checked under `BEGIN IMMEDIATE`. No order is signed,
+/// submitted or cancelled, and no reservation, lot, receipt, attempt status
+/// or fuse is changed. The reason is appended to each open case's detail.
+pub async fn restore_stranded_gtd_intent(
+    pool: &SqlitePool,
+    account_id: i64,
+    intent_id: i64,
+    reason: &str,
+) -> Result<StrandedGtdIntent, PersistentError> {
+    if reason.trim().is_empty() {
+        return Err(PersistentError::Config("a non-empty reason is required".into()));
+    }
+    let mut conn = pool.acquire().await.map_err(db_err)?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await.map_err(db_err)?;
+    let result: Result<StrandedGtdIntent, PersistentError> = async {
+        let stranded = stranded_gtd_shape(&mut conn, account_id, intent_id)
+            .await?
+            .ok_or(PersistentError::UnresolvedRecovery)?;
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let updated = sqlx::query(
+            "UPDATE copy_intents SET status = 'in_progress', updated_at = ? \
+             WHERE id = ? AND account_id = ? AND status = 'needs_reconcile'",
+        )
+        .bind(&now)
+        .bind(intent_id)
+        .bind(account_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if updated.rows_affected() != 1 {
+            return Err(PersistentError::UnresolvedRecovery);
+        }
+        let note = format!(
+            " | {now} operator restored GTD attempt {} polling; case left open: {}",
+            stranded.gtd_attempt_id,
+            reason.trim()
+        );
+        for case_id in &stranded.case_ids {
+            sqlx::query(
+                "UPDATE reconciliation_cases SET detail = COALESCE(detail, '') || ? \
+                 WHERE id = ? AND resolved_at IS NULL",
+            )
+            .bind(&note)
+            .bind(case_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
+        }
+        Ok(stranded)
+    }
+    .await;
+    match result {
+        Ok(stranded) => {
+            sqlx::query("COMMIT").execute(&mut *conn).await.map_err(db_err)?;
+            Ok(stranded)
+        }
+        Err(error) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            Err(error)
+        }
+    }
+}
+
 /// Resolves a pre-submit SELL case only when the durable virtual ledger proves
 /// that this leader has no lot for the token. This is the safe recovery for an
 /// older runner that misclassified an ordinary leader exit as balance drift.
@@ -3644,6 +3835,92 @@ mod tests {
         let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NULL")
             .bind(intent_id).fetch_one(&*db).await.unwrap();
         assert_eq!(open, 1);
+    }
+
+    /// Builds the pre-fix stranded shape: FAK attempt 1 finalized with an
+    /// open case, GTD attempt 2 accepted, intent needs_reconcile.
+    async fn seed_stranded_gtd(db: &SqlitePool, key: &str) -> (i64, i64, i64) {
+        let (intent_id, fak_attempt) =
+            seed_attempt(db, key, "2", Utc::now() + chrono::Duration::seconds(60)).await;
+        sqlx::query("UPDATE order_attempts SET status = 'finalized' WHERE id = ?")
+            .bind(fak_attempt).execute(db).await.unwrap();
+        let raw: String = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE id = ?")
+            .bind(fak_attempt).fetch_one(db).await.unwrap();
+        let mut gtd: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        gtd["order_type"] = "GTD".into();
+        gtd["expected_taker_order_id"] = format!("gtd-{key}").into();
+        let gtd_attempt: i64 = sqlx::query_scalar(
+            "INSERT INTO order_attempts (intent_id, attempt_number, envelope_json, status, requested_qty) \
+             VALUES (?, 2, ?, 'accepted', '2') RETURNING id",
+        )
+        .bind(intent_id).bind(gtd.to_string()).fetch_one(db).await.unwrap();
+        sqlx::query("UPDATE copy_intents SET status = 'needs_reconcile' WHERE id = ?")
+            .bind(intent_id).execute(db).await.unwrap();
+        sqlx::query("INSERT INTO reconciliation_cases (account_id, token_id, intent_id, order_attempt_id, case_type, detail) VALUES (1, '123456', ?, ?, 'unknown_submission', 'late FAK report')")
+            .bind(intent_id).bind(fak_attempt).execute(db).await.unwrap();
+        (intent_id, fak_attempt, gtd_attempt)
+    }
+
+    #[tokio::test]
+    async fn stranded_gtd_intent_is_found_and_restored_without_closing_the_case() {
+        let db = TestDb::new().await;
+        seed_base(&db).await;
+        let (intent_id, fak_attempt, gtd_attempt) = seed_stranded_gtd(&db, "stranded-ok").await;
+        let found = find_stranded_gtd_intents(&db, 1).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].intent_id, intent_id);
+        assert_eq!(found[0].gtd_attempt_id, gtd_attempt);
+        assert_eq!(found[0].superseded_attempt_ids, vec![fak_attempt]);
+        assert_eq!(
+            restore_stranded_gtd_intent(&db, 1, intent_id, " ").await,
+            Err(PersistentError::Config("a non-empty reason is required".into()))
+        );
+        restore_stranded_gtd_intent(&db, 1, intent_id, "late FAK review").await.unwrap();
+        let status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ?")
+            .bind(intent_id).fetch_one(&*db).await.unwrap();
+        assert_eq!(status, "in_progress");
+        let statuses: Vec<String> = sqlx::query_scalar("SELECT status FROM order_attempts WHERE intent_id = ? ORDER BY attempt_number")
+            .bind(intent_id).fetch_all(&*db).await.unwrap();
+        assert_eq!(statuses, vec!["finalized".to_owned(), "accepted".to_owned()]);
+        let (open, detail): (i64, String) = sqlx::query_as(
+            "SELECT COUNT(*), MAX(detail) FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NULL")
+            .bind(intent_id).fetch_one(&*db).await.unwrap();
+        assert_eq!(open, 1, "the superseded FAK case stays open");
+        assert!(detail.contains("late FAK review"));
+        // Idempotent: the shape is gone, so a second run refuses and changes nothing.
+        assert!(find_stranded_gtd_intents(&db, 1).await.unwrap().is_empty());
+        assert_eq!(
+            restore_stranded_gtd_intent(&db, 1, intent_id, "again").await,
+            Err(PersistentError::UnresolvedRecovery)
+        );
+    }
+
+    #[tokio::test]
+    async fn stranded_gtd_restore_refuses_any_other_shape() {
+        let db = TestDb::new().await;
+        seed_base(&db).await;
+        // A case on the GTD attempt itself is a real GTD problem.
+        let (a, _, gtd_a) = seed_stranded_gtd(&db, "case-on-gtd").await;
+        sqlx::query("INSERT INTO reconciliation_cases (account_id, token_id, intent_id, order_attempt_id, case_type) VALUES (1, '123456', ?, ?, 'unknown_submission')")
+            .bind(a).bind(gtd_a).execute(&*db).await.unwrap();
+        // An attempt-less case is not attributable to the superseded FAK.
+        let (b, _, _) = seed_stranded_gtd(&db, "case-without-attempt").await;
+        sqlx::query("INSERT INTO reconciliation_cases (account_id, token_id, intent_id, case_type) VALUES (1, '123456', ?, 'unknown_submission')")
+            .bind(b).execute(&*db).await.unwrap();
+        // An uncertain GTD belongs to the existing recovery commands.
+        let (c, _, gtd_c) = seed_stranded_gtd(&db, "uncertain-gtd").await;
+        sqlx::query("UPDATE order_attempts SET status = 'uncertain' WHERE id = ?")
+            .bind(gtd_c).execute(&*db).await.unwrap();
+        assert!(find_stranded_gtd_intents(&db, 1).await.unwrap().is_empty());
+        for intent in [a, b, c] {
+            assert_eq!(
+                restore_stranded_gtd_intent(&db, 1, intent, "should refuse").await,
+                Err(PersistentError::UnresolvedRecovery)
+            );
+            let status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ?")
+                .bind(intent).fetch_one(&*db).await.unwrap();
+            assert_eq!(status, "needs_reconcile");
+        }
     }
 
     /// Regression: `reconcile-fill` must not close a GTD case when REST and
