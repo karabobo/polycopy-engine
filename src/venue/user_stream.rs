@@ -7,14 +7,16 @@ use polymarket_client_sdk_v2::{
         types::{Side, TraderSide},
         ws::types::{
             request::SubscriptionRequest,
-            response::{OrderMessageType, TradeMessageStatus, WsMessage},
+            response::{OrderMessageType, TradeMessageStatus},
         },
     },
+    types::{B256, U256},
     ws::WithCredentials,
 };
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
-use std::{future::Future, time::Duration};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::{fmt, future::Future, str::FromStr, time::Duration};
 use tokio_tungstenite::tungstenite::Message;
 
 pub const ENDPOINT: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/user";
@@ -61,98 +63,223 @@ fn side(s: &Side) -> Result<String, &'static str> {
     }
 }
 
-/// SDK decoding plus explicit extraction. Missing quantities remain missing.
+/// Why a user-channel message was rejected. Static text only: field names,
+/// never values, so a rejection can be logged without exposing order data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeError {
+    pub reason: &'static str,
+    pub event: Option<&'static str>,
+    pub field: Option<&'static str>,
+}
+
+impl DecodeError {
+    const fn new(reason: &'static str) -> Self {
+        Self {
+            reason,
+            event: None,
+            field: None,
+        }
+    }
+}
+
+impl From<&'static str> for DecodeError {
+    fn from(reason: &'static str) -> Self {
+        Self::new(reason)
+    }
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.reason)?;
+        if let Some(event) = self.event {
+            write!(f, " event={event}")?;
+        }
+        if let Some(field) = self.field {
+            write!(f, " field={field}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Reads exactly the fields the engine uses, one at a time, so a rejection
+/// names the field. Fields the engine does not use (timestamps, owners,
+/// outcome, transaction hash, fees, created/expiry times) are never parsed:
+/// a format change there must not discard order and trade evidence.
+struct Fields<'a> {
+    map: &'a Map<String, Value>,
+    event: &'static str,
+}
+
+impl Fields<'_> {
+    fn bad(&self, reason: &'static str, field: &'static str) -> DecodeError {
+        DecodeError {
+            reason,
+            event: Some(self.event),
+            field: Some(field),
+        }
+    }
+
+    fn required<T: DeserializeOwned>(&self, name: &'static str) -> Result<T, DecodeError> {
+        match self.map.get(name) {
+            None | Some(Value::Null) => Err(self.bad("missing user event field", name)),
+            Some(v) => T::deserialize(v).map_err(|_| self.bad("invalid user event field", name)),
+        }
+    }
+
+    fn optional<T: DeserializeOwned>(&self, name: &'static str) -> Result<Option<T>, DecodeError> {
+        match self.map.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => T::deserialize(v)
+                .map(Some)
+                .map_err(|_| self.bad("invalid user event field", name)),
+        }
+    }
+
+    fn text(&self, name: &'static str) -> Result<String, DecodeError> {
+        self.required(name)
+    }
+
+    /// Decimal quantities and prices are documented as strings; a plain JSON
+    /// number is accepted through its exact textual form.
+    fn decimal_value(&self, v: &Value, name: &'static str) -> Result<Decimal, DecodeError> {
+        let text = match v {
+            Value::String(s) => s.trim().to_owned(),
+            Value::Number(n) => n.to_string(),
+            _ => return Err(self.bad("invalid user event field", name)),
+        };
+        Decimal::from_str(&text).map_err(|_| self.bad("invalid user event field", name))
+    }
+
+    fn decimal(&self, name: &'static str) -> Result<Decimal, DecodeError> {
+        match self.map.get(name) {
+            None | Some(Value::Null) => Err(self.bad("missing user event field", name)),
+            Some(v) => self.decimal_value(v, name),
+        }
+    }
+
+    fn optional_decimal(&self, name: &'static str) -> Result<Option<Decimal>, DecodeError> {
+        match self.map.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => self.decimal_value(v, name).map(Some),
+        }
+    }
+}
+
+fn object<'a>(value: &'a Value, event: &'static str) -> Result<Fields<'a>, DecodeError> {
+    value
+        .as_object()
+        .map(|map| Fields { map, event })
+        .ok_or(DecodeError {
+            reason: "invalid user event fields",
+            event: Some(event),
+            field: None,
+        })
+}
+
+/// Minimal extraction of the user-channel `order` and `trade` messages.
+/// Missing quantities remain missing.
 /// Per-maker asset/side/price are required: a maker can be on the complement.
-pub fn decode(raw: &str) -> Result<Vec<UserEvent>, &'static str> {
-    let value: serde_json::Value = serde_json::from_str(raw).map_err(|_| "invalid user message")?;
+pub fn decode(raw: &str) -> Result<Vec<UserEvent>, DecodeError> {
+    let value: Value = serde_json::from_str(raw).map_err(|_| "invalid user message")?;
     let values = match value {
-        serde_json::Value::Array(v) if v.len() <= 256 => v,
+        Value::Array(v) if v.len() <= 256 => v,
         v if v.is_object() => vec![v],
-        _ => return Err("invalid user batch"),
+        _ => return Err("invalid user batch".into()),
     };
     let mut out = Vec::new();
-    for value in values {
-        let message: WsMessage =
-            serde_json::from_value(value).map_err(|_| "invalid user event fields")?;
-        match message {
-            WsMessage::Order(o) => {
-                let state = match o.msg_type {
+    for value in &values {
+        match value.get("event_type").and_then(Value::as_str) {
+            Some("order") => {
+                let o = object(value, "order")?;
+                let state = match o.optional::<OrderMessageType>("type")? {
                     Some(OrderMessageType::Placement) => "placement",
                     Some(OrderMessageType::Update) => "update",
                     Some(OrderMessageType::Cancellation) => "cancellation",
-                    _ => return Err("unknown order event"),
+                    _ => return Err(o.bad("unknown order event", "type")),
                 };
                 out.push(UserEvent {
-                    order_id: o.id,
-                    market: o.market.to_string(),
-                    token: o.asset_id.to_string(),
-                    side: side(&o.side)?,
-                    price: o.price.normalize(),
+                    order_id: o.text("id")?,
+                    market: o.required::<B256>("market")?.to_string(),
+                    token: o.required::<U256>("asset_id")?.to_string(),
+                    side: side(&o.required::<Side>("side")?).map_err(|r| o.bad(r, "side"))?,
+                    price: o.decimal("price")?.normalize(),
                     event: EventKind::Order {
                         state: state.into(),
-                        matched: o.size_matched.map(|d| d.normalize()),
-                        original: o.original_size.map(|d| d.normalize()),
+                        matched: o.optional_decimal("size_matched")?.map(|d| d.normalize()),
+                        original: o.optional_decimal("original_size")?.map(|d| d.normalize()),
                     },
                 });
             }
-            WsMessage::Trade(t) => {
-                let state = match t.status {
+            Some("trade") => {
+                let t = object(value, "trade")?;
+                let state = match t.required::<TradeMessageStatus>("status")? {
                     TradeMessageStatus::MatchedNotBroadcasted => TradeState::MatchedNotBroadcasted,
                     TradeMessageStatus::Matched => TradeState::Matched,
                     TradeMessageStatus::Mined => TradeState::Mined,
                     TradeMessageStatus::Retrying => TradeState::Retrying,
                     TradeMessageStatus::Confirmed => TradeState::Confirmed,
                     TradeMessageStatus::Failed => TradeState::Failed,
-                    _ => return Err("unknown trade status"),
+                    _ => return Err(t.bad("unknown trade status", "status")),
                 };
-                if t.id.is_empty() {
-                    return Err("missing trade identity");
+                let trade_id = t.text("id")?;
+                if trade_id.is_empty() {
+                    return Err(t.bad("missing trade identity", "id"));
                 }
-                match t.trader_side {
+                let market = t.required::<B256>("market")?.to_string();
+                match t.optional::<TraderSide>("trader_side")? {
                     Some(TraderSide::Taker) => out.push(UserEvent {
-                        order_id: t.taker_order_id.ok_or("missing taker identity")?,
-                        market: t.market.to_string(),
-                        token: t.asset_id.to_string(),
-                        side: side(&t.side)?,
-                        price: t.price.normalize(),
+                        order_id: t
+                            .optional::<String>("taker_order_id")?
+                            .ok_or(t.bad("missing taker identity", "taker_order_id"))?,
+                        market,
+                        token: t.required::<U256>("asset_id")?.to_string(),
+                        side: side(&t.required::<Side>("side")?).map_err(|r| t.bad(r, "side"))?,
+                        price: t.decimal("price")?.normalize(),
                         event: EventKind::Trade {
-                            trade_id: t.id,
+                            trade_id,
                             state,
-                            quantity: t.size.normalize(),
+                            quantity: t.decimal("size")?.normalize(),
                         },
                     }),
                     Some(TraderSide::Maker) => {
-                        if t.maker_orders.is_empty() {
-                            return Err("missing maker identities");
+                        let makers = t
+                            .optional::<Vec<Value>>("maker_orders")?
+                            .unwrap_or_default();
+                        if makers.is_empty() {
+                            return Err(t.bad("missing maker identities", "maker_orders"));
                         }
-                        for m in t.maker_orders {
+                        for maker in &makers {
+                            let m = object(maker, "trade.maker_orders")?;
+                            let maker_side = m
+                                .optional::<Side>("side")?
+                                .ok_or(m.bad("missing maker side", "side"))?;
                             out.push(UserEvent {
-                                order_id: m.order_id,
-                                market: t.market.to_string(),
-                                token: m.asset_id.to_string(),
-                                side: side(m.side.as_ref().ok_or("missing maker side")?)?,
-                                price: m.price.normalize(),
+                                order_id: m.text("order_id")?,
+                                market: market.clone(),
+                                token: m.required::<U256>("asset_id")?.to_string(),
+                                side: side(&maker_side).map_err(|r| m.bad(r, "side"))?,
+                                price: m.decimal("price")?.normalize(),
                                 event: EventKind::Trade {
-                                    trade_id: t.id.clone(),
+                                    trade_id: trade_id.clone(),
                                     state: state.clone(),
-                                    quantity: m.matched_amount.normalize(),
+                                    quantity: m.decimal("matched_amount")?.normalize(),
                                 },
                             });
                         }
                     }
-                    _ => return Err("missing trade role"),
+                    _ => return Err(t.bad("missing trade role", "trader_side")),
                 }
             }
-            _ => return Err("unexpected user event"),
+            _ => return Err("unexpected user event".into()),
         }
     }
     for e in &out {
         if e.order_id.is_empty() || e.price <= Decimal::ZERO || e.price >= Decimal::ONE {
-            return Err("invalid user order identity or price");
+            return Err("invalid user order identity or price".into());
         }
         match &e.event {
             EventKind::Trade { quantity, .. } if *quantity <= Decimal::ZERO => {
-                return Err("invalid trade quantity")
+                return Err("invalid trade quantity".into())
             }
             EventKind::Order {
                 matched, original, ..
@@ -160,7 +287,7 @@ pub fn decode(raw: &str) -> Result<Vec<UserEvent>, &'static str> {
                 || original.is_some_and(|n| n < Decimal::ZERO)
                 || matched.zip(*original).is_some_and(|(a, b)| a > b) =>
             {
-                return Err("invalid order quantities")
+                return Err("invalid order quantities".into())
             }
             _ => {}
         }
@@ -212,7 +339,10 @@ pub async fn session<S: EventSink>(
                 Some(Ok(Message::Text(text))) if text == "PONG" => { pong = tokio::time::Instant::now(); }
                 Some(Ok(Message::Text(text))) => {
                     if text.len() > 1_048_576 { return Err("user message too large"); }
-                    let events = decode(&text)?;
+                    let events = decode(&text).map_err(|error| {
+                        eprintln!("user_feedback: rejected user message: {error}");
+                        error.reason
+                    })?;
                     sink.events(events).await.map_err(|_| "event persistence failed")?;
                 }
                 Some(Ok(Message::Ping(v))) => { send(&mut socket, Message::Pong(v)).await?; }
