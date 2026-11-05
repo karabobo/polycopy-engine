@@ -5,7 +5,7 @@
 ## 接手顺序与事实来源
 
 1. 先读本机存在的 `/Users/karabobo/.codex/memories/CURRENT_WORKSPACES.md`，再核对实际工作目录、分支、HEAD 和已有修改；保留未提交数据及备份。
-2. 当前工作见 `@PLAN.md` — “Current work”，主题与文档维护约定见 `@docs/README.md` — “Documentation navigation”，部署记录见 `@RELEASES.md` — “Production releases”。
+2. 当前工作见 `@PLAN.md` — “Current work”，主题与文档维护约定见 `@docs/README.md` — “Documentation navigation”，部署记录见 `@RELEASES.md` — “Production releases”，各服务器当前状态见 `@docs/OPERATIONS.md` — “服务器与命令目标”。
 3. 按任务指定基线开发；整合远端更新前比较提交差异，保留已有工作。
 4. 按任务阅读文档索引对应的主题。领域术语见 `@CONTEXT.md` — “Language”。
 5. PLAN 记录任务、负责人和重要阻塞/完成状态；常规进度与验证放在提交或 PR 中，行为说明与变更同步更新到主题文档。长期决策沿用 ADR；项目工作按 PLAN 与 docs 组织。
@@ -62,11 +62,14 @@ cargo test --all-features --locked <test_name>
 python3 -m unittest tools/notify/test_notify.py
 python3 -m unittest deploy/test_set_lane_count.py
 python3 -m unittest discover -s tools -p 'test_verify_gtd_chain_fill.py'
+# 文档链接与引用检查（离线）
+python3 tools/check_docs.py
+python3 -m unittest tools/test_check_docs.py
 # 备份脚本离线验证：只操作临时目录，不连接服务器
 bash deploy/test_backup_db.sh
 ```
 
-按改动选择验证：Rust 逻辑变更运行完整 Rust 门禁；通知、运维工具、链上证据或备份逻辑运行对应离线测试；纯文档修改检查内容、链接与差异即可。修改功能开关边界时，额外检查默认和受影响的功能组合，例如 `cargo check --locked`、`cargo check --locked --features ingest`；只通过全功能构建无法证明独立组合可编译。
+按改动选择验证：Rust 逻辑变更运行完整 Rust 门禁；通知、运维工具、链上证据或备份逻辑运行对应离线测试；纯文档修改检查内容与差异，并运行 `python3 tools/check_docs.py`。修改功能开关边界时，额外检查默认和受影响的功能组合，例如 `cargo check --locked`、`cargo check --locked --features ingest`；只通过全功能构建无法证明独立组合可编译。
 
 ## 格式与静态检查
 
@@ -77,7 +80,7 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
 
 沿用现有模块、错误类型与测试组织，格式由 rustfmt 处理。金额、价格、数量沿用 `rust_decimal::Decimal` 或已有精确表示；不要引入浮点资金计算。依赖变更审查 `Cargo.toml` 与 `Cargo.lock`，常规构建和测试使用 `--locked`。
 
-持续集成目前检查 Rust 构建、测试和 Clippy 静态分析，运行通知及执行通道数量调整的 Python 测试，并检查凭证泄露、systemd 单元语法、服务凭证策略及蓝图文件；具体命令见 `@.github/workflows/ci.yml`。
+持续集成目前检查 Rust 构建、测试和 Clippy 静态分析，运行通知及执行通道数量调整的 Python 测试，并检查凭证泄露、systemd 单元语法、服务凭证策略、蓝图文件及文档链接与引用；具体命令见 `@.github/workflows/ci.yml`。
 
 ## 资金正确性约束
 

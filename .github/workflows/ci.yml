@@ -116,3 +116,9 @@ jobs:
 
       - name: Verify Phase 0 status report exists (gate evidence)
         run: test -f docs/PHASE_0_STATUS.md && echo "Phase 0 status present"
+
+      - name: Test documentation reference checker
+        run: python3 -m unittest tools/test_check_docs.py
+
+      - name: Check documentation links and references
+        run: python3 tools/check_docs.py
