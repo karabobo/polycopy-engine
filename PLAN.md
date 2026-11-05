@@ -14,7 +14,7 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 
 | ID | Task / completion evidence | State | Owner | Branch / PR | Relevant reference / ADR |
 |---|---|---|---|---|---|
-| EXEC-10 | 用户通道回报解析失败导致 taker delay 期间 FAK 无结果 | 已实现（PR #48）：按字段解码，未使用字段不再导致整批丢弃，拒绝日志带字段名；9 项用户通道测试、Rust 全量 1119 项、严格 Clippy 通过。边界：订单 CANCELLATION／`size_matched=0` 只触发补查，不构成无成交证据，DELAYED FAK 仍可能等 30–45 分钟；是否采用 WS 取消作零成交证据待用户决定。部署后观察 `received_events`、回报延迟与结案时间 | Claude | `codex/fix-user-stream-decode` | `@docs/EXECUTION_FEEDBACK.md` — “认证实时回报（阶段 C）” |
+| EXEC-10 | 用户通道回报解析失败导致 taker delay 期间 FAK 无结果 | PR #48 已合并，`1088ea3` 已于 2026-11-06 02:04 CST 部署到 8.220.180.39。边界：订单 CANCELLATION／`size_matched=0` 只触发补查，不构成无成交证据；是否采用 WS 取消作零成交证据待用户决定。待观察：`received_events`、回报延迟、拒绝日志与 DELAYED FAK 结案时间（部署前样本 attempt 26 用时 35 分钟） | Claude | [PR #48](https://github.com/karabobo/polycopy-engine/pull/48) | `@docs/EXECUTION_FEEDBACK.md` — “认证实时回报（阶段 C）” |
 | EXEC-09 | 执行回报与结算拆分 A–F、双单计时及飞书通知 | PR #43 已合并 main，随 `eea1579` 部署至 8.220.180.39（引擎未启动）。待办：G 阶段；生产 300ms 延迟未验证 | Codex | `codex/execution-feedback-pipeline` | `@docs/EXECUTION_FEEDBACK.md` — “本轮实现范围” |
 | EXEC-07 | 延迟 FAK 自动对账闭环 | 已随 PR #42 部署。待 8.220.180.39 恢复交易后用自然样本验证：延迟 FAK 自动对账（EXEC-05/07）与无成交名额释放（EXEC-08） | Codex | `codex/fix-delayed-reconciliation` | `@docs/SHARED_FUNDING.md` — “延迟 FAK 证据闭环（EXEC-07）” |
 | EXEC-06 | 8.220.180.39 全链路复查：信号→FAK→GTD→对账与市场去重 | 排查完成，优先级 1–3 由 EXEC-07/08 交付。待办：同步/异步结算口径统一 | Codex | `codex/audit-order-lifecycle` | `@docs/ORDER_LIFECYCLE_AUDIT_2026_11_03.md` — “已确认的问题与影响” |

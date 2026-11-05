@@ -19,6 +19,16 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 部署 `1088ea3`（用户通道按字段解码）— 2026-11-06 02:04 CST
+
+- 版本：main `1088ea38cd8011169476a6bd48c62f71b2e9ab0f`，即 [PR #48](https://github.com/karabobo/polycopy-engine/pull/48) 的合并提交，3 项 PR CI 通过。用户通道回报改为按字段解码：引擎不用的字段格式异常时，不再整批丢弃回报；拒绝日志只写字段名。无迁移、SDK 或依赖变更，下单路径没有新增网络调用。
+- 本地构建 Linux 产物，13 个程序校验通过；上传后服务器 SHA256 与 `lock_probe` 检查通过，服务器上没有编译。
+- 切换前：Leader 5 那张落入 taker delay 的 FAK（attempt 26，intent 228）在提交后 35 分钟（17:59:06 UTC）按现有延迟 FAK 证据流程结案：成交 0，交易意图取消，预留归零，市场名额释放，没有对账事项。这是 EXEC-07 的首个自然样本。
+- 切换前备份：`polycopy-20261103-20261105T180246Z-pre-deploy-1088ea3.sqlite`，完整性检查通过，schema 45。
+- 02:03 CST 执行 `pause`，确认没有未终结的交易意图和状态未定的订单；引擎按原有逻辑以退出码 21 退出。随后持账本锁切换：`current` 指向 `1088ea3`，`previous` 指向 `eea1579`。重启后完成暂停状态预热，02:04 CST 执行 `resume`。
+- 核验：状态为 running-allowed；引擎（PID 29805）和通知服务 active，自动重启 0；Activity WS 已连接，回填游标已追到当前时间；余额缓存正常；用户通道 connected=1，received_events=0（引擎尚未下单，暂无回报）。未修改配置，未操作 47.238.228.42。
+- 待观察（EXEC-10）：下一张订单后 `received_events` 是否增长，回报多久到达，日志是否出现 `user_feedback: rejected user message`，以及 DELAYED FAK 的结案时间。
+
 ## 8.220.180.39 启动 `eea1579` 并恢复交易 — 2026-11-06 01:10 CST
 
 - 用户授权恢复交易。前置检查：`current` 指向 `eea1579`；没有未关闭的对账事项、未终结的交易意图或状态未定的订单；启用 Leader 4、5；环境文件 SHA256 不变。
