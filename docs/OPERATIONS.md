@@ -10,7 +10,7 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| `8.220.180.39` | `aliyun-8-220-180-39` | `6571a61`／schema 41；2026-11-03 16:42 CST 本地构建部署并恢复 REST v2 回填及运行，配置不变，未关闭对账事项 0 |
+| `8.220.180.39` | `aliyun-8-220-180-39` | `eea1579`（PR #44），已于 2026-11-05 23:50 CST 本地构建并部署；迁移 0042–0045 待引擎启动时应用，账本仍为 schema 41；paused=1，引擎及通知停机，未关闭对账事项 0，配置不变 |
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 
@@ -270,8 +270,22 @@ deploy/backup-db.sh pre-0023
 ```
 
 - Makes a consistent online copy without stopping anything.
+- 备份对象是服务器 `/etc/polycopy-engine/persistent-public.env` 中唯一的 `POLYCOPY_DB_PATH`，
+  在服务器上读取；变量缺失、重复或不是绝对路径时拒绝备份。文件名以该账本的文件名开头，
+  例如 `polycopy-20261103-20261105T153146Z-<label>.sqlite`；成功输出带 `source=` 供核对。
+  2026-11-05 之前脚本固定备份已归档的 `polycopy.sqlite`，不是当前账本。
 - The label must match `[a-z0-9-]{1,40}`.
 - The copy is integrity-checked and stored root-only in the backup directory.
+- 脚本固定连接 SSH 别名 `aliyun-8-220-180-39`，本机需在 `~/.ssh/config` 定义该别名；
+  否则主机名可能被本地代理 DNS 解析到其他地址后断开，脚本报告未生成备份：
+
+```sshconfig
+Host aliyun-8-220-180-39
+    HostName 8.220.180.39
+    User root
+    IdentityFile <本机私钥路径>
+    IdentitiesOnly yes
+```
 
 ## Releases on disk
 

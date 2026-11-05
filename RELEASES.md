@@ -13,6 +13,27 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 8.220.180.39 部署 `eea1579`（EXEC-09 及漏记成交修复，保持停机）— 2026-11-05 23:50 CST
+
+- 版本：`eea1579cc95c17f56a2a69a4e58a9274749f275a`，即 [PR #44](https://github.com/karabobo/polycopy-engine/pull/44) 分支 `fix/review-reconcile-timeout-gtd` 的 CI 通过提交（未合并 main）。内容为 main `0f9320a`（[PR #43](https://github.com/karabobo/polycopy-engine/pull/43)，EXEC-09 执行回报与结算拆分）加 `856cb59`（迟到 FAK 后 GTD 搁置、余额超时及 GTD 成员/价格/数量校验修复）和 `eea1579`（`restore-stranded-gtd` 运维命令）。包含迁移 0042–0045，均为新增表、索引或列，迁移不改资金或持仓批次；迁移在引擎下次启动时应用，当前账本仍为 schema 41。
+- 本地验证：在 PR 分支 `4850f7b`（运行代码同 `eea1579`）上跑了严格 Clippy 和完整 Rust 测试，1114 项全部通过；Python 离线测试（通知、执行通道数量、链上成交工具、上传脚本、备份程序）全部通过。全仓 `cargo fmt --check` 有既有差异，已部署的 `19d5b83` 同样存在，本次未处理。
+- 按要求只在本地构建：macOS 上用 cargo-zigbuild 交叉编译 Linux x86-64 产物，glibc 版本下限 2.35；13 个程序的提交标记及 SHA256 本地校验通过。上传后服务器校验 SHA256、执行无参数 `lock_probe` 通过，服务器上没有编译。本地产物位于 `../polycopy-linux-build/eea1579cc95c17f56a2a69a4e58a9274749f275a/`。
+- 切换前备份：`polycopy-20261103-20261105T154828Z-pre-deploy-eea1579.sqlite`，完整性检查通过，schema 41，SHA256 `a55c78a7257a687ee3b2deaeb7f782724d2a080e62f97975613895f3b8242a97`。备份用的是修复后的 `deploy/backup-db.sh` 主机端程序，从引擎环境读取 `POLYCOPY_DB_PATH`；环境文件另存为 `backups/persistent-public.env.pre-deploy-eea1579`，SHA256 `7ced0d1e…8901`，切换后不变。
+- 持当前账本锁原子切换：`current` 指向 `eea1579`，`previous` 指向 `19d5b83`。切换后 13 个程序校验通过；`persistent_control status` 显示仍为 paused（11-03 21:11:38Z 的熔断）。open_cases=0，引擎和通知服务均为 inactive。
+- 未启动引擎，未恢复交易，未修改配置或 Leader 设置，未操作 47.238.228.42。新版本的启动、迁移、余额缓存预热以及漏记修复都还没有生产运行样本。
+
+## 8.220.180.39 两笔漏记成交的人工对账 — 2026-11-05 23:32 CST
+
+- 只读排查：引擎于 2026-11-03 23:00 CST 启动（`19d5b83`），11-04 05:11:38 CST 因事项 #3 “delayed FAK settlement unresolved” 熔断，退出码 21；此后一直停机、paused=1，通知服务同样 inactive。账本 `polycopy-20261103.sqlite`，schema 41。
+- intent 104 / attempt 24（Leader 4，post-only GTD BUY 6.94 @ 0.57，3.9558 USDC）：引擎最后一次查单是 21:11:17 UTC，成交 0。`dump-trades 24` 的认证历史显示该单 21:11:29 UTC 以 Maker 身份全部成交，状态 Confirmed，距熔断退出仅 9 秒，因此本地未记账。按 token 过滤的历史返回 0 条，不过滤的历史才查到这笔精确成交。
+- intent 97 / attempt 20（Leader 5，FAK BUY 预算 5 USDC，限价 0.43）：精确查单接口不可用，45 分钟后打开 unknown_submission 事项 #3 并熔断。`dump-trades 20` 的认证历史显示该单 20:25:52 UTC 以 Taker 身份成交 11.627907 @ 0.43，状态 Confirmed；不是无成交。
+- 两笔均先在服务器 `/tmp` 下的账本副本上彩排，生产库文件校验和在彩排前后不变；彩排副本已删除。
+- 23:27 CST 由用户执行 attempt 24：先 `mark-attempt-gtd-uncertain 24`（开 strict_query_failure 事项 #4），再 `reconcile-fill 24`。intent 104 completed，attempt 24 finalized，成交 6.94；Leader 4 持仓批次从 4.31579 增至 11.25579；事项 #4 结案；新增待确认支出 3.9558 USDC，手续费 0。**执行前未做备份**；之前最新的备份是 11-03 23:00 CST 的 `polycopy-20261103T150005Z-pre-leader2-repeat-apply.sqlite`。只读核验确认没有重复记账。
+- 23:32 CST 执行 attempt 20：写入前在线备份 `polycopy-20261103-pre-reconcile-attempt20-20261105T153146Z.sqlite` 完整性检查通过，SHA256 `57c9780a7bc51df5ac8cd9d72333933cc2aa4bf7fd205db70458108bc95a0365`。`reconcile-fill 20` 退出码 0：intent 97 completed，attempt 20 finalized，成交 11.627907；Leader 5 新增持仓批次 11.627907；预留调整为 5.142500010285 USDC（本金 5.00000001 加吃单手续费 0.1425）；事项 #3 于 15:32:01 UTC 结案。
+- 两条命令都是先向交易所做认证查询，查到精确成交后在同一个事务里记账；没有下单、重提或补发订单。完成后：未关闭对账事项 0，未终结交易意图 0，状态未定的订单 0；attempt 24 与 attempt 20 的两条待确认支出等引擎下次运行时用交易所余额确认。
+- 熔断保留（paused=1），引擎和通知服务仍停机，未恢复交易；版本、配置和 Leader 设置不变。未操作 47.238.228.42。两笔漏记的根因修复在 `fix/review-reconcile-timeout-gtd` 分支，尚未部署。
+- `deploy/backup-db.sh` 本次不能用：它写死旧账本 `polycopy.sqlite`，并依赖本机 SSH 别名 `aliyun-8-220-180-39`（本机未配置），所以改为手动 SQLite 在线备份。
+
 ## 8.220.180.39 延迟对账与市场名额修复部署 — 2026-11-03 22:33 CST
 
 - 两轮修复提交 `3a59185` 经 [PR #42](https://github.com/karabobo/polycopy-engine/pull/42) 合并为 main `19d5b834b213405e81bc3ed32c16b756c824f5ae`。PR 与合并后的 main CI 均通过（运行 `41652632813`、`41653842574`）；本地完整 Rust 1036 项、严格 Clippy、默认/ingest 编译及链上工具 4 项离线测试通过。

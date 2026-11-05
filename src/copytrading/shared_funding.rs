@@ -314,6 +314,19 @@ pub async fn reserve_decision_with_conn(
     revise(conn, account_id).await
 }
 
+/// Known design limit (P2, documented rather than fixed): the predecessor
+/// checks below (`waiting_at_submit`, the post-only cancel watermark and the
+/// continuation guard) run inside the submission-marker transaction, but the
+/// venue POST happens after that transaction commits. A same-token
+/// predecessor FAILED / conflict report that is durably enqueued in that gap
+/// is not seen by this check and the successor is still sent. No check made
+/// before an HTTP call can close this window -- a report landing 1 ms after
+/// the POST has the same effect -- so the guarantee that matters is the
+/// after-the-fact one: predecessor failure evidence is reconciled on the
+/// predecessor's own attempt and blocks further same-token work through
+/// `execution_dependencies`. The window can be narrowed (re-run
+/// `waiting_at_submit` read-only immediately before the POST), but must not
+/// be relied on as an exclusion.
 pub async fn mark_submitting_with_conn(
     conn: &mut SqliteConnection,
     intent_id: i64,

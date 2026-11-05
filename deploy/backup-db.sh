@@ -4,7 +4,15 @@
 #
 # Usage: deploy/backup-db.sh [label]
 #   label  optional, [a-z0-9-]{1,40}; appended to the file name, e.g.
-#          polycopy-20261008T020000Z-pre-0022.sqlite
+#          polycopy-20261103-20261105T153146Z-pre-0042.sqlite
+#
+# The database is the one the engine actually uses: POLYCOPY_DB_PATH from the
+# host's public engine environment, read on the host at backup time. A ledger
+# rotation therefore needs no script change, and an archived ledger is never
+# copied by mistake. The backup file name starts with that database's stem.
+#
+# The SSH target is the fixed alias below; define it in ~/.ssh/config (host,
+# user and key) as described in docs/OPERATIONS.md "Backups".
 #
 # The host has python3 but no sqlite3 CLI, so the copy uses Python's
 # sqlite3 online-backup API (a consistent snapshot even while the engine
@@ -26,7 +34,7 @@ if [[ -n "$label" && ! "$label" =~ ^[a-z0-9-]{1,40}$ ]]; then
     exit 2
 fi
 
-readonly database_path="/var/lib/polycopy-engine/polycopy.sqlite"
+readonly environment_file="/etc/polycopy-engine/persistent-public.env"
 readonly backup_dir="/var/lib/polycopy-engine/backups"
 
 ssh_args=(
@@ -45,7 +53,7 @@ ssh_args=(
 read -r -d '' backup_program <<'PY' || true
 import datetime, os, sqlite3, sys
 
-source, directory = sys.argv[1], sys.argv[2]
+environment, directory = sys.argv[1], sys.argv[2]
 label = sys.argv[3] if len(sys.argv) > 3 else ""
 
 
@@ -54,13 +62,41 @@ def fail(message):
     sys.exit(1)
 
 
+def database_from(environment):
+    # systemd EnvironmentFile syntax as used by this deployment: one
+    # KEY=VALUE per line, optional surrounding quotes, # comments.
+    try:
+        with open(environment, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except OSError as error:
+        fail(f"cannot read engine environment {environment}: {error}")
+    values = []
+    for line in lines:
+        line = line.strip()
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        key, sep, value = line.partition("=")
+        if sep and key.strip() == "POLYCOPY_DB_PATH":
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            values.append(value)
+    if len(values) != 1:
+        fail(f"{environment} must set POLYCOPY_DB_PATH exactly once (found {len(values)})")
+    if not os.path.isabs(values[0]):
+        fail(f"POLYCOPY_DB_PATH must be an absolute path, got {values[0]!r}")
+    return values[0]
+
+
+source = database_from(environment)
 if not os.path.isfile(source):
     fail(f"database not found at {source}")
 os.umask(0o077)
 os.makedirs(directory, mode=0o700, exist_ok=True)
 os.chmod(directory, 0o700)
 stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-target = os.path.join(directory, f"polycopy-{stamp}{'-' + label if label else ''}.sqlite")
+stem = os.path.splitext(os.path.basename(source))[0]
+target = os.path.join(directory, f"{stem}-{stamp}{'-' + label if label else ''}.sqlite")
 if os.path.exists(target):
     fail(f"{target} already exists")
 
@@ -93,10 +129,10 @@ if integrity != "ok":
     os.remove(target)
     fail(f"integrity_check returned {integrity!r}")
 mode = oct(os.stat(target).st_mode & 0o777)
-print(f"backup ok: {target} size={os.path.getsize(target)} schema_version={version} mode={mode}")
+print(f"backup ok: {target} source={source} size={os.path.getsize(target)} schema_version={version} mode={mode}")
 PY
 
-remote_args=(python3 - "$database_path" "$backup_dir")
+remote_args=(python3 - "$environment_file" "$backup_dir")
 if [[ -n "$label" ]]; then
     remote_args+=("$label")
 fi

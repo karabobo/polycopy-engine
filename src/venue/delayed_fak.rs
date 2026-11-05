@@ -35,9 +35,15 @@ pub(super) fn settled_receipt(
         return Err("invalid delayed FAK order quantities".into());
     }
     if order.size_matched == Decimal::ZERO {
+        // Zero-fill is proven only when no trade carries this order hash in
+        // either role. A FAK cannot rest, so a maker-side appearance is
+        // contradictory venue evidence (as in `confirmed_history`), never
+        // proof of zero fill that could release a GTD continuation.
         if !matches!(status.as_str(), "canceled" | "cancelled")
             || !expected.is_empty()
-            || trades.iter().any(|t| t.taker_order_id == order.id)
+            || trades.iter().any(|t| {
+                t.taker_order_id == order.id || t.maker_orders.iter().any(|m| m.order_id == order.id)
+            })
         {
             return Ok(None);
         }
@@ -574,6 +580,38 @@ mod tests {
             Decimal::ZERO
         );
         assert!(settled_receipt(&e, &o, &t).unwrap().is_none());
+    }
+    /// Regression: a cancelled zero-match FAK whose hash appears as a maker
+    /// member of a confirmed trade is contradictory evidence, not zero fill.
+    #[test]
+    fn delayed_fak_zero_is_not_proven_when_order_appears_as_maker() {
+        use crate::venue::intl_clob::AccountTradeMakerFill;
+        let (e, mut o, t) = fixture();
+        o.size_matched = Decimal::ZERO;
+        o.associate_trades.clear();
+        o.status = polymarket_client_sdk_v2::clob::types::OrderStatusType::Canceled;
+        let mut maker_hit = t[0].clone();
+        maker_hit.taker_order_id = "someone-else".into();
+        maker_hit.role = AccountTradeRole::Maker;
+        maker_hit.maker_orders = vec![AccountTradeMakerFill {
+            order_id: "order-a".into(),
+            asset_id: "123456".parse().unwrap(),
+            side: AccountTradeSide::Buy,
+            price: Decimal::new(5, 1),
+            matched_amount: Decimal::ONE,
+        }];
+        assert!(
+            settled_receipt(&e, &o, std::slice::from_ref(&maker_hit))
+                .unwrap()
+                .is_none(),
+            "a maker-side appearance must block the zero-fill receipt"
+        );
+        // An unrelated maker member does not block a proven zero fill.
+        maker_hit.maker_orders[0].order_id = "unrelated".into();
+        assert_eq!(
+            settled_receipt(&e, &o, &[maker_hit]).unwrap().unwrap().filled_qty(),
+            Decimal::ZERO
+        );
     }
     #[test]
     fn delayed_fak_sell_partial_fill_and_limit_are_checked() {

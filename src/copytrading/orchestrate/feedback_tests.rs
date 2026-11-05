@@ -608,6 +608,104 @@ async fn user_feedback_gap_finds_late_rest_fill_without_any_ws_message() {
     );
 }
 
+/// Regression: a late contradicting report on a terminal FAK must not strand
+/// the intent's newer GTD attempt. The case is recorded against the old FAK
+/// attempt, the intent stays in_progress, and the GTD remains pollable and
+/// repairable by the normal flow.
+#[tokio::test]
+async fn late_fak_report_after_newer_gtd_keeps_the_gtd_in_normal_reconciliation() {
+    use crate::copytrading::user_feedback as feed;
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    let id = seed_pending_buy(&db).await;
+    let venue = FakeVenue::succeeding(Decimal::ZERO);
+    execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::from(100)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(attempt_status(&db, id).await, "finalized");
+    let fak = load_latest_attempt(&db, id).await.unwrap().unwrap();
+    // A GTD continuation was submitted after the zero-fill FAK.
+    let mut gtd: serde_json::Value = serde_json::to_value(&fak.envelope).unwrap();
+    gtd["order_type"] = "GTD".into();
+    gtd["post_only"] = true.into();
+    gtd["expected_taker_order_id"] = "synthetic-gtd-continuation".into();
+    gtd["expires_at"] = (Utc::now() + chrono::Duration::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        .into();
+    let gtd_attempt: i64 = sqlx::query_scalar(
+        "INSERT INTO order_attempts(intent_id,attempt_number,envelope_json,status,requested_qty,submission_started_at,venue_order_id) \
+         VALUES(?,2,?,'accepted','5',strftime('%Y-%m-%dT%H:%M:%fZ','now'),'synthetic-gtd-continuation') RETURNING id",
+    )
+    .bind(id)
+    .bind(gtd.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE copy_intents SET status='in_progress' WHERE id=?")
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // REST now reports a late fill for the old FAK.
+    *venue.query_receipt_result.lock().unwrap() = Some(Ok(Some(
+        OrderReceipt::from_fak_buy_shares(Decimal::from(5), Decimal::from(5), Decimal::from(2))
+            .unwrap(),
+    )));
+    feed::schedule_repair(&db, 1).await.unwrap();
+    // Serve the old FAK's recheck first.
+    sqlx::query("UPDATE user_feedback_rechecks SET next_check_ms=? WHERE attempt_id=?")
+        .bind(i64::MAX)
+        .bind(gtd_attempt)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let registry = std::sync::Arc::new(crate::copytrading::registry::ExecutionRegistry::new());
+    assert!(feed::repair_one(&db, 1, &registry, &venue).await.unwrap());
+
+    let case_attempt: i64 = sqlx::query_scalar(
+        "SELECT order_attempt_id FROM reconciliation_cases WHERE intent_id=? AND resolved_at IS NULL",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(case_attempt, fak.id, "the contradiction stays visible on the old FAK");
+    let intent_status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id=?")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(intent_status, "in_progress", "the intent must not be stranded");
+    let statuses: Vec<String> =
+        sqlx::query_scalar("SELECT status FROM order_attempts WHERE intent_id=? ORDER BY attempt_number")
+            .bind(id)
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(statuses, vec!["finalized".to_owned(), "accepted".to_owned()]);
+    // The GTD is still served by the regular poll and by WS repair.
+    let fetched = fetch_accepted_gtd_status(&db, &venue, id).await.unwrap();
+    assert_eq!(fetched.map(|f| f.attempt_id), Some(gtd_attempt));
+    let (polls, _) = list_runnable_intents_by_phase(&db, 1).await.unwrap();
+    assert!(polls.contains(&id), "the accepted GTD stays in the poll set");
+    assert!(
+        !token_has_open_reconciliation_lock(&db, id).await.unwrap(),
+        "a case on the intent itself does not block its own GTD poll"
+    );
+    // New work on the token is still blocked by the open case.
+    assert!(!list_runnable_intents(&db, 1).await.unwrap().contains(&id));
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn user_feedback_before_http_ack_is_durable_but_does_not_double_settle() {
     use crate::{copytrading::user_feedback as feed, venue::user_stream::TradeState};

@@ -34,7 +34,7 @@ async fn main() {
         resolve_exhausted_maker_only_crossing,
         resolve_no_virtual_lot_sell_case,
         resolve_operator_confirmed_no_fill,
-        resolve_pre_submit_balance_case, restore_reservation_and_finalize_recovered_fill,
+        resolve_pre_submit_balance_case,
         resume_persistent_fuse, OperatorUncertainLookup,
         PersistentRuntimeConfig,
     };
@@ -51,7 +51,7 @@ async fn main() {
         })?;
         let command = std::env::args().nth(1).ok_or_else(|| {
             polycopy_engine::copytrading::PersistentError::Config(
-                "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>"
+                "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]"
                     .to_owned(),
             )
         })?;
@@ -337,6 +337,62 @@ async fn main() {
                     "no-virtual-lot sell case resolved locally: account_id={account_id} intent_id={intent_id} case_id={case_id}"
                 );
             }
+            "restore-stranded-gtd" => {
+                use polycopy_engine::copytrading::persistent::{
+                    find_stranded_gtd_intents, restore_stranded_gtd_intent,
+                };
+                let account_id = account_id_from_env()?;
+                let args = std::env::args().skip(2).collect::<Vec<_>>();
+                if args.is_empty() {
+                    let found = find_stranded_gtd_intents(&pool, account_id).await?;
+                    if found.is_empty() {
+                        println!("no stranded GTD intents for account_id={account_id}");
+                    }
+                    for s in found {
+                        println!(
+                            "stranded: intent_id={} gtd_attempt_id={} superseded_fak_attempts={:?} open_cases={:?}",
+                            s.intent_id, s.gtd_attempt_id, s.superseded_attempt_ids, s.case_ids
+                        );
+                    }
+                } else {
+                    let usage = || polycopy_engine::copytrading::PersistentError::Config(
+                        "usage: persistent_control restore-stranded-gtd [<intent-id> --reason <text> [--apply]]".to_owned());
+                    let intent_id = args[0].parse::<i64>().map_err(|_| usage())?;
+                    let mut reason = Vec::new();
+                    let mut apply = false;
+                    let mut index = 1;
+                    while index < args.len() {
+                        match args[index].as_str() {
+                            "--apply" => apply = true,
+                            "--reason" => {}
+                            other if index > 1 && args[1] == "--reason" => reason.push(other.to_owned()),
+                            _ => return Err(usage()),
+                        }
+                        index += 1;
+                    }
+                    let reason = reason.join(" ");
+                    if reason.trim().is_empty() {
+                        return Err(usage());
+                    }
+                    let found = find_stranded_gtd_intents(&pool, account_id).await?;
+                    let Some(s) = found.into_iter().find(|s| s.intent_id == intent_id) else {
+                        return Err(polycopy_engine::copytrading::PersistentError::Config(format!(
+                            "intent {intent_id} does not have the stranded GTD shape; nothing changed")));
+                    };
+                    if !apply {
+                        println!(
+                            "dry run: would set intent_id={} back to in_progress so GTD attempt {} resumes polling; superseded FAK case(s) {:?} stay open. Re-run with --apply.",
+                            s.intent_id, s.gtd_attempt_id, s.case_ids
+                        );
+                    } else {
+                        let s = restore_stranded_gtd_intent(&pool, account_id, intent_id, &reason).await?;
+                        println!(
+                            "restored: intent_id={} is in_progress; GTD attempt {} will be polled; case(s) {:?} remain open for review. No order was signed, submitted or cancelled.",
+                            s.intent_id, s.gtd_attempt_id, s.case_ids
+                        );
+                    }
+                }
+            }
             "reconcile-gtd-chain-no-fill" => {
                 let account_id=account_id_from_env()?;
                 let args=std::env::args().skip(2).collect::<Vec<_>>();
@@ -501,17 +557,19 @@ async fn main() {
                         order_id,
                         filled_qty,
                         maker_notional_usdc,
+                        trade_members,
                     } => {
                         eprintln!(
                             "strict recovered fill: attempt_id={attempt_id} venue_order_id={} filled_qty={filled_qty} maker_notional_usdc={maker_notional_usdc}; accounting atomically",
                             order_id.0
                         );
-                        let case_id = restore_reservation_and_finalize_recovered_fill(
+                        let case_id = polycopy_engine::copytrading::persistent::restore_reservation_and_finalize_recovered_fill_with_members(
                             &pool,
                             account_id,
                             attempt_id,
                             filled_qty,
                             maker_notional_usdc,
+                            trade_members.as_deref(),
                         )
                         .await?;
                         println!(
@@ -679,7 +737,7 @@ async fn main() {
             }
             _ => {
                 return Err(polycopy_engine::copytrading::PersistentError::Config(
-                    "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>"
+                    "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]"
                         .to_owned(),
                 ));
             }
