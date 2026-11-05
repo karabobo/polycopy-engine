@@ -13,6 +13,18 @@ Newest first. Times are Asia/Shanghai (CST).
 
 Each release commit is tagged locally as `prod-YYYYMMDD-<short-hash>`.
 
+## 8.220.180.39 两笔漏记成交的人工对账 — 2026-11-05 23:32 CST
+
+- 只读排查：引擎于 2026-11-03 23:00 CST 启动（`19d5b83`），11-04 05:11:38 CST 因事项 #3 “delayed FAK settlement unresolved” 熔断，退出码 21；此后一直停机、paused=1，通知服务同样 inactive。账本 `polycopy-20261103.sqlite`，schema 41。
+- intent 104 / attempt 24（Leader 4，post-only GTD BUY 6.94 @ 0.57，3.9558 USDC）：引擎最后一次查单是 21:11:17 UTC，成交 0。`dump-trades 24` 的认证历史显示该单 21:11:29 UTC 以 Maker 身份全部成交，状态 Confirmed，距熔断退出仅 9 秒，因此本地未记账。按 token 过滤的历史返回 0 条，不过滤的历史才查到这笔精确成交。
+- intent 97 / attempt 20（Leader 5，FAK BUY 预算 5 USDC，限价 0.43）：精确查单接口不可用，45 分钟后打开 unknown_submission 事项 #3 并熔断。`dump-trades 20` 的认证历史显示该单 20:25:52 UTC 以 Taker 身份成交 11.627907 @ 0.43，状态 Confirmed；不是无成交。
+- 两笔均先在服务器 `/tmp` 下的账本副本上彩排，生产库文件校验和在彩排前后不变；彩排副本已删除。
+- 23:27 CST 由用户执行 attempt 24：先 `mark-attempt-gtd-uncertain 24`（开 strict_query_failure 事项 #4），再 `reconcile-fill 24`。intent 104 completed，attempt 24 finalized，成交 6.94；Leader 4 持仓批次从 4.31579 增至 11.25579；事项 #4 结案；新增待确认支出 3.9558 USDC，手续费 0。**执行前未做备份**；之前最新的备份是 11-03 23:00 CST 的 `polycopy-20261103T150005Z-pre-leader2-repeat-apply.sqlite`。只读核验确认没有重复记账。
+- 23:32 CST 执行 attempt 20：写入前在线备份 `polycopy-20261103-pre-reconcile-attempt20-20261105T153146Z.sqlite` 完整性检查通过，SHA256 `57c9780a7bc51df5ac8cd9d72333933cc2aa4bf7fd205db70458108bc95a0365`。`reconcile-fill 20` 退出码 0：intent 97 completed，attempt 20 finalized，成交 11.627907；Leader 5 新增持仓批次 11.627907；预留调整为 5.142500010285 USDC（本金 5.00000001 加吃单手续费 0.1425）；事项 #3 于 15:32:01 UTC 结案。
+- 两条命令都是先向交易所做认证查询，查到精确成交后在同一个事务里记账；没有下单、重提或补发订单。完成后：未关闭对账事项 0，未终结交易意图 0，状态未定的订单 0；attempt 24 与 attempt 20 的两条待确认支出等引擎下次运行时用交易所余额确认。
+- 熔断保留（paused=1），引擎和通知服务仍停机，未恢复交易；版本、配置和 Leader 设置不变。未操作 47.238.228.42。两笔漏记的根因修复在 `fix/review-reconcile-timeout-gtd` 分支，尚未部署。
+- `deploy/backup-db.sh` 本次不能用：它写死旧账本 `polycopy.sqlite`，并依赖本机 SSH 别名 `aliyun-8-220-180-39`（本机未配置），所以改为手动 SQLite 在线备份。
+
 ## 8.220.180.39 延迟对账与市场名额修复部署 — 2026-11-03 22:33 CST
 
 - 两轮修复提交 `3a59185` 经 [PR #42](https://github.com/karabobo/polycopy-engine/pull/42) 合并为 main `19d5b834b213405e81bc3ed32c16b756c824f5ae`。PR 与合并后的 main CI 均通过（运行 `41652632813`、`41653842574`）；本地完整 Rust 1036 项、严格 Clippy、默认/ingest 编译及链上工具 4 项离线测试通过。
