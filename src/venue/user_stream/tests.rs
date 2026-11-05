@@ -103,3 +103,161 @@ async fn loopback_authentication_heartbeat_and_reconnect_deliver_replayed_events
         2
     );
 }
+
+// Field layout of the venue's documented raw user-channel messages
+// (docs.polymarket.com "Real-Time Order Updates", raw API examples), with
+// synthetic identifiers. Every documented field is present, including nulls.
+fn documented_order(status: &str, kind: &str) -> serde_json::Value {
+    serde_json::json!({
+        "event_type": "order",
+        "id": format!("0x{:064x}", 0xaa),
+        "owner": "00000000-0000-0000-0000-000000000001",
+        "market": format!("0x{:064x}", 1),
+        "asset_id": "1001",
+        "side": "BUY",
+        "order_owner": "00000000-0000-0000-0000-000000000001",
+        "original_size": "8.1967",
+        "size_matched": "0",
+        "price": "0.61",
+        "associate_trades": null,
+        "outcome": "Yes",
+        "type": kind,
+        "created_at": "1782753357",
+        "expiration": "0",
+        "order_type": "FAK",
+        "status": status,
+        "maker_address": format!("0x{:040x}", 2),
+        "timestamp": "1782753357257"
+    })
+}
+
+fn documented_trade() -> serde_json::Value {
+    serde_json::json!({
+        "event_type": "trade",
+        "type": "TRADE",
+        "id": "synthetic-trade",
+        "taker_order_id": format!("0x{:064x}", 0xaa),
+        "market": format!("0x{:064x}", 1),
+        "asset_id": "1001",
+        "side": "BUY",
+        "size": "10",
+        "fee_rate_bps": "0",
+        "price": "0.52",
+        "status": "MATCHED",
+        "match_time": "1782753357",
+        "last_update": "1782753357",
+        "outcome": "Yes",
+        "owner": "00000000-0000-0000-0000-000000000001",
+        "trade_owner": "00000000-0000-0000-0000-000000000001",
+        "maker_address": format!("0x{:040x}", 2),
+        "transaction_hash": null,
+        "bucket_index": 0,
+        "maker_orders": [{
+            "order_id": "synthetic-maker",
+            "owner": "00000000-0000-0000-0000-000000000002",
+            "maker_address": format!("0x{:040x}", 3),
+            "matched_amount": "10",
+            "price": "0.52",
+            "fee_rate_bps": "0",
+            "asset_id": "1001",
+            "outcome": "Yes",
+            "outcome_index": 0,
+            "side": "SELL"
+        }],
+        "trader_side": "TAKER",
+        "timestamp": "1782753357257"
+    })
+}
+
+#[test]
+fn documented_order_messages_decode_for_every_status_and_kind() {
+    for kind in ["PLACEMENT", "UPDATE", "CANCELLATION"] {
+        for status in ["LIVE", "MATCHED", "DELAYED", "UNMATCHED", "CANCELED"] {
+            let raw = documented_order(status, kind).to_string();
+            let events = decode(&raw).unwrap_or_else(|e| panic!("{kind}/{status}: {e}"));
+            assert_eq!(events.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn documented_trade_message_with_null_transaction_hash_decodes() {
+    let events = decode(&documented_trade().to_string()).unwrap();
+    assert!(matches!(
+        events[0].event,
+        EventKind::Trade {
+            state: TradeState::Matched,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn documented_messages_with_numeric_timestamps_decode() {
+    let mut order = documented_order("DELAYED", "PLACEMENT");
+    order["timestamp"] = serde_json::json!(1782753357257_i64);
+    decode(&order.to_string()).unwrap();
+    let mut trade = documented_trade();
+    trade["timestamp"] = serde_json::json!(1782753357257_i64);
+    trade["match_time"] = serde_json::json!(1782753357_i64);
+    trade["last_update"] = serde_json::json!(1782753357_i64);
+    decode(&trade.to_string()).unwrap();
+}
+
+#[test]
+fn unused_fields_in_unexpected_formats_do_not_discard_evidence() {
+    let mut order = documented_order("DELAYED", "PLACEMENT");
+    order["owner"] = serde_json::json!("not-a-uuid");
+    order["order_owner"] = serde_json::json!("");
+    order["timestamp"] = serde_json::json!("2026-06-29T17:15:57.257000Z");
+    order["associate_trades"] = serde_json::json!([]);
+    order["outcome"] = serde_json::Value::Null;
+    decode(&order.to_string()).unwrap();
+
+    let mut trade = documented_trade();
+    trade["transaction_hash"] = serde_json::json!("");
+    trade["owner"] = serde_json::json!("not-a-uuid");
+    trade["match_time"] = serde_json::Value::Null;
+    trade["trader_side"] = serde_json::json!("MAKER");
+    let maker = trade["maker_orders"][0].as_object_mut().unwrap();
+    maker.remove("outcome");
+    maker.remove("owner");
+    let events = decode(&trade.to_string()).unwrap();
+    assert_eq!(events[0].order_id, "synthetic-maker");
+    assert_eq!(events[0].side, "SELL");
+}
+
+#[test]
+fn used_fields_stay_strict_and_rejections_name_the_field_without_values() {
+    let mut order = documented_order("LIVE", "UPDATE");
+    order["price"] = serde_json::json!("SECRET-NOT-A-NUMBER");
+    let error = decode(&order.to_string()).unwrap_err();
+    assert_eq!((error.event, error.field), (Some("order"), Some("price")));
+    let shown = error.to_string();
+    assert!(shown.contains("field=price"), "{shown}");
+    assert!(!shown.contains("SECRET"), "{shown}");
+
+    let mut order = documented_order("LIVE", "UPDATE");
+    order.as_object_mut().unwrap().remove("asset_id");
+    assert_eq!(
+        decode(&order.to_string()).unwrap_err().field,
+        Some("asset_id")
+    );
+
+    let mut order = documented_order("LIVE", "SOMETHING_NEW");
+    order["type"] = serde_json::json!("SOMETHING_NEW");
+    assert_eq!(decode(&order.to_string()).unwrap_err().field, Some("type"));
+
+    let mut trade = documented_trade();
+    trade["size"] = serde_json::json!("-1");
+    assert!(decode(&trade.to_string()).is_err());
+    let mut trade = documented_trade();
+    trade["status"] = serde_json::json!("SETTLED_SOMEHOW");
+    assert_eq!(
+        decode(&trade.to_string()).unwrap_err().field,
+        Some("status")
+    );
+    let mut trade = documented_trade();
+    trade["side"] = serde_json::json!("HOLD");
+    assert_eq!(decode(&trade.to_string()).unwrap_err().field, Some("side"));
+}
