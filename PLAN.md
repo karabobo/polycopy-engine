@@ -4,9 +4,9 @@ Iteration: consolidate panel documentation and remove obsolete project-origin te
 Repository records migrated on 2026-10-23. Latest deployment check: 2026-11-05.
 项目采用多服务器独立部署，以下状态分别对应各台服务器。
 `47.238.228.42`（`ali-47`）保留 `014e62a`，已于 2026-11-03 13:10 CST 按用户要求暂停并停止引擎，等待滑点修复部署；
-`8.220.180.39`（`aliyun-8-220-180-39`）运行 `19d5b83`／schema 41（EXEC-07/08）；2026-11-04 05:11 CST 熔断停机。2026-11-05 23:32 CST 已人工补记两笔漏记成交（OPS-10），open_cases=0；仍 paused=1、引擎及通知停机，未恢复交易，两个 Leader 的配置不变。
+`8.220.180.39`（`aliyun-8-220-180-39`）2026-11-04 05:11 CST 熔断停机；2026-11-05 23:32 CST 人工补记两笔漏记成交（OPS-10），open_cases=0；23:50 CST 切换到 `eea1579`（PR #44，含 EXEC-09），迁移 0042–0045 待下次启动时应用，账本仍为 schema 41。仍 paused=1，引擎及通知停机，未恢复交易，两个 Leader 的配置不变。
 详见 `@RELEASES.md` — “47.238.228.42 暂停运行待滑点修复部署 — 2026-11-03 13:10 CST”及
-`@RELEASES.md` — “8.220.180.39 两笔漏记成交的人工对账 — 2026-11-05 23:32 CST”。
+`@RELEASES.md` — “8.220.180.39 部署 `eea1579`（EXEC-09 及漏记成交修复，保持停机）— 2026-11-05 23:50 CST”。
 
 The coordinator assigns tasks here. Update the corresponding row on assignment,
 substantive blocking/unblocking, merge completion or cancellation; keep ongoing
@@ -23,7 +23,7 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 | EXEC-06 | 8.220.180.39 全链路复查：信号→FAK→GTD→对账与市场去重 | 排查完成：21:07 再次因 DELAYED 30 分钟未决熔断；只读双 RPC 缺席核验通过但未写账本。确认市场锁永久占位、比例单 GTD 最小量不满足等缺口；现有 5 组定向测试通过；优先级 1–3 由 EXEC-07/08 交付，同步/异步结算口径统一仍待后续处理 | Codex | `codex/audit-order-lifecycle` | `@docs/ORDER_LIFECYCLE_AUDIT_2026_11_03.md` — “已确认的问题与影响” |
 | EXEC-05 | FAK DELAYED 受理后持续查单，不立即账户熔断 | 已部署 `010251e` 到 8.220.180.39；18:55 CST 对账后恢复，预留已释放、配置不变。回归先失败后通过，完整 1005 项测试、严格 Clippy、默认/ingest 编译及双独立审查通过；新版本 DELAYED 自然样本待出现 | Codex | `codex/fix-delayed-fak` | `@docs/SHARED_FUNDING.md` — “FAK 延迟受理恢复（EXEC-05）” |
 | CONFIG-06 | leader1 改用固定滑点并修复买入限价向上取整越界 | 47.238.228.42 已设 abs=0.02、bps=0，leader2 和其他配置不变；BUY 严格上限修复已完成本地验证：3 项回归先失败后通过，完整 978 项测试和严格 Clippy 通过；修复提交 1e5af3b，远端 f5c14f8 已包含相同代码，本轮整合记录；47.238.228.42 已暂停停机，未部署。优先本地检查，减少 GitHub Actions | Codex | `codex/fix-strict-price-tolerance` | `@RELEASES.md` — “47.238.228.42 leader1 滑点调整为 2 美分 — 2026-11-03 03:35 CST”；`@docs/SHARED_FUNDING.md` — “买入滑点上限与价格步长” |
-| OPS-10 | 8.220.180.39 熔断停机排查及漏记成交对账 | 已完成：attempt 24（GTD，6.94 股）与 attempt 20（FAK，11.627907 股）的认证历史均显示已成交但本地未记账；副本彩排后用 `reconcile-fill` 补记，事项 #3、#4 结案，open_cases=0。attempt 24 执行前未备份；attempt 20 前已备份。熔断保留，引擎停机，恢复交易待用户决定；根因修复在 `fix/review-reconcile-timeout-gtd` 未部署；`deploy/backup-db.sh` 仍指向旧账本，待修 | Claude | | `@RELEASES.md` — “8.220.180.39 两笔漏记成交的人工对账 — 2026-11-05 23:32 CST” |
+| OPS-10 | 8.220.180.39 熔断停机排查及漏记成交对账 | 已完成：attempt 24（GTD，6.94 股）与 attempt 20（FAK，11.627907 股）的认证历史均显示已成交但本地未记账；副本彩排后用 `reconcile-fill` 补记，事项 #3、#4 结案，open_cases=0。attempt 24 执行前未备份；attempt 20 前已备份。熔断保留，引擎停机，恢复交易待用户决定。根因修复 `eea1579`（PR #44）已于 23:50 CST 部署但未启动；`deploy/backup-db.sh` 已改为备份引擎环境中的 `POLYCOPY_DB_PATH`（`4850f7b`） | Claude | [PR #44](https://github.com/karabobo/polycopy-engine/pull/44) | `@RELEASES.md` — “8.220.180.39 两笔漏记成交的人工对账 — 2026-11-05 23:32 CST” |
 | OPS-09 | 8.220.180.39 信号源健康排查 | 2026-11-03 16:06 CST：引擎/通知运行，队列与资金无积压；REST /activity 自日志 12:35:59 起返回 410（v1 退役），30 分钟内两名 Leader 合计失败 60 次。只读 curl 验证 v2 可用，最新交易均早于本轮部署；v2 字段及游标分页修复、回填落后/恢复告警已实现；完整 Rust 995 项、SDK 65 项、通知 30 项及严格 Clippy 通过，两轮独立双人审查通过，包含重复游标回归；6571a61 已于 16:42 CST 本地构建部署，两个回填游标追上，11 条历史信号按时效拒绝，未增加订单 | Codex | `codex/fix-data-v2` | `@docs/SERVER_DEPLOYMENT.md` — “2026-11-03 信号源只读核验” |
 | OPS-08 | 8.220.180.39 部署及运行 | 6571a61／schema 41；OPS-09 本地构建部署，16:42 CST 恢复运行及 REST v2 回填；缓存正常，未关闭对账事项 0，配置不变 | Codex | `codex/deploy-8-latest` | `@RELEASES.md` — “8.220.180.39 REST v2 修复部署 — 2026-11-03 16:42 CST” |
 | CONFIG-05 | 8.220.180.39 双 Leader 跟单规则 | 固定 5 USDC 与 10%／5 USDC 上限配置保留，2 美分严格上限修复已部署；两个 Leader 的新版本自然提交与一小时 GTD 样本待观察 | Codex | [PR #41](https://github.com/karabobo/polycopy-engine/pull/41) | `@docs/SHARED_FUNDING.md` — “FUND-12 修复行为” |
