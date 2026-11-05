@@ -86,6 +86,10 @@ Keep these at their existing paths for now. Their old "live", "pending" or
   and verification; topic docs describe current behavior; ADRs explain owner
   tradeoffs with lasting constraints/high reversal cost; RELEASES records actual
   deployments/configuration changes and links durable evidence where available.
+- **Server status:** each server's current release and runtime state lives only in
+  the status table of `@docs/OPERATIONS.md` — “服务器与命令目标”. Update that row in
+  the same commit as the RELEASES entry; other documents link the table instead of
+  restating versions, pause state or dates.
 - **During development:** the coordinator updates PLAN on assignment, substantial
   blocking/unblocking, merge or cancellation. Agents isolate work in a separate worktree when needed
   and keep routine progress in commits/PRs. Coordinate overlapping edits before integration.
@@ -103,5 +107,7 @@ Keep these at their existing paths for now. Their old "live", "pending" or
   `docs/archive/` only when its observations or reasoning remain useful. Add a
   short historical notice and successor link, not a lengthy retirement narrative.
   Existing historical files need not all move at once. No redirect shell by default.
-- **Verification:** check local links and that removed pages have no active
+- **Verification:** run `python3 tools/check_docs.py` (also a CI step); it fails on
+  broken local links, anchors, `@path` references and `@path — “heading”` references,
+  and lists documents nothing links to. Check that removed pages have no active
   references. Use the Rust checks in `@AGENTS.md` — “测试” for Rust logic changes.

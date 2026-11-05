@@ -3,10 +3,8 @@
 ## Purpose and scope
 
 项目支持多服务器独立部署，每个部署使用各自的配置、账本、服务及版本目录。
-目前已核验：`47.238.228.42`（`ali-47`）已按用户要求暂停并停止引擎；`8.220.180.39` 已部署 `6571a61`，新账本使用原账户，两名指定 Leader 配置保留，2026-11-03 16:42 CST 本地构建部署，REST v2 回填和运行已恢复。
-主机与命令目标见 `@docs/OPERATIONS.md` — “服务器与命令目标”，核验记录见
-`@RELEASES.md` — “47.238.228.42 暂停运行待滑点修复部署 — 2026-11-03 13:10 CST”和
-“8.220.180.39 REST v2 修复部署 — 2026-11-03 16:42 CST”。
+各服务器当前版本与运行状态只在 `@docs/OPERATIONS.md` — “服务器与命令目标” 的状态表维护，
+部署经过见 `@RELEASES.md` — “Production releases”。
 本页现有 `deploy/` 远程脚本仍固定连接服务器 `8.220.180.39`。
 
 Each deployment runs on its selected execution server. Local development
