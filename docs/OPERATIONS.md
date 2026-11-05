@@ -270,8 +270,22 @@ deploy/backup-db.sh pre-0023
 ```
 
 - Makes a consistent online copy without stopping anything.
+- 备份对象是服务器 `/etc/polycopy-engine/persistent-public.env` 中唯一的 `POLYCOPY_DB_PATH`，
+  在服务器上读取；变量缺失、重复或不是绝对路径时拒绝备份。文件名以该账本的文件名开头，
+  例如 `polycopy-20261103-20261105T153146Z-<label>.sqlite`；成功输出带 `source=` 供核对。
+  2026-11-05 之前脚本固定备份已归档的 `polycopy.sqlite`，不是当前账本。
 - The label must match `[a-z0-9-]{1,40}`.
 - The copy is integrity-checked and stored root-only in the backup directory.
+- 脚本固定连接 SSH 别名 `aliyun-8-220-180-39`，本机需在 `~/.ssh/config` 定义该别名；
+  否则主机名可能被本地代理 DNS 解析到其他地址后断开，脚本报告未生成备份：
+
+```sshconfig
+Host aliyun-8-220-180-39
+    HostName 8.220.180.39
+    User root
+    IdentityFile <本机私钥路径>
+    IdentitiesOnly yes
+```
 
 ## Releases on disk
 

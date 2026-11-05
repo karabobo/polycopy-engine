@@ -26,9 +26,15 @@ PY
 # system SQLite keeps them. Reproduce the server's state.
 rm -f "$scratch/source.sqlite-wal" "$scratch/source.sqlite-shm"
 
+# The host's engine environment names the live ledger; the program must back
+# up that file, never a hard-coded or archived one.
+env_for() { printf '# synthetic\nPOLYCOPY_OTHER=1\nPOLYCOPY_DB_PATH=%s\n' "$1" >"$scratch/public.env"; }
+env_for "$scratch/source.sqlite"
+printf 'archived ledger, must not be copied' >"$scratch/polycopy.sqlite"
+
 # Engine stopped: no -wal/-shm on disk.
-out="$(python3 - "$scratch/source.sqlite" "$scratch/backups" pre-test <<<"$program")"
-[[ "$out" == "backup ok: $scratch/backups/polycopy-"*"-pre-test.sqlite size="*" schema_version=21 mode=0o600" ]] \
+out="$(python3 - "$scratch/public.env" "$scratch/backups" pre-test <<<"$program")"
+[[ "$out" == "backup ok: $scratch/backups/source-"*"-pre-test.sqlite source=$scratch/source.sqlite size="*" schema_version=21 mode=0o600" ]] \
     || { echo "unexpected success output: $out" >&2; exit 1; }
 [[ ! -e "$scratch/source.sqlite-wal" && ! -e "$scratch/source.sqlite-shm" ]] \
     || { echo "backup created WAL files next to the source" >&2; exit 1; }
@@ -36,14 +42,14 @@ out="$(python3 - "$scratch/source.sqlite" "$scratch/backups" pre-test <<<"$progr
 # Engine running: a writer holds the database open with an uncheckpointed
 # row in the WAL; the copy must include it.
 sleep 1  # distinct timestamped file name
-python3 - "$scratch/source.sqlite" "$scratch/backups" "$program" <<'PY'
+python3 - "$scratch/source.sqlite" "$scratch/backups" "$program" "$scratch/public.env" <<'PY'
 import sqlite3, subprocess, sys
-source, backups, program = sys.argv[1:]
+source, backups, program, env_file = sys.argv[1:]
 writer = sqlite3.connect(source)
 writer.execute("PRAGMA wal_autocheckpoint=0")
 writer.execute("INSERT INTO _sqlx_migrations VALUES (22)")
 writer.commit()
-out = subprocess.run([sys.executable, "-", source, backups, "live"], input=program,
+out = subprocess.run([sys.executable, "-", env_file, backups, "live"], input=program,
                      capture_output=True, text=True)
 assert out.returncode == 0, out.stderr
 assert "schema_version=22" in out.stdout, out.stdout
@@ -52,17 +58,36 @@ PY
 [[ "$(stat -f '%Lp' "$scratch/backups" 2>/dev/null || stat -c '%a' "$scratch/backups")" == "700" ]] \
     || { echo "backup directory is not 0700" >&2; exit 1; }
 
-if python3 - "$scratch/missing.sqlite" "$scratch/backups" <<<"$program" 2>"$scratch/err"; then
+env_for "$scratch/missing.sqlite"
+if python3 - "$scratch/public.env" "$scratch/backups" <<<"$program" 2>"$scratch/err"; then
     echo "a missing source must fail" >&2; exit 1
 fi
 grep -q "^backup failed: database not found" "$scratch/err" || { cat "$scratch/err" >&2; exit 1; }
 
 printf 'not a database' >"$scratch/corrupt.sqlite"
 before="$(ls "$scratch/backups" | wc -l)"
-if python3 - "$scratch/corrupt.sqlite" "$scratch/backups" corrupt <<<"$program" 2>"$scratch/err"; then
+env_for "$scratch/corrupt.sqlite"
+if python3 - "$scratch/public.env" "$scratch/backups" corrupt <<<"$program" 2>"$scratch/err"; then
     echo "a corrupt source must fail" >&2; exit 1
 fi
 grep -q "^backup failed: .*not a database" "$scratch/err" || { cat "$scratch/err" >&2; exit 1; }
 [[ "$(ls "$scratch/backups" | wc -l)" == "$before" ]] || { echo "a failed backup left a file" >&2; exit 1; }
 
-echo "backup-db program: 4 cases ok"
+# The env file must name exactly one absolute database path.
+for bad in "" "relative.sqlite" "MISSING"; do
+    if [[ "$bad" == MISSING ]]; then printf 'POLYCOPY_OTHER=1\n' >"$scratch/public.env"; else env_for "$bad"; fi
+    if python3 - "$scratch/public.env" "$scratch/backups" <<<"$program" 2>"$scratch/err"; then
+        echo "env with POLYCOPY_DB_PATH=${bad} must fail" >&2; exit 1
+    fi
+    grep -q "^backup failed: .*POLYCOPY_DB_PATH" "$scratch/err" || { cat "$scratch/err" >&2; exit 1; }
+done
+printf 'POLYCOPY_DB_PATH=%s\nPOLYCOPY_DB_PATH=%s\n' "$scratch/source.sqlite" "$scratch/polycopy.sqlite" >"$scratch/public.env"
+if python3 - "$scratch/public.env" "$scratch/backups" <<<"$program" 2>"$scratch/err"; then
+    echo "a duplicated POLYCOPY_DB_PATH must fail" >&2; exit 1
+fi
+grep -q "^backup failed: .*POLYCOPY_DB_PATH" "$scratch/err" || { cat "$scratch/err" >&2; exit 1; }
+if python3 - "$scratch/absent.env" "$scratch/backups" <<<"$program" 2>"$scratch/err"; then
+    echo "a missing env file must fail" >&2; exit 1
+fi
+
+echo "backup-db program: 9 cases ok"
