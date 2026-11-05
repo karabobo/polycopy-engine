@@ -363,7 +363,7 @@ guards the ledger invariant rather than a driver bug.
   binary knows nothing about. Rolling back means deploying the previous
   binary *and* deciding what to do with the new tables; symlinking back alone
   is not a rollback. The first-phase fallback was to keep `lane_count = 1`;
-  subsequent three-lane activation is recorded in `@RELEASES.md` — “Configuration only: three lanes — 2026-10-20 14:57”.
+  subsequent three-lane activation is recorded in `@docs/releases/2026-10.md` — “Configuration only: three lanes — 2026-10-20 14:57”.
 
 ## Enabling concurrency
 

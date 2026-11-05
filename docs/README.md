@@ -79,6 +79,8 @@ Keep these at their existing paths for now. Their old "live", "pending" or
   [`@docs/maker-only-post-only-crosses-book-bug.md` · maker-only GTD orders always cross the book at exact best_ask, halting the whole service](maker-only-post-only-crosses-book-bug.md#maker-only-gtd-orders-always-cross-the-book-at-exact-best_ask-halting-the-whole-service),
   [`@docs/poll-resting-gtd-404-permanently-blocks-startup.md` · poll_resting_gtd's unhandled 404 permanently blocks service startup, with no existing recovery path](poll-resting-gtd-404-permanently-blocks-startup.md#poll_resting_gtds-unhandled-404-permanently-blocks-service-startup-with-no-existing-recovery-path),
   [`@docs/size-ratio-maker-only-share-scale-bug.md` · size_ratio sizing produces 4-decimal share counts that every maker-only GTD order rejects](size-ratio-maker-only-share-scale-bug.md#size_ratio-sizing-produces-4-decimal-share-counts-that-every-maker-only-gtd-order-rejects).
+- Signal-rate observation: [`@docs/LEADER2_RECENT_ACTIVITY_2026-11-02.md` · Leader2 最近成交频率 — 2026-11-02](LEADER2_RECENT_ACTIVITY_2026-11-02.md#leader2-最近成交频率--2026-11-02)
+  (seven-day Activity trade counts behind the PERF-08 planning/dispatch work).
 
 ## Maintenance conventions
 
@@ -86,6 +88,9 @@ Keep these at their existing paths for now. Their old "live", "pending" or
   and verification; topic docs describe current behavior; ADRs explain owner
   tradeoffs with lasting constraints/high reversal cost; RELEASES records actual
   deployments/configuration changes and links durable evidence where available.
+- **Release archive:** `RELEASES.md` holds the current month. When the first entry of
+  a new month is added, move the previous month's entries unchanged to
+  `docs/releases/<YYYY-MM>.md` and fix incoming references.
 - **Server status:** each server's current release and runtime state lives only in
   the status table of `@docs/OPERATIONS.md` — “服务器与命令目标”. Update that row in
   the same commit as the RELEASES entry; other documents link the table instead of
