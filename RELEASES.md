@@ -19,6 +19,16 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 启动 `eea1579` 并恢复交易 — 2026-11-06 01:10 CST
+
+- 用户授权恢复交易。前置检查：`current` 指向 `eea1579`；没有未关闭的对账事项、未终结的交易意图或状态未定的订单；启用 Leader 4、5；环境文件 SHA256 不变。
+- 迁移前备份：`polycopy-20261103-20261105T170823Z-pre-resume-eea1579.sqlite`，完整性检查通过，schema 41，SHA256 `a55c78a7…2a97`，与部署前备份相同（账本在此期间无变化）。
+- 01:08:42 CST 在暂停状态下启动引擎，PID 21712：迁移 0042–0045 已应用（schema 45）；余额缓存每 2 秒刷新，没有错误；attempt 20、24 的待确认支出已由交易所余额确认。信号接入和执行等待显式恢复。
+- 交易所余额从 11-03 熔断时的 1160.81 USDC 变为 638.17 USDC。用公开 Data API v2 只读核对该账户 11-03 21:00 至 11-05 08:11 UTC 的活动：买入 145 笔（2367.79 USDC），卖出 10 笔（1272.03 USDC），赎回 26 笔（611.15 USDC），挂单返佣 2 笔（14.63 USDC）。这些都不是本引擎下的，经用户确认是其本人手动交易。本引擎只按自己的持仓批次跟随卖出，资金准入使用交易所实时余额。
+- 01:10 CST 启动通知服务，并执行 `persistent_control resume`，状态变为 running-allowed。熔断记录的恢复原因只保存到分号前，即 “user-approved resume after attempt 20/24 reconciliation and eea1579 deploy”。
+- 恢复后核验：Activity WS 三条连接已建立。REST 回填拉取 Leader 4 的 56 条、Leader 5 的 66 条停机期间信号，生成的 122 个交易意图都按信号时效拒绝，没有产生订单。两名 Leader 的回填游标已追到当前时间，规划队列为 0。attempt 20、24 的反馈补查在恢复后的 01:10–01:11 运行后追平，没有反复触发。自动重启 0，未关闭对账事项 0，熔断未暂停，余额缓存数据年龄约 1.7 秒。
+- 新版本的自然下单样本、延迟 FAK 自动对账和无成交名额释放尚待实际信号验证（PLAN EXEC-07）。未修改配置，未操作 47.238.228.42。
+
 ## 8.220.180.39 部署 `eea1579`（EXEC-09 及漏记成交修复，保持停机）— 2026-11-05 23:50 CST
 
 - 版本：`eea1579cc95c17f56a2a69a4e58a9274749f275a`，即 [PR #44](https://github.com/karabobo/polycopy-engine/pull/44) 分支 `fix/review-reconcile-timeout-gtd` 的 CI 通过提交（未合并 main）。内容为 main `0f9320a`（[PR #43](https://github.com/karabobo/polycopy-engine/pull/43)，EXEC-09 执行回报与结算拆分）加 `856cb59`（迟到 FAK 后 GTD 搁置、余额超时及 GTD 成员/价格/数量校验修复）和 `eea1579`（`restore-stranded-gtd` 运维命令）。包含迁移 0042–0045，均为新增表、索引或列，迁移不改资金或持仓批次；迁移在引擎下次启动时应用，当前账本仍为 schema 41。
