@@ -19,6 +19,22 @@ async fn queue(conn: &mut SqliteConnection, attempt: i64) -> Result<(), String> 
     Ok(())
 }
 
+/// The venue derives a maker fill's reported price from the fill amounts, so a
+/// fill at a 0.64 limit can arrive as 0.6400000496551656. Below this bound
+/// (far under the smallest CLOB tick, 0.0001) a trade price is the signed
+/// limit; any larger difference is kept and validated as reported.
+const TRADE_PRICE_RESIDUE: Decimal = Decimal::from_parts(1, 0, 0, false, 6);
+
+fn snap_price_residue(event: &UserEvent, limit: Decimal) -> UserEvent {
+    let mut event = event.clone();
+    if matches!(event.event, EventKind::Trade { .. })
+        && (event.price - limit).abs() < TRADE_PRICE_RESIDUE
+    {
+        event.price = limit;
+    }
+    event
+}
+
 /// Commit normalized facts before acknowledging receipt. Unknown/manual orders
 /// are ignored; exact order identity cannot be redirected to another account.
 pub async fn enqueue(pool: &SqlitePool, account: i64, events: &[UserEvent]) -> Result<u64, String> {
@@ -40,6 +56,7 @@ pub async fn enqueue(pool: &SqlitePool, account: i64, events: &[UserEvent]) -> R
             .price
             .parse::<Decimal>()
             .map_err(|_| "invalid persisted price")?;
+        let event = &snap_price_residue(event, limit);
         let valid = event.market.eq_ignore_ascii_case(market)
             && event.token == envelope.token_id
             && event.side == envelope.side
