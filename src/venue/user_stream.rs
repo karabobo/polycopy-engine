@@ -70,6 +70,8 @@ pub struct DecodeError {
     pub reason: &'static str,
     pub event: Option<&'static str>,
     pub field: Option<&'static str>,
+    /// JSON shape of the rejected value (e.g. "empty string"), never the value.
+    pub kind: Option<&'static str>,
 }
 
 impl DecodeError {
@@ -78,6 +80,7 @@ impl DecodeError {
             reason,
             event: None,
             field: None,
+            kind: None,
         }
     }
 }
@@ -96,6 +99,9 @@ impl fmt::Display for DecodeError {
         }
         if let Some(field) = self.field {
             write!(f, " field={field}")?;
+        }
+        if let Some(kind) = self.kind {
+            write!(f, " kind={kind}")?;
         }
         Ok(())
     }
@@ -116,13 +122,21 @@ impl Fields<'_> {
             reason,
             event: Some(self.event),
             field: Some(field),
+            kind: None,
+        }
+    }
+
+    fn invalid(&self, field: &'static str, value: &Value) -> DecodeError {
+        DecodeError {
+            kind: Some(value_kind(value)),
+            ..self.bad("invalid user event field", field)
         }
     }
 
     fn required<T: DeserializeOwned>(&self, name: &'static str) -> Result<T, DecodeError> {
         match self.map.get(name) {
             None | Some(Value::Null) => Err(self.bad("missing user event field", name)),
-            Some(v) => T::deserialize(v).map_err(|_| self.bad("invalid user event field", name)),
+            Some(v) => T::deserialize(v).map_err(|_| self.invalid(name, v)),
         }
     }
 
@@ -131,7 +145,7 @@ impl Fields<'_> {
             None | Some(Value::Null) => Ok(None),
             Some(v) => T::deserialize(v)
                 .map(Some)
-                .map_err(|_| self.bad("invalid user event field", name)),
+                .map_err(|_| self.invalid(name, v)),
         }
     }
 
@@ -140,28 +154,51 @@ impl Fields<'_> {
     }
 
     /// Decimal quantities and prices are documented as strings; a plain JSON
-    /// number is accepted through its exact textual form.
-    fn decimal_value(&self, v: &Value, name: &'static str) -> Result<Decimal, DecodeError> {
+    /// number is accepted through its exact textual form, and exponent
+    /// notation is parsed exactly. `Ok(None)` means an empty string.
+    fn decimal_value(&self, v: &Value, name: &'static str) -> Result<Option<Decimal>, DecodeError> {
         let text = match v {
             Value::String(s) => s.trim().to_owned(),
             Value::Number(n) => n.to_string(),
-            _ => return Err(self.bad("invalid user event field", name)),
+            _ => return Err(self.invalid(name, v)),
         };
-        Decimal::from_str(&text).map_err(|_| self.bad("invalid user event field", name))
+        if text.is_empty() {
+            return Ok(None);
+        }
+        Decimal::from_str(&text)
+            .or_else(|_| Decimal::from_scientific(&text))
+            .map(Some)
+            .map_err(|_| self.invalid(name, v))
     }
 
     fn decimal(&self, name: &'static str) -> Result<Decimal, DecodeError> {
         match self.map.get(name) {
             None | Some(Value::Null) => Err(self.bad("missing user event field", name)),
-            Some(v) => self.decimal_value(v, name),
+            Some(v) => self
+                .decimal_value(v, name)?
+                .ok_or_else(|| self.invalid(name, v)),
         }
     }
 
+    /// An absent, null or empty quantity stays missing: it is not zero.
     fn optional_decimal(&self, name: &'static str) -> Result<Option<Decimal>, DecodeError> {
         match self.map.get(name) {
             None | Some(Value::Null) => Ok(None),
-            Some(v) => self.decimal_value(v, name).map(Some),
+            Some(v) => self.decimal_value(v, name),
         }
+    }
+}
+
+/// JSON shape of a value for diagnostics; never the value itself.
+fn value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(s) if s.trim().is_empty() => "empty string",
+        Value::String(_) => "non-numeric string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
     }
 }
 
@@ -173,13 +210,44 @@ fn object<'a>(value: &'a Value, event: &'static str) -> Result<Fields<'a>, Decod
             reason: "invalid user event fields",
             event: Some(event),
             field: None,
+            kind: Some(value_kind(value)),
         })
+}
+
+/// A decoded user-channel message: order/trade evidence plus the
+/// `event_type` labels of entries that are not user order/trade events.
+#[derive(Debug, Default)]
+pub struct Decoded {
+    pub events: Vec<UserEvent>,
+    /// Sanitized labels: a short lowercase type name, "missing" or "other".
+    pub skipped: Vec<String>,
+}
+
+fn event_label(value: &Value) -> String {
+    match value.get("event_type").and_then(Value::as_str) {
+        None => "missing".into(),
+        Some(t)
+            if !t.is_empty()
+                && t.len() <= 32
+                && t.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') =>
+        {
+            t.into()
+        }
+        Some(_) => "other".into(),
+    }
 }
 
 /// Minimal extraction of the user-channel `order` and `trade` messages.
 /// Missing quantities remain missing.
 /// Per-maker asset/side/price are required: a maker can be on the complement.
 pub fn decode(raw: &str) -> Result<Vec<UserEvent>, DecodeError> {
+    decode_message(raw).map(|decoded| decoded.events)
+}
+
+/// Like [`decode`], also reporting entries that were skipped because they are
+/// not order/trade events (acknowledgements, notices, future types). A bad
+/// order/trade entry still rejects the whole message.
+pub fn decode_message(raw: &str) -> Result<Decoded, DecodeError> {
     let value: Value = serde_json::from_str(raw).map_err(|_| "invalid user message")?;
     let values = match value {
         Value::Array(v) if v.len() <= 256 => v,
@@ -187,6 +255,7 @@ pub fn decode(raw: &str) -> Result<Vec<UserEvent>, DecodeError> {
         _ => return Err("invalid user batch".into()),
     };
     let mut out = Vec::new();
+    let mut skipped = Vec::new();
     for value in &values {
         match value.get("event_type").and_then(Value::as_str) {
             Some("order") => {
@@ -270,7 +339,7 @@ pub fn decode(raw: &str) -> Result<Vec<UserEvent>, DecodeError> {
                     _ => return Err(t.bad("missing trade role", "trader_side")),
                 }
             }
-            _ => return Err("unexpected user event".into()),
+            _ => skipped.push(event_label(value)),
         }
     }
     for e in &out {
@@ -292,7 +361,10 @@ pub fn decode(raw: &str) -> Result<Vec<UserEvent>, DecodeError> {
             _ => {}
         }
     }
-    Ok(out)
+    Ok(Decoded {
+        events: out,
+        skipped,
+    })
 }
 
 pub trait EventSink: Send + Sync {
@@ -339,10 +411,20 @@ pub async fn session<S: EventSink>(
                 Some(Ok(Message::Text(text))) if text == "PONG" => { pong = tokio::time::Instant::now(); }
                 Some(Ok(Message::Text(text))) => {
                     if text.len() > 1_048_576 { return Err("user message too large"); }
-                    let events = decode(&text).map_err(|error| {
+                    let decoded = decode_message(&text).map_err(|error| {
                         eprintln!("user_feedback: rejected user message: {error}");
                         error.reason
                     })?;
+                    if !decoded.skipped.is_empty() {
+                        eprintln!(
+                            "user_feedback: ignored non order/trade entries: {}",
+                            decoded.skipped.join(",")
+                        );
+                    }
+                    let events = decoded.events;
+                    if events.is_empty() {
+                        continue;
+                    }
                     sink.events(events).await.map_err(|_| "event persistence failed")?;
                 }
                 Some(Ok(Message::Ping(v))) => { send(&mut socket, Message::Pong(v)).await?; }
