@@ -19,6 +19,15 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 部署 `173f90d`（maker 成交价尾数修复）— 2026-11-07 03:29 CST
+
+- 版本：main `173f90d89deb673d46b9371061d5c1eb992bf1da`，即 [PR #53](https://github.com/karabobo/polycopy-engine/pull/53) 的合并提交，3 项 PR CI 通过。用户通道入库时，成交价与签名限价相差不足 0.000001 的按限价入库，差额更大时仍拒收（EXEC-11）。无迁移、SDK、依赖或网络调用变更；配置不变。
+- 本地构建 Linux 产物，13 个程序校验通过；上传后服务器 SHA256 与 `lock_probe` 检查通过。
+- 备份：`polycopy-20261103-20261106T192917Z-pre-deploy-173f90d.sqlite`（完整性检查通过，schema 45）。配置指纹：`trading-config.json` `1e30c216…`，`persistent-public.env` `ba432ace…`，部署前后不变。
+- 03:29 CST 执行 `pause`，确认无未终结意图、状态未定订单或挂单，引擎以退出码 21 退出；持账本锁切换 `current` 到 `173f90d`、`previous` 到 `14e4a96`，以暂停状态启动预热后执行 `resume`。
+- 核验：running-allowed；引擎 PID 216763 运行 `173f90d`，自动重启 0；通知服务 active；Activity WS 3 路已连接；用户通道 connected=1，累计 received_events=28、rejected_events=2（均为修复前 attempt 34 那次）。
+- 待观察：下一次分笔 maker 成交时 `rejected_events` 不再增加，且没有 `event persistence failed` 重连。
+
 ## 8.220.180.39 Leader 5 改为每单 50 份 — 2026-11-07 02:56 CST
 
 - 配置（按用户要求）：Leader 5 去掉固定 5 USDC 档位，改为 `max_order_shares=50`（固定份数，不按上限缩量）；单笔上限 `max_order_notional` 由 5 改为 50，滚动预算由 25 改为 250 USDC／600 秒。运行时单笔上限由 5 改为 50 USDC，账户 24 小时成交额熔断由 100 改为 500 USDC。Leader 4 及其他字段不变；版本仍为 `14e4a96`。
