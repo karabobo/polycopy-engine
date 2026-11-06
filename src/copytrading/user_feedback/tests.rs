@@ -352,3 +352,41 @@ async fn pr43_rejection_preserves_obligation_with_durable_ws_execution() {
         assert_eq!(cases, 1);
     }
 }
+
+// A split maker fill was reported at 0.6400000496551656 for a 0.64 BUY on the
+// venue (2026-11-06): the price is derived from fill amounts. Residue far below
+// the smallest tick must not reject the batch, and a later exact repeat of the
+// same member must not look like a changed identity.
+#[tokio::test]
+async fn maker_price_residue_above_limit_is_the_signed_limit() {
+    let f = fixture().await;
+    let mut noisy = trade(TradeState::Matched);
+    noisy.price = "0.5000000496551656".parse().unwrap();
+    assert_eq!(enqueue(&f.pool, 1, &[noisy]).await.unwrap(), 1);
+    enqueue(&f.pool, 1, &[trade(TradeState::Confirmed)])
+        .await
+        .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT conflict FROM user_trade_members")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap()
+    );
+    let mut conn = f.pool.acquire().await.unwrap();
+    assert!(
+        verify_settled_quantity(&mut conn, 1, Decimal::from(2), true)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn trade_price_above_limit_by_a_real_amount_still_conflicts() {
+    let f = fixture().await;
+    for excess in ["0.500001", "0.5001", "0.51"] {
+        let mut worse = trade(TradeState::Matched);
+        worse.price = excess.parse().unwrap();
+        assert!(enqueue(&f.pool, 1, &[worse]).await.is_err(), "{excess}");
+    }
+}
