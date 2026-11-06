@@ -261,3 +261,77 @@ fn used_fields_stay_strict_and_rejections_name_the_field_without_values() {
     trade["side"] = serde_json::json!("HOLD");
     assert_eq!(decode(&trade.to_string()).unwrap_err().field, Some("side"));
 }
+
+// Production 2026-11-06: the order event that follows a DELAYED FAK was
+// rejected at `size_matched`, and messages without an order/trade
+// `event_type` forced reconnects.
+#[test]
+fn order_with_empty_size_fields_keeps_quantities_missing() {
+    let mut order = documented_order("DELAYED", "PLACEMENT");
+    order["size_matched"] = serde_json::json!("");
+    order["original_size"] = serde_json::json!(" ");
+    let events = decode(&order.to_string()).unwrap();
+    assert!(matches!(
+        events[0].event,
+        EventKind::Order {
+            matched: None,
+            original: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn scientific_notation_quantities_are_exact() {
+    let mut order = documented_order("CANCELED", "CANCELLATION");
+    order["size_matched"] = serde_json::json!("0E-6");
+    order["original_size"] = serde_json::json!("8.1967e0");
+    let events = decode(&order.to_string()).unwrap();
+    let EventKind::Order {
+        matched, original, ..
+    } = &events[0].event
+    else {
+        panic!("order expected");
+    };
+    assert_eq!(*matched, Some(Decimal::ZERO));
+    assert_eq!(*original, Some(Decimal::new(81967, 4)));
+}
+
+#[test]
+fn non_user_events_are_skipped_without_dropping_the_batch() {
+    let batch = serde_json::json!([
+        {"event_type": "heartbeat"},
+        {"type": "subscribed"},
+        documented_order("LIVE", "PLACEMENT"),
+    ]);
+    let decoded = decode_message(&batch.to_string()).unwrap();
+    assert_eq!(decoded.events.len(), 1);
+    assert_eq!(decoded.skipped, vec!["heartbeat", "missing"]);
+    let odd = serde_json::json!({"event_type": "Weird Type With Spaces and a very long suffix"});
+    assert_eq!(
+        decode_message(&odd.to_string()).unwrap().skipped,
+        vec!["other"]
+    );
+}
+
+#[test]
+fn rejections_report_the_value_kind_not_the_value() {
+    let mut order = documented_order("LIVE", "UPDATE");
+    order["size_matched"] = serde_json::json!("SECRET-abc");
+    let error = decode(&order.to_string()).unwrap_err();
+    assert_eq!(error.field, Some("size_matched"));
+    let shown = error.to_string();
+    assert!(shown.contains("kind=non-numeric string"), "{shown}");
+    assert!(!shown.contains("SECRET"), "{shown}");
+    order["size_matched"] = serde_json::json!(true);
+    assert!(decode(&order.to_string())
+        .unwrap_err()
+        .to_string()
+        .contains("kind=bool"));
+    let mut order = documented_order("LIVE", "UPDATE");
+    order["price"] = serde_json::json!("");
+    assert!(decode(&order.to_string())
+        .unwrap_err()
+        .to_string()
+        .contains("kind=empty string"));
+}
