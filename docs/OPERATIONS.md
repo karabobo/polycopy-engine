@@ -14,7 +14,7 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| `8.220.180.39` | `aliyun-8-220-180-39` | `14e4a96`（PR #50）／schema 45；账户策略 `post_only_gtd_v1`，GTD 期限 Leader 4 为 180 秒、Leader 5 为 1800 秒；2026-11-06 10:11 CST 部署并改配置后恢复交易（running-allowed），引擎 active、自动重启 0；未关闭对账事项 0，用户通道已连接、rejected_events=0。核验于 2026-11-06 10:12 CST |
+| `8.220.180.39` | `aliyun-8-220-180-39` | `14e4a96`（PR #50）／schema 45；账户策略 `post_only_gtd_v1`；Leader 4 GTD 180 秒、单笔 5 USDC；Leader 5 每单 50 份、GTD 1800 秒、单笔 50 USDC、滚动 250 USDC／10 分钟；运行时单笔 50 USDC、24 小时熔断 500 USDC。2026-11-07 02:56 CST 改配置后恢复交易（running-allowed），自动重启 0，未关闭对账事项 0，用户通道已连接（累计 rejected_events=2，见 EXEC-11）。核验于 2026-11-07 02:57 CST |
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 

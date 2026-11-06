@@ -19,6 +19,14 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 Leader 5 改为每单 50 份 — 2026-11-07 02:56 CST
+
+- 配置（按用户要求）：Leader 5 去掉固定 5 USDC 档位，改为 `max_order_shares=50`（固定份数，不按上限缩量）；单笔上限 `max_order_notional` 由 5 改为 50，滚动预算由 25 改为 250 USDC／600 秒。运行时单笔上限由 5 改为 50 USDC，账户 24 小时成交额熔断由 100 改为 500 USDC。Leader 4 及其他字段不变；版本仍为 `14e4a96`。
+- 备份：`polycopy-20261103-20261106T185601Z-pre-leader5-50-shares.sqlite`（完整性检查通过，schema 45）；原配置与 env 存于 `/etc/polycopy-engine/archive/20261106T185606Z-pre-leader5-50-shares/`。
+- 先在账本副本上试运行 `copy_config_apply`（上限 50）与 `persistent_control reconfigure`：只有 Leader 5 和运行时上限变化。02:56 CST 执行 `pause`，确认无未终结意图和状态未定订单，引擎以退出码 21 退出；写入配置、`reconfigure` 同步，替换 `trading-config.json` 和 `persistent-public.env` 中两项上限后启动，随即 `resume`。
+- 核验：running-allowed；引擎 PID 212012，自动重启 0；Activity WS 与用户通道已连接；账户可用余额约 893 USDC。
+- 发现：post-only 后首批 maker 成交中，intent 255（attempt 34）分两笔成交，交易所给第二笔报的 maker 价格为 `0.6400000496551656`，略高于限价 0.64。用户通道入库校验 `price <= limit` 因此拒绝整批，`rejected_events` 记为 2，通道重连两次。该成交已由 REST 轮询正常结算，资金未受影响，详见 PLAN EXEC-11。
+
 ## 8.220.180.39 部署 `14e4a96` 并切换为 post-only GTD — 2026-11-06 10:11 CST
 
 - 版本：main `14e4a96473b6ccdcd42ceb2253e891dfe3330698`，即 [PR #50](https://github.com/karabobo/polycopy-engine/pull/50) 的合并提交，3 项 PR CI 通过。用户通道回报中，空数量按缺失处理，接受科学计数法，非 order/trade 条目只跳过不重连，拒绝日志带值的形态（不含值本身）。无迁移、SDK 或依赖变更。
