@@ -43,3 +43,6 @@ Leader 的 `policy.gtd_expiry_mode` 可设为 `market_close`，新 GTD 挂单保
 `gtd_duration_seconds=3600`、FAK 优先和 0.02 USDC 绝对价差。
 原 Leader 固定 5 USDC 本金预算；新增跟随对象按成交份数 10% 定量，单笔本金上限 5 USDC。
 配置、资金缓存及运行核验见 `@RELEASES.md` — “8.220.180.39 添加 10% 跟随对象并开启跟单 — 2026-11-03 03:37 CST”。
+
+2026-11-06 10:11 CST 起账户改为 `post_only_gtd_v1`（不再 FAK 优先），Leader 4 的 `gtd_duration_seconds` 改为 180，Leader 5 改为 1800；绝对价差不变。
+见 `@RELEASES.md` — “8.220.180.39 部署 `14e4a96` 并切换为 post-only GTD — 2026-11-06 10:11 CST”。
