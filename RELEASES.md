@@ -19,6 +19,16 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 部署 `14e4a96` 并切换为 post-only GTD — 2026-11-06 10:11 CST
+
+- 版本：main `14e4a96473b6ccdcd42ceb2253e891dfe3330698`，即 [PR #50](https://github.com/karabobo/polycopy-engine/pull/50) 的合并提交，3 项 PR CI 通过。用户通道回报中，空数量按缺失处理，接受科学计数法，非 order/trade 条目只跳过不重连，拒绝日志带值的形态（不含值本身）。无迁移、SDK 或依赖变更。
+- 配置（按用户要求）：账户 `execution_strategy` 由 `fak_first_v1` 改为 `post_only_gtd_v1`，BUY/SELL 都直接挂 post-only GTD，BUY 价格为 `floor_tick(min(原限价, best_ask - tick))`，不再先发 FAK，因此不进入体育盘的 taker delay。`gtd_duration_seconds`：Leader 4 由 3600 改为 180，Leader 5 由 3600 改为 1800。其余字段及 Leader 1–3 不变；只作用于新意图。
+- 本地构建 Linux 产物，13 个程序校验通过；上传后服务器 SHA256 与 `lock_probe` 检查通过。
+- 备份：`polycopy-20261103-20261106T020840Z-pre-deploy-14e4a96-strategy.sqlite`（完整性检查通过，schema 45）；原 `trading-config.json` 与 `persistent-public.env` 存于 `/etc/polycopy-engine/archive/20261106T020849Z-pre-strategy/`。
+- 先在账本副本上试运行 `copy_config_apply`：只有账户与 Leader 4、5 的策略字段变化。10:09 CST 执行 `pause`，确认没有未终结的交易意图和状态未定的订单，引擎以退出码 21 退出；持账本锁切换 `current` 到 `14e4a96`、`previous` 到 `1088ea3`，随后用新版本 `copy_config_apply` 写入配置，`persistent-public.env` 不变。启动后暂停预热，10:11 CST 执行 `resume`。
+- 核验：running-allowed；引擎 PID 91819 运行 `14e4a96`，自动重启 0；Activity WS 已连接；用户通道 connected=1，rejected_events=0，无 `rejected user message` 日志。未操作 47.238.228.42。
+- 影响与待观察：挂单只在对手方主动成交时才成交，成交率可能低于 FAK，尤其是 Leader 4 的 BTC 5 分钟盘；Leader 4 按 10% 定量时常低于 GTD 最小 5 份，会被拒绝。
+
 ## 8.220.180.39 部署 `1088ea3`（用户通道按字段解码）— 2026-11-06 02:04 CST
 
 - 版本：main `1088ea38cd8011169476a6bd48c62f71b2e9ab0f`，即 [PR #48](https://github.com/karabobo/polycopy-engine/pull/48) 的合并提交，3 项 PR CI 通过。用户通道回报改为按字段解码：引擎不用的字段格式异常时，不再整批丢弃回报；拒绝日志只写字段名。无迁移、SDK 或依赖变更，下单路径没有新增网络调用。
