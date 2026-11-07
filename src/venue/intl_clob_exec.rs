@@ -254,6 +254,49 @@ impl IntlClobCopyAdapter {
         &self.client
     }
 
+    /// Read-only incident diagnostic (SETTLE-01): the exact GTD order fields
+    /// and the settlement classification the resting-order poll derives from
+    /// them, using the same order lookup and unfiltered trade window.
+    pub async fn gtd_settlement_diagnostic(&self, order_id: &str) -> Result<Vec<String>, String> {
+        let response = self.client.order(order_id).await.map_err(|error| error.to_string())?;
+        let token = OutcomeTokenId::from_str(&response.asset_id.to_string())
+            .map_err(|error| error.to_string())?;
+        let after = response
+            .created_at
+            .checked_sub_signed(chrono::Duration::seconds(1))
+            .ok_or("invalid GTD creation time")?;
+        let trades = self
+            .read
+            .trades_between_unfiltered(&token, after, chrono::Utc::now())
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut lines = vec![
+            format!(
+                "exact-order: status={} order_type={:?} side={:?} original_size={} size_matched={} created_at={}",
+                response.status, response.order_type, response.side, response.original_size,
+                response.size_matched, response.created_at
+            ),
+            format!("associate_trades={:?}", response.associate_trades),
+            format!("window trades={}", trades.len()),
+        ];
+        for trade in &trades {
+            let own: Vec<_> = trade.maker_orders.iter().filter(|fill| fill.order_id == response.id).collect();
+            if own.is_empty() && !response.associate_trades.contains(&trade.trade_id) {
+                continue;
+            }
+            lines.push(format!(
+                "trade id={} role={:?} status={:?} own_fills={} amounts={:?}",
+                trade.trade_id, trade.role, trade.status, own.len(),
+                own.iter().map(|fill| fill.matched_amount.to_string()).collect::<Vec<_>>()
+            ));
+        }
+        lines.push(format!(
+            "classification={:?}",
+            crate::venue::gtd_settlement::verify_order_trades(&response, &trades)
+        ));
+        Ok(lines)
+    }
+
     pub fn signer(&self) -> &PrivateKeySigner {
         &self.signer
     }
