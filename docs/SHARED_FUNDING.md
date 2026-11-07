@@ -364,6 +364,14 @@ agree. Identical trade replays count once; conflicts, missing members and malfor
 legs are not confirmation. Only `CONFIRMED` members establish settlement;
 `MATCHED`, `MINED`, and `RETRYING` remain pending. FAK execution is unchanged.
 
+The history window starts 60 seconds before the order's venue `created_at`
+(SETTLE-01). The venue's `after` filter is strict and whole-second
+(`match_time > after`), and an order filled on arrival can carry a `created_at`
+later than its fills' match second. The former `created_at - 1s` bound then
+excluded every member trade, so settlement stayed unverified until the fuse
+opened at expiry plus five minutes. Exact-order-ID matching keeps the wider
+window harmless; delayed-FAK settlement uses the same bound.
+
 Pending or incomplete evidence leaves the accepted attempt and its funding
 obligation intact. The existing expiry plus five-minute retry bound remains;
 a failed exact-order member, or evidence still unresolved at that bound, opens

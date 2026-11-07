@@ -19,6 +19,14 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 GTD 结算熔断对账与恢复 — 2026-11-07 16:54 CST
+
+- 停机原因：intent 300 / attempt 53（Leader 4，post-only GTD BUY 15.15 份 @ 0.33）于 08:57:27 CST 提交，1 秒内分 3 笔 Maker 成交（9 + 3.56 + 2.59），用户通道 8 秒内收到 3 笔 Confirmed。但引擎的 REST 结算核验在签名到期 09:01:27 加 5 分钟内始终未判为完整确认，09:06:27 CST 打开 `strict_query_failure` 事项 #5 并熔断，退出码 21。根因未定（SETTLE-01）。
+- 用户通道 rejected_events 仍为 2，本次分笔 maker 成交未再拒收，EXEC-11 修复生效。
+- 只读 `dump-trades 53`：未过滤的认证历史返回 3 笔精确订单成交，均为 Maker／Confirmed，合计 15.15 份；按代币过滤返回 0 条。
+- 按用户授权，先备份 `polycopy-20261103-20261107T085159Z-pre-reconcile-fill-53.sqlite`（完整性检查通过，schema 45），在副本 `/var/lib/polycopy-engine/dryrun-reconcile-53/` 试跑 `reconcile-fill 53` 并核对，再在正式库执行。结果：attempt finalized、已记账 15.15 份，intent completed，事项 #5 关闭，预留按实际本金 4.9995 USDC 保留，该代币 Leader 4 持仓批次 13.15 → 28.30。未手改数据库，未重提订单。
+- 16:54 CST 以暂停状态启动、资金缓存预热后执行 `resume`。核验：running-allowed；引擎 PID 320837，自动重启 0；通知服务 active；Activity WS 3 路已连接；用户通道 connected=1；未关闭事项 0、未终结订单尝试 0。版本仍为 `173f90d`，配置未变。
+
 ## 8.220.180.39 部署 `173f90d`（maker 成交价尾数修复）— 2026-11-07 03:29 CST
 
 - 版本：main `173f90d89deb673d46b9371061d5c1eb992bf1da`，即 [PR #53](https://github.com/karabobo/polycopy-engine/pull/53) 的合并提交，3 项 PR CI 通过。用户通道入库时，成交价与签名限价相差不足 0.000001 的按限价入库，差额更大时仍拒收（EXEC-11）。无迁移、SDK、依赖或网络调用变更；配置不变。

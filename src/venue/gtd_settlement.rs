@@ -2,6 +2,21 @@
 use crate::venue::{intl_clob::AccountTrade, types::GtdSettlement};
 use polymarket_client_sdk_v2::clob::types::response::OpenOrderResponse;
 
+const HISTORY_LEAD_SECONDS: i64 = 60;
+
+/// Lower bound for an exact order's authenticated trade-history window.
+///
+/// The venue's `after` filter is strict (only `match_time > after`, both whole
+/// seconds) and an order's `created_at` can be stamped after the second its
+/// first fill matched (SETTLE-01: an order filled on arrival dropped every
+/// member trade from a `created_at - 1s` window). Exact-order-ID matching
+/// makes a wider window harmless, so lead by a generous margin.
+pub(super) fn history_after(
+    created_at: chrono::DateTime<chrono::Utc>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    created_at.checked_sub_signed(chrono::Duration::seconds(HISTORY_LEAD_SECONDS))
+}
+
 pub(super) fn verify_order_trades(
     order: &OpenOrderResponse,
     trades: &[AccountTrade],
@@ -209,5 +224,17 @@ mod tests {
             verify_order_trades(&missing_association, &[a, b]),
             GtdSettlement::Unverified
         );
+    }
+
+    #[test]
+    fn history_window_keeps_a_fill_matched_before_the_order_creation_second() {
+        use chrono::TimeZone;
+        // The venue returns only trades with match_time > after (whole seconds).
+        let matched = chrono::Utc.timestamp_opt(1_794_013_047, 0).unwrap();
+        for lag in [0, 1, 2, 30] {
+            let created = matched + chrono::Duration::seconds(lag);
+            let after = history_after(created).unwrap();
+            assert!(matched.timestamp() > after.timestamp(), "lag {lag}s excluded the fill");
+        }
     }
 }

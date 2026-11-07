@@ -146,6 +146,12 @@ async fn main() {
                         Err(_) => println!("exact-order lookup unavailable; not proof of no fill"),
                     }
                 }
+                if envelope.order_type == "GTD" {
+                    match adapter.gtd_settlement_diagnostic(&order_id).await {
+                        Ok(lines) => lines.iter().for_each(|line| println!("{line}")),
+                        Err(error) => println!("exact GTD settlement diagnostic unavailable: {error}"),
+                    }
+                }
                 let mut exact_history_matches = 0;
                 for (label, trades) in [
                     ("asset-filtered", adapter.read_adapter().trades_for_token_between(&token, after, before).await),
