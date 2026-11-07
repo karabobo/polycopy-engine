@@ -261,9 +261,7 @@ impl IntlClobCopyAdapter {
         let response = self.client.order(order_id).await.map_err(|error| error.to_string())?;
         let token = OutcomeTokenId::from_str(&response.asset_id.to_string())
             .map_err(|error| error.to_string())?;
-        let after = response
-            .created_at
-            .checked_sub_signed(chrono::Duration::seconds(1))
+        let after = crate::venue::gtd_settlement::history_after(response.created_at)
             .ok_or("invalid GTD creation time")?;
         let trades = self
             .read
@@ -475,7 +473,7 @@ impl CopyExecution for IntlClobCopyAdapter {
             {
                 let token = OutcomeTokenId::from_str(&response.asset_id.to_string())
                     .map_err(|error| error.to_string())?;
-                let after = response.created_at.checked_sub_signed(chrono::Duration::seconds(1))
+                let after = crate::venue::gtd_settlement::history_after(response.created_at)
                     .ok_or("invalid GTD creation time")?;
                 let trades = read.trades_between_unfiltered(&token, after, chrono::Utc::now()).await
                     .map_err(|error| error.to_string())?;
@@ -555,7 +553,7 @@ impl CopyExecution for IntlClobCopyAdapter {
             let order = client.order(&envelope.expected_taker_order_id).await
                 .map_err(|e| e.to_string())?;
             let token = OutcomeTokenId::from_str(&envelope.token_id).map_err(|e|e.to_string())?;
-            let after = order.created_at.checked_sub_signed(chrono::Duration::seconds(1))
+            let after = crate::venue::gtd_settlement::history_after(order.created_at)
                 .ok_or("invalid delayed FAK creation time")?;
             let trades = read.trades_between_unfiltered(&token, after, chrono::Utc::now()).await
                 .map_err(|e|e.to_string())?;
