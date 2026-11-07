@@ -19,6 +19,16 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 部署 `f6bc3bf`（GTD 成交历史窗口修复）— 2026-11-07 17:52 CST
+
+- 版本：main `f6bc3bf9519cedc46cb0b3f83fcc74a81b52888d`，即 [PR #56](https://github.com/karabobo/polycopy-engine/pull/56) 的合并提交，3 项 PR CI 通过。GTD 轮询与延迟 FAK 结算读取的成交历史起点由订单 `created_at - 1s` 改为 `created_at - 60s`（SETTLE-01）；`dump-trades` 对 GTD 增加精确订单与结算分类输出。无迁移、SDK、依赖或关键路径网络调用变更；配置不变。
+- 根因证据：生产只读探针显示成交历史 `after` 为严格整秒过滤，attempt 53 的成交在 `after=首笔成交-1s` 时返回 3 笔、`after=首笔成交` 时返回 0 笔。该订单查单接口已 404，无法事后取回其 `created_at`。
+- 本地构建 Linux 产物，13 个程序校验通过；上传后服务器 SHA256 与 `lock_probe` 检查通过。
+- 备份：`polycopy-20261103-20261107T095155Z-pre-deploy-f6bc3bf.sqlite`（完整性检查通过，schema 45）。配置指纹：`trading-config.json` `1e30c216…`，`persistent-public.env` `ba432ace…`，部署前后不变。
+- 17:52 CST 执行 `pause`，确认无未终结意图、订单尝试或对账事项，引擎以退出码 21 退出；持账本锁切换 `current` 到 `f6bc3bf`、`previous` 到 `173f90d`，以暂停状态启动预热后执行 `resume`。
+- 核验：running-allowed；引擎 PID 329986 运行 `f6bc3bf`，自动重启 0；通知服务 active；Activity WS 3 路已连接；用户通道 connected=1，rejected_events=2（未增加）。
+- 待观察：下一次下单即成交的 GTD 不再触发 `GTD settlement unresolved`。
+
 ## 8.220.180.39 GTD 结算熔断对账与恢复 — 2026-11-07 16:54 CST
 
 - 停机原因：intent 300 / attempt 53（Leader 4，post-only GTD BUY 15.15 份 @ 0.33）于 08:57:27 CST 提交，1 秒内分 3 笔 Maker 成交（9 + 3.56 + 2.59），用户通道 8 秒内收到 3 笔 Confirmed。但引擎的 REST 结算核验在签名到期 09:01:27 加 5 分钟内始终未判为完整确认，09:06:27 CST 打开 `strict_query_failure` 事项 #5 并熔断，退出码 21。根因未定（SETTLE-01）。
