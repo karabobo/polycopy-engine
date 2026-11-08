@@ -19,6 +19,13 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 账户 24 小时熔断提高到 1000 USDC — 2026-11-09 01:29 CST
+
+- 配置（按用户要求）：运行时账户 24 小时成交额熔断 `rolling_budget_usdc` 由 500 改为 1000 USDC，Leader 4 和 Leader 5 共用。Leader 5 本身没有 24 小时上限，它自己的限额是 250 USDC／10 分钟，此前触顶的是账户这一层的 500。其余字段不变，版本仍为 `f6bc3bf`。
+- 备份：`polycopy-20261103-20261108T172729Z-pre-budget-1000.sqlite`（schema 45）；原配置与 env 存于 `/etc/polycopy-engine/archive/20261109-012724-budget-1000/`。
+- 操作：01:27 CST 执行 `pause`，引擎退出；`trading-config.json` 与 `persistent-public.env` 各只改这一项，`persistent_control reconfigure` 同步数据库运行参数（回读 `rolling_budget_usdc=1000`，`budget_window_seconds=86400`），随后启动并 `resume`。配置指纹：`trading-config.json` `75627478…`，`persistent-public.env` `96027a89…`。未涉及 Leader 策略，所以没有运行 `copy_config_apply`。
+- 核验：running-allowed；引擎 PID 558292，自动重启 0；Activity WS 3 路已连接。
+
 ## 8.220.180.39 部署 `f6bc3bf`（GTD 成交历史窗口修复）— 2026-11-07 17:52 CST
 
 - 版本：main `f6bc3bf9519cedc46cb0b3f83fcc74a81b52888d`，即 [PR #56](https://github.com/karabobo/polycopy-engine/pull/56) 的合并提交，3 项 PR CI 通过。GTD 轮询与延迟 FAK 结算读取的成交历史起点由订单 `created_at - 1s` 改为 `created_at - 60s`（SETTLE-01）；`dump-trades` 对 GTD 增加精确订单与结算分类输出。无迁移、SDK、依赖或关键路径网络调用变更；配置不变。
