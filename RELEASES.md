@@ -19,6 +19,13 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 账户 24 小时熔断提高到 2000 USDC — 2026-11-09 21:22 CST
+
+- 配置（按用户要求）：运行时账户 24 小时成交额熔断 `rolling_budget_usdc` 由 1000 改为 2000 USDC，Leader 4 和 Leader 5 共用。修改前 24 小时内已用约 979 USDC（主要是 Leader 5），20:27 CST 起约 40 USDC 的 Leader 5 订单因额度不足被拒。其余字段不变，版本仍为 `f6bc3bf`。
+- 备份：`polycopy-20261103-20261109T132132Z-pre-budget-2000.sqlite`（schema 45）；原配置与 env 存于 `/etc/polycopy-engine/archive/20261109-212127-budget-2000/`。
+- 操作：21:21 CST 执行 `pause`，引擎退出；`trading-config.json` 与 `persistent-public.env` 各只改这一项，`persistent_control reconfigure` 同步数据库运行参数（回读 `rolling_budget_usdc=2000`，`budget_window_seconds=86400`），随后启动并 `resume`。配置指纹：`trading-config.json` `1d87111c…`，`persistent-public.env` `2ff6f15f…`。
+- 核验：running-allowed；引擎 PID 703112，自动重启 0；Activity WS 已连接。
+
 ## 8.220.180.39 账户 24 小时熔断提高到 1000 USDC — 2026-11-09 01:29 CST
 
 - 配置（按用户要求）：运行时账户 24 小时成交额熔断 `rolling_budget_usdc` 由 500 改为 1000 USDC，Leader 4 和 Leader 5 共用。Leader 5 本身没有 24 小时上限，它自己的限额是 250 USDC／10 分钟，此前触顶的是账户这一层的 500。其余字段不变，版本仍为 `f6bc3bf`。
