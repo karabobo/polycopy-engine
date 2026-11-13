@@ -19,6 +19,14 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 停止 Leader 4 并切换到 leader-new 专用新账本 — 2026-11-13 02:06 CST
+
+- 本条为事后补记：操作不在本仓库提交中，以下由 2026-11-14 03:50 CST 对服务器状态的只读核对得出。
+- 停机：01:22 CST 所有者停机前备份 `polycopy-20261112T172216Z-pre-owner-stop.sqlite`。旧账本 `polycopy-20261103.sqlite` 最后写入于 01:19 CST，原样保留，不再使用。
+- 新账本：`polycopy-leader-new-20261112T180504Z.sqlite`（schema 45），只登记 leader-new（新账本编号 1，即旧账本的 Leader 5）。Leader 4 不再跟随。新账本前后备份：`polycopy-20261112T180420Z-pre-reset-leader-new.sqlite`、`polycopy-20261112T180714Z-pre-resume-leader-new.sqlite`。
+- 配置：`POLYCOPY_PERSISTENT_ALLOWED_LEADER_IDS=1`；leader-new 每单 50 份、单笔 50 USDC、滚动 250 USDC／600 秒、GTD 1800 秒；运行时单笔 50 USDC、24 小时熔断 2000 USDC。配置指纹：`trading-config.json` `4a51426e…`，`persistent-public.env` `574ef2d1…`。版本仍为 `f6bc3bf`。
+- 核验（11-14 03:50 CST）：running-allowed；引擎 PID 1256626（11-13 02:06:45 CST 启动），自动重启 0；通知服务 active；无熔断；新账本 10 笔订单全部 finalized，成交约 500 份，未关闭对账事项 0。
+
 ## 8.220.180.39 账户 24 小时熔断提高到 2000 USDC — 2026-11-09 21:22 CST
 
 - 配置（按用户要求）：运行时账户 24 小时成交额熔断 `rolling_budget_usdc` 由 1000 改为 2000 USDC，Leader 4 和 Leader 5 共用。修改前 24 小时内已用约 979 USDC（主要是 Leader 5），20:27 CST 起约 40 USDC 的 Leader 5 订单因额度不足被拒。其余字段不变，版本仍为 `f6bc3bf`。

@@ -14,7 +14,7 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| `8.220.180.39` | `aliyun-8-220-180-39` | `f6bc3bf`（PR #56）／schema 45；账户策略 `post_only_gtd_v1`；Leader 4 GTD 180 秒、单笔 5 USDC；Leader 5 每单 50 份、GTD 1800 秒、单笔 50 USDC、滚动 250 USDC／10 分钟；运行时单笔 50 USDC、24 小时熔断 2000 USDC（2026-11-09 21:22 CST 由 1000 提高）。2026-11-07 17:52 CST 部署后恢复交易（running-allowed），引擎及通知 active、自动重启 0，未关闭对账事项 0，用户通道已连接（累计 rejected_events=2，均在 EXEC-11 修复前）。核验于 2026-11-07 17:53 CST |
+| `8.220.180.39` | `aliyun-8-220-180-39` | `f6bc3bf`（PR #56）／schema 45；账本 `polycopy-leader-new-20261112T180504Z.sqlite`（2026-11-13 02:06 CST 切换）；账户策略 `post_only_gtd_v1`；只跟随 leader-new（新账本编号 1），Leader 4 已停：每单 50 份、GTD 1800 秒、单笔 50 USDC、滚动 250 USDC／10 分钟；运行时单笔 50 USDC、24 小时熔断 2000 USDC。running-allowed，引擎及通知 active、自动重启 0，未关闭对账事项 0。核验于 2026-11-14 03:50 CST |
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 
@@ -37,7 +37,7 @@ export TARGET_HOST=ali-47  # 选择 47.238.228.42；另一台使用 aliyun-8-220
 | Binaries | `/opt/polycopy-engine/current/target/release/` |
 | Public environment | `/etc/polycopy-engine/persistent-public.env` |
 | Credentials | `/etc/polycopy-engine/credentials/` (systemd `LoadCredential`, root-only) |
-| Database | 以目标服务器 `persistent-public.env` 的 `POLYCOPY_DB_PATH` 为准；8.220.180.39 新账本为 `polycopy-20261103.sqlite`，旧 `polycopy.sqlite` 归档保留 |
+| Database | 以目标服务器 `persistent-public.env` 的 `POLYCOPY_DB_PATH` 为准；8.220.180.39 当前账本为 `polycopy-leader-new-20261112T180504Z.sqlite`，此前的 `polycopy-20261103.sqlite` 与 `polycopy.sqlite` 归档保留 |
 | Backups | `/var/lib/polycopy-engine/backups/` |
 
 **Services:**
