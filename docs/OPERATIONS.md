@@ -14,7 +14,7 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| `8.220.180.39` | `aliyun-8-220-180-39` | `9755e05`（PR #62）／schema 45；账本 `polycopy-leader-new-20261112T180504Z.sqlite`（2026-11-13 02:06 CST 切换）；账户策略 `post_only_gtd_v1`；只跟随 leader-new（新账本编号 1），Leader 4 已停：每单 50 份、GTD 1800 秒、单笔 50 USDC、滚动 250 USDC／10 分钟；运行时单笔 50 USDC、24 小时熔断 2000 USDC。2026-11-14 18:47 CST 部署后恢复交易（running-allowed），引擎及通知 active、自动重启 0，未关闭对账事项 0，用户通道 rejected_events=0。核验于 2026-11-14 18:48 CST |
+| `8.220.180.39` | `aliyun-8-220-180-39` | `f16f5f7`（PR #64）／schema 45；通知服务 `9e1812c`（PR #66）；账本 `polycopy-leader-new-20261112T180504Z.sqlite`（2026-11-13 02:06 CST 切换）；账户策略 `post_only_gtd_v1`；只跟随 leader-new（新账本编号 1），Leader 4 已停：每单 50 份、GTD 1800 秒、单笔 50 USDC、滚动 250 USDC／10 分钟；运行时单笔 50 USDC、24 小时熔断 2000 USDC。2026-11-14 19:47 CST 部署后恢复交易（running-allowed），引擎及通知 active、自动重启 0，未关闭对账事项 0，用户通道 rejected_events=0。核验于 2026-11-14 19:48 CST |
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 
@@ -100,7 +100,7 @@ Codes 20–24 are listed in `RestartPreventExitStatus` and need an operator. Cod
 `polycopy-engine-notify` sends one Feishu card when the engine stops and one when it is running again, with the downtime. While the engine stays down it repeats the alert every hour (`引擎仍未运行`).
 If `systemctl` itself cannot be run, the state is unknown: the notifier sends nothing and keeps the last acknowledged state, and logs `engine-state alerts are OFF` once.
 
-The notifier is not part of the release artifact. It runs from `/opt/polycopy-engine/notify/notify.py` (unit `polycopy-engine-notify`). To update it, copy the old script and `/var/lib/polycopy-engine-notify/cursor.json` aside, install the reviewed `tools/notify/notify.py` from `main` with mode 0644, and restart only `polycopy-engine-notify`. Do not edit the script on the server: changes made there are not in Git and are lost on the next update.
+The notifier is not part of the release artifact. It runs from `/opt/polycopy-engine/notify/notify.py` (unit `polycopy-engine-notify`). Its cursor is `cursor.json` in `NOTIFY_STATE_DIR`; on 8.220.180.39 the drop-in `polycopy-engine-notify.service.d/20-new-ledger.conf` sets a per-ledger directory, so check `systemctl cat polycopy-engine-notify` first. To update it, copy the old script and that `cursor.json` aside, install the reviewed `tools/notify/notify.py` from `main` with mode 0644, and restart only `polycopy-engine-notify`. Do not edit the script on the server: changes made there are not in Git and are lost on the next update.
 
 ## Change execution lane count
 
