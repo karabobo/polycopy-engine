@@ -390,3 +390,40 @@ async fn trade_price_above_limit_by_a_real_amount_still_conflicts() {
         assert!(enqueue(&f.pool, 1, &[worse]).await.is_err(), "{excess}");
     }
 }
+
+fn small_trade(price: &str, quantity: &str) -> UserEvent {
+    let mut event = trade(TradeState::Matched);
+    event.price = price.parse().unwrap();
+    event.event = EventKind::Trade {
+        trade_id: "trade-small".into(),
+        state: TradeState::Matched,
+        quantity: quantity.parse().unwrap(),
+    };
+    event
+}
+
+// A 0.273914-share maker member of a 0.54 BUY was reported at
+// 0.5400016063435969 (2026-11-08): the venue rounds the fill amount to one
+// USDC micro-unit, so a small member's derived price carries a residue above a
+// fixed 0.000001 price bound. The batch was rejected twice (EXEC-12); the bound
+// must follow the member's amount, not its price alone.
+#[tokio::test]
+async fn small_maker_member_price_residue_within_one_micro_usdc_is_the_signed_limit() {
+    let f = fixture().await;
+    let noisy = small_trade("0.5000016063435969", "0.273914");
+    assert_eq!(enqueue(&f.pool, 1, &[noisy]).await.unwrap(), 1);
+    apply_pending(&f.pool, 1).await.unwrap();
+    let identity: String = sqlx::query_scalar("SELECT identity_json FROM user_trade_members")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(identity.contains("\"0.5\""), "{identity}");
+}
+
+#[tokio::test]
+async fn small_maker_member_residue_beyond_one_micro_usdc_still_conflicts() {
+    let f = fixture().await;
+    // 0.000004 * 0.273914 = 0.0000010956 USDC: more than the venue rounding.
+    let worse = small_trade("0.500004", "0.273914");
+    assert!(enqueue(&f.pool, 1, &[worse]).await.is_err());
+}
