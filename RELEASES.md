@@ -19,6 +19,16 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 部署 `9755e05`（小额 maker 成交价尾数修复）— 2026-11-14 18:47 CST
+
+- 版本：main `9755e052630a2ab386e68ba990868ed2d59a939f`，即 [PR #62](https://github.com/karabobo/polycopy-engine/pull/62) 的合并提交，3 项 PR CI 通过。用户通道的成交价尾数容差由固定价格差 0.000001 改为价格差×成交量不足 0.000001 USDC，`enqueue` 拒收原因写入日志（EXEC-12）。无迁移、SDK、依赖或关键路径网络调用变更；配置不变。
+- 本地构建 Linux 产物，13 个程序校验通过；上传后服务器 SHA256 与 `lock_probe` 检查通过。
+- 备份：`polycopy-leader-new-20261112T180504Z-20261114T104649Z-pre-deploy-9755e05.sqlite`（完整性检查通过，schema 45）。
+- 部署前发现停机：06:22 CST 系统自动升级（unattended-upgrades 安装 `libc6` 等）重启了引擎和通知服务，引擎启动时派生 API 凭证遇到网络错误，以退出码 22 退出；22 在 `RestartPreventExitStatus` 中，systemd 未重试，引擎停到 18:46 CST，约 12 小时未跟单，期间没有告警。停机前最后一笔订单为 03:26 CST，所有订单均已结束，未关闭对账事项 0。见 PLAN OPS-04。
+- 18:46 CST 执行 `pause`，确认无未终结订单或对账事项；持账本锁切换 `current` 到 `9755e05`、`previous` 到 `f6bc3bf`，以暂停状态启动预热后执行 `resume`。
+- 核验：running-allowed；引擎 PID 1552862 运行 `9755e05`，自动重启 0；通知服务 active；Activity WS 已连接；用户通道 connected=1，rejected_events=0。
+- 待观察：下一次被拆成小额 maker 成员的成交不再触发 `event persistence failed`。
+
 ## 8.220.180.39 停止 Leader 4 并切换到 leader-new 专用新账本 — 2026-11-13 02:06 CST
 
 - 本条为事后补记：操作不在本仓库提交中，以下由 2026-11-14 03:50 CST 对服务器状态的只读核对得出。
