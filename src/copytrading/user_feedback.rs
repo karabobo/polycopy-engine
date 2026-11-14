@@ -20,17 +20,22 @@ async fn queue(conn: &mut SqliteConnection, attempt: i64) -> Result<(), String> 
 }
 
 /// The venue derives a maker fill's reported price from the fill amounts, so a
-/// fill at a 0.64 limit can arrive as 0.6400000496551656. Below this bound
-/// (far under the smallest CLOB tick, 0.0001) a trade price is the signed
-/// limit; any larger difference is kept and validated as reported.
-const TRADE_PRICE_RESIDUE: Decimal = Decimal::from_parts(1, 0, 0, false, 6);
+/// fill at a 0.64 limit can arrive as 0.6400000496551656 (EXEC-11), and a
+/// 0.273914-share member at a 0.54 limit as 0.5400016063435969 (EXEC-12). The
+/// amount is rounded to one USDC micro-unit, so the price residue grows as the
+/// member shrinks: a member whose price differs from the signed limit by less
+/// than one micro-unit of notional (`|price - limit| * quantity`) is the signed
+/// limit. Any larger difference is kept and validated as reported.
+const TRADE_NOTIONAL_RESIDUE: Decimal = Decimal::from_parts(1, 0, 0, false, 6);
 
 fn snap_price_residue(event: &UserEvent, limit: Decimal) -> UserEvent {
     let mut event = event.clone();
-    if matches!(event.event, EventKind::Trade { .. })
-        && (event.price - limit).abs() < TRADE_PRICE_RESIDUE
-    {
-        event.price = limit;
+    if let EventKind::Trade { quantity, .. } = &event.event {
+        if *quantity > Decimal::ZERO
+            && (event.price - limit).abs() * *quantity < TRADE_NOTIONAL_RESIDUE
+        {
+            event.price = limit;
+        }
     }
     event
 }

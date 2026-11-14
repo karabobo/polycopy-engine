@@ -425,7 +425,10 @@ pub async fn session<S: EventSink>(
                     if events.is_empty() {
                         continue;
                     }
-                    sink.events(events).await.map_err(|_| "event persistence failed")?;
+                    sink.events(events).await.map_err(|error| {
+                        eprintln!("user_feedback: event persistence failed: {error}");
+                        "event persistence failed"
+                    })?;
                 }
                 Some(Ok(Message::Ping(v))) => { send(&mut socket, Message::Pong(v)).await?; }
                 Some(Ok(Message::Pong(_))) => { pong = tokio::time::Instant::now(); }
