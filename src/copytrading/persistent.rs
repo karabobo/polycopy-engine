@@ -2046,6 +2046,45 @@ pub async fn resolve_no_virtual_lot_sell_case(
     account_id: i64,
     intent_id: i64,
 ) -> Result<i64, PersistentError> {
+    resolve_zero_sell_case(
+        pool,
+        account_id,
+        intent_id,
+        |lot| lot <= Decimal::ZERO,
+        "no tracked virtual lot for leader sell; signal is not replayed",
+        "verified no virtual lot for leader/token; no order attempt existed",
+    )
+    .await
+}
+
+/// Resolves the same pre-submit SELL case when the durable virtual lot is a
+/// positive dust remainder below `MIN_ORDER_QTY`: it rounds to an empty order
+/// and can never be sold, so the case was not balance drift. The lot itself
+/// is left unchanged; later sells on it are rejected by sizing.
+pub async fn resolve_dust_lot_sell_case(
+    pool: &SqlitePool,
+    account_id: i64,
+    intent_id: i64,
+) -> Result<i64, PersistentError> {
+    resolve_zero_sell_case(
+        pool,
+        account_id,
+        intent_id,
+        |lot| lot > Decimal::ZERO && lot < crate::copytrading::execute::MIN_ORDER_QTY,
+        "tracked lot is below the minimum order quantity; signal is not replayed",
+        "verified dust virtual lot below the minimum order quantity; no order attempt existed",
+    )
+    .await
+}
+
+async fn resolve_zero_sell_case(
+    pool: &SqlitePool,
+    account_id: i64,
+    intent_id: i64,
+    lot_qualifies: impl Fn(Decimal) -> bool,
+    rejection_reason: &str,
+    resolution: &str,
+) -> Result<i64, PersistentError> {
     let mut tx = pool.begin().await.map_err(db_err)?;
     let rows: Vec<(i64, i64, String)> = sqlx::query_as(
         "SELECT rc.id, ci.leader_id, ci.token_id FROM reconciliation_cases rc \
@@ -2081,24 +2120,21 @@ pub async fn resolve_no_virtual_lot_sell_case(
     .fetch_optional(&mut *tx)
     .await
     .map_err(db_err)?;
-    let lot_is_zero = match lot {
-        None => true,
-        Some(value) => {
-            value
-                .parse::<Decimal>()
-                .map_err(|_| PersistentError::MalformedBudgetState)?
-                <= Decimal::ZERO
-        }
+    let lot = match lot {
+        None => Decimal::ZERO,
+        Some(value) => value
+            .parse::<Decimal>()
+            .map_err(|_| PersistentError::MalformedBudgetState)?,
     };
-    if !lot_is_zero {
+    if !lot_qualifies(lot) {
         return Err(PersistentError::UnresolvedRecovery);
     }
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
     let intent_update = sqlx::query(
-        "UPDATE copy_intents SET status = 'rejected', \
-         rejection_reason = 'no tracked virtual lot for leader sell; signal is not replayed', \
+        "UPDATE copy_intents SET status = 'rejected', rejection_reason = ?, \
          reserved_qty = '0', updated_at = ? WHERE id = ? AND status = 'needs_reconcile'",
     )
+    .bind(rejection_reason)
     .bind(&now)
     .bind(intent_id)
     .execute(&mut *tx)
@@ -2108,11 +2144,11 @@ pub async fn resolve_no_virtual_lot_sell_case(
         return Err(PersistentError::UnresolvedRecovery);
     }
     let case_update = sqlx::query(
-        "UPDATE reconciliation_cases SET resolved_at = ?, \
-         resolution = 'verified no virtual lot for leader/token; no order attempt existed' \
+        "UPDATE reconciliation_cases SET resolved_at = ?, resolution = ? \
          WHERE id = ? AND resolved_at IS NULL",
     )
     .bind(&now)
+    .bind(resolution)
     .bind(case_id)
     .execute(&mut *tx)
     .await
@@ -3623,6 +3659,99 @@ mod tests {
         .expect("reservation unchanged");
         assert_eq!(attempt_status, "uncertain");
         assert_eq!(reservation_state, "reserved");
+    }
+
+    async fn seed_zero_sell_case(db: &TestDb, key: &str, lot: &str) -> i64 {
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let event_id: i64 = sqlx::query_scalar(
+            "INSERT INTO leader_events \
+             (canonical_event_key, leader_id, condition_id, token_id, outcome_index, side, size, price, occurred_at, observed_at) \
+             VALUES (?, 1, '0xcond', '123456', 0, 'SELL', '578.21', '0.61', ?, ?) RETURNING id",
+        )
+        .bind(key)
+        .bind(&now)
+        .bind(&now)
+        .fetch_one(&db.pool)
+        .await
+        .expect("event");
+        let intent_id: i64 = sqlx::query_scalar(
+            "INSERT INTO copy_intents \
+             (event_id, account_id, leader_id, token_id, side, config_snapshot_json, config_snapshot_hash, \
+              shard_scheme_version, lane_count, shard_id, status) \
+             VALUES (?, 1, 1, '123456', 'SELL', '{}', 'hash', 1, 1, 0, 'needs_reconcile') RETURNING id",
+        )
+        .bind(event_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("intent");
+        sqlx::query(
+            "INSERT INTO reconciliation_cases (account_id, token_id, intent_id, case_type, detail) \
+             VALUES (1, '123456', ?, 'balance_drift', 'computed sell quantity is not positive')",
+        )
+        .bind(intent_id)
+        .execute(&db.pool)
+        .await
+        .expect("case");
+        sqlx::query(
+            "INSERT INTO position_lots (account_id, leader_id, token_id, qty, updated_at) \
+             VALUES (1, 1, '123456', ?, ?) \
+             ON CONFLICT(account_id, leader_id, token_id) DO UPDATE SET qty = excluded.qty",
+        )
+        .bind(lot)
+        .bind(&now)
+        .execute(&db.pool)
+        .await
+        .expect("lot");
+        intent_id
+    }
+
+    #[tokio::test]
+    async fn dust_lot_sell_case_closes_without_touching_the_lot() {
+        let db = TestDb::new().await;
+        seed_base(&db).await;
+        let intent_id = seed_zero_sell_case(&db, "dust-sell", "0.004705").await;
+        resolve_dust_lot_sell_case(&db, 1, intent_id)
+            .await
+            .expect("a dust-lot pre-submit sell case can close");
+        let status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ?")
+            .bind(intent_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("status");
+        let open: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE resolved_at IS NULL")
+                .fetch_one(&db.pool)
+                .await
+                .expect("cases");
+        let lot: String = sqlx::query_scalar("SELECT qty FROM position_lots WHERE token_id = '123456'")
+            .fetch_one(&db.pool)
+            .await
+            .expect("lot");
+        assert_eq!((status.as_str(), open, lot.as_str()), ("rejected", 0, "0.004705"));
+    }
+
+    #[tokio::test]
+    async fn dust_lot_resolution_refuses_a_sellable_or_missing_lot() {
+        let db = TestDb::new().await;
+        seed_base(&db).await;
+        let sellable = seed_zero_sell_case(&db, "sellable-lot", "0.01").await;
+        assert!(matches!(
+            resolve_dust_lot_sell_case(&db, 1, sellable).await,
+            Err(PersistentError::UnresolvedRecovery)
+        ));
+        let db = TestDb::new().await;
+        seed_base(&db).await;
+        let none = seed_zero_sell_case(&db, "no-lot", "0").await;
+        assert!(matches!(
+            resolve_dust_lot_sell_case(&db, 1, none).await,
+            Err(PersistentError::UnresolvedRecovery)
+        ));
+        let open: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE resolved_at IS NULL")
+                .fetch_one(&db.pool)
+                .await
+                .expect("cases");
+        assert_eq!(open, 1);
     }
 
     #[tokio::test]

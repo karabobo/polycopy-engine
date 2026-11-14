@@ -396,6 +396,14 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                     "no tracked virtual lot for leader sell",
                 ));
             }
+            // A dust remainder (a 50-share exit that filled 49.995295) can
+            // never be sold: it rounds to an empty order. That is not
+            // balance drift, so it rejects this one signal and opens no case.
+            if leader_lot < MIN_ORDER_QTY {
+                return Ok(SizingOutcome::Rejected(
+                    "tracked lot is below the minimum order quantity",
+                ));
+            }
             let token = OutcomeTokenId::from_str(&claimed.token_id)
                 .map_err(|_| ExecuteError::InvalidTokenId)?;
             let strict_available = match balance_reader.position_for_token_strict(&token).await {
@@ -1224,6 +1232,10 @@ fn apply_tolerance(
 /// Always truncate a positive candidate instead of rounding it up: a SELL
 /// must never exceed its confirmed available position. Shares-pinned GTD
 /// BUYs reserve the cent ceiling of their cost separately.
+/// Smallest share quantity an order can carry: `round_order_qty_down` keeps
+/// two decimal places, so any lot below this rounds to an empty order.
+pub(crate) const MIN_ORDER_QTY: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
+
 fn round_order_qty_down(qty: Decimal) -> Decimal {
     qty.round_dp_with_strategy(2, RoundingStrategy::ToZero)
 }
@@ -3282,6 +3294,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, "rejected");
+    }
+
+    // 2026-11-14 21:36 CST: a 50-share exit filled 49.995295, leaving a
+    // 0.004705-share lot. The next leader sell rounded to zero shares and was
+    // treated as balance drift, which opened a case and fused the account.
+    // A lot below the smallest order quantity cannot be sold at all: it must
+    // reject the one signal, whatever the venue balance says.
+    #[tokio::test]
+    async fn a_dust_lot_below_the_minimum_order_quantity_rejects_the_sell_without_a_case() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        sqlx::query(
+            "INSERT INTO position_lots (account_id, leader_id, token_id, qty, updated_at) \
+             VALUES (1, 1, '123456', '0.004705', '2020-01-01T00:00:00.000Z')",
+        )
+        .execute(&*db)
+        .await
+        .unwrap();
+        for venue_balance in [Decimal::ZERO, Decimal::new(4705, 6)] {
+            let intent = seed_pending_intent(&db, 1, "123456", "SELL", "578.21", "0.61").await;
+            let outcome = execute_intent(
+                &db,
+                &FixedBalanceReader::new(Decimal::ZERO, venue_balance),
+                &FullFillSubmitter,
+                intent,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                outcome,
+                ExecutionOutcome::Rejected("tracked lot is below the minimum order quantity"),
+                "venue balance {venue_balance}"
+            );
+        }
+        let cases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases")
+            .fetch_one(&*db)
+            .await
+            .unwrap();
+        assert_eq!(cases, 0);
     }
 
     #[tokio::test]
