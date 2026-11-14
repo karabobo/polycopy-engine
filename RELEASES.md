@@ -26,7 +26,7 @@ When a new month's first entry is added, move the previous month's entries to
 - 备份：`polycopy-leader-new-20261112T180504Z-20261114T114725Z-pre-deploy-f16f5f7.sqlite`（完整性检查通过，schema 45）。
 - 19:47 CST 执行 `pause`，引擎以退出码 21 退出，确认 11 笔订单均已结束、未关闭对账事项 0；持账本锁切换 `current` 到 `f16f5f7`、`previous` 到 `9755e05`，以暂停状态启动预热后执行 `resume`。
 - 核验：running-allowed；引擎 PID 1560822 运行 `f16f5f7`，自动重启 0；通知服务 active，停止与恢复两张卡片均已发出；Activity WS 已连接；用户通道 connected=1，rejected_events=0。
-- 通知服务未更新：服务器上的 `/opt/polycopy-engine/notify/notify.py` 是仓库 `6571a61` 版本加 11-13 在服务器上直接修改的引擎状态检查（不在 Git 中）；main 之后的通知改动（含 `0f9320a` 的新卡片与 PR #64 的每小时停机提醒）尚未部署，待所有者决定。
+- 通知服务（20:03 CST 单独更新）：服务器上原 `notify.py` 是仓库 `6571a61` 版本加 11-13 在服务器上直接做的修改（不在 Git 中）。按所有者决定，先把其中“systemctl 检查失败视为状态未知”的部分移入仓库（[PR #66](https://github.com/karabobo/polycopy-engine/pull/66)），再安装 main `9e1812c` 的 `tools/notify/notify.py`（SHA256 `433b8183…`），只重启 `polycopy-engine-notify`。本次同时上线 `0f9320a` 起未部署的通知卡片（FAK 已受理、等待前单结果、FAK 未成交、成交数量待核对）和每小时停机提醒。原脚本与状态文件备份在 `/opt/polycopy-engine/notify/archive-20261114T*-pre-9e1812c/`；状态目录沿用 drop-in `20-new-ledger.conf` 指定的 `/var/lib/polycopy-engine-notify-leader-new-20261112T180504Z`，游标未改。核验：服务 active、自动重启 0、无报错；在服务器上用假发送器调用已安装脚本，停机、每小时提醒、状态未知不发、恢复四种情况结果正确，未写状态、未发消息。
 
 ## 8.220.180.39 部署 `9755e05`（小额 maker 成交价尾数修复）— 2026-11-14 18:47 CST
 
