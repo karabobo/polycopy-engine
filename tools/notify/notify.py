@@ -1235,12 +1235,12 @@ ENGINE_CHECK_SECONDS = 15.0
 _engine_check_broken = False
 
 
-def engine_active() -> bool:
+def engine_active() -> bool | None:
     """Silence from the database is ambiguous -- a quiet leader and a dead
     engine look identical -- so this is the signal that tells them apart.
 
-    A failure to run systemctl reports "active": an unknown state must not be
-    announced as an outage, or a broken check becomes a nightly false alarm.
+    A failure to run systemctl reports an unknown state (None). Keep the last
+    acknowledged state rather than inventing a startup or an outage.
     """
 
     global _engine_check_broken
@@ -1251,13 +1251,12 @@ def engine_active() -> bool:
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as error:
-        # Report "active" so a broken check cannot invent an outage, but say
-        # so out loud: a liveness check that fails silently is the failure
-        # this whole file exists to avoid.
+        # A failed liveness check is not evidence that the engine started or
+        # stopped. Say why state notifications are temporarily unavailable.
         if not _engine_check_broken:
             _engine_check_broken = True
-            log(f"engine check itself failed, engine-down alerts are OFF: {error}")
-        return True
+            log(f"engine check itself failed, engine-state alerts are OFF: {error}")
+        return None
     if _engine_check_broken:
         _engine_check_broken = False
         log("engine check recovered")
@@ -1269,17 +1268,21 @@ def engine_active() -> bool:
 ENGINE_DOWN_REPEAT_SECONDS = 3600
 
 
-def check_engine(state: dict, sender, *, active: bool, now: float) -> bool:
+def check_engine(state: dict, sender, *, active: bool | None, now: float) -> bool:
     """One card on each state change, an hourly reminder while down. State
     only advances when the card was sent, so a failed send is retried on the
-    next check. ``now`` is wall-clock time so reminders survive a restart."""
+    next check. ``now`` is wall-clock time so reminders survive a restart.
+    An unknown state (None) changes nothing and sends nothing."""
 
+    if active is None:
+        return False
     was_active = state.get("engine_active", True)
     since = state.get("engine_down_since")
     if active != was_active:
         down = now - since if active and since is not None else None
         if not sender.send(engine_card(active, down), f"engine active={active}"):
             return False
+        log(f"engine state notification sent: active={active}")
         state["engine_active"] = active
         if active:
             state.pop("engine_down_since", None)
@@ -1297,6 +1300,7 @@ def check_engine(state: dict, sender, *, active: bool, now: float) -> bool:
         return False
     if not sender.send(engine_card(False, now - since, reminder=True), "engine still down"):
         return False
+    log(f"engine still-down reminder sent: down_seconds={int(now - since)}")
     state["engine_down_reminded"] = now
     return True
 
