@@ -2018,6 +2018,9 @@ pub enum RunnerError {
     /// `submitting` so the next process queries the venue rather than
     /// re-submitting.
     FinalizationDeadline,
+    /// The adapter could not reach the venue during startup, before the
+    /// runner admitted any work. Retrying the whole start is safe.
+    TransientStartup(String),
     Other(String),
 }
 
@@ -2031,6 +2034,7 @@ impl RunnerError {
             // process-level exit code is the same as a fuse-driven
             // shutdown. The supervisor restarts on this code.
             Self::FinalizationDeadline => EXIT_CONFIG,
+            Self::TransientStartup(_) => crate::copytrading::persistent::EXIT_TRANSIENT_STARTUP,
         }
     }
 }
@@ -2041,11 +2045,55 @@ impl fmt::Display for RunnerError {
             Self::LockCollision => write!(formatter, "copy-engine process lock is already held"),
             Self::Persistent(error) => write!(formatter, "{error}"),
             Self::Other(error) => write!(formatter, "{error}"),
+            Self::TransientStartup(error) => {
+                write!(formatter, "transient startup failure, will retry: {error}")
+            }
             Self::FinalizationDeadline => write!(
                 formatter,
                 "finalization deadline elapsed with in-flight work; \
                  the runner exited so a parked submit cannot pin the process"
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod exit_code_tests {
+    use super::*;
+    use crate::copytrading::persistent::EXIT_TRANSIENT_STARTUP;
+
+    const UNIT: &str = include_str!("../../deploy/systemd/polycopy-engine-persistent.service");
+
+    fn unit_value(key: &str) -> String {
+        UNIT.lines()
+            .rev()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    }
+
+    // OPS-04: a transient startup failure must exit with a code systemd
+    // restarts, while fail-closed codes stay in RestartPreventExitStatus.
+    #[test]
+    fn transient_startup_exit_is_restarted_by_the_unit_and_fail_closed_exits_are_not() {
+        let error = RunnerError::TransientStartup("synthetic".to_owned());
+        assert_eq!(error.exit_code(), EXIT_TRANSIENT_STARTUP);
+        assert_eq!(unit_value("Restart"), "on-failure");
+        let prevented: Vec<i32> = unit_value("RestartPreventExitStatus")
+            .split_whitespace()
+            .map(|code| code.parse().unwrap())
+            .collect();
+        assert!(
+            !prevented.contains(&EXIT_TRANSIENT_STARTUP),
+            "{prevented:?}"
+        );
+        for code in [
+            EXIT_LOCK_COLLISION,
+            EXIT_CONFIG,
+            crate::copytrading::persistent::EXIT_FUSE_OPEN,
+        ] {
+            assert!(prevented.contains(&code), "{code} must stay fail-closed");
         }
     }
 }

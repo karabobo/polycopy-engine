@@ -1012,21 +1012,30 @@ def budget_card(budget: dict, high: bool, skipped: int = 0) -> dict[str, Any]:
     return _card("账户额度已恢复", "green", fields)
 
 
-def engine_card(active: bool) -> dict[str, Any]:
+def _duration(seconds: float) -> str:
+    minutes = max(0, int(seconds // 60))
+    hours, minutes = divmod(minutes, 60)
+    if hours and minutes:
+        return f"{hours} 小时 {minutes} 分钟"
+    if hours:
+        return f"{hours} 小时"
+    return f"{minutes} 分钟"
+
+
+def engine_card(active: bool, down_seconds: float | None = None,
+                reminder: bool = False) -> dict[str, Any]:
     if active:
-        return _card(
-            "引擎已恢复运行",
-            "green",
-            [_field("单元", ENGINE_UNIT, short=False)],
-        )
-    return _card(
-        "引擎已停止",
-        "red",
-        [
-            _field("单元", ENGINE_UNIT, short=False),
-            _field("影响", "不再跟任何单,直到重新启动", short=False),
-        ],
-    )
+        fields = [_field("单元", ENGINE_UNIT, short=False)]
+        if down_seconds is not None:
+            fields.append(_field("停机时长", _duration(down_seconds), short=False))
+        return _card("引擎已恢复运行", "green", fields)
+    fields = [
+        _field("单元", ENGINE_UNIT, short=False),
+        _field("影响", "不再跟任何单,直到重新启动", short=False),
+    ]
+    if down_seconds is not None:
+        fields.append(_field("已停机", _duration(down_seconds), short=False))
+    return _card("引擎仍未运行" if reminder else "引擎已停止", "red", fields)
 
 
 # --- main ----------------------------------------------------------------
@@ -1255,6 +1264,43 @@ def engine_active() -> bool:
     return done.returncode == 0
 
 
+#: While the engine stays down, repeat the alert this often (OPS-04: a single
+#: 06:22 card went unnoticed for 12 hours).
+ENGINE_DOWN_REPEAT_SECONDS = 3600
+
+
+def check_engine(state: dict, sender, *, active: bool, now: float) -> bool:
+    """One card on each state change, an hourly reminder while down. State
+    only advances when the card was sent, so a failed send is retried on the
+    next check. ``now`` is wall-clock time so reminders survive a restart."""
+
+    was_active = state.get("engine_active", True)
+    since = state.get("engine_down_since")
+    if active != was_active:
+        down = now - since if active and since is not None else None
+        if not sender.send(engine_card(active, down), f"engine active={active}"):
+            return False
+        state["engine_active"] = active
+        if active:
+            state.pop("engine_down_since", None)
+            state.pop("engine_down_reminded", None)
+        else:
+            state["engine_down_since"] = now
+            state["engine_down_reminded"] = now
+        return True
+    if active:
+        return False
+    if since is None:
+        state["engine_down_since"] = state["engine_down_reminded"] = now
+        return True
+    if now - state.get("engine_down_reminded", since) < ENGINE_DOWN_REPEAT_SECONDS:
+        return False
+    if not sender.send(engine_card(False, now - since, reminder=True), "engine still down"):
+        return False
+    state["engine_down_reminded"] = now
+    return True
+
+
 def main() -> int:
     credentials = _credentials()
     sender = Sender(
@@ -1301,7 +1347,6 @@ def main() -> int:
         save_state(state)
         log(f"first run: starting at leader_event {events}, intent {intents}")
 
-    last_engine_state = state.get("engine_active", True)
     last_engine_check = 0.0
     last_slow_check = 0.0
     names: dict[str, str] = {}
@@ -1318,18 +1363,14 @@ def main() -> int:
 
             if now - last_engine_check >= ENGINE_CHECK_SECONDS:
                 last_engine_check = now
-                active = engine_active()
-                if active != last_engine_state:
-                    sender.send(engine_card(active), f"engine active={active}")
-                    last_engine_state = active
-                    state["engine_active"] = active
-                    dirty = True
+                dirty = check_engine(state, sender, active=engine_active(),
+                                     now=time.time()) or dirty
 
             if slow_due:
                 last_slow_check = now
                 dirty = check_budget(db, state, sender) or dirty
                 dirty = check_feed_health(db, state, sender, now=time.time(),
-                                          active=last_engine_state) or dirty
+                                          active=state.get("engine_active", True)) or dirty
 
             if dirty:
                 save_state(state)

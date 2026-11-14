@@ -22,6 +22,10 @@ pub const EXIT_FUSE_OPEN: i32 = 21;
 pub const EXIT_CONFIG: i32 = 22;
 pub const EXIT_UNRESOLVED_RECOVERY: i32 = 23;
 pub const EXIT_BUDGET_STATE: i32 = 24;
+/// Startup could not reach the venue (transport failure, 5xx or 429) before
+/// any order work began. Unlike 20-24 this is not in the unit's
+/// `RestartPreventExitStatus`, so systemd retries it (OPS-04).
+pub const EXIT_TRANSIENT_STARTUP: i32 = 25;
 
 pub const EXECUTE_ENV: &str = "POLYCOPY_PERSISTENT_EXECUTE";
 pub const ENGINE_EXECUTE_ENV: &str = "POLYCOPY_ENGINE_EXECUTE";

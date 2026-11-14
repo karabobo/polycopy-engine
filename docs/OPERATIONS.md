@@ -84,6 +84,21 @@ ssh "$TARGET_HOST" systemctl restart polycopy-engine-persistent
 
 The engine reconnects the activity websocket after 60 s without a message. The `reconnecting in 3s` lines that follow are normal.
 
+Engine exit codes and systemd restarts (`Restart=on-failure`, `RestartSec=30s`):
+
+| Code | Meaning | Restarted |
+| --- | --- | --- |
+| 20 | Engine lock already held | No |
+| 21 | Fuse open or paused (including after `pause`) | No |
+| 22 | Configuration or other fail-closed startup error | No |
+| 23 | Unresolved reconciliation | No |
+| 24 | Budget state | No |
+| 25 | Venue unreachable during startup (transport failure, 5xx, 429), before any order work | Yes, every 30 s |
+
+Codes 20–24 are listed in `RestartPreventExitStatus` and need an operator. Code 25 was added after OPS-04: on 2026-11-14 an OS upgrade restarted the engine, credential derivation hit a network error, and the old exit 22 left it down for about 12 hours. A credential rejection (4xx) still exits 22.
+
+`polycopy-engine-notify` sends one Feishu card when the engine stops and one when it is running again, with the downtime. While the engine stays down it repeats the alert every hour (`引擎仍未运行`).
+
 ## Change execution lane count
 
 This changes concurrency inside one engine, not the number of engine processes.
