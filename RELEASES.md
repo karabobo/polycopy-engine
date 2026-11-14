@@ -19,6 +19,16 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 零头仓位熔断恢复并部署 `158912f` — 2026-11-15 06:24 CST
+
+- 停机：2026-11-14 21:36:48 CST intent 44（leader-new 卖出 578.21 份）时，账本该代币持仓为 intent 42 卖出 50 份只成交 49.995295 后剩下的 0.004705 份；卖出数量按两位小数取整为 0，被当成余额对不上（`balance_drift` / `computed sell quantity is not positive`），开 case 1 并熔断，引擎以退出码 21 退出，约 8 小时未跟单。通知服务 21:36:55 发出停机告警，之后每小时提醒（共 8 次）。intent 44 未下单，资金未受影响。
+- 版本：main `158912fa2089ce8942fae6b004d7eed587f8f2dd`，即 [PR #67](https://github.com/karabobo/polycopy-engine/pull/67) 的合并提交，3 项 PR CI 通过（EXEC-13）。持仓小于 0.01 份时卖出信号只拒绝、不开对账事项；新增 `persistent_control resolve-dust-lot-sell`。无迁移、SDK、依赖变更；零头卖出少一次余额查询，无新增关键路径网络调用。配置不变。
+- 本地构建 Linux 产物，13 个程序校验通过；上传后服务器 SHA256 与 `lock_probe` 检查通过。
+- 备份：`polycopy-leader-new-20261112T180504Z-20261114T221948Z-pre-resolve-dust-44.sqlite`（完整性检查通过，schema 45）。
+- 试运行：在该备份副本上用新程序执行 `resolve-dust-lot-sell 44`，只有 intent 44 变为 `rejected`、case 1 关闭；持仓（12 行，合计 550.004016 份）、订单（13 笔）及其他意图不变。副本已删除。
+- 恢复：持账本锁切换 `current` 到 `158912f`、`previous` 到 `f16f5f7`；在生产上执行 `resolve-dust-lot-sell 44`，结果与试运行一致，未关闭对账事项 0，0.004705 份持仓保持不变；以暂停状态启动预热后执行 `resume`。
+- 核验：running-allowed；引擎 PID 1638672 运行 `158912f`，自动重启 0；通知服务 active 并发出恢复通知；Activity WS 已连接；用户通道 connected=1，rejected_events=0。
+
 ## 8.220.180.39 部署 `f16f5f7`（启动时临时网络错误自动重试）— 2026-11-14 19:47 CST
 
 - 版本：main `f16f5f745a47636e86f808c9974130828ca2d55e`，即 [PR #64](https://github.com/karabobo/polycopy-engine/pull/64) 的合并提交（含 [PR #63](https://github.com/karabobo/polycopy-engine/pull/63) 文档），3 项 PR CI 通过。启动时初始化客户端、派生凭证或认证遇到网络错误、5xx 或 429，改为退出码 25，由 systemd 每 30 秒重试（OPS-04）。无迁移、SDK、依赖或关键路径网络调用变更；配置与 systemd 单元不变。

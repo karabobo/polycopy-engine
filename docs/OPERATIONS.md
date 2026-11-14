@@ -14,7 +14,7 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| `8.220.180.39` | `aliyun-8-220-180-39` | `f16f5f7`（PR #64）／schema 45；通知服务 `9e1812c`（PR #66）；账本 `polycopy-leader-new-20261112T180504Z.sqlite`（2026-11-13 02:06 CST 切换）；账户策略 `post_only_gtd_v1`；只跟随 leader-new（新账本编号 1），Leader 4 已停：每单 50 份、GTD 1800 秒、单笔 50 USDC、滚动 250 USDC／10 分钟；运行时单笔 50 USDC、24 小时熔断 2000 USDC。2026-11-14 19:47 CST 部署后恢复交易（running-allowed），引擎及通知 active、自动重启 0，未关闭对账事项 0，用户通道 rejected_events=0。核验于 2026-11-14 19:48 CST |
+| `8.220.180.39` | `aliyun-8-220-180-39` | `158912f`（PR #67）／schema 45；通知服务 `9e1812c`（PR #66）；账本 `polycopy-leader-new-20261112T180504Z.sqlite`（2026-11-13 02:06 CST 切换）；账户策略 `post_only_gtd_v1`；只跟随 leader-new（新账本编号 1），Leader 4 已停：每单 50 份、GTD 1800 秒、单笔 50 USDC、滚动 250 USDC／10 分钟；运行时单笔 50 USDC、24 小时熔断 2000 USDC。2026-11-15 06:24 CST 零头仓位熔断恢复并部署后恢复交易（running-allowed），引擎及通知 active、自动重启 0，未关闭对账事项 0，用户通道 rejected_events=0。核验于 2026-11-15 06:25 CST |
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 
