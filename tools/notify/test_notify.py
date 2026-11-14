@@ -579,5 +579,21 @@ class EngineDownReminderTests(unittest.TestCase):
         self.assertIn('1 小时',json.dumps(sender.sent[-1],ensure_ascii=False))
 
 
+class EngineCheckUnknownTests(unittest.TestCase):
+    # Ported from the 2026-11-13 server-side edit: a failed systemctl call is
+    # not evidence that the engine started or stopped.
+    def test_failed_systemctl_reports_unknown_not_running(self):
+        from unittest import mock
+        with mock.patch.object(notify.subprocess,"run",side_effect=OSError("synthetic")):
+            self.assertIsNone(notify.engine_active())
+
+    def test_unknown_state_neither_alerts_nor_recovers(self):
+        for state in ({}, {"engine_active":False,"engine_down_since":1767225600.0,"engine_down_reminded":1767225600.0}):
+            before=dict(state);sender=FakeSender()
+            self.assertFalse(notify.check_engine(state,sender,active=None,now=1767225600.0+7200))
+            self.assertEqual(sender.sent,[])
+            self.assertEqual(state,before)
+
+
 if __name__ == "__main__":
     unittest.main()

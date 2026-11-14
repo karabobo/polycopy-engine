@@ -98,6 +98,9 @@ Engine exit codes and systemd restarts (`Restart=on-failure`, `RestartSec=30s`):
 Codes 20–24 are listed in `RestartPreventExitStatus` and need an operator. Code 25 was added after OPS-04: on 2026-11-14 an OS upgrade restarted the engine, credential derivation hit a network error, and the old exit 22 left it down for about 12 hours. A credential rejection (4xx) still exits 22.
 
 `polycopy-engine-notify` sends one Feishu card when the engine stops and one when it is running again, with the downtime. While the engine stays down it repeats the alert every hour (`引擎仍未运行`).
+If `systemctl` itself cannot be run, the state is unknown: the notifier sends nothing and keeps the last acknowledged state, and logs `engine-state alerts are OFF` once.
+
+The notifier is not part of the release artifact. It runs from `/opt/polycopy-engine/notify/notify.py` (unit `polycopy-engine-notify`). To update it, copy the old script and `/var/lib/polycopy-engine-notify/cursor.json` aside, install the reviewed `tools/notify/notify.py` from `main` with mode 0644, and restart only `polycopy-engine-notify`. Do not edit the script on the server: changes made there are not in Git and are lost on the next update.
 
 ## Change execution lane count
 
