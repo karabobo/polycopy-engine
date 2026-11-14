@@ -539,5 +539,45 @@ class FeedHealthTests(unittest.TestCase):
         self.assertNotIn('rest_feed_lagging',state)
 
 
+class EngineDownReminderTests(unittest.TestCase):
+    # OPS-04: on 2026-11-14 one engine-down card was sent at 06:22 CST and
+    # nothing more for 12 hours. While the engine stays down, remind hourly.
+    def test_down_engine_is_reminded_hourly_until_it_recovers(self):
+        state={};sender=FakeSender();start=1767225600.0
+        self.assertTrue(notify.check_engine(state,sender,active=False,now=start))
+        self.assertIn('引擎已停止',sender.titles()[-1])
+        self.assertFalse(notify.check_engine(state,sender,active=False,now=start+1800))
+        self.assertEqual(len(sender.sent),1)
+        self.assertTrue(notify.check_engine(state,sender,active=False,now=start+3600))
+        self.assertIn('引擎仍未运行',sender.titles()[-1])
+        self.assertFalse(notify.check_engine(state,sender,active=False,now=start+3700))
+        self.assertTrue(notify.check_engine(state,sender,active=False,now=start+7200))
+        self.assertEqual(len(sender.sent),3)
+        self.assertTrue(notify.check_engine(state,sender,active=True,now=start+7300))
+        self.assertIn('引擎已恢复运行',sender.titles()[-1])
+        self.assertFalse(notify.check_engine(state,sender,active=True,now=start+20000))
+        self.assertEqual(len(sender.sent),4)
+
+    def test_running_engine_sends_nothing(self):
+        state={};sender=FakeSender()
+        self.assertFalse(notify.check_engine(state,sender,active=True,now=1767225600.0))
+        self.assertEqual(sender.sent,[])
+
+    def test_failed_engine_card_is_retried_on_the_next_check(self):
+        class FailedSender:
+            def send(self,*args,**kwargs):return False
+        state={};sender=FakeSender()
+        self.assertFalse(notify.check_engine(state,FailedSender(),active=False,now=1767225600.0))
+        self.assertTrue(state.get("engine_active",True))
+        self.assertTrue(notify.check_engine(state,sender,active=False,now=1767225615.0))
+        self.assertIn('引擎已停止',sender.titles()[-1])
+
+    def test_reminders_survive_a_notifier_restart(self):
+        state={"engine_active":False,"engine_down_since":1767225600.0,"engine_down_reminded":1767225600.0}
+        sender=FakeSender()
+        self.assertTrue(notify.check_engine(state,sender,active=False,now=1767225600.0+3600))
+        self.assertIn('1 小时',json.dumps(sender.sent[-1],ensure_ascii=False))
+
+
 if __name__ == "__main__":
     unittest.main()

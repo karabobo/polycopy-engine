@@ -129,9 +129,16 @@ mod live {
             finalization_deadline: Duration::from_secs(30),
         };
 
-        let adapter = IntlClobCopyAdapter::from_env()
-            .await
-            .map_err(|error| RunnerError::Other(error.to_string()))?;
+        // A venue outage here (OPS-04: an OS upgrade restarted the engine
+        // while the network was unavailable) exits with a retryable code; no
+        // order work has been admitted yet, so restarting is safe.
+        let adapter = IntlClobCopyAdapter::from_env().await.map_err(|error| {
+            if error.is_transient() {
+                RunnerError::TransientStartup(error.to_string())
+            } else {
+                RunnerError::Other(error.to_string())
+            }
+        })?;
         adapter
             .verify_account_identity(&pool, config.account_id)
             .await

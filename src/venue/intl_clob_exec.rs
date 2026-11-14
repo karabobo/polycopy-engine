@@ -930,6 +930,34 @@ impl std::fmt::Display for CopyAdapterError {
     }
 }
 
+impl CopyAdapterError {
+    /// True when a venue call failed in a way a later start can pass: a
+    /// transport failure, a 5xx, or 429. Credential rejections (4xx), local
+    /// configuration and validation errors stay fail-closed (OPS-04).
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::ClientInitialization(source)
+            | Self::CredentialDerivation(source)
+            | Self::Authentication(source) => sdk_error_is_transient(source),
+            _ => false,
+        }
+    }
+}
+
+fn sdk_error_is_transient(error: &polymarket_client_sdk_v2::error::Error) -> bool {
+    use polymarket_client_sdk_v2::error::{Kind, Status, StatusCode};
+    match error.kind() {
+        Kind::Status => error.downcast_ref::<Status>().is_some_and(|status| {
+            status.status_code.is_server_error()
+                || status.status_code == StatusCode::TOO_MANY_REQUESTS
+        }),
+        Kind::Internal => error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|error| error.is_connect() || error.is_timeout() || error.is_request()),
+        _ => false,
+    }
+}
+
 impl std::error::Error for CopyAdapterError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -945,6 +973,48 @@ impl std::error::Error for CopyAdapterError {
 #[cfg(test)]
 #[path = "metadata_cache_tests.rs"]
 mod metadata_cache_tests;
+
+#[cfg(test)]
+mod startup_error_tests {
+    use super::*;
+    use polymarket_client_sdk_v2::error::{Error as SdkError, Method, StatusCode};
+
+    fn status(code: StatusCode) -> SdkError {
+        SdkError::status(code, Method::GET, "/auth/derive-api-key".to_owned(), "synthetic")
+    }
+
+    // 2026-11-14 06:22 CST (OPS-04): an OS upgrade restarted the engine and
+    // credential derivation failed with "error sending request". That is a
+    // transport failure a later start can pass, not a credential mismatch.
+    #[tokio::test]
+    async fn transport_failure_during_credential_derivation_is_transient() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let transport = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/auth/derive-api-key"))
+            .send()
+            .await
+            .unwrap_err();
+        let error = CopyAdapterError::CredentialDerivation(SdkError::from(transport));
+        assert!(error.is_transient(), "{error}");
+    }
+
+    #[test]
+    fn venue_overload_is_transient_but_rejection_and_local_errors_are_not() {
+        for code in [StatusCode::BAD_GATEWAY, StatusCode::SERVICE_UNAVAILABLE, StatusCode::TOO_MANY_REQUESTS] {
+            assert!(CopyAdapterError::CredentialDerivation(status(code)).is_transient(), "{code}");
+            assert!(CopyAdapterError::ClientInitialization(status(code)).is_transient(), "{code}");
+            assert!(CopyAdapterError::Authentication(status(code)).is_transient(), "{code}");
+        }
+        for code in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN, StatusCode::BAD_REQUEST] {
+            assert!(!CopyAdapterError::CredentialDerivation(status(code)).is_transient(), "{code}");
+        }
+        assert!(!CopyAdapterError::CredentialDerivation(SdkError::validation("synthetic")).is_transient());
+        assert!(!CopyAdapterError::MissingPrivateKey.is_transient());
+        assert!(!CopyAdapterError::IncompleteL2Credentials.is_transient());
+    }
+}
 
 #[cfg(test)]
 mod tests {
