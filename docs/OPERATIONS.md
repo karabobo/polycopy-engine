@@ -176,6 +176,13 @@ its arguments and evidence requirements before writing. A crash-left
 `submitting` attempt is recovered with `reconcile-uncertain <attempt-id>`. That
 command queries the venue first and never resubmits.
 
+A pre-submit SELL case `balance_drift` / `computed sell quantity is not positive`
+with no order attempt is closed with:
+- `resolve-no-virtual-lot-sell <intent-id>` when the leader/token virtual lot is absent or zero;
+- `resolve-dust-lot-sell <intent-id>` when the lot is a positive remainder below 0.01 shares (EXEC-13). Such a lot rounds to an empty order and can never be sold. The lot is left unchanged, and from `EXEC-13` onward sizing rejects later sells on it without opening a case.
+
+Both mark the intent `rejected`, never replay the signal, and refuse any other lot size or an intent with an attempt.
+
 ## Shared funding (opt-in, not yet activated)
 
 No account uses the shared-funding ledger until the owner explicitly enrolls it.
