@@ -3251,11 +3251,21 @@ async fn an_accepted_attempt_with_no_recoverable_receipt_opens_unknown_submissio
     .await
     .expect("recovery pass");
 
+    // EVIDENCE-02: no venue terminal isolates the token with a visible case
+    // instead of latching the account fuse.
     assert_eq!(
         outcome,
-        OrchestrateOutcome::NeedsReconcile("delayed FAK settlement unresolved"),
+        OrchestrateOutcome::Resting,
         "with audit-baseline Ok(None) the orchestrator must NOT take the Some(receipt) branch"
     );
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NULL",
+    )
+    .bind(intent_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(open, 1);
 
     // No phantom lot on the negative path either.
     let lot_count: i64 = sqlx::query_scalar(
@@ -3511,7 +3521,7 @@ async fn a_query_prepared_envelope_failure_during_recovery_opens_strict_query_re
         )
         .await
         .expect("post-boundary lookup error must fail closed, not propagate locally"),
-        OrchestrateOutcome::NeedsReconcile("delayed FAK settlement unresolved")
+        OrchestrateOutcome::Resting
     );
     assert_eq!(failing_venue.submit_count.load(Ordering::SeqCst), 0);
     assert_eq!(failing_venue.prepare_count.load(Ordering::SeqCst), 0);
@@ -3524,9 +3534,11 @@ async fn a_query_prepared_envelope_failure_during_recovery_opens_strict_query_re
     .fetch_one(&db.pool)
     .await
     .expect("strict query failure must be visible to the operator");
-    assert_eq!(intent_status, "needs_reconcile");
+    // EVIDENCE-02: the token is isolated; the intent and its accepted attempt
+    // keep their obligation and their own polling.
+    assert_eq!(intent_status, "in_progress");
     assert_eq!(case_type, "unknown_submission");
-    assert_eq!(attempt_status(&db, intent_id).await, "uncertain");
+    assert_eq!(attempt_status(&db, intent_id).await, "accepted");
     let lot_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM position_lots WHERE account_id = 1")
             .fetch_one(&db.pool)
@@ -6858,11 +6870,24 @@ async fn delayed_fak_deadline_survives_restart_and_keeps_funds_for_reconciliatio
         &EmptyHistory, intent_id, now).await.unwrap();
     // A fresh executor sees only the durable accepted attempt, never submits it.
     let restarted = FakeVenue::succeeding(Decimal::from(5));
-    let outcome = execute_one_intent(&db, &FixedBalance(Decimal::from(100)), &restarted, &restarted,
-        &EmptyHistory, intent_id, now + chrono::Duration::minutes(46)).await.unwrap();
-    assert_eq!(outcome, OrchestrateOutcome::NeedsReconcile("delayed FAK settlement unresolved"));
+    let outcome = execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::from(100)),
+        &restarted,
+        &restarted,
+        &EmptyHistory,
+        intent_id,
+        now + chrono::Duration::minutes(46),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        OrchestrateOutcome::Resting,
+        "EVIDENCE-02: isolate the token, no fuse"
+    );
     assert_eq!(restarted.submit_count.load(Ordering::SeqCst), 0);
-    assert_eq!(attempt_status(&db, intent_id).await, "uncertain");
+    assert_eq!(attempt_status(&db, intent_id).await, "accepted");
     let reserved: String = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id=?")
         .bind(intent_id).fetch_one(&db.pool).await.unwrap();
     assert!(reserved.parse::<Decimal>().unwrap() > Decimal::ZERO);

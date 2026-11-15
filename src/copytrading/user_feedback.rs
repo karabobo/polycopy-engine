@@ -71,10 +71,24 @@ pub async fn enqueue(pool: &SqlitePool, account: i64, events: &[UserEvent]) -> R
                 EventKind::Order {
                     matched, original, ..
                 } => {
-                    event.price == limit
+                    // A FAK envelope keeps the strategy limit (e.g. 0.755); the
+                    // venue reports the tick-aligned signed price (0.75). The
+                    // exact order hash pins identity, so bound the price as
+                    // trades are bounded. A FAK BUY original_size is rounded and
+                    // is not a cap on received shares (as in delayed_fak).
+                    let fak = envelope.order_type == "FAK";
+                    let price_ok = if !fak {
+                        event.price == limit
+                    } else if event.side == "BUY" {
+                        event.price <= limit
+                    } else {
+                        event.price >= limit
+                    };
+                    price_ok
                         && !matched.is_some_and(|n| n < Decimal::ZERO)
                         && !original.is_some_and(|n| n < Decimal::ZERO)
-                        && !matched.zip(*original).is_some_and(|(a, b)| a > b)
+                        && (fak && event.side == "BUY"
+                            || !matched.zip(*original).is_some_and(|(a, b)| a > b))
                 }
                 EventKind::Trade {
                     trade_id, quantity, ..
@@ -578,7 +592,7 @@ pub fn start(
 }
 
 mod confirmed;
-pub(crate) use confirmed::{account_confirmed_owned, apply_confirmed};
+pub(crate) use confirmed::{account_confirmed_owned, apply_confirmed, fak_ws_terminal};
 
 #[cfg(test)]
 mod tests;

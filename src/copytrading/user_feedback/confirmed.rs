@@ -168,3 +168,125 @@ fn decimal(raw: &str) -> Result<Decimal, String> {
     raw.parse::<Decimal>()
         .map_err(|_| "invalid confirmed-member decimal".into())
 }
+
+/// Venue terminal evidence for one accepted FAK from the authenticated user
+/// channel alone (ADR 0003, 2026-11-16): an exact-order CANCELLATION closes
+/// the order, and its `size_matched` must equal the confirmed member total.
+/// `size_matched = 0` with no trade member is the venue's zero-fill terminal.
+/// Any unconfirmed, failed or conflicting member, or a total that does not
+/// match, is not terminal yet: the caller keeps waiting and keeps every
+/// obligation. No order lookup, history query or chain read is made.
+pub(crate) async fn fak_ws_terminal(
+    pool: &SqlitePool,
+    attempt: i64,
+) -> Result<Option<crate::venue::OrderReceipt>, String> {
+    let row: Option<(String, String, String, String)> = sqlx::query_as(
+        "SELECT a.envelope_json, a.status, i.token_id, e.condition_id FROM order_attempts a \
+         JOIN copy_intents i ON i.id=a.intent_id JOIN leader_events e ON e.id=i.event_id \
+         WHERE a.id=?",
+    )
+    .bind(attempt)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?;
+    let Some((raw, status, token, market)) = row else {
+        return Ok(None);
+    };
+    let envelope: PreparedOrderEnvelope =
+        serde_json::from_str(&raw).map_err(|_| "invalid terminal envelope")?;
+    if status != "accepted" || envelope.order_type != "FAK" {
+        return Ok(None);
+    }
+    let payloads: Vec<String> = sqlx::query_scalar(
+        "SELECT payload_json FROM user_feedback_inbox WHERE attempt_id=? ORDER BY id",
+    )
+    .bind(attempt)
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)?;
+    let mut cancelled = false;
+    let mut order_matched = Decimal::ZERO;
+    for payload in payloads {
+        let event: UserEvent =
+            serde_json::from_str(&payload).map_err(|_| "invalid durable user feedback")?;
+        if let EventKind::Order { state, matched, .. } = event.event {
+            if matched.is_some_and(|m| m < Decimal::ZERO) {
+                return Ok(None);
+            }
+            order_matched = order_matched.max(matched.unwrap_or(Decimal::ZERO));
+            cancelled |= matches!(
+                state.to_ascii_lowercase().as_str(),
+                "cancellation" | "canceled" | "cancelled"
+            );
+        }
+    }
+    if !cancelled {
+        return Ok(None);
+    }
+    let members: Vec<(String, bool, bool, bool)> = sqlx::query_as(
+        "SELECT identity_json,confirmed,failed,conflict FROM user_trade_members WHERE attempt_id=?",
+    )
+    .bind(attempt)
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)?;
+    let limit = decimal(&envelope.price)?;
+    let mut quantity = Decimal::ZERO;
+    let mut principal = Decimal::ZERO;
+    for (identity, confirmed, failed, conflict) in members {
+        if !confirmed || failed || conflict {
+            return Ok(None);
+        }
+        let (order, condition, asset, side, price, size): (
+            String,
+            String,
+            String,
+            String,
+            Decimal,
+            Decimal,
+        ) = serde_json::from_str(&identity).map_err(|_| "invalid confirmed trade identity")?;
+        if order != envelope.expected_taker_order_id
+            || !condition.eq_ignore_ascii_case(&market)
+            || asset != token
+            || side != envelope.side
+            || size <= Decimal::ZERO
+            || price <= Decimal::ZERO
+            || price >= Decimal::ONE
+            || (side == "BUY" && price > limit)
+            || (side == "SELL" && price < limit)
+        {
+            return Ok(None);
+        }
+        quantity = quantity
+            .checked_add(size)
+            .ok_or("terminal quantity overflow")?;
+        principal = principal
+            .checked_add(
+                price
+                    .checked_mul(size)
+                    .ok_or("terminal principal overflow")?
+                    .round_dp_with_strategy(6, RoundingStrategy::MidpointAwayFromZero),
+            )
+            .ok_or("terminal principal overflow")?;
+    }
+    if quantity != order_matched {
+        return Ok(None);
+    }
+    if envelope.side == "SELL" && quantity > decimal(&envelope.size)? {
+        return Ok(None);
+    }
+    let (maker, taker) = if envelope.side == "BUY" {
+        (principal, quantity)
+    } else {
+        (quantity, principal)
+    };
+    let receipt =
+        crate::venue::intl_clob_exec::receipt_from_submitted_envelope(&envelope, maker, taker)?;
+    if quantity == Decimal::ZERO {
+        return Ok(Some(receipt));
+    }
+    receipt
+        .with_executed_principal(principal)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}

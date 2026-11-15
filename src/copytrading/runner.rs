@@ -872,9 +872,10 @@ where
         // transaction. Without this the in_progress row left behind by a
         // refused admission keeps reconciliation -- and the gate -- closed.
         match retry_local_busy("sweep_expired_pre_submit", || {
-            super::execute::sweep_expired_never_submitted_intents(
+            super::execute::sweep_expired_never_submitted_unowned(
                 &self.deps.pool,
                 self.deps.settings.account_id,
+                Some(&self.deps.registry),
             )
         })
         .await

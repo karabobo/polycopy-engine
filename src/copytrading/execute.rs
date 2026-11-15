@@ -954,6 +954,19 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     drop(admission_span);
 
     if updated.rows_affected() == 0 {
+        // An expired decision that another path already cancelled is an
+        // expiry, not ledger drift; never latch the fuse for it.
+        let expired: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM copy_intents WHERE id = ? AND status = 'cancelled' \
+             AND rejection_reason = 'decision deadline expired')",
+        )
+        .bind(claimed.intent_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
+        if expired {
+            return Ok(SizingOutcome::Expired);
+        }
         // Revalidation failed: the intent moved out of in_progress under us
         // (e.g. a concurrent cancellation). Treat as nothing to do rather
         // than proceeding on a stale claim.
@@ -2114,6 +2127,19 @@ pub async fn sweep_expired_never_submitted_intents(
     pool: &SqlitePool,
     account_id: i64,
 ) -> Result<usize, ExecuteError> {
+    sweep_expired_never_submitted_unowned(pool, account_id, None).await
+}
+
+/// Runner form of the sweep. An intent claimed by a lane or poll is that
+/// owner's to expire: its own sizing and submit transactions recheck the
+/// deadline. Cancelling it underneath the owner turned an ordinary expiry into
+/// "intent state changed during sizing" and latched the fuse (2026-11-16 intent
+/// 166). Each swept intent is claimed for the duration of its cancellation.
+pub async fn sweep_expired_never_submitted_unowned(
+    pool: &SqlitePool,
+    account_id: i64,
+    registry: Option<&std::sync::Arc<super::registry::ExecutionRegistry>>,
+) -> Result<usize, ExecuteError> {
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let candidates: Vec<i64> = sqlx::query_scalar(
         "SELECT i.id FROM copy_intents i WHERE i.account_id = ? AND i.status = 'in_progress' \
@@ -2130,17 +2156,28 @@ pub async fn sweep_expired_never_submitted_intents(
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
     let mut cancelled = 0usize;
     for intent_id in candidates {
+        let _owner = match registry {
+            Some(registry) => match registry.try_claim_intent(intent_id) {
+                Some(owner) => Some(owner),
+                None => continue,
+            },
+            None => None,
+        };
         if cancel_expired_never_submitted_intent(pool, intent_id).await? {
             cancelled += 1;
         }
     }
-    cancelled += sweep_expired_unsent_maker_replacements(pool, account_id).await?;
+    cancelled += sweep_expired_unsent_maker_replacements(pool, account_id, registry).await?;
     Ok(cancelled)
 }
 
 /// A replacement can be unsent even though a prior, confirmed-cancelled order
 /// crossed the boundary. Close only that unsent tail; retain all old cash.
-async fn sweep_expired_unsent_maker_replacements(pool: &SqlitePool, account_id: i64) -> Result<usize, ExecuteError> {
+async fn sweep_expired_unsent_maker_replacements(
+    pool: &SqlitePool,
+    account_id: i64,
+    registry: Option<&std::sync::Arc<super::registry::ExecutionRegistry>>,
+) -> Result<usize, ExecuteError> {
     let err = |e: sqlx::Error| ExecuteError::Database(e.to_string());
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(err)?;
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -2154,6 +2191,22 @@ async fn sweep_expired_unsent_maker_replacements(pool: &SqlitePool, account_id: 
              OR (a.status='finalized' AND NOT EXISTS(SELECT 1 FROM post_only_cancel_holds h WHERE h.attempt_id=a.id))))
          AND NOT EXISTS(SELECT 1 FROM reconciliation_cases c WHERE c.account_id=i.account_id AND c.token_id=i.token_id AND c.resolved_at IS NULL)")
         .bind(account_id).bind(&now).fetch_all(&mut *tx).await.map_err(err)?;
+    // Same ownership rule as the plain sweep: an owned replacement expires in
+    // its owner's transaction. Owners are held until this commit.
+    let mut owners = Vec::new();
+    let ids: Vec<i64> = match registry {
+        None => ids,
+        Some(registry) => ids
+            .into_iter()
+            .filter(|id| match registry.try_claim_intent(*id) {
+                Some(owner) => {
+                    owners.push(owner);
+                    true
+                }
+                None => false,
+            })
+            .collect(),
+    };
     for id in &ids {
         sqlx::query("UPDATE order_attempts SET status='rejected',failure_detail='replacement expired before submission' WHERE intent_id=? AND status='prepared' AND submission_started_at IS NULL")
             .bind(id).execute(&mut *tx).await.map_err(err)?;
@@ -2602,6 +2655,68 @@ mod tests {
                     .max(leader.parse::<Decimal>().unwrap() * Decimal::new(bps, 4));
             assert!(decision.limit_price <= ceiling);
         }
+    }
+
+    #[tokio::test]
+    async fn sizing_after_a_concurrent_deadline_cancel_is_an_expiry_not_a_reconcile() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let id = seed_pending_intent(&db, 1, "123456", "BUY", "10", "0.5").await;
+        sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.max_order_notional','100','$.max_order_shares','20') WHERE id=?")
+            .bind(id).execute(&*db).await.unwrap();
+        let claimed = claim_or_resume_intent(&db, id).await.unwrap().unwrap();
+        // The deadline sweep (or submit recheck) won the race after the claim.
+        sqlx::query("UPDATE copy_intents SET status='cancelled',rejection_reason='decision deadline expired' WHERE id=?")
+            .bind(id).execute(&*db).await.unwrap();
+        let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::from(100));
+        let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
+        assert!(matches!(outcome, SizingOutcome::Expired), "{outcome:?}");
+        let cases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases")
+            .fetch_one(&*db)
+            .await
+            .unwrap();
+        assert_eq!(cases, 0);
+    }
+
+    #[tokio::test]
+    async fn runner_sweep_leaves_an_owned_expired_intent_to_its_owner() {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        let id = seed_pending_intent(&db, 1, "123456", "SELL", "10", "0.5").await;
+        claim_or_resume_intent(&db, id).await.unwrap().unwrap();
+        sqlx::query(
+            "UPDATE copy_intents SET decision_deadline_at='2020-01-01T00:00:00.000Z' WHERE id=?",
+        )
+        .bind(id)
+        .execute(&*db)
+        .await
+        .unwrap();
+        let registry = std::sync::Arc::new(super::super::registry::ExecutionRegistry::new());
+        let owner = registry.try_claim_intent(id).unwrap();
+        assert_eq!(
+            sweep_expired_never_submitted_unowned(&db, 1, Some(&registry))
+                .await
+                .unwrap(),
+            0
+        );
+        let status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id=?")
+            .bind(id)
+            .fetch_one(&*db)
+            .await
+            .unwrap();
+        assert_eq!(
+            status, "in_progress",
+            "an owned intent is never cancelled underneath its lane"
+        );
+        drop(owner);
+        assert_eq!(
+            sweep_expired_never_submitted_unowned(&db, 1, Some(&registry))
+                .await
+                .unwrap(),
+            1
+        );
     }
 
     #[tokio::test]

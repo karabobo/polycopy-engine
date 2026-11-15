@@ -2077,6 +2077,94 @@ pub async fn resolve_dust_lot_sell_case(
     .await
 }
 
+/// Closes the case left by the pre-fix deadline-sweep race (2026-11-16 intent
+/// 166): the sweep cancelled an owned, already-expired intent during sizing,
+/// sizing reported "intent state changed during sizing" as balance drift and
+/// latched the fuse. Proven only when the intent never created any order
+/// attempt and its decision deadline has passed; the intent is then the
+/// expiry it would have been, and nothing is replayed, signed or submitted.
+pub async fn resolve_expired_sizing_race_case(
+    pool: &SqlitePool,
+    account_id: i64,
+    intent_id: i64,
+) -> Result<i64, PersistentError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
+    let rows: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT rc.id, ci.decision_deadline_at FROM reconciliation_cases rc \
+         JOIN copy_intents ci ON ci.id = rc.intent_id \
+         WHERE rc.account_id = ? AND rc.intent_id = ? AND rc.resolved_at IS NULL \
+           AND rc.case_type = 'balance_drift' \
+           AND rc.detail = 'intent state changed during sizing' \
+           AND ci.status = 'needs_reconcile'",
+    )
+    .bind(account_id)
+    .bind(intent_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    let [(case_id, deadline)] = rows.as_slice() else {
+        return Err(PersistentError::UnresolvedRecovery);
+    };
+    let expired = deadline
+        .as_deref()
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .is_some_and(|value| Utc::now() > value);
+    if !expired {
+        return Err(PersistentError::UnresolvedRecovery);
+    }
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM order_attempts WHERE intent_id = ?")
+            .bind(intent_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+    let other_cases: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NULL AND id <> ?",
+    )
+    .bind(intent_id)
+    .bind(case_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if attempts != 0 || other_cases != 0 {
+        return Err(PersistentError::UnresolvedRecovery);
+    }
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let intent_update = sqlx::query(
+        "UPDATE copy_intents SET status = 'cancelled', rejection_reason = 'decision deadline expired', \
+         reserved_qty = '0', updated_at = ? WHERE id = ? AND status = 'needs_reconcile'",
+    )
+    .bind(&now)
+    .bind(intent_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if intent_update.rows_affected() != 1 {
+        return Err(PersistentError::UnresolvedRecovery);
+    }
+    crate::copytrading::shared_funding::release_unsent_with_conn(&mut tx, intent_id)
+        .await
+        .map_err(PersistentError::Database)?;
+    crate::copytrading::market_slots::release_if_unused(&mut tx, intent_id)
+        .await
+        .map_err(PersistentError::Database)?;
+    let case_update = sqlx::query(
+        "UPDATE reconciliation_cases SET resolved_at = ?, resolution = ? \
+         WHERE id = ? AND resolved_at IS NULL",
+    )
+    .bind(&now)
+    .bind("expired during the deadline-sweep sizing race; no order attempt existed")
+    .bind(case_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if case_update.rows_affected() != 1 {
+        return Err(PersistentError::UnresolvedRecovery);
+    }
+    tx.commit().await.map_err(db_err)?;
+    Ok(*case_id)
+}
+
 async fn resolve_zero_sell_case(
     pool: &SqlitePool,
     account_id: i64,
@@ -3728,6 +3816,53 @@ mod tests {
             .await
             .expect("lot");
         assert_eq!((status.as_str(), open, lot.as_str()), ("rejected", 0, "0.004705"));
+    }
+
+    #[tokio::test]
+    async fn expired_sizing_race_case_closes_only_a_never_attempted_expired_intent() {
+        let db = TestDb::new().await;
+        seed_base(&db).await;
+        let intent_id = seed_zero_sell_case(&db, "sizing-race", "5.434775").await;
+        sqlx::query("UPDATE reconciliation_cases SET detail='intent state changed during sizing' WHERE intent_id=?")
+            .bind(intent_id).execute(&db.pool).await.unwrap();
+        // Deadline not yet passed: refuse.
+        sqlx::query(
+            "UPDATE copy_intents SET decision_deadline_at='2999-01-01T00:00:00.000Z' WHERE id=?",
+        )
+        .bind(intent_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            resolve_expired_sizing_race_case(&db, 1, intent_id).await,
+            Err(PersistentError::UnresolvedRecovery)
+        ));
+        sqlx::query(
+            "UPDATE copy_intents SET decision_deadline_at='2020-01-01T00:00:00.000Z' WHERE id=?",
+        )
+        .bind(intent_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        resolve_expired_sizing_race_case(&db, 1, intent_id)
+            .await
+            .expect("closes");
+        let row: (String, String, i64, String) = sqlx::query_as(
+            "SELECT i.status, i.rejection_reason, (SELECT COUNT(*) FROM reconciliation_cases WHERE resolved_at IS NULL), \
+             (SELECT qty FROM position_lots WHERE token_id='123456') FROM copy_intents i WHERE i.id=?",
+        )
+        .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(
+            (row.0.as_str(), row.1.as_str(), row.2, row.3.as_str()),
+            ("cancelled", "decision deadline expired", 0, "5.434775")
+        );
+        assert!(
+            matches!(
+                resolve_expired_sizing_race_case(&db, 1, intent_id).await,
+                Err(PersistentError::UnresolvedRecovery)
+            ),
+            "idempotent refusal once closed"
+        );
     }
 
     #[tokio::test]

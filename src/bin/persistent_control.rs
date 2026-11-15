@@ -29,14 +29,11 @@ async fn main() {
         inspect_uncertain_attempt_for_operator, mark_attempt_gtd_lookup_failed, open_and_migrate,
         open_reconciliation_case, pause_persistent_fuse, persistent_fuse_status,
         reconfigure_persistent_config, release_definitive_rejection,
-        require_recovered_fill_expiry_settled,
-        resolve_exhausted_fak_no_match,
-        resolve_exhausted_maker_only_crossing,
-        resolve_dust_lot_sell_case, resolve_no_virtual_lot_sell_case,
-        resolve_operator_confirmed_no_fill,
-        resolve_pre_submit_balance_case,
-        resume_persistent_fuse, OperatorUncertainLookup,
-        PersistentRuntimeConfig,
+        require_recovered_fill_expiry_settled, resolve_dust_lot_sell_case,
+        resolve_exhausted_fak_no_match, resolve_exhausted_maker_only_crossing,
+        resolve_expired_sizing_race_case, resolve_no_virtual_lot_sell_case,
+        resolve_operator_confirmed_no_fill, resolve_pre_submit_balance_case,
+        resume_persistent_fuse, OperatorUncertainLookup, PersistentRuntimeConfig,
     };
     use polycopy_engine::{
         engine_lock::EngineLock, venue::intl_clob::StrictAccountBalanceReader,
@@ -51,7 +48,7 @@ async fn main() {
         })?;
         let command = std::env::args().nth(1).ok_or_else(|| {
             polycopy_engine::copytrading::PersistentError::Config(
-                "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]"
+                "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|resolve-expired-sizing-race <intent-id>|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]"
                     .to_owned(),
             )
         })?;
@@ -368,6 +365,26 @@ async fn main() {
                 let case_id = resolve_dust_lot_sell_case(&pool, account_id, intent_id).await?;
                 println!(
                     "dust-lot sell case resolved locally: account_id={account_id} intent_id={intent_id} case_id={case_id}; the lot is unchanged and no order was submitted or replayed. Review status and use persistent_control resume <reason> separately."
+                );
+            }
+            "resolve-expired-sizing-race" => {
+                let account_id = account_id_from_env()?;
+                let intent_id = std::env::args()
+                    .nth(2)
+                    .ok_or_else(|| {
+                        polycopy_engine::copytrading::PersistentError::Config(
+                            "resolve-expired-sizing-race requires an intent id".to_owned(),
+                        )
+                    })?
+                    .parse()
+                    .map_err(|_| {
+                        polycopy_engine::copytrading::PersistentError::Config(
+                            "invalid intent id".to_owned(),
+                        )
+                    })?;
+                let case_id = resolve_expired_sizing_race_case(&pool, account_id, intent_id).await?;
+                println!(
+                    "expired sizing-race case resolved locally: account_id={account_id} intent_id={intent_id} case_id={case_id}; the intent is cancelled as expired and no order was submitted or replayed. Review status and use persistent_control resume <reason> separately."
                 );
             }
             "restore-stranded-gtd" => {
@@ -770,7 +787,7 @@ async fn main() {
             }
             _ => {
                 return Err(polycopy_engine::copytrading::PersistentError::Config(
-                    "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]"
+                    "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|resolve-expired-sizing-race <intent-id>|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]"
                         .to_owned(),
                 ));
             }

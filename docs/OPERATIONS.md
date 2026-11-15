@@ -183,6 +183,15 @@ with no order attempt is closed with:
 
 Both mark the intent `rejected`, never replay the signal, and refuse any other lot size or an intent with an attempt.
 
+A pre-submit case `balance_drift` / `intent state changed during sizing` left by
+the deadline-sweep race fixed in EXEC-15 (the sweep cancelled an owned intent
+while it was being sized) is closed with `resolve-expired-sizing-race <intent-id>`.
+It requires an intent in `needs_reconcile` with no order attempt, no other open
+case, and an expired decision deadline; it marks the intent `cancelled` /
+`decision deadline expired`, releases its unsent hold and market slot, and
+never replays the signal. From EXEC-15 onward the sweep skips intents owned by a
+lane, and sizing reports such a concurrent expiry as `Expired`, not a case.
+
 ## Shared funding (opt-in, not yet activated)
 
 No account uses the shared-funding ledger until the owner explicitly enrolls it.

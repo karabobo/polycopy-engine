@@ -167,6 +167,76 @@ async fn cancellation_with_matched_amount_cannot_release_as_zero_even_before_pro
 }
 
 #[tokio::test]
+async fn fak_order_events_at_the_tick_aligned_signed_price_are_accepted() {
+    let f = fixture().await;
+    sqlx::query(
+        "UPDATE order_attempts SET envelope_json=json_set(envelope_json,'$.price','0.505')",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    for (state, matched, original) in [
+        ("placement", "0", "9.9009"),
+        ("cancellation", "0", "9.9009"),
+        // FAK BUY: rounded original_size is not a cap on received shares.
+        ("update", "9.900990", "9.9009"),
+    ] {
+        let mut event = trade(TradeState::Matched);
+        event.event = EventKind::Order {
+            state: state.into(),
+            matched: Some(matched.parse().unwrap()),
+            original: Some(original.parse().unwrap()),
+        };
+        enqueue(&f.pool, 1, &[event])
+            .await
+            .expect("tick-aligned FAK order event");
+    }
+    let mut above = trade(TradeState::Matched);
+    above.price = Decimal::new(51, 2);
+    above.event = EventKind::Order {
+        state: "placement".into(),
+        matched: None,
+        original: None,
+    };
+    assert!(
+        enqueue(&f.pool, 1, &[above]).await.is_err(),
+        "a BUY above its limit still conflicts"
+    );
+}
+
+#[tokio::test]
+async fn gtd_and_sell_order_events_keep_strict_identity() {
+    let f = fixture().await;
+    sqlx::query(
+        "UPDATE order_attempts SET envelope_json=json_set(envelope_json,'$.order_type','GTD')",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut off = trade(TradeState::Matched);
+    off.price = Decimal::new(49, 2);
+    off.event = EventKind::Order {
+        state: "placement".into(),
+        matched: None,
+        original: None,
+    };
+    assert!(
+        enqueue(&f.pool, 1, &[off]).await.is_err(),
+        "GTD price stays exact"
+    );
+    let mut over = trade(TradeState::Matched);
+    over.event = EventKind::Order {
+        state: "update".into(),
+        matched: Some(Decimal::from(11)),
+        original: Some(Decimal::from(10)),
+    };
+    assert!(
+        enqueue(&f.pool, 1, &[over]).await.is_err(),
+        "GTD matched stays bounded"
+    );
+}
+
+#[tokio::test]
 async fn confirmed_then_stale_pending_is_order_independent_and_failed_member_is_not_recounted() {
     let f = fixture().await;
     for state in [
@@ -627,4 +697,104 @@ async fn confirmed_stream_cash_tracks_actual_principal_once_and_keeps_budget() {
         .await
         .unwrap();
     assert_eq!(reserved, "10");
+}
+
+fn order_event(state: &str, matched: &str) -> UserEvent {
+    let mut event = trade(TradeState::Matched);
+    event.event = EventKind::Order {
+        state: state.into(),
+        matched: Some(matched.parse().unwrap()),
+        original: Some(Decimal::from(10)),
+    };
+    event
+}
+
+#[tokio::test]
+async fn ws_cancellation_with_zero_matched_is_the_fak_zero_fill_terminal() {
+    let f = fixture().await;
+    enqueue(&f.pool, 1, &[order_event("placement", "0")])
+        .await
+        .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    assert!(
+        fak_ws_terminal(&f.pool, 1).await.unwrap().is_none(),
+        "placement is not terminal"
+    );
+    enqueue(&f.pool, 1, &[order_event("cancellation", "0")])
+        .await
+        .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    let receipt = fak_ws_terminal(&f.pool, 1)
+        .await
+        .unwrap()
+        .expect("venue zero terminal");
+    assert_eq!(receipt.filled_qty(), Decimal::ZERO);
+    assert_eq!(receipt.remaining_qty(), Decimal::ZERO);
+}
+
+#[tokio::test]
+async fn ws_cancellation_settles_only_when_confirmed_members_equal_size_matched() {
+    let f = fixture().await;
+    enqueue(
+        &f.pool,
+        1,
+        &[trade(TradeState::Matched), order_event("cancellation", "2")],
+    )
+    .await
+    .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    assert!(
+        fak_ws_terminal(&f.pool, 1).await.unwrap().is_none(),
+        "an unconfirmed member is not terminal evidence"
+    );
+    enqueue(&f.pool, 1, &[trade(TradeState::Confirmed)])
+        .await
+        .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    let receipt = fak_ws_terminal(&f.pool, 1)
+        .await
+        .unwrap()
+        .expect("complete terminal");
+    assert_eq!(receipt.filled_qty(), Decimal::from(2));
+    assert_eq!(receipt.executed_principal(), Some(Decimal::ONE));
+}
+
+#[tokio::test]
+async fn ws_cancellation_with_missing_or_contradictory_members_is_not_terminal() {
+    // size_matched above the confirmed total: a member is still unknown.
+    let f = fixture().await;
+    enqueue(
+        &f.pool,
+        1,
+        &[
+            trade(TradeState::Confirmed),
+            order_event("cancellation", "3"),
+        ],
+    )
+    .await
+    .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    assert!(fak_ws_terminal(&f.pool, 1).await.unwrap().is_none());
+    // A zero cancellation contradicted by a known member never becomes zero.
+    let g = fixture().await;
+    enqueue(
+        &g.pool,
+        1,
+        &[trade(TradeState::Matched), order_event("cancellation", "0")],
+    )
+    .await
+    .unwrap();
+    apply_pending(&g.pool, 1).await.unwrap();
+    assert!(fak_ws_terminal(&g.pool, 1).await.unwrap().is_none());
+    // A FAILED member blocks the WS terminal; repair keeps ownership of it.
+    let h = fixture().await;
+    enqueue(
+        &h.pool,
+        1,
+        &[trade(TradeState::Failed), order_event("cancellation", "0")],
+    )
+    .await
+    .unwrap();
+    apply_pending(&h.pool, 1).await.unwrap();
+    assert!(fak_ws_terminal(&h.pool, 1).await.unwrap().is_none());
 }
