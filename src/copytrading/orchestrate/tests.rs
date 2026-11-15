@@ -715,6 +715,7 @@ impl EnvelopeFactory for FakeVenue {
                 expires_at: Utc::now() + chrono::Duration::minutes(5),
                 tick_size: minimum_tick_size,
                 minimum_order_size,
+                game_start_time: None,
             })
         })
     }

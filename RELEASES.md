@@ -19,6 +19,14 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 开赛撤单 GTD 熔断恢复 — 2026-11-16 02:21 CST
+
+- 停机：intent 101（leader-new 买入）01:10:40 CST 挂 50 份 0.34 的 post-only GTD（签名到期 01:41:40），市场为 Dota 2 Aurora vs DO KONCA 第一局，`game_start_time` 为 01:15:00。开赛时交易所撤单，用户通道 01:15:00 收到撤单回报（成交 0）。01:30 起按订单 ID 查询持续 404；到期加 5 分钟后（01:46:41）开 case 2（`strict_query_failure`）熔断，引擎以退出码 21 退出。持仓不变，17 USDC 预留冻结。
+- 备份：`polycopy-leader-new-20261112T180504Z-20261115T180410Z-pre-reconcile-gtd-101.sqlite`（完整性检查通过，schema 45）。
+- 核对：`reconcile-uncertain 23` 在完整的已认证交易历史中未找到该订单，开 case 3（`unknown_submission`）。在备份副本上试运行 `reconcile-gtd-chain-no-fill 23`（需到期加 30 分钟及 128 个区块确认，首次 02:12 因区块未最终确认被拒），只改 intent 101、attempt 23、case 2/3、预留 23 及该市场方向锁；副本已删除。
+- 恢复：生产执行 `reconcile-gtd-chain-no-fill 23`，两个节点确认链上无该订单成交，原子关闭 case 2/3 并释放预留，intent 101 为 `rejected`；`resume` 后 02:21:58 启动。版本仍为 `158912f`，配置不变。
+- 核验：running-allowed；PID 1787944，自动重启 0；未关闭对账事项 0；用户通道 connected=1，rejected_events=0；通知服务发出恢复通知。代码修复见 EXEC-14（`codex/gtd-game-start`，未部署）。
+
 ## 8.220.180.39 零头仓位熔断恢复并部署 `158912f` — 2026-11-15 06:24 CST
 
 - 停机：2026-11-14 21:36:48 CST intent 44（leader-new 卖出 578.21 份）时，账本该代币持仓为 intent 42 卖出 50 份只成交 49.995295 后剩下的 0.004705 份；卖出数量按两位小数取整为 0，被当成余额对不上（`balance_drift` / `computed sell quantity is not positive`），开 case 1 并熔断，引擎以退出码 21 退出，约 8 小时未跟单。通知服务 21:36:55 发出停机告警，之后每小时提醒（共 8 次）。intent 44 未下单，资金未受影响。
