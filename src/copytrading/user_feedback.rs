@@ -555,6 +555,7 @@ pub fn start(
     });
     let worker = tokio::spawn(async move {
         let mut last_sweep = tokio::time::Instant::now() - Duration::from_secs(60);
+        let mut confirmed_error: Option<String> = None;
         let mut repairs = tokio::task::JoinSet::new();
         loop {
             while let Some(result) = repairs.try_join_next() {
@@ -571,7 +572,16 @@ pub fn start(
                     registry.interrupt_feedback_queries();
                     registry.notify_committed();
                 }
-                apply_confirmed(&pool, account, &registry).await?;
+                // Confirmed accounting failures never skip the repairs below.
+                match apply_confirmed(&pool, account, &registry).await {
+                    Ok(_) => confirmed_error = None,
+                    Err(error) => {
+                        if confirmed_error.as_deref() != Some(error.as_str()) {
+                            eprintln!("user_feedback: confirmed accounting deferred: {error}");
+                        }
+                        confirmed_error = Some(error);
+                    }
+                }
                 while repairs.len() < max_queries.max(1) {
                     let pool = pool.clone();
                     let registry = registry.clone();

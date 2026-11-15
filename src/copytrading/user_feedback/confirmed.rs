@@ -18,16 +18,80 @@ pub(crate) async fn apply_confirmed(
     .await
     .map_err(db_err)?;
     let mut applied = 0;
+    let mut first_error = None;
     for intent in intents {
         let Some(mut owner) = registry.try_claim_intent(intent) else {
             continue;
         };
-        if account_confirmed_owned(pool, intent, registry).await? {
-            owner.committed();
-            applied += 1;
+        // One intent's contradictory member must not stall the others: keep
+        // going and report the first failure after the whole pass.
+        match account_confirmed_owned(pool, intent, registry).await {
+            Ok(true) => {
+                owner.committed();
+                applied += 1;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                first_error.get_or_insert(format!("intent {intent}: {error}"));
+            }
         }
     }
-    Ok(applied)
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(applied),
+    }
+}
+
+/// Read-only precheck: true when an accepted attempt of `intent` has confirmed
+/// stream quantity beyond what it has accounted. Lets the 250 ms worker pass
+/// and each poll skip the token/market guards and the write transaction for
+/// attempts with nothing new. Unparseable members return true so the full
+/// path, not this filter, reports them.
+async fn has_unaccounted_confirmed(pool: &SqlitePool, intent: i64) -> Result<bool, String> {
+    let attempts: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id,accounted_filled_qty FROM order_attempts WHERE intent_id=? AND status='accepted'",
+    )
+    .bind(intent)
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)?;
+    for (attempt, accounted) in attempts {
+        let members: Vec<(String, bool, bool, bool)> = sqlx::query_as(
+            "SELECT identity_json,confirmed,failed,conflict FROM user_trade_members WHERE attempt_id=?",
+        )
+        .bind(attempt)
+        .fetch_all(pool)
+        .await
+        .map_err(db_err)?;
+        if members
+            .iter()
+            .any(|(_, confirmed, failed, conflict)| *conflict || (*confirmed && *failed))
+        {
+            continue;
+        }
+        let Ok(accounted) = decimal(&accounted) else {
+            return Ok(true);
+        };
+        let mut quantity = Decimal::ZERO;
+        for (raw, confirmed, _, _) in members {
+            if !confirmed {
+                continue;
+            }
+            let Ok((_, _, _, _, _, size)) =
+                serde_json::from_str::<(String, String, String, String, Decimal, Decimal)>(&raw)
+            else {
+                return Ok(true);
+            };
+            let Some(total) = quantity.checked_add(size) else {
+                return Ok(true);
+            };
+            quantity = total;
+        }
+        if quantity > accounted {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Caller holds intent ownership. Take the normal token/market guards before
@@ -37,6 +101,9 @@ pub(crate) async fn account_confirmed_owned(
     intent: i64,
     registry: &Arc<ExecutionRegistry>,
 ) -> Result<bool, String> {
+    if !has_unaccounted_confirmed(pool, intent).await? {
+        return Ok(false);
+    }
     let identity: (i64, i64, String, String) = sqlx::query_as(
         "SELECT i.account_id,i.leader_id,i.token_id,e.condition_id FROM copy_intents i \
          JOIN leader_events e ON e.id=i.event_id WHERE i.id=?",

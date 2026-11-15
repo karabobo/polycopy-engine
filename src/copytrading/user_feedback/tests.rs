@@ -798,3 +798,65 @@ async fn ws_cancellation_with_missing_or_contradictory_members_is_not_terminal()
     apply_pending(&h.pool, 1).await.unwrap();
     assert!(fak_ws_terminal(&h.pool, 1).await.unwrap().is_none());
 }
+
+async fn add_second_attempt(f: &Fixture) {
+    sqlx::raw_sql("INSERT INTO leader_events(id,canonical_event_key,leader_id,condition_id,token_id,outcome_index,side,size,price,occurred_at,observed_at) VALUES(2,'event-2',1,'market-2','2002',0,'BUY','10','0.5','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z'); INSERT INTO copy_intents(id,event_id,account_id,leader_id,token_id,side,config_snapshot_json,config_snapshot_hash,shard_scheme_version,lane_count,shard_id,status,reserved_qty) VALUES(2,2,1,1,'2002','BUY','{}','policy',1,1,0,'in_progress','10');")
+        .execute(&f.pool).await.unwrap();
+    let raw=serde_json::json!({"token_id":"2002","side":"BUY","price":"0.5","size":"10","buy_budget_usdc":"5","buy_shares_exact":true,"salt":2,"order_type":"FAK","expected_taker_order_id":"synthetic-order-2","signed_order_json":"{}"}).to_string();
+    sqlx::query("INSERT INTO order_attempts(id,intent_id,attempt_number,envelope_json,status,requested_qty,submission_started_at) VALUES(2,2,1,?,'accepted','10',strftime('%Y-%m-%dT%H:%M:%fZ','now'))").bind(raw).execute(&f.pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn one_contradictory_confirmed_member_does_not_stall_other_intents() {
+    let f = fixture().await;
+    add_second_attempt(&f).await;
+    // Intent 1: a durable confirmed member whose side contradicts the signed order.
+    sqlx::query("INSERT INTO user_trade_members(attempt_id,trade_id,identity_json,matched,mined,retrying,confirmed,failed,conflict) VALUES(1,'bad',?,1,1,0,1,0,0)")
+        .bind(serde_json::json!(["synthetic-order","market","1001","SELL","0.5","2"]).to_string())
+        .execute(&f.pool).await.unwrap();
+    let mut good = trade(TradeState::Confirmed);
+    good.order_id = "synthetic-order-2".into();
+    good.market = "market-2".into();
+    good.token = "2002".into();
+    enqueue(&f.pool, 1, &[good]).await.unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    let registry = Arc::new(ExecutionRegistry::new());
+    let error = apply_confirmed(&f.pool, 1, &registry).await.unwrap_err();
+    assert!(error.starts_with("intent 1:"), "{error}");
+    let accounted: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id,accounted_filled_qty FROM order_attempts ORDER BY id")
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(accounted, vec![(1, "0".into()), (2, "2".into())]);
+}
+
+#[tokio::test]
+async fn fully_accounted_confirmed_members_skip_the_write_transaction() {
+    let f = fixture().await;
+    let registry = Arc::new(ExecutionRegistry::new());
+    enqueue(&f.pool, 1, &[trade(TradeState::Confirmed)])
+        .await
+        .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 1);
+    // Another writer holds the database. A pass with nothing new must not
+    // queue behind it for the write lock or the token/market guards.
+    let other = crate::copytrading::db::open(&f.path).await.unwrap();
+    let mut writer = other.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let pass = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        apply_confirmed(&f.pool, 1, &registry),
+    )
+    .await;
+    sqlx::query("ROLLBACK").execute(&mut *writer).await.unwrap();
+    assert_eq!(
+        pass.expect("accounted pass waited for the write lock")
+            .unwrap(),
+        0
+    );
+}
