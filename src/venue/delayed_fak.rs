@@ -31,7 +31,12 @@ pub(super) fn settled_receipt(
     if expected.len() != order.associate_trades.len() || expected.contains("") {
         return Err("invalid delayed FAK trade associations".into());
     }
-    if order.original_size < Decimal::ZERO || order.size_matched > order.original_size {
+    // BUY FAK original_size is rounded by the venue and is not a cap on
+    // received shares. Use the exact confirmed trade total below, as the BUY
+    // receipt contract does; SELL quantities remain bounded by requested shares.
+    if order.original_size < Decimal::ZERO
+        || (envelope.side == "SELL" && order.size_matched > order.original_size)
+    {
         return Err("invalid delayed FAK order quantities".into());
     }
     if order.size_matched == Decimal::ZERO {
@@ -87,7 +92,10 @@ pub(super) fn settled_receipt(
             return Ok(None);
         }
         qty += trade.size;
-        principal += trade.size * trade.price;
+        // Venue trade prices can be derived from six-decimal transfers. Restore
+        // each transfer's collateral precision before comparing or booking it.
+        principal += (trade.size * trade.price)
+            .round_dp_with_strategy(6, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
     }
     if seen.keys().copied().collect::<HashSet<_>>() != expected || qty != order.size_matched {
         return Ok(None);
@@ -151,7 +159,8 @@ pub(super) fn confirmed_history(
             .checked_add(
                 t.size
                     .checked_mul(t.price)
-                    .ok_or("fill principal overflow")?,
+                    .ok_or("fill principal overflow")?
+                    .round_dp_with_strategy(6, rust_decimal::RoundingStrategy::MidpointAwayFromZero),
             )
             .ok_or("fill principal overflow")?;
     }
@@ -550,6 +559,59 @@ mod tests {
         o.status = polymarket_client_sdk_v2::clob::types::OrderStatusType::Live;
         assert!(settled_receipt(&e, &o, &t).unwrap().is_none());
     }
+    #[test]
+    fn delayed_fak_buy_settles_confirmed_shares_above_rounded_original_size() {
+        for (original, matched, limit, price) in [
+            ("6.9444", "6.944442", "0.724", "0.72"),
+            ("10.204", "10.204082", "0.494", "0.49"),
+        ] {
+            for exact_shares in [false, true] {
+                let (mut envelope, mut order, mut trades) = fixture();
+                envelope.price = limit.into();
+                envelope.size = original.into();
+                envelope.buy_budget_usdc = Some("5".into());
+                envelope.buy_shares_exact = exact_shares;
+                order.original_size = original.parse().unwrap();
+                order.size_matched = matched.parse().unwrap();
+                order.price = price.parse().unwrap();
+                order.associate_trades = vec!["a".into()];
+                trades.truncate(1);
+                trades[0].size = matched.parse().unwrap();
+                trades[0].price = price.parse().unwrap();
+                let receipt = settled_receipt(&envelope, &order, &trades)
+                    .expect("confirmed BUY fills must not be capped by rounded original_size")
+                    .expect("complete confirmed trade must settle");
+                assert_eq!(receipt.filled_qty(), order.size_matched);
+                let principal = (trades[0].size * trades[0].price)
+                    .round_dp_with_strategy(6, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+                assert_eq!(receipt.executed_principal(), Some(principal));
+                let recovered = confirmed_history(&envelope, &trades).unwrap().unwrap();
+                assert_eq!(recovered, (order.size_matched, principal));
+                assert!(corroborated_receipt(
+                    &envelope, recovered.0, recovered.1, order.size_matched, principal
+                ).is_ok());
+                assert_eq!(receipt.remaining_qty(), Decimal::ZERO);
+                // The relaxed BUY bound must not accept an incomplete trade total.
+                trades[0].size -= Decimal::new(1, 6);
+                assert!(settled_receipt(&envelope, &order, &trades).unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_fak_sell_rejects_shares_above_original_size() {
+        let (mut envelope, mut order, mut trades) = fixture();
+        envelope.side = "SELL".into();
+        envelope.buy_budget_usdc = None;
+        envelope.buy_shares_exact = false;
+        order.side = polymarket_client_sdk_v2::clob::types::Side::Sell;
+        order.original_size = Decimal::new(19999, 4);
+        for trade in &mut trades {
+            trade.side = AccountTradeSide::Sell;
+        }
+        assert!(settled_receipt(&envelope, &order, &trades).is_err());
+    }
+
     #[test]
     fn delayed_fak_rejects_identity_price_and_duplicate_conflicts() {
         let (e, o, t) = fixture();

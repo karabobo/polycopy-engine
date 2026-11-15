@@ -145,6 +145,13 @@ async fn main() {
                         }
                         Err(_) => println!("exact-order lookup unavailable; not proof of no fill"),
                     }
+                    match adapter.query_delayed_fak(&envelope).await {
+                        Ok(Some(receipt)) => println!(
+                            "strict FAK receipt: confirmed filled={}", receipt.filled_qty()
+                        ),
+                        Ok(None) => println!("strict FAK receipt: pending"),
+                        Err(error) => println!("strict FAK receipt unavailable: {error}"),
+                    }
                 }
                 if envelope.order_type == "GTD" {
                     match adapter.gtd_settlement_diagnostic(&order_id).await {
