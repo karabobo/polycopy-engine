@@ -1646,12 +1646,15 @@ where
         let identity = load_intent_identity(&deps.pool, owner.intent_id()).await?;
         let outcome = match identity {
             Some(identity) => {
-                let fetched = super::orchestrate::delayed_fak::fetch_any(
-                    &deps.pool,
-                    deps.execution.as_ref(),
-                    intent_id,
-                )
-                .await?;
+                super::user_feedback::account_confirmed_owned(&deps.pool, intent_id, &deps.registry)
+                    .await.map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?;
+                let fetched = tokio::select! {
+                    biased;
+                    _ = deps.registry.feedback_changed() => return Ok(OrchestrateOutcome::NotClaimed),
+                    result = super::orchestrate::delayed_fak::fetch_any(
+                        &deps.pool, deps.execution.as_ref(), intent_id,
+                    ) => result?,
+                };
                 match fetched {
                     None => Ok(OrchestrateOutcome::NotClaimed),
                     Some(fetched) => {

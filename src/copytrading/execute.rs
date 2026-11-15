@@ -2342,7 +2342,7 @@ pub(crate) async fn finalize_receipt_with_conn(
     {
         return Err(ExecuteError::SettlementPending);
     }
-    record_confirmed_receipt(conn, intent_id, attempt_id, receipt).await
+    record_confirmed_receipt(conn, intent_id, attempt_id, receipt, true).await
 }
 
 pub(crate) async fn finalize_gtd_receipt_with_conn(
@@ -2358,22 +2358,27 @@ pub(crate) async fn finalize_gtd_receipt_with_conn(
     {
         return Err(ExecuteError::SettlementPending);
     }
-    record_confirmed_receipt(conn, intent_id, attempt_id, receipt).await
+    record_confirmed_receipt(conn, intent_id, attempt_id, receipt, true).await
 }
 
-async fn record_confirmed_receipt(
+pub(crate) async fn record_confirmed_receipt(
     conn: &mut sqlx::SqliteConnection,
     intent_id: i64,
     attempt_id: i64,
     receipt: &OrderReceipt,
+    terminal: bool,
 ) -> Result<(), ExecuteError> {
     super::feedback::record_with_conn(
         conn,
         intent_id,
         attempt_id,
-        "settlement",
+        if terminal {
+            "settlement"
+        } else {
+            "user_ws_confirmed"
+        },
         super::feedback::Feedback {
-            execution: if receipt.remaining_qty() > Decimal::ZERO {
+            execution: if !terminal || receipt.remaining_qty() > Decimal::ZERO {
                 super::feedback::ExecutionState::Matched
             } else {
                 super::feedback::ExecutionState::Closed
@@ -2475,6 +2480,19 @@ async fn record_confirmed_receipt(
     .execute(&mut *conn)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
+
+    // A confirmed member is accountable even while the rest of its order is
+    // unknown. Keep the original intent/budget reservation until terminal proof.
+    if !terminal {
+        sqlx::query(
+            "UPDATE order_attempts SET updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
+        )
+        .bind(attempt_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| ExecuteError::Database(e.to_string()))?;
+        return Ok(());
+    }
 
     // Preserve actual principal plus taker fees in the rolling budget.
     type ReceiptFeePolicyRow = (Option<String>, Option<i64>, String);

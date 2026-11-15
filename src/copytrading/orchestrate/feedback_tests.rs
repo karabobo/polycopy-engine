@@ -1083,3 +1083,60 @@ async fn pr43_periodic_sweep_cannot_starve_unvisited_repairs() {
         "new sweeps must not promote completed low ids over old pending work"
     );
 }
+
+#[tokio::test]
+async fn confirmed_stream_interrupts_stalled_rest_before_accounting() {
+    use crate::{copytrading::user_feedback as feed, venue::user_stream::TradeState};
+    struct HangingRead(tokio::sync::Notify);
+    impl CopyExecution for HangingRead {
+        async fn position_for_token_strict(&self, _: &str) -> Result<Decimal, String> {
+            panic!("no position query")
+        }
+        async fn order_for_receipt(&self, _: &OrderId) -> Result<VenueOrderState, String> {
+            panic!("no order query")
+        }
+        async fn query_prepared_envelope(
+            &self,
+            _: &PreparedOrderEnvelope,
+        ) -> Result<Option<OrderReceipt>, String> {
+            panic!("no envelope query")
+        }
+        async fn submit_exact_envelope(
+            &self,
+            _: &PreparedOrderEnvelope,
+        ) -> Result<OrderReceipt, SubmitError> {
+            panic!("no submission")
+        }
+        async fn query_delayed_fak(
+            &self,
+            _: &PreparedOrderEnvelope,
+        ) -> Result<Option<OrderReceipt>, String> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+    let (db, id, _, _) = pending_match_fixture().await;
+    let registry = std::sync::Arc::new(crate::copytrading::registry::ExecutionRegistry::new());
+    feed::schedule_repair(&db, 1).await.unwrap();
+    let venue = HangingRead(tokio::sync::Notify::new());
+    let repair = feed::repair_one(&db, 1, &registry, &venue);
+    tokio::pin!(repair);
+    tokio::select! {
+        _ = &mut repair => panic!("query should remain in flight"),
+        _ = venue.0.notified() => {}
+    }
+    let event = stream_event(&db, id, TradeState::Confirmed).await;
+    feed::enqueue(&db, 1, &[event]).await.unwrap();
+    feed::apply_pending(&db, 1).await.unwrap();
+    registry.interrupt_feedback_queries();
+    tokio::time::timeout(std::time::Duration::from_millis(100), &mut repair)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(feed::apply_confirmed(&db, 1, &registry).await.unwrap(), 1);
+    let qty: String = sqlx::query_scalar("SELECT qty FROM position_lots")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(qty, "2");
+}

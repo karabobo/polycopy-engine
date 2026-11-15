@@ -39,11 +39,19 @@ GTD 查询观测先记执行证据，最终结算使用同一结算入口。FAK 
 | --- | --- |
 | PLACEMENT / UPDATE / CANCELLATION | 记录执行事实并触发补查；取消且缺少数量不能当作零成交 |
 | MATCHED_NOT_BROADCASTED / MATCHED / MINED / RETRYING | 按成交成员保留待结事实，不增加确认持仓 |
-| CONFIRMED | 成员确认事实；仍核对严格 REST 的完整订单回执与现有费用/资金规则 |
+| CONFIRMED | 校验身份、价格、数量和成员一致性后直接增量入账；整单终态另行确认 |
 | FAILED | 该成员失败；不等于整个订单无成交，不覆盖其他已确认成员 |
 | 同成员身份变化、CONFIRMED 与 FAILED 冲突 | 保留冲突并进入核对；不以最后到达的消息覆盖历史 |
 
-身份已核验的 WS MATCHED、MINED、CONFIRMED 成员可把执行状态推进为 matched，并在事务提交后唤醒后继派发。数量仍保存在成员记录中，确认持仓和资金释放继续等待严格回执；FAILED 或冲突成员保留同 token 执行阻断。较晚到达的 HTTP DELAYED/accepted 不撤销已有匹配事实。WS 另触发后台严格查询；可确认回执沿用现有 FAK/GTD 原子结算入口。已结案订单的迟到 WS 事实或 REST 新增成交若超过账本数量，建立对账事项，不盲目重开旧结算。消息含义参考[官方实时回报协议](https://docs.polymarket.com/trading/realtime-order-updates)。
+身份已核验的 WS MATCHED、MINED、CONFIRMED 成员可把执行状态推进为 matched，并在事务提交后唤醒后继派发。确认成员直接更新持仓，整单结束和剩余预留释放继续核验终态；FAILED 或冲突成员保留同 token 执行阻断。较晚到达的 HTTP DELAYED/accepted 不撤销已有匹配事实。WS 另触发后台严格查询；可确认回执沿用现有 FAK/GTD 原子结算入口。已结案订单的迟到 WS 事实或 REST 新增成交若超过账本数量，建立对账事项，不盲目重开旧结算。消息含义参考[官方实时回报协议](https://docs.polymarket.com/trading/realtime-order-updates)。
+
+### 确认回报直接入账
+
+认证 `CONFIRMED` 成员落盘、投影后，按已有意图所有权、token、market 锁顺序，复用原回执事务更新 `position_lots`、`accounted_filled_qty`、`receipt_json`、资金回执及现金待覆盖支出；事件来源为 `user_ws_confirmed`。直接入账函数没有交易所客户端，不查询订单、成交历史或链上。本金逐成员按 6 位 USDC 还原，再汇总；重复/乱序消息、重启重放及随后 REST 回执只追加尚未入账的数量和金额。
+
+成员确认不代表整张订单已结束。FAK/GTD 的已确认部分先入账，未确认成员、未成交余量和原预算仍由原订单生命周期管理；不会因收到一笔确认释放全部预留、补挂 GTD 或重签。整单确认继续由已有 REST 恢复处理，404 不妨碍有效 WS 成员入账。已结案订单的新冲突仍走现有对账处理。
+
+本地入账不占 HTTP 查询许可。新持久化回报唤醒处理，并打断正在等待的只读 FAK/GTD 轮询，让其释放意图所有权；下单、撤单等写请求不会被打断。轮询和修复在开始查询前也优先应用已确认成员。收件箱未投影的冲突同样在记账事务内核对；事务失败不留下半条持仓或支出。
 
 ### 连接与补查
 

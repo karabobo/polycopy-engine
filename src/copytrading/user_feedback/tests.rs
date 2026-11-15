@@ -427,3 +427,199 @@ async fn small_maker_member_residue_beyond_one_micro_usdc_still_conflicts() {
     let worse = small_trade("0.500004", "0.273914");
     assert!(enqueue(&f.pool, 1, &[worse]).await.is_err());
 }
+
+#[tokio::test]
+async fn confirmed_stream_books_without_queries_and_replays_incrementally() {
+    let f = fixture().await;
+    let registry = Arc::new(ExecutionRegistry::new());
+    let event = trade(TradeState::Confirmed);
+    enqueue(&f.pool, 1, std::slice::from_ref(&event))
+        .await
+        .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    // No venue object: neither order lookup, trade history nor chain RPC can run.
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 1);
+    let read = || async {
+        sqlx::query_as::<_, (String,String,String)>("SELECT a.accounted_filled_qty,i.status,i.reserved_qty FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id WHERE a.id=1")
+            .fetch_one(&f.pool).await.unwrap()
+    };
+    assert_eq!(
+        read().await,
+        ("2".into(), "in_progress".into(), "10".into())
+    );
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 0);
+    let mut second = event.clone();
+    if let EventKind::Trade {
+        trade_id, quantity, ..
+    } = &mut second.event
+    {
+        *trade_id = "trade-2".into();
+        *quantity = Decimal::from(3);
+    }
+    enqueue(&f.pool, 1, &[event, second]).await.unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 1);
+    assert_eq!(read().await.0, "5");
+    let qty: String = sqlx::query_scalar("SELECT qty FROM position_lots")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(qty, "5");
+    // A later full REST receipt only closes the order, without adding shares again.
+    let receipt = crate::venue::OrderReceipt::from_fak_buy_shares(
+        Decimal::TEN,
+        Decimal::TEN,
+        Decimal::from(5),
+    )
+    .unwrap()
+    .with_executed_principal(Decimal::new(25, 1))
+    .unwrap();
+    crate::copytrading::execute::finalize_receipt(&f.pool, 1, 1, &receipt)
+        .await
+        .unwrap();
+    assert_eq!(read().await, ("5".into(), "completed".into(), "0".into()));
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn confirmed_stream_obeys_ownership_and_rolls_back_failed_accounting() {
+    let f = fixture().await;
+    let registry = Arc::new(ExecutionRegistry::with_query_limit(1));
+    let query = registry.try_claim_query().unwrap();
+    let owner = registry.try_claim_intent(1).unwrap();
+    enqueue(&f.pool, 1, &[trade(TradeState::Confirmed)])
+        .await
+        .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 0);
+    drop(owner);
+    sqlx::raw_sql("CREATE TRIGGER fail_lot BEFORE INSERT ON position_lots BEGIN SELECT RAISE(ABORT, 'injected accounting failure'); END;")
+        .execute(&f.pool).await.unwrap();
+    assert!(apply_confirmed(&f.pool, 1, &registry).await.is_err());
+    let qty: String =
+        sqlx::query_scalar("SELECT accounted_filled_qty FROM order_attempts WHERE id=1")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(qty, "0");
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM order_feedback_events WHERE source='user_ws_confirmed'",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(n, 0);
+    sqlx::query("DROP TRIGGER fail_lot")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    // A saturated HTTP query pool does not delay local confirmed accounting.
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 1);
+    drop(query);
+}
+
+#[tokio::test]
+async fn confirmed_stream_sell_and_gtd_preserve_unfinished_order_reservations() {
+    for order_type in ["FAK", "GTD"] {
+        let f = fixture().await;
+        sqlx::query("UPDATE copy_intents SET side='SELL'")
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE order_attempts SET envelope_json=json_set(envelope_json,'$.side','SELL','$.order_type',?)")
+            .bind(order_type).execute(&f.pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO position_lots(account_id,leader_id,token_id,qty) VALUES(1,1,'1001','10')",
+        )
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        let mut event = trade(TradeState::Confirmed);
+        event.side = "SELL".into();
+        enqueue(&f.pool, 1, &[event]).await.unwrap();
+        apply_pending(&f.pool, 1).await.unwrap();
+        let registry = Arc::new(ExecutionRegistry::new());
+        assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 1);
+        let qty: String = sqlx::query_scalar("SELECT qty FROM position_lots")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(qty, "8");
+        let status: String = sqlx::query_scalar("SELECT status FROM order_attempts")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "accepted");
+    }
+}
+
+#[tokio::test]
+async fn confirmed_stream_rejects_conflicts_and_keeps_provisional_members_unbooked() {
+    let f = fixture().await;
+    let registry = Arc::new(ExecutionRegistry::new());
+    enqueue(&f.pool, 1, &[trade(TradeState::Mined)])
+        .await
+        .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 0);
+    enqueue(&f.pool, 1, &[trade(TradeState::Confirmed)])
+        .await
+        .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    // Conflicting event durable but not yet projected: do not book through it.
+    enqueue(&f.pool, 1, &[trade(TradeState::Failed)])
+        .await
+        .unwrap();
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 0);
+    apply_pending(&f.pool, 1).await.unwrap();
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn confirmed_stream_cash_tracks_actual_principal_once_and_keeps_budget() {
+    let f = fixture().await;
+    let registry = Arc::new(ExecutionRegistry::new());
+    sqlx::query("UPDATE accounts SET venue_cash_cache_enabled=1")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE copy_intents SET planned_price='0.5',planned_notional_usdc='5',planned_fee_usdc='0',taker_fee_rate='0',taker_fee_exponent=1").execute(&f.pool).await.unwrap();
+    let mut first = trade(TradeState::Confirmed);
+    first.price = Decimal::new(4, 1);
+    enqueue(&f.pool, 1, &[first]).await.unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    apply_confirmed(&f.pool, 1, &registry).await.unwrap();
+    let mut next = trade(TradeState::Confirmed);
+    if let EventKind::Trade { trade_id, .. } = &mut next.event {
+        *trade_id = "second-price".into();
+    }
+    enqueue(&f.pool, 1, &[next]).await.unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    apply_confirmed(&f.pool, 1, &registry).await.unwrap();
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 0);
+    let p: String = sqlx::query_scalar(
+        "SELECT principal FROM venue_cash_receipt_watermarks WHERE attempt_id=1",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(p.parse::<Decimal>().unwrap(), Decimal::new(18, 1));
+    let spend: Vec<String> = sqlx::query_scalar(
+        "SELECT principal_usdc FROM venue_cash_pending_spends WHERE attempt_id=1",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        spend
+            .iter()
+            .map(|x| x.parse::<Decimal>().unwrap())
+            .sum::<Decimal>(),
+        Decimal::new(18, 1)
+    );
+    let reserved: String = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id=1")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(reserved, "10");
+}

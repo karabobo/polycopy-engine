@@ -14,6 +14,7 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 
 | ID | Task / completion evidence | State | Owner | Branch / PR | Relevant reference / ADR |
 |---|---|---|---|---|---|
+| SETTLE-03 | 有效认证 CONFIRMED 回报直接增量入账，不等待 REST | 实现与离线验证完成（1146 Rust 测试通过、1 项原有性能测试忽略，Clippy 通过）；待部署阿里云菲律宾，保留两名 Leader 配置。已观察确认后额外等待 1.7/5.2 秒，频率估计 10、严重度 5（50） | Codex | `codex/fix-fak-confirmed-settlement` | `@docs/EXECUTION_FEEDBACK.md` — “确认回报直接入账” |
 | EVIDENCE-01 | 交易所证据优先，重规划成交确认、结算及执行链路 | 审计与规划完成，待实施；ADR 已更新；3秒只限首次信号为推荐方案，待采纳。DELAYED 35–42 的终态缺失已核实，失败原因未确认 | Codex | `codex/fix-fak-confirmed-settlement` | [交易证据与执行链路重规划](docs/TRADE_EVIDENCE_PLAN.md) |
 | SETTLE-02 | 9807 两笔已确认 FAK 未结算入账 | c638296 已部署；31/32 于 03:53 均正确结算，每笔一条 settlement 事件，无重下单。精度故障频率 10、严重度 8（80）。新 ADR 与后续全链路重规划另见 EVIDENCE-01 | Codex | `codex/fix-fak-confirmed-settlement` | `@docs/EXECUTION_FEEDBACK.md` — “认证实时回报（阶段 C）” |
 | CONFIG-07 | 按Leader覆盖执行方式；9807改FAK优先、无成交后GTD140秒，保留leader-new | 已完成；0d75884已部署阿里云菲律宾并恢复跟单，配置与账本核验通过；两笔自然FAK已确认成交并完成入账 | Codex | `codex/leader-execution-strategy` | `@docs/OPS_PANEL.md` — “按 Leader 设置执行方式” |

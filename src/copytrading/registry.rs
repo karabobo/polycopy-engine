@@ -59,6 +59,7 @@ pub struct ExecutionRegistry {
     tokens: Mutex<TokenGuards>,
     markets: Mutex<MarketGuards>,
     ledger_changed: Notify,
+    feedback_changed: Notify,
     queries: Arc<Semaphore>,
 }
 
@@ -79,6 +80,7 @@ impl ExecutionRegistry {
             tokens: Mutex::default(),
             markets: Mutex::default(),
             ledger_changed: Notify::new(),
+            feedback_changed: Notify::new(),
             queries: Arc::new(Semaphore::new(limit.max(1))),
         }
     }
@@ -90,6 +92,16 @@ impl ExecutionRegistry {
 
     pub async fn wait_for_commit(&self) {
         self.ledger_changed.notified().await;
+    }
+
+    /// Interrupt only read-only settlement fetches so durable stream evidence
+    /// can take ownership without waiting for HTTP. Submission is never aborted.
+    pub(crate) fn interrupt_feedback_queries(&self) {
+        self.feedback_changed.notify_waiters();
+    }
+
+    pub(crate) async fn feedback_changed(&self) {
+        self.feedback_changed.notified().await;
     }
 
     /// One budget shared by periodic polling and authenticated feedback repair.

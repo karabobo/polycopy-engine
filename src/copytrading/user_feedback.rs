@@ -1,5 +1,5 @@
-//! Durable authenticated feedback; WS facts trigger strict REST settlement.
-//! Inbox processing never changes balances, lots, market slots or attempt status.
+//! Durable authenticated feedback with direct confirmed-member accounting.
+//! REST repairs gaps and proves whole-order completion independently.
 use super::registry::ExecutionRegistry;
 use crate::venue::{
     execution_contract::{CopyExecution, PreparedOrderEnvelope},
@@ -411,6 +411,7 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
             acknowledge(pool, attempt, generation, true).await?;
             return Ok(true);
         }
+        account_confirmed_owned(pool, intent, registry).await?;
         enum Observation {
             Fak(Option<crate::venue::OrderReceipt>),
             Gtd(super::orchestrate::GtdStatusFetch),
@@ -440,7 +441,11 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
             }
         };
         crate::venue::telemetry::checkpoint("user_feedback_query_start");
-        let observation = tokio::time::timeout(Duration::from_secs(5), read).await;
+        let observation = tokio::select! {
+            biased;
+            _ = registry.feedback_changed() => return Ok(true),
+            result = tokio::time::timeout(Duration::from_secs(5), read) => result,
+        };
         crate::venue::telemetry::checkpoint("user_feedback_query_return");
         let observation = match observation {
             Ok(Ok(o)) => o,
@@ -549,8 +554,10 @@ pub fn start(
                     last_sweep = tokio::time::Instant::now();
                 }
                 if apply_pending(&pool, account).await? > 0 {
+                    registry.interrupt_feedback_queries();
                     registry.notify_committed();
                 }
+                apply_confirmed(&pool, account, &registry).await?;
                 while repairs.len() < max_queries.max(1) {
                     let pool = pool.clone();
                     let registry = registry.clone();
@@ -569,6 +576,9 @@ pub fn start(
     });
     ServiceGuard(vec![collector, worker])
 }
+
+mod confirmed;
+pub(crate) use confirmed::{account_confirmed_owned, apply_confirmed};
 
 #[cfg(test)]
 mod tests;

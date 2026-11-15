@@ -1,0 +1,165 @@
+//! Confirmed stream members use the existing cumulative receipt transaction.
+//! No venue reads; whole-order completion remains a separate operation.
+use super::*;
+use rust_decimal::RoundingStrategy;
+
+pub(crate) async fn apply_confirmed(
+    pool: &SqlitePool,
+    account: i64,
+    registry: &Arc<ExecutionRegistry>,
+) -> Result<u64, String> {
+    let intents: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT i.id FROM copy_intents i JOIN order_attempts a ON a.intent_id=i.id \
+         JOIN user_trade_members m ON m.attempt_id=a.id WHERE i.account_id=? \
+         AND a.status='accepted' AND m.confirmed=1 ORDER BY i.id",
+    )
+    .bind(account)
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)?;
+    let mut applied = 0;
+    for intent in intents {
+        let Some(mut owner) = registry.try_claim_intent(intent) else {
+            continue;
+        };
+        if account_confirmed_owned(pool, intent, registry).await? {
+            owner.committed();
+            applied += 1;
+        }
+    }
+    Ok(applied)
+}
+
+/// Caller holds intent ownership. Take the normal token/market guards before
+/// opening the transaction, just as the runner's REST apply does.
+pub(crate) async fn account_confirmed_owned(
+    pool: &SqlitePool,
+    intent: i64,
+    registry: &Arc<ExecutionRegistry>,
+) -> Result<bool, String> {
+    let identity: (i64, i64, String, String) = sqlx::query_as(
+        "SELECT i.account_id,i.leader_id,i.token_id,e.condition_id FROM copy_intents i \
+         JOIN leader_events e ON e.id=i.event_id WHERE i.id=?",
+    )
+    .bind(intent)
+    .fetch_one(pool)
+    .await
+    .map_err(db_err)?;
+    let (account, leader, token, market) = identity;
+    let token_guard = registry.token_guard(account, &token);
+    let _token = token_guard.lock().await;
+    let market_guard = registry.market_guard(account, leader, &market);
+    let _market = market_guard.lock().await;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
+    let attempts: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT id,envelope_json,accounted_filled_qty FROM order_attempts \
+         WHERE intent_id=? AND status='accepted'",
+    )
+    .bind(intent)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    let mut changed = false;
+    for (attempt, raw, accounted) in attempts {
+        let envelope: PreparedOrderEnvelope =
+            serde_json::from_str(&raw).map_err(|_| "invalid confirmed-member envelope")?;
+        let members: Vec<(String, bool, bool, bool)> = sqlx::query_as(
+            "SELECT identity_json,confirmed,failed,conflict FROM user_trade_members WHERE attempt_id=?",
+        ).bind(attempt).fetch_all(&mut *tx).await.map_err(db_err)?;
+        // Contradictory lifecycle/identity facts require the existing repair.
+        if members
+            .iter()
+            .any(|(_, confirmed, failed, conflict)| *conflict || (*confirmed && *failed))
+        {
+            continue;
+        }
+        let limit = decimal(&envelope.price)?;
+        let mut quantity = Decimal::ZERO;
+        let mut principal = Decimal::ZERO;
+        for (raw, confirmed, _, _) in members {
+            if !confirmed {
+                continue;
+            }
+            let (order, condition, asset, side, price, size): (
+                String,
+                String,
+                String,
+                String,
+                Decimal,
+                Decimal,
+            ) = serde_json::from_str(&raw).map_err(|_| "invalid confirmed trade identity")?;
+            if order != envelope.expected_taker_order_id
+                || !condition.eq_ignore_ascii_case(&market)
+                || asset != token
+                || side != envelope.side
+                || size <= Decimal::ZERO
+                || price <= Decimal::ZERO
+                || price >= Decimal::ONE
+                || (side == "BUY" && price > limit)
+                || (side == "SELL" && price < limit)
+            {
+                return Err("confirmed trade conflicts with persisted order".into());
+            }
+            quantity = quantity
+                .checked_add(size)
+                .ok_or("confirmed quantity overflow")?;
+            let amount = price
+                .checked_mul(size)
+                .ok_or("confirmed principal overflow")?
+                .round_dp_with_strategy(6, RoundingStrategy::MidpointAwayFromZero);
+            principal = principal
+                .checked_add(amount)
+                .ok_or("confirmed principal overflow")?;
+        }
+        if quantity <= decimal(&accounted)? {
+            continue;
+        }
+        if !super::verify_settled_quantity(&mut tx, attempt, quantity, false).await? {
+            continue;
+        }
+        let size = decimal(&envelope.size)?;
+        if size <= Decimal::ZERO
+            || !matches!(envelope.side.as_str(), "BUY" | "SELL")
+            || !matches!(envelope.order_type.as_str(), "FAK" | "GTD")
+        {
+            return Err("invalid confirmed order size/type".into());
+        }
+        if (envelope.side == "SELL" || envelope.order_type == "GTD") && quantity > size {
+            return Err("confirmed quantity exceeds signed order".into());
+        }
+        if envelope.side == "BUY" {
+            let budget = match &envelope.buy_budget_usdc {
+                Some(raw) => decimal(raw)?,
+                None if envelope.order_type == "FAK" && !envelope.buy_shares_exact => size,
+                None => size.checked_mul(limit).ok_or("signed budget overflow")?,
+            };
+            if principal > budget {
+                return Err("confirmed principal exceeds signed budget".into());
+            }
+        }
+        // Remaining quantity is not inferred from a FAK member. The explicit
+        // nonterminal accounting mode retains all unproven order obligations.
+        let remaining = if envelope.order_type == "GTD" {
+            size - quantity
+        } else {
+            Decimal::ZERO
+        };
+        let receipt = crate::venue::OrderReceipt::new(size, size, quantity, remaining)
+            .and_then(|r| r.with_executed_principal(principal))
+            .map_err(|e| e.to_string())?;
+        super::super::execute::record_confirmed_receipt(&mut tx, intent, attempt, &receipt, false)
+            .await
+            .map_err(|e| e.to_string())?;
+        changed = true;
+    }
+    tx.commit().await.map_err(db_err)?;
+    if changed {
+        registry.notify_committed();
+    }
+    Ok(changed)
+}
+
+fn decimal(raw: &str) -> Result<Decimal, String> {
+    raw.parse::<Decimal>()
+        .map_err(|_| "invalid confirmed-member decimal".into())
+}
