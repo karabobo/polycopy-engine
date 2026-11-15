@@ -14,7 +14,7 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `c638296`／schema 46；原账本 `polycopy-leader-new-20261112T180504Z.sqlite`；账户默认 `post_only_gtd_v1`，leader-new 原配置保留；9807 单独覆盖 `fak_first_v1`，每次 BUY 固定 5 USDC、绝对容差 0.005、信号/决策窗口 3 秒、BUY 无成交后 GTD 140 秒，允许重复入场、关闭同市场配平，SELL 退出该 Leader/代币的可用跟单仓位。2026-11-16 03:49 CST 修复确认 FAK 结算后恢复跟单；引擎、通知 active，重启 0，熔断与未关闭对账事项 0；03:19 两笔 9807 FAK 已于 03:53 完成正确入账；自动链上恢复尚存，去依赖重规划待实施；核验于 03:57 CST |
+| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `a1963d2`／schema 46；原账本 `polycopy-leader-new-20261112T180504Z.sqlite`；账户默认 `post_only_gtd_v1`，leader-new 原配置保留；9807 单独覆盖 `fak_first_v1`，每次 BUY 固定 5 USDC、绝对容差 0.005、信号/决策窗口 3 秒、BUY 无成交后 GTD 140 秒，允许重复入场、关闭同市场配平，SELL 退出该 Leader/代币的可用跟单仓位。2026-11-16 04:39 CST 部署有效 CONFIRMED 回报直接增量入账并恢复跟单；引擎、通知 active，重启 0，熔断与未关闭对账事项 0；03:19 两笔 9807 FAK 已于 03:53 完成正确入账；确认成员入账不再等待 REST/链上；未明整单终态仍沿用原恢复，自动链上恢复退出待实施；新自然样本耗时待验证；核验于 04:40 CST |
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 
