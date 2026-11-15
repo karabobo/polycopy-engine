@@ -51,6 +51,24 @@ When a new month's first entry is added, move the previous month's entries to
 - 操作及配置备份：`/var/lib/polycopy-engine/leader-strategy-20261115T191200Z/`，含 `before-config-units.tar.gz`、`before-pause.sqlite`、`before-apply.sqlite`、`before-resume.sqlite` 和预演/部署核验记录；SQLite 完整性检查通过。未覆盖旧账本或备份。
 - 以暂停状态启动新版本，验证新进程资金缓存新鲜后显式恢复跟单。运行状态核验见 `@docs/OPERATIONS.md` — “服务器与命令目标”。没有发送人为实盘测试单；03:19 收到两条 9807 自然 BUY 信号（intent 118/119），冻结策略均为 `fak_first_v1`、固定本金均为 5 USDC，FAK attempt 31/32 已获交易所受理；最终成交与后备挂单仍待回执验证。
 
+## 8.220.180.39 开赛撤单 GTD 熔断恢复 — 2026-11-16 02:21 CST
+
+- 停机：intent 101（leader-new 买入）01:10:40 CST 挂 50 份 0.34 的 post-only GTD（签名到期 01:41:40），市场为 Dota 2 Aurora vs DO KONCA 第一局，`game_start_time` 为 01:15:00。开赛时交易所撤单，用户通道 01:15:00 收到撤单回报（成交 0）。01:30 起按订单 ID 查询持续 404；到期加 5 分钟后（01:46:41）开 case 2（`strict_query_failure`）熔断，引擎以退出码 21 退出。持仓不变，17 USDC 预留冻结。
+- 备份：`polycopy-leader-new-20261112T180504Z-20261115T180410Z-pre-reconcile-gtd-101.sqlite`（完整性检查通过，schema 45）。
+- 核对：`reconcile-uncertain 23` 在完整的已认证交易历史中未找到该订单，开 case 3（`unknown_submission`）。在备份副本上试运行 `reconcile-gtd-chain-no-fill 23`（需到期加 30 分钟及 128 个区块确认，首次 02:12 因区块未最终确认被拒），只改 intent 101、attempt 23、case 2/3、预留 23 及该市场方向锁；副本已删除。
+- 恢复：生产执行 `reconcile-gtd-chain-no-fill 23`，两个节点确认链上无该订单成交，原子关闭 case 2/3 并释放预留，intent 101 为 `rejected`；`resume` 后 02:21:58 启动。版本仍为 `158912f`，配置不变。
+- 核验：running-allowed；PID 1787944，自动重启 0；未关闭对账事项 0；用户通道 connected=1，rejected_events=0；通知服务发出恢复通知。代码修复见 EXEC-14（`codex/gtd-game-start`，未部署）。
+
+## 8.220.180.39 零头仓位熔断恢复并部署 `158912f` — 2026-11-15 06:24 CST
+
+- 停机：2026-11-14 21:36:48 CST intent 44（leader-new 卖出 578.21 份）时，账本该代币持仓为 intent 42 卖出 50 份只成交 49.995295 后剩下的 0.004705 份；卖出数量按两位小数取整为 0，被当成余额对不上（`balance_drift` / `computed sell quantity is not positive`），开 case 1 并熔断，引擎以退出码 21 退出，约 8 小时未跟单。通知服务 21:36:55 发出停机告警，之后每小时提醒（共 8 次）。intent 44 未下单，资金未受影响。
+- 版本：main `158912fa2089ce8942fae6b004d7eed587f8f2dd`，即 [PR #67](https://github.com/karabobo/polycopy-engine/pull/67) 的合并提交，3 项 PR CI 通过（EXEC-13）。持仓小于 0.01 份时卖出信号只拒绝、不开对账事项；新增 `persistent_control resolve-dust-lot-sell`。无迁移、SDK、依赖变更；零头卖出少一次余额查询，无新增关键路径网络调用。配置不变。
+- 本地构建 Linux 产物，13 个程序校验通过；上传后服务器 SHA256 与 `lock_probe` 检查通过。
+- 备份：`polycopy-leader-new-20261112T180504Z-20261114T221948Z-pre-resolve-dust-44.sqlite`（完整性检查通过，schema 45）。
+- 试运行：在该备份副本上用新程序执行 `resolve-dust-lot-sell 44`，只有 intent 44 变为 `rejected`、case 1 关闭；持仓（12 行，合计 550.004016 份）、订单（13 笔）及其他意图不变。副本已删除。
+- 恢复：持账本锁切换 `current` 到 `158912f`、`previous` 到 `f16f5f7`；在生产上执行 `resolve-dust-lot-sell 44`，结果与试运行一致，未关闭对账事项 0，0.004705 份持仓保持不变；以暂停状态启动预热后执行 `resume`。
+- 核验：running-allowed；引擎 PID 1638672 运行 `158912f`，自动重启 0；通知服务 active 并发出恢复通知；Activity WS 已连接；用户通道 connected=1，rejected_events=0。
+
 ## 8.220.180.39 部署 `f16f5f7`（启动时临时网络错误自动重试）— 2026-11-14 19:47 CST
 
 - 版本：main `f16f5f745a47636e86f808c9974130828ca2d55e`，即 [PR #64](https://github.com/karabobo/polycopy-engine/pull/64) 的合并提交（含 [PR #63](https://github.com/karabobo/polycopy-engine/pull/63) 文档），3 项 PR CI 通过。启动时初始化客户端、派生凭证或认证遇到网络错误、5xx 或 429，改为退出码 25，由 systemd 每 30 秒重试（OPS-04）。无迁移、SDK、依赖或关键路径网络调用变更；配置与 systemd 单元不变。

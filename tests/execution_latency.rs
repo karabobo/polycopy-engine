@@ -170,6 +170,7 @@ impl EnvelopeFactory for Venue {
                 expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
                 tick_size: dec("0.01"),
                 minimum_order_size: dec("5"),
+                game_start_time: None,
             })
         })
     }

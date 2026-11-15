@@ -57,6 +57,37 @@ pub struct GtdMarketSpec {
     pub expires_at: DateTime<Utc>,
     pub tick_size: Decimal,
     pub minimum_order_size: Decimal,
+    /// Sports kickoff from the venue market; `None` for non-game markets.
+    pub game_start_time: Option<DateTime<Utc>>,
+}
+
+/// Venue lifetime that must remain between a pre-game GTD's expiry and kickoff.
+pub const GAME_START_MARGIN: chrono::Duration = chrono::Duration::seconds(30);
+
+/// Sports markets cancel every resting order at game start, after which the
+/// order-by-ID lookup can stop serving it and the zero fill becomes unprovable
+/// without chain evidence. A pre-game GTD therefore expires before kickoff;
+/// orders placed after kickoff are not cancelled and keep the policy expiry.
+/// The venue expires a GTD 60 seconds before its signed timestamp.
+pub fn cap_before_game_start(
+    mut spec: GtdMarketSpec,
+    now: DateTime<Utc>,
+) -> Result<GtdMarketSpec, String> {
+    let Some(start) = spec.game_start_time else {
+        return Ok(spec);
+    };
+    if start <= now {
+        return Ok(spec);
+    }
+    let latest = start - GAME_START_MARGIN + chrono::Duration::seconds(60);
+    if spec.expires_at <= latest {
+        return Ok(spec);
+    }
+    if latest < now + GTD_MAKER_EXPIRY {
+        return Err("game starts too soon for a pre-game GTD order".to_owned());
+    }
+    spec.expires_at = latest;
+    Ok(spec)
 }
 
 /// Bounded resting lifetime for the post-only GTD maker retry. Deliberately
@@ -100,6 +131,7 @@ pub fn derive_gtd_market_spec(
         expires_at: now + GTD_MAKER_EXPIRY,
         tick_size: market.minimum_tick_size,
         minimum_order_size: market.minimum_order_size,
+        game_start_time: market.game_start_time,
     })
 }
 
@@ -661,19 +693,20 @@ async fn market_spec_for_intent<F: EnvelopeFactory>(
             .map_err(|e| e.to_string())?;
     let policy: super::plan::PolicySnapshot =
         serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    match policy.gtd_expiry_mode.as_deref() {
+    let spec = match policy.gtd_expiry_mode.as_deref() {
         Some("market_close") if policy.gtd_duration_seconds.is_none() => {
-            envelopes.market_spec_until_close(condition).await
+            envelopes.market_spec_until_close(condition).await?
         }
         None | Some("fixed_200s") => {
             let mut spec = envelopes.market_spec_for_gtd(condition).await?;
             if let Some(seconds) = policy.gtd_duration_seconds {
                 spec.expires_at = super::strategy::fixed_gtd_expiration(seconds, Utc::now())?;
             }
-            Ok(spec)
+            spec
         }
-        Some(_) => Err("invalid or conflicting GTD expiry policy snapshot".into()),
-    }
+        Some(_) => return Err("invalid or conflicting GTD expiry policy snapshot".into()),
+    };
+    cap_before_game_start(spec, Utc::now())
 }
 
 async fn prepare_maker_only_envelope<F>(
@@ -1483,17 +1516,29 @@ async fn poll_resting_gtd(
             .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e.to_string())))?;
     }
     if !is_terminal_gtd_status(&state.status) {
-        sqlx::query(
+        let changed = sqlx::query(
             "UPDATE order_attempts SET venue_status = ?, filled_qty = ?, \
-             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND intent_id = ?",
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND intent_id = ? \
+             AND (venue_status IS NOT ? OR filled_qty IS NOT ?)",
         )
         .bind(&state.status)
         .bind(state.size_matched.to_string())
         .bind(attempt.id)
         .bind(intent_id)
+        .bind(&state.status)
+        .bind(state.size_matched.to_string())
         .execute(pool)
         .await
-        .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+        .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?
+        .rows_affected();
+        if changed > 0 {
+            // Venue statuses outside the terminal set keep the order resting;
+            // record each change so an unrecognized status is diagnosable.
+            eprintln!(
+                "intent {intent_id}: GTD attempt {} non-terminal venue status={} size_matched={}",
+                attempt.id, state.status, state.size_matched
+            );
+        }
         return Ok(OrchestrateOutcome::Resting);
     }
     if let Some(outcome) = defer_unsettled_gtd(pool, intent_id, &attempt, &state, now).await? {
