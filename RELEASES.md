@@ -19,6 +19,17 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 阿里云菲律宾部署 `0d75884`（按 Leader 设置执行方式，9807 改 FAK 优先）— 2026-11-16 03:18 CST
+
+- 按用户要求部署分支 `codex/leader-execution-strategy` 的提交 `0d75884cf6659b3799a18474b2b31c3777923b23`，以当时生产 `158912f` 为基线；未合并 main，未引入后续其他执行方式变更。旧本地工作区及未提交内容保留。
+- 迁移 0046 为 `leader_policy` 增加可空 `execution_strategy`。只为 9807 设置 `fak_first_v1`，保留原始其他字段（含旧 `maker_only=true`；明确策略优先）；账户仍为 `post_only_gtd_v1`，leader-new 无覆盖并沿用原配置。新信号冻结有效策略，既有策略快照和签名订单不改。BUY 明确无成交后使用原 GTD 后备流程，有效挂单 140 秒；SELL 使用原 FAK 全可用跟单仓位退出流程。
+- 9807：原代理地址、5 USDC 固定本金档位、绝对容差 0.005、信号与决策窗口 3 秒、重复入场开启、同市场配平关闭全部保留；服务环境、运行时限额、调度、凭证与通知程序未变。没有依赖、SDK 或关键路径网络调用变更；沿用原资金预留和回执结算路径。
+- 验证：配置回归先红后绿；完整 Rust 门禁 1138 项通过（测试本机回环网络需设置 `NO_PROXY`/`no_proxy`）；Clippy 严格检查、默认/ingest 功能编译、文档检查通过。全仓 `cargo fmt --check` 仍报告基线已有格式差异（从 `src/bin/book_sampler.rs` 开始），未批量重排。
+- Linux 本地构建、glibc 2.35 兼容性与 13 个程序 SHA256 校验通过；服务器上传复核与无参数 `lock_probe` 通过。先在账本副本迁移及配置预演，确认只有 leader2 策略变化。
+- 原有两笔 9807 GTD 订单按旧策略正常结束后，于 03:18 执行行政暂停并自然退出；`copy_config_apply` 持引擎锁迁移、应用配置。逐表指纹证明历史交易、持仓、冻结快照、账户及运行时配置原样保留；逐字段核验 leader-new 和 9807 其余策略字段。
+- 操作及配置备份：`/var/lib/polycopy-engine/leader-strategy-20261115T191200Z/`，含 `before-config-units.tar.gz`、`before-pause.sqlite`、`before-apply.sqlite`、`before-resume.sqlite` 和预演/部署核验记录；SQLite 完整性检查通过。未覆盖旧账本或备份。
+- 以暂停状态启动新版本，验证新进程资金缓存新鲜后显式恢复跟单。运行状态核验见 `@docs/OPERATIONS.md` — “服务器与命令目标”。没有发送人为实盘测试单；03:19 收到两条 9807 自然 BUY 信号（intent 118/119），冻结策略均为 `fak_first_v1`、固定本金均为 5 USDC，FAK attempt 31/32 已获交易所受理；最终成交与后备挂单仍待回执验证。
+
 ## 8.220.180.39 部署 `f16f5f7`（启动时临时网络错误自动重试）— 2026-11-14 19:47 CST
 
 - 版本：main `f16f5f745a47636e86f808c9974130828ca2d55e`，即 [PR #64](https://github.com/karabobo/polycopy-engine/pull/64) 的合并提交（含 [PR #63](https://github.com/karabobo/polycopy-engine/pull/63) 文档），3 项 PR CI 通过。启动时初始化客户端、派生凭证或认证遇到网络错误、5xx 或 429，改为退出码 25，由 systemd 每 30 秒重试（OPS-04）。无迁移、SDK、依赖或关键路径网络调用变更；配置与 systemd 单元不变。
