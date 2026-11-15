@@ -579,6 +579,8 @@ async fn confirmed_stream_rejects_conflicts_and_keeps_provisional_members_unbook
 async fn confirmed_stream_cash_tracks_actual_principal_once_and_keeps_budget() {
     let f = fixture().await;
     let registry = Arc::new(ExecutionRegistry::new());
+    sqlx::query("UPDATE order_attempts SET envelope_json=json_set(envelope_json,'$.buy_shares_exact',json('false'))")
+        .execute(&f.pool).await.unwrap();
     sqlx::query("UPDATE accounts SET venue_cash_cache_enabled=1")
         .execute(&f.pool)
         .await
@@ -617,6 +619,9 @@ async fn confirmed_stream_cash_tracks_actual_principal_once_and_keeps_budget() {
             .sum::<Decimal>(),
         Decimal::new(18, 1)
     );
+    let requested: String = sqlx::query_scalar("SELECT json_extract(receipt_json,'$.requested') FROM order_attempts WHERE id=1")
+        .fetch_one(&f.pool).await.unwrap();
+    assert_eq!(requested,"5", "budget-sized FAK receipts retain their request unit");
     let reserved: String = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id=1")
         .fetch_one(&f.pool)
         .await

@@ -139,14 +139,19 @@ pub(crate) async fn account_confirmed_owned(
         }
         // Remaining quantity is not inferred from a FAK member. The explicit
         // nonterminal accounting mode retains all unproven order obligations.
-        let remaining = if envelope.order_type == "GTD" {
-            size - quantity
+        let receipt = if envelope.order_type == "FAK" {
+            let (maker, taker) = if envelope.side == "BUY" {
+                (principal, quantity)
+            } else {
+                (quantity, principal)
+            };
+            crate::venue::intl_clob_exec::receipt_from_submitted_envelope(&envelope, maker, taker)?
         } else {
-            Decimal::ZERO
-        };
-        let receipt = crate::venue::OrderReceipt::new(size, size, quantity, remaining)
-            .and_then(|r| r.with_executed_principal(principal))
-            .map_err(|e| e.to_string())?;
+            crate::venue::OrderReceipt::new(size, size, quantity, size - quantity)
+                .map_err(|e| e.to_string())?
+        }
+        .with_executed_principal(principal)
+        .map_err(|e| e.to_string())?;
         super::super::execute::record_confirmed_receipt(&mut tx, intent, attempt, &receipt, false)
             .await
             .map_err(|e| e.to_string())?;
