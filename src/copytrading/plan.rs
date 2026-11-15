@@ -417,7 +417,7 @@ async fn evaluate_event(
         "SELECT max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
                 tick_size, min_price, max_price, max_order_notional, max_order_shares, balance_within_market, min_leader_trade_size, \
                 price_tolerance_abs, allow_repeated_market_direction, size_ratio, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json, gtd_expiry_mode, gtd_duration_seconds, \
-                (SELECT execution_strategy FROM accounts WHERE id=?2) AS execution_strategy \
+                COALESCE(execution_strategy, (SELECT execution_strategy FROM accounts WHERE id=?2)) AS execution_strategy \
          FROM leader_policy WHERE leader_id = ?1",
     )
     .bind(event.leader_id)
@@ -534,7 +534,7 @@ pub struct PolicySnapshot {
     #[sqlx(skip)]
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub selected_buy_tier: Option<super::notional_tiers::SelectedBuyTier>,
-    /// Account strategy version captured when the intent was planned. None
+    /// Effective Leader override or account strategy captured at planning. None
     /// retains the historical per-leader BUY-only maker setting.
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub execution_strategy: Option<String>,
@@ -795,6 +795,41 @@ mod tests {
             .unwrap()
             .as_nanos() as u64;
         nanos.wrapping_add(COUNTER.fetch_add(1, Ordering::Relaxed))
+    }
+
+    #[tokio::test]
+    async fn leader_strategy_override_is_scoped_inherited_and_frozen_for_both_sides() {
+        let db = TestDb::new().await;
+        seed_account_and_leader(&db).await;
+        seed_two_leaders_with_repeat_policy(&db, true, true).await;
+        sqlx::query("UPDATE accounts SET execution_strategy='post_only_gtd_v1'").execute(&*db).await.unwrap();
+        sqlx::query("UPDATE leader_policy SET execution_strategy='fak_first_v1',maker_only=1 WHERE leader_id=2").execute(&*db).await.unwrap();
+        for (generation, expected) in [
+            (0, ["post_only_gtd_v1", "fak_first_v1"]),
+            (1, ["fak_first_v1", "post_only_gtd_v1"]),
+            (2, ["fak_first_v1", "fak_first_v1"]),
+        ] {
+            if generation == 1 {
+                sqlx::query("UPDATE accounts SET execution_strategy='fak_first_v1'").execute(&*db).await.unwrap();
+                sqlx::query("UPDATE leader_policy SET execution_strategy='post_only_gtd_v1' WHERE leader_id=2").execute(&*db).await.unwrap();
+            } else if generation == 2 {
+                sqlx::query("UPDATE leader_policy SET execution_strategy=NULL WHERE leader_id=2").execute(&*db).await.unwrap();
+            }
+            for leader_id in [1i64, 2] {
+                for side in ["BUY", "SELL"] {
+                    let id = insert_event(&db, "5", &chrono::Utc::now().to_rfc3339()).await;
+                    sqlx::query("UPDATE leader_events SET leader_id=?,side=? WHERE id=?")
+                        .bind(leader_id).bind(side).bind(id).execute(&*db).await.unwrap();
+                    plan_next_batch(&db, 1).await.unwrap();
+                    let raw: String = sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE event_id=?")
+                        .bind(id).fetch_one(&*db).await.unwrap();
+                    let policy: PolicySnapshot = serde_json::from_str(&raw).unwrap();
+                    assert_eq!(policy.execution_strategy.as_deref(), Some(expected[(leader_id-1) as usize]));
+                }
+            }
+        }
+        let old: String = sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents ORDER BY id LIMIT 1").fetch_one(&*db).await.unwrap();
+        assert_eq!(serde_json::from_str::<PolicySnapshot>(&old).unwrap().execution_strategy.as_deref(), Some("post_only_gtd_v1"));
     }
 
     #[tokio::test]
