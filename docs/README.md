@@ -15,6 +15,7 @@ Start with [`@AGENTS.md` · polycopy-engine：代理工作指南](../AGENTS.md#p
 | Leader 挂单期限 | [`@docs/LEADER_ORDER_EXPIRY.md` · 按 Leader 配置挂单期限](LEADER_ORDER_EXPIRY.md#按-leader-配置挂单期限) | 固定 200 秒或至市场结束、GTD 期限和恢复 |
 | Leader 金额分档（已部署、未启用） | [`@docs/LEADER_NOTIONAL_TIERS.md` · 按 Leader 成交金额分档的跟单配置](LEADER_NOTIONAL_TIERS.md#按-leader-成交金额分档的跟单配置) | 47.238.228.42 的金额分布、混合档位配置及部署状态；现有配置不变 |
 | 市场名额与 GTD 可用性 | [`@docs/MARKET_ENTRY_LIFECYCLE.md` · 市场入场名额与 GTD 可用性](MARKET_ENTRY_LIFECYCLE.md#市场入场名额与-gtd-可用性) | 无成交释放、BUY/SELL 分离及缓存最小量预判 |
+| 交易证据与执行链路重规划 | [交易证据与执行链路重规划](TRADE_EVIDENCE_PLAN.md) | 已确认 ADR、全链路审计、证据合同、taker delay/GTD 时效建议与待实施步骤 |
 | Execution feedback | [`@docs/EXECUTION_FEEDBACK.md` · 执行回报与结算落盘（EXEC-09）](EXECUTION_FEEDBACK.md#执行回报与结算落盘exec-09) | A/B 状态与事务、C 认证回报与补查、D 零成交续接与等待、E 派发与并发、双单计时、飞书待结算通知 |
 | 离线延迟压测 | [`@docs/EXECUTION_LATENCY_BENCHMARK.md` · 测量范围](EXECUTION_LATENCY_BENCHMARK.md#测量范围) | EXEC-09 F 的模拟网络矩阵、预热、计时口径与结果 |
 | Shared funds and strategy versions | [`@docs/SHARED_FUNDING.md` · Shared funding module](SHARED_FUNDING.md#shared-funding-module) | Module contract, evidence requirements and deferred activation |

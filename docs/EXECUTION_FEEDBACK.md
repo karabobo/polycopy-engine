@@ -1,5 +1,7 @@
 # 执行回报与结算落盘（EXEC-09）
 
+2026-11-16 新决定与待实施方案见 [ADR 0003](adr/0003-venue-cash-authority-for-latency.md#2026-11-16-补充决定交易所证据优先不自动走链上核对) 和 [交易证据与执行链路重规划](TRADE_EVIDENCE_PLAN.md)。下文描述现有实现；其中自动链上恢复和 DELAYED 通知归类尚未按新方案整改。
+
 ## 本轮实现范围
 
 阶段 A、B、C、D、E、F 在 `codex/execution-feedback-pipeline` 实现，尚未部署。完整路径与后续阶段见 `@specs/REFACTOR_LATEST.md` — “实施路径”。保留 FAK → GTD、当前资金模式、执行通道数及 Leader 配置。

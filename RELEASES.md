@@ -19,6 +19,17 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 阿里云菲律宾部署 `c638296`（9807 确认 FAK 成交结算修复）— 2026-11-16 03:49 CST
+
+- 用户要求排查并修复 attempt 31/32 已 Confirmed、尚未入账的问题。部署 `codex/fix-fak-confirmed-settlement` 的 `c638296faa6f097ca7fac20f99c1decfb6e44ad6`，基于当前生产 `0d75884` 与其部署记录提交，未合并 main。
+- 实际复现：第一笔查询 `original_size=6.9444`、成交 `6.944442`，第二笔为 `10.204`／`10.204082`；严格回执均拒绝为 `invalid delayed FAK order quantities`。取消 FAK BUY 的错误份数上限，沿用原 BUY 回执契约与精确成交总量校验，SELL 请求份数上限保留。两笔交易所 Confirmed，两个独立链上节点分别核实本金 `4.999998` 与 `5` USDC、份数 `6.944442` 与 `10.204082`。
+- 一并修复逐笔成交本金精度：按 6 位 USDC 还原价格×份数，避免不足一个原子单位的展示尾数使已确认成交与链上转账不相等；终态订单查询和原链上恢复使用同一规则。未增加迁移、依赖、SDK 修改或交易关键路径网络调用；只读 `dump-trades` 额外报告严格 FAK 回执结果。
+- 测试：两项实际故障均先红后绿，FAK 相关 16 项通过；完整 Rust 命令中 1118 通过、1 个原有暂停预热测试出现 SQLite PoolTimedOut，重跑其整个 40 项套件通过，继续运行被中止的两个套件 21 项通过（唯一测试合计 1140 项通过，1 个原有性能测试保持忽略）。严格 Clippy、文档检查与文档测试 11 项通过；全仓 fmt 检查仍有原有格式差异，未批量修改无关文件。
+- 本地 Linux 构建、glibc 兼容检查及 13 个程序 SHA256 通过；服务器复核及 `lock_probe` 通过。03:48 行政暂停并自然退出，在账本引擎锁内切换版本，03:49 核验新进程资金缓存后显式恢复。配置、调度、Leader 策略及既有签名订单保留；没有重下这两笔订单。
+- 备份与核验材料：`/var/lib/polycopy-engine/fak-settlement-20261115T194330Z/`，含 `before-fix.sqlite`、`before-pause.sqlite`、`before-switch.sqlite`、`before-resume.sqlite`、配置归档和部署状态；数据库完整性检查通过。
+- 部署后两笔原订单的精确查询已返回 404，仍走旧“完整成交历史 + 成熟链上窗口”恢复：attempt 32 于 03:53:22、31 于 03:53:47 结算。累计入账及对应仓位分别为 `10.204082`、`6.944442`，每笔恰好一份原签名订单、一条 settlement 事件；意图 completed，结算状态 confirmed，未重下单、未生成后备 GTD。配置、账户、调度、旧策略快照与签名信封指纹均保留，完整性检查通过；引擎与通知 active，重启 0、无熔断/待对账事项。
+- 用户随后明确要求“任何情况下不优先走链上核对”，已补入 ADR 0003，并要求先做全链路审计与重规划。上述已发生的旧恢复是本次整改动因；`c638296` 尚未移除自动链上依赖。待实施方案见 [交易证据与执行链路重规划](docs/TRADE_EVIDENCE_PLAN.md)，不把文档决定误报为已部署行为。运行状态见 `@docs/OPERATIONS.md` — “服务器与命令目标”。
+
 ## 阿里云菲律宾部署 `0d75884`（按 Leader 设置执行方式，9807 改 FAK 优先）— 2026-11-16 03:18 CST
 
 - 按用户要求部署分支 `codex/leader-execution-strategy` 的提交 `0d75884cf6659b3799a18474b2b31c3777923b23`，以当时生产 `158912f` 为基线；未合并 main，未引入后续其他执行方式变更。旧本地工作区及未提交内容保留。

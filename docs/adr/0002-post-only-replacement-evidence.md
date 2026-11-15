@@ -2,6 +2,8 @@
 
 Status: accepted by the owner, 2026-10-25. Implementation is not deployment authorization.
 
+2026-11-16：下文旧链上资金覆盖依赖已由 [ADR 0003 的补充决定](0003-venue-cash-authority-for-latency.md#2026-11-16-补充决定交易所证据优先不自动走链上核对) 取代；精确撤单、总目标、价格及预算约束保留。实现差异见 [重规划](../TRADE_EVIDENCE_PLAN.md)。
+
 For direct post-only orders, an authenticated cancellation acknowledgement naming
 exactly the signed order, followed by a fresh query of that same order showing
 terminal status and its final cumulative matched quantity, may authorize a new
