@@ -208,7 +208,9 @@ While the decision deadline is open, each evaluation of a resting order logs
 one `reprice_eval` line: old price, replacements used, the quote's best bid and
 ask, the candidate price and the outcome (`cancel_requested` or
 `skip:<reason>`, e.g. `min interval`, `no improvement`, `book stale`,
-`replacement funds`). Nothing is logged after the deadline, and the log never
+`replacement funds`). Admission failures name the check: `supervisor admission
+closed`, `fuse open`, `not enrolled in shared funding` (an account on the
+venue-cash mode never reprices) or `funding gate not ready`. Nothing is logged after the deadline, and the log never
 changes a decision.
 
 The protocol persists `cancel_pending` before requesting exact-order cancellation.
