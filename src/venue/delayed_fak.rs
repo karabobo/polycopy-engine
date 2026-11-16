@@ -31,7 +31,12 @@ pub(super) fn settled_receipt(
     if expected.len() != order.associate_trades.len() || expected.contains("") {
         return Err("invalid delayed FAK trade associations".into());
     }
-    if order.original_size < Decimal::ZERO || order.size_matched > order.original_size {
+    // BUY FAK original_size is rounded by the venue and is not a cap on
+    // received shares. Use the exact confirmed trade total below, as the BUY
+    // receipt contract does; SELL quantities remain bounded by requested shares.
+    if order.original_size < Decimal::ZERO
+        || (envelope.side == "SELL" && order.size_matched > order.original_size)
+    {
         return Err("invalid delayed FAK order quantities".into());
     }
     if order.size_matched == Decimal::ZERO {
@@ -87,7 +92,10 @@ pub(super) fn settled_receipt(
             return Ok(None);
         }
         qty += trade.size;
-        principal += trade.size * trade.price;
+        // Venue trade prices can be derived from six-decimal transfers. Restore
+        // each transfer's collateral precision before comparing or booking it.
+        principal += (trade.size * trade.price)
+            .round_dp_with_strategy(6, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
     }
     if seen.keys().copied().collect::<HashSet<_>>() != expected || qty != order.size_matched {
         return Ok(None);
@@ -151,30 +159,14 @@ pub(super) fn confirmed_history(
             .checked_add(
                 t.size
                     .checked_mul(t.price)
-                    .ok_or("fill principal overflow")?,
+                    .ok_or("fill principal overflow")?
+                    .round_dp_with_strategy(6, rust_decimal::RoundingStrategy::MidpointAwayFromZero),
             )
             .ok_or("fill principal overflow")?;
     }
     Ok((!seen.is_empty()).then_some((qty, principal)))
 }
 
-pub(super) fn corroborated_receipt(
-    envelope: &PreparedOrderEnvelope,
-    qty: Decimal,
-    principal: Decimal,
-    chain_qty: Decimal,
-    chain_principal: Decimal,
-) -> Result<OrderReceipt, String> {
-    if envelope.side != "BUY"
-        || qty <= Decimal::ZERO
-        || principal <= Decimal::ZERO
-        || qty != chain_qty
-        || principal != chain_principal
-    {
-        return Err("authenticated and chain fill totals disagree".into());
-    }
-    receipt_from_submitted_envelope(envelope, principal, qty)
-}
 
 /// Query failures do not suppress the independent complete-history read.
 pub(super) async fn recover<O, H, P, F>(
@@ -212,72 +204,6 @@ where
     prove(confirmed_history(envelope, &trades)?, settled)
         .await
         .map(Some)
-}
-
-pub(super) async fn recover_chain(
-    envelope: &PreparedOrderEnvelope,
-    submitted: chrono::DateTime<chrono::Utc>,
-    settled: chrono::DateTime<chrono::Utc>,
-    history: Option<(Decimal, Decimal)>,
-    rpc: &super::gtd_chain_evidence::Rpc,
-    maker: &str,
-) -> Result<OrderReceipt, String> {
-    use super::gtd_chain_evidence::{FillScanRequest, ScanRequest};
-    let after = submitted
-        .checked_sub_signed(chrono::Duration::seconds(1))
-        .ok_or("invalid submission time")?;
-    let first = rpc
-        .first_block_at(
-            after
-                .timestamp()
-                .try_into()
-                .map_err(|_| "invalid submission timestamp")?,
-        )
-        .await?;
-    let end = u64::try_from(settled.timestamp())
-        .map_err(|_| "invalid settlement timestamp")?
-        .checked_add(u64::from(settled.timestamp_subsec_nanos() != 0))
-        .ok_or("settlement timestamp overflow")?;
-    let last = rpc.first_block_at(end).await?;
-    let receipt = match history {
-        Some((qty, principal)) => {
-            if envelope.side != "BUY" {
-                return Err("delayed SELL requires terminal venue evidence".into());
-            }
-            let proof = rpc
-                .prove_fills(FillScanRequest {
-                    order_hash: &envelope.expected_taker_order_id,
-                    maker,
-                    token: &envelope.token_id,
-                    start: first,
-                    end: last,
-                    submitted,
-                    settled,
-                    limit_price: Decimal::from_str(&envelope.price)
-                        .map_err(|_| "invalid signed limit")?,
-                })
-                .await?;
-            corroborated_receipt(envelope, qty, principal, proof.shares(), proof.usdc())?
-        }
-        None => {
-            rpc.prove_zero(ScanRequest {
-                order_hash: &envelope.expected_taker_order_id,
-                maker,
-                token: &envelope.token_id,
-                start: first,
-                end: last,
-                submitted,
-                settled,
-            })
-            .await?;
-            receipt_from_submitted_envelope(envelope, Decimal::ZERO, Decimal::ZERO)?
-        }
-    };
-    // A mature absence window is not a maximum venue settlement time. Any
-    // later (including unfinalized) fill vetoes release until histories agree.
-    rpc.require_no_later_fills(&envelope.expected_taker_order_id, last)
-        .await?;
-    Ok(receipt)
 }
 
 #[cfg(test)]
@@ -339,7 +265,7 @@ mod tests {
                     let receipt = if mode == "proof-error" {
                         Err("RPC evidence unavailable".into())
                     } else if let Some((q, p)) = totals {
-                        corroborated_receipt(&e, q, p, q, p)
+                        receipt_from_submitted_envelope(&e, p, q)
                     } else {
                         receipt_from_submitted_envelope(&e, Decimal::ZERO, Decimal::ZERO)
                     };
@@ -364,131 +290,6 @@ mod tests {
         }
     }
 
-    struct RecoveryRpc {
-        mode: &'static str,
-    }
-    #[async_trait::async_trait]
-    impl super::super::gtd_chain_evidence::RpcTransport for RecoveryRpc {
-        async fn call(
-            &self,
-            url: &str,
-            method: &str,
-            params: serde_json::Value,
-        ) -> Result<serde_json::Value, String> {
-            use super::super::gtd_chain_evidence::TOPIC;
-            use serde_json::json;
-            let value = match method {
-                "eth_blockNumber" => json!(if self.mode == "immature" {
-                    "0x12c"
-                } else {
-                    "0x1f4"
-                }),
-                "eth_getBlockByNumber" => {
-                    let n = u64::from_str_radix(
-                        params[0].as_str().unwrap().trim_start_matches("0x"),
-                        16,
-                    )
-                    .unwrap();
-                    json!({"number":format!("0x{n:x}"),"timestamp":format!("0x{:x}",n*10),"hash":format!("0x{}","a".repeat(64))})
-                }
-                "eth_getLogs" => {
-                    if self.mode == "rpc-error" && url == "https://rpc-b" {
-                        return Err("read failed".into());
-                    }
-                    if self.mode == "timeout" {
-                        return std::future::pending().await;
-                    }
-                    let from = u64::from_str_radix(
-                        params[0]["fromBlock"]
-                            .as_str()
-                            .unwrap()
-                            .trim_start_matches("0x"),
-                        16,
-                    )
-                    .unwrap();
-                    let to = u64::from_str_radix(
-                        params[0]["toBlock"]
-                            .as_str()
-                            .unwrap()
-                            .trim_start_matches("0x"),
-                        16,
-                    )
-                    .unwrap();
-                    let control = params[0]["topics"].as_array().unwrap().len() == 1;
-                    let block = if self.mode == "late-finalized" {
-                        200
-                    } else {
-                        450
-                    };
-                    let late = matches!(self.mode, "late-finalized" | "late-unfinalized")
-                        && from <= block
-                        && block <= to;
-                    if control || late {
-                        json!([{"removed":false,"address":params[0]["address"],"blockNumber":format!("0x{:x}",if late{block}else{from}),
-                        "blockHash":format!("0x{}","a".repeat(64)),"transactionHash":format!("0x{}","b".repeat(64)),"logIndex":"0x0",
-                        "topics":[TOPIC,format!("0x{}",if late {"c"} else {"d"}.repeat(64))],"data":"0x"}])
-                    } else {
-                        json!([])
-                    }
-                }
-                _ => panic!("unexpected method"),
-            };
-            Ok(json!({"jsonrpc":"2.0","id":1,"result":value}))
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn delayed_fak_production_chain_path_requires_maturity_complete_rpc_and_empty_later_tail()
-    {
-        for mode in [
-            "zero",
-            "immature",
-            "rpc-error",
-            "late-finalized",
-            "late-unfinalized",
-            "timeout",
-        ] {
-            let (mut e, _, _) = fixture();
-            e.expected_taker_order_id = format!("0x{}", "c".repeat(64));
-            let rpc = super::super::gtd_chain_evidence::Rpc {
-                transport: std::sync::Arc::new(RecoveryRpc { mode }),
-                endpoints: vec!["https://rpc-a".into(), "https://rpc-b".into()],
-            };
-            let submitted = chrono::DateTime::from_timestamp(100, 0).unwrap();
-            let settled = submitted + chrono::Duration::minutes(30);
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(120),
-                recover(
-                    &e,
-                    submitted,
-                    settled + chrono::Duration::minutes(5),
-                    std::future::ready(Err("404".into())),
-                    std::future::ready(Ok(vec![])),
-                    |history, end| {
-                        recover_chain(
-                            &e,
-                            submitted,
-                            end,
-                            history,
-                            &rpc,
-                            "0x1111111111111111111111111111111111111111",
-                        )
-                    },
-                ),
-            )
-            .await;
-            if mode == "zero" {
-                assert_eq!(
-                    result.unwrap().unwrap().unwrap().filled_qty(),
-                    Decimal::ZERO
-                );
-            } else if mode == "timeout" {
-                assert!(result.is_err());
-            } else {
-                assert!(result.unwrap().is_err(), "{mode}");
-            }
-        }
-    }
 
     fn fixture() -> (PreparedOrderEnvelope, OpenOrderResponse, Vec<AccountTrade>) {
         let e = PreparedOrderEnvelope {
@@ -550,6 +351,56 @@ mod tests {
         o.status = polymarket_client_sdk_v2::clob::types::OrderStatusType::Live;
         assert!(settled_receipt(&e, &o, &t).unwrap().is_none());
     }
+    #[test]
+    fn delayed_fak_buy_settles_confirmed_shares_above_rounded_original_size() {
+        for (original, matched, limit, price) in [
+            ("6.9444", "6.944442", "0.724", "0.72"),
+            ("10.204", "10.204082", "0.494", "0.49"),
+        ] {
+            for exact_shares in [false, true] {
+                let (mut envelope, mut order, mut trades) = fixture();
+                envelope.price = limit.into();
+                envelope.size = original.into();
+                envelope.buy_budget_usdc = Some("5".into());
+                envelope.buy_shares_exact = exact_shares;
+                order.original_size = original.parse().unwrap();
+                order.size_matched = matched.parse().unwrap();
+                order.price = price.parse().unwrap();
+                order.associate_trades = vec!["a".into()];
+                trades.truncate(1);
+                trades[0].size = matched.parse().unwrap();
+                trades[0].price = price.parse().unwrap();
+                let receipt = settled_receipt(&envelope, &order, &trades)
+                    .expect("confirmed BUY fills must not be capped by rounded original_size")
+                    .expect("complete confirmed trade must settle");
+                assert_eq!(receipt.filled_qty(), order.size_matched);
+                let principal = (trades[0].size * trades[0].price)
+                    .round_dp_with_strategy(6, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+                assert_eq!(receipt.executed_principal(), Some(principal));
+                let recovered = confirmed_history(&envelope, &trades).unwrap().unwrap();
+                assert_eq!(recovered, (order.size_matched, principal));
+                assert_eq!(receipt.remaining_qty(), Decimal::ZERO);
+                // The relaxed BUY bound must not accept an incomplete trade total.
+                trades[0].size -= Decimal::new(1, 6);
+                assert!(settled_receipt(&envelope, &order, &trades).unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_fak_sell_rejects_shares_above_original_size() {
+        let (mut envelope, mut order, mut trades) = fixture();
+        envelope.side = "SELL".into();
+        envelope.buy_budget_usdc = None;
+        envelope.buy_shares_exact = false;
+        order.side = polymarket_client_sdk_v2::clob::types::Side::Sell;
+        order.original_size = Decimal::new(19999, 4);
+        for trade in &mut trades {
+            trade.side = AccountTradeSide::Sell;
+        }
+        assert!(settled_receipt(&envelope, &order, &trades).is_err());
+    }
+
     #[test]
     fn delayed_fak_rejects_identity_price_and_duplicate_conflicts() {
         let (e, o, t) = fixture();
@@ -649,15 +500,11 @@ mod tests {
         assert!(settled_receipt(&e, &o, &t).unwrap().is_none());
     }
     #[test]
-    fn missing_order_recovery_requires_confirmed_history_and_equal_chain_totals() {
+    fn missing_order_recovery_requires_confirmed_history() {
         let (e, _, mut trades) = fixture();
         let (q, p) = confirmed_history(&e, &trades).unwrap().unwrap();
-        assert_eq!(
-            corroborated_receipt(&e, q, p, q, p).unwrap().filled_qty(),
-            q
-        );
-        assert!(corroborated_receipt(&e, q, p, q + Decimal::ONE, p).is_err());
-        assert!(corroborated_receipt(&e, q, p, q, p + Decimal::ONE).is_err());
+        assert_eq!(q, Decimal::from(2));
+        assert!(p > Decimal::ZERO);
         assert!(confirmed_history(&e, &[]).unwrap().is_none());
         for state in [
             AccountTradeStatus::Matched,

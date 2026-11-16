@@ -61,6 +61,17 @@ pub(crate) async fn fetch<E: CopyExecution>(
     let submitted = submitted
         .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
         .map(|s| s.with_timezone(&Utc));
+    // Authenticated user-channel terminal first: it needs no venue request.
+    if let Some(receipt) = super::super::user_feedback::fak_ws_terminal(pool, attempt.id)
+        .await
+        .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?
+    {
+        return Ok(Some(FakFetch {
+            intent_id,
+            attempt_id: attempt.id,
+            observation: Ok(Some(receipt)),
+        }));
+    }
     let mature =
         submitted.is_some_and(|s| now.signed_duration_since(s) >= chrono::Duration::minutes(30));
     let observation = match submitted {
@@ -84,10 +95,10 @@ pub(crate) async fn apply(
     fetched: FakFetch,
     now: DateTime<Utc>,
 ) -> Result<OrchestrateOutcome, OrchestrateError> {
+    // Another intent's open case isolates this token. This read-only poll
+    // waits; it neither applies evidence nor latches the account fuse.
     if token_has_open_reconciliation_lock(pool, fetched.intent_id).await? {
-        return Ok(OrchestrateOutcome::Blocked(
-            "account/token needs reconciliation",
-        ));
+        return Ok(OrchestrateOutcome::Resting);
     }
     let Some(attempt) = load_latest_attempt(pool, fetched.intent_id).await? else {
         return Ok(OrchestrateOutcome::NotClaimed);
@@ -113,7 +124,10 @@ pub(crate) async fn apply(
         .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e.to_string())))?;
     if let Ok(Some(receipt)) = fetched.observation {
         match continuation::record_zero(pool, fetched.intent_id, attempt.id, &receipt, now).await {
-            Ok(Some(outcome)) => return Ok(outcome),
+            Ok(Some(outcome)) => {
+                resolve_isolation(pool, attempt.id).await?;
+                return Ok(outcome);
+            }
             Err(ExecuteError::SettlementPending) => {
                 return settlement_wait(
                     pool,
@@ -140,6 +154,7 @@ pub(crate) async fn apply(
             }
             result => result?,
         }
+        resolve_isolation(pool, attempt.id).await?;
         return Ok(OrchestrateOutcome::Filled {
             filled_qty: receipt.filled_qty(),
         });
@@ -169,15 +184,17 @@ async fn settlement_wait(
     if within_wait {
         return Ok(OrchestrateOutcome::Resting);
     }
-    open_reconciliation_case(
-        pool,
-        intent,
-        Some(attempt),
-        "unknown_submission",
-        "accepted FAK has no confirmed terminal receipt after settlement wait",
-    )
-    .await?;
-    Ok(OrchestrateOutcome::NeedsReconcile(
-        "delayed FAK settlement unresolved",
-    ))
+    // No venue terminal yet. Isolate only this account/token: the open case
+    // blocks new work on the token and stays visible, while this intent keeps
+    // its reservation, confirmed accounting and its own polling. The account
+    // keeps trading other markets; the case resolves itself when terminal
+    // venue evidence arrives. Never infer zero fill from 404 or a timer.
+    isolate_token(pool, intent, attempt, ISOLATION_DETAIL).await?;
+    Ok(OrchestrateOutcome::Resting)
 }
+
+/// Exact FAK isolation case shape; `assert_startup_clear`/`resume` exempt
+/// only this shape on an accepted FAK (EXEC-17).
+pub(crate) const ISOLATION_CASE: &str = "unknown_submission";
+pub(crate) const ISOLATION_DETAIL: &str =
+    "accepted FAK has no venue terminal evidence after settlement wait; token isolated";

@@ -19,6 +19,56 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 阿里云菲律宾部署 `d997231`（GTD 查单 404 认交易所终态 / 只隔离代币）— 2026-11-16 11:06 CST
+
+- 按用户授权，把 `codex/fak-delayed-terminal` 的 `9a0583a`（EVIDENCE-02 GTD）合入 PR #70 分支 `codex/delayed-plus-kickoff`，得到 `d997231161983d754bc42624ae2098667379ccdb`，PR #70 三项 CI 通过；未合并 main。原生产为 `790fdb8`。
+- 行为：GTD 查单失败时先读认证用户通道的精确订单 CANCELLATION（`size_matched` 等于已确认成员合计），按原 GTD 终态事务结单或零成交释放；到期加 5 分钟仍无终态只隔离该 token，缺少/无法解析到期时间仍升级对账。同 token 其他只读 GTD 轮询遇隔离只等待。EXEC-17 的启动/`resume` 豁免扩展为精确的（FAK 说明 + 已受理 FAK）或（GTD 说明 + 已受理 GTD），其他事项照旧阻断。新增 `persistent_control requeue-gtd-ws-terminal <attempt-id>`。起因：05:33 CST intent 158 在已收到 `matched=0` 取消回报后仍因查单 404 熔断（另一会话已于 05:42 以链上工具结案）。
+- 验证：合并后完整 Rust 测试 1163 通过、0 失败、1 项原有性能测试忽略；Clippy（-D warnings）与文档检查通过。PR #70 上一次 CI 失败的 `funding_evidence::historical_zero_covers_a_long_order_lifetime_with_complete_controls` 依赖当前时间，本次 CI 与本地均通过，非本次改动。
+- 本地 Linux 构建、13 个产物 SHA256、上传与 `lock_probe` 通过。无迁移、无依赖/SDK 改动、无新增关键路径网络调用；schema 46。
+- 备份目录 `/var/lib/polycopy-engine/deploy-d997231-20261116T030500Z/`：`before-pause`、`before-switch`、`before-resume` 三份（完整性 ok）与公共配置归档（不含凭证）。11:05 暂停、引擎自然退出后切换 `current=d997231`、`previous=790fdb8`，以暂停状态预热现金缓存后 11:06 `resume`。
+- 核验：PID 1860801 运行 `d997231` 产物、重启 0；`running-allowed`，熔断 0；通知服务 active；恢复后 90 秒内无熔断、无用户通道身份拒收。case 7/8/9（intent 159/160/165 的 FAK 隔离）仍开放且按 EXEC-17 豁免，只隔离各自 token。GTD 新路径尚无生产自然样本验证。服务器上另有未启用的 `releases/2d95ea0…`（已运行过）与 `releases/9a0583a…`（仅上传，未运行）目录。
+
+## 阿里云菲律宾部署 `790fdb8`（隔离事项不阻断启动）及 intent 158 恢复 — 2026-11-16 10:33 CST
+
+- 05:32 前另一会话已在本机部署用户分支 `codex/fak-delayed-terminal` 的 `2d95ea03579546eb8ac2e3d2765b23aea5c48ed5`（延迟 FAK 终态仅隔离 token、移除链上恢复）；本条补记其运行事实，未合并 main。
+- intent 158（attempt 47）为开赛撤单 GTD 熔断，与 02:21 条目同因（`2d95ea0` 未含 EXEC-14）。备份 `…-20261115T213819Z-pre-reconcile-gtd-158.sqlite` 后，`reconcile-uncertain 47` 开 case 6，副本演练差异核对无误，生产 `reconcile-gtd-chain-no-fill 47` 原子关闭 case 5/6 并释放预留；05:38 恢复交易。
+- 06:01 按用户授权部署 `codex/delayed-plus-kickoff` 的 `d0f6654`（合并 main 的 EXEC-14 + EXEC-16 审查修复；PR #70，CI 通过）。备份 `…-20261115T220117Z-pre-deploy-d0f6654.sqlite`，暂停退出后持引擎锁切换。启动以退出码 23 失败：`2d95ea0` 在 05:42 为延迟 FAK attempt 48/49/52（intent 159/160/165）开立的隔离事项 case 7/8/9 被启动检查视为未结恢复状态，`resume` 同样拒绝。回滚 `2d95ea0` 同样受阻，引擎 06:01–10:32 停止且暂停。
+- 修复 EXEC-17（`790fdb8`）：`assert_startup_clear` 与 `resume` 精确豁免仍为已受理 FAK、意图 `in_progress`、为该意图最新尝试的隔离事项（类型与说明完全一致）；其他事项、`submitting`/`uncertain` 尝试仍阻断。回归测试覆盖各变体，并捕获到 NULL 说明经三值逻辑漏过的问题（改用 `IS` 比较）。完整 Rust 测试 1161 通过、0 失败，严格 Clippy 通过，PR #70 CI 三项通过。上线前以只读 SQL 在生产账本核对：新规则下阻断事项为空，仅豁免 case 7/8/9。
+- 本地 Linux 构建、13 个产物 SHA256、上传与 `lock_probe` 通过。无迁移、无依赖/SDK 改动、无新增关键路径网络调用；schema 46。备份 `…-20261116T023156Z-pre-deploy-790fdb8.sqlite`（完整性 ok），持引擎锁切换 `current=790fdb8`，保留 `previous=2d95ea0`（最后一个实际运行的版本）。
+- 核验：PID 1856012 运行 `790fdb8` 产物、重启 0；10:33 显式 `resume`，状态 `running-allowed`；活动 WS 有数据、通知服务 active。case 7/8/9 仍开放，仅隔离各自 token，三个意图继续本地轮询（交易所查询按 60 秒节流）；attempt 52 已确认 5.434775 份已入账，48/49 无用户通道回报，待交易所终态证据自动结案。
+
+## 阿里云菲律宾部署 `a1963d2`（CONFIRMED 回报直接入账）— 2026-11-16 04:39 CST
+
+- 按用户授权部署 `codex/fix-fak-confirmed-settlement` 的 `a1963d2aaa7f8879699dbbdd9bc3885f3be2da5c`（实现提交 `97f0b80`，FAK 本金单位校验补充 `a1963d2`）；未合并 main。原生产为 `c638296`。
+- 有效认证 CONFIRMED 成员直接复用回执事务，原子更新持仓、累计入账和现金支出，不等待订单查询、成交历史或链上。分笔/重复回报与后续 REST 回执只追加新确认数量和金额。FAK 本金单位沿用原回执构造器；SELL 扣除实际确认份数；GTD 已确认部分入账而余单继续挂单。
+- 整单结束与成员入账分离：保留未知余量、原预算和资金义务，原有终态补查继续运行。只读轮询可因新回报被打断以释放所有权；真实提交和撤单不会被打断。未实现 EVIDENCE-01 其余规划（包括自动链上恢复退出、3 秒续接语义和通知改版），没有把这些规划宣称上线。
+- 验证：回归先失败后通过；最终完整 Rust 测试 1146 通过、0 失败、1 项原有性能测试忽略。覆盖重复/分笔、SELL/GTD、冲突、事务故障回滚、查询额度耗尽和慢 REST 中断；全目标全功能 Clippy 通过。文档检查及 11 项文档测试通过。全仓 `cargo fmt --check` 仍有既存格式差异（从 `src/bin/book_sampler.rs` 开始），未扩大为全仓重排。
+- 本地 Linux 构建、13 个产物 SHA256、上传及 `lock_probe` 通过。无迁移、无 SDK/依赖改动、无新增下单关键路径网络调用；schema 46，账户现金缓存和调度模式不变。
+- 备份与核验目录：`/var/lib/polycopy-engine/confirmed-stream-20261115T203404Z/`，含变更前、暂停前、切换前和恢复前数据库备份、原配置压缩包及操作元数据。暂停排空后持引擎锁切换版本，保留 `previous=c638296`；预热现金缓存后仅解除本次部署暂停。
+- 核验：PID 1809785 运行指定产物、重启 0；通知服务 active、重启 0；认证通道已于 04:39:52 重新连接；熔断 0、未关闭对账事项 0、数据库完整性正常。配置 JSON、公共环境、全部 leader_policy/accounts/execution_schedule/leader_config、既有意图快照与签名信封均与切换前一致。生产新 CONFIRMED 自然样本的入账延迟尚未验证，不以离线结果代替实盘结果。
+
+## 阿里云菲律宾部署 `c638296`（9807 确认 FAK 成交结算修复）— 2026-11-16 03:49 CST
+
+- 用户要求排查并修复 attempt 31/32 已 Confirmed、尚未入账的问题。部署 `codex/fix-fak-confirmed-settlement` 的 `c638296faa6f097ca7fac20f99c1decfb6e44ad6`，基于当前生产 `0d75884` 与其部署记录提交，未合并 main。
+- 实际复现：第一笔查询 `original_size=6.9444`、成交 `6.944442`，第二笔为 `10.204`／`10.204082`；严格回执均拒绝为 `invalid delayed FAK order quantities`。取消 FAK BUY 的错误份数上限，沿用原 BUY 回执契约与精确成交总量校验，SELL 请求份数上限保留。两笔交易所 Confirmed，两个独立链上节点分别核实本金 `4.999998` 与 `5` USDC、份数 `6.944442` 与 `10.204082`。
+- 一并修复逐笔成交本金精度：按 6 位 USDC 还原价格×份数，避免不足一个原子单位的展示尾数使已确认成交与链上转账不相等；终态订单查询和原链上恢复使用同一规则。未增加迁移、依赖、SDK 修改或交易关键路径网络调用；只读 `dump-trades` 额外报告严格 FAK 回执结果。
+- 测试：两项实际故障均先红后绿，FAK 相关 16 项通过；完整 Rust 命令中 1118 通过、1 个原有暂停预热测试出现 SQLite PoolTimedOut，重跑其整个 40 项套件通过，继续运行被中止的两个套件 21 项通过（唯一测试合计 1140 项通过，1 个原有性能测试保持忽略）。严格 Clippy、文档检查与文档测试 11 项通过；全仓 fmt 检查仍有原有格式差异，未批量修改无关文件。
+- 本地 Linux 构建、glibc 兼容检查及 13 个程序 SHA256 通过；服务器复核及 `lock_probe` 通过。03:48 行政暂停并自然退出，在账本引擎锁内切换版本，03:49 核验新进程资金缓存后显式恢复。配置、调度、Leader 策略及既有签名订单保留；没有重下这两笔订单。
+- 备份与核验材料：`/var/lib/polycopy-engine/fak-settlement-20261115T194330Z/`，含 `before-fix.sqlite`、`before-pause.sqlite`、`before-switch.sqlite`、`before-resume.sqlite`、配置归档和部署状态；数据库完整性检查通过。
+- 部署后两笔原订单的精确查询已返回 404，仍走旧“完整成交历史 + 成熟链上窗口”恢复：attempt 32 于 03:53:22、31 于 03:53:47 结算。累计入账及对应仓位分别为 `10.204082`、`6.944442`，每笔恰好一份原签名订单、一条 settlement 事件；意图 completed，结算状态 confirmed，未重下单、未生成后备 GTD。配置、账户、调度、旧策略快照与签名信封指纹均保留，完整性检查通过；引擎与通知 active，重启 0、无熔断/待对账事项。
+- 用户随后明确要求“任何情况下不优先走链上核对”，已补入 ADR 0003，并要求先做全链路审计与重规划。上述已发生的旧恢复是本次整改动因；`c638296` 尚未移除自动链上依赖。待实施方案见 [交易证据与执行链路重规划](docs/TRADE_EVIDENCE_PLAN.md)，不把文档决定误报为已部署行为。运行状态见 `@docs/OPERATIONS.md` — “服务器与命令目标”。
+
+## 阿里云菲律宾部署 `0d75884`（按 Leader 设置执行方式，9807 改 FAK 优先）— 2026-11-16 03:18 CST
+
+- 按用户要求部署分支 `codex/leader-execution-strategy` 的提交 `0d75884cf6659b3799a18474b2b31c3777923b23`，以当时生产 `158912f` 为基线；未合并 main，未引入后续其他执行方式变更。旧本地工作区及未提交内容保留。
+- 迁移 0046 为 `leader_policy` 增加可空 `execution_strategy`。只为 9807 设置 `fak_first_v1`，保留原始其他字段（含旧 `maker_only=true`；明确策略优先）；账户仍为 `post_only_gtd_v1`，leader-new 无覆盖并沿用原配置。新信号冻结有效策略，既有策略快照和签名订单不改。BUY 明确无成交后使用原 GTD 后备流程，有效挂单 140 秒；SELL 使用原 FAK 全可用跟单仓位退出流程。
+- 9807：原代理地址、5 USDC 固定本金档位、绝对容差 0.005、信号与决策窗口 3 秒、重复入场开启、同市场配平关闭全部保留；服务环境、运行时限额、调度、凭证与通知程序未变。没有依赖、SDK 或关键路径网络调用变更；沿用原资金预留和回执结算路径。
+- 验证：配置回归先红后绿；完整 Rust 门禁 1138 项通过（测试本机回环网络需设置 `NO_PROXY`/`no_proxy`）；Clippy 严格检查、默认/ingest 功能编译、文档检查通过。全仓 `cargo fmt --check` 仍报告基线已有格式差异（从 `src/bin/book_sampler.rs` 开始），未批量重排。
+- Linux 本地构建、glibc 2.35 兼容性与 13 个程序 SHA256 校验通过；服务器上传复核与无参数 `lock_probe` 通过。先在账本副本迁移及配置预演，确认只有 leader2 策略变化。
+- 原有两笔 9807 GTD 订单按旧策略正常结束后，于 03:18 执行行政暂停并自然退出；`copy_config_apply` 持引擎锁迁移、应用配置。逐表指纹证明历史交易、持仓、冻结快照、账户及运行时配置原样保留；逐字段核验 leader-new 和 9807 其余策略字段。
+- 操作及配置备份：`/var/lib/polycopy-engine/leader-strategy-20261115T191200Z/`，含 `before-config-units.tar.gz`、`before-pause.sqlite`、`before-apply.sqlite`、`before-resume.sqlite` 和预演/部署核验记录；SQLite 完整性检查通过。未覆盖旧账本或备份。
+- 以暂停状态启动新版本，验证新进程资金缓存新鲜后显式恢复跟单。运行状态核验见 `@docs/OPERATIONS.md` — “服务器与命令目标”。没有发送人为实盘测试单；03:19 收到两条 9807 自然 BUY 信号（intent 118/119），冻结策略均为 `fak_first_v1`、固定本金均为 5 USDC，FAK attempt 31/32 已获交易所受理；最终成交与后备挂单仍待回执验证。
+
 ## 8.220.180.39 开赛撤单 GTD 熔断恢复 — 2026-11-16 02:21 CST
 
 - 停机：intent 101（leader-new 买入）01:10:40 CST 挂 50 份 0.34 的 post-only GTD（签名到期 01:41:40），市场为 Dota 2 Aurora vs DO KONCA 第一局，`game_start_time` 为 01:15:00。开赛时交易所撤单，用户通道 01:15:00 收到撤单回报（成交 0）。01:30 起按订单 ID 查询持续 404；到期加 5 分钟后（01:46:41）开 case 2（`strict_query_failure`）熔断，引擎以退出码 21 退出。持仓不变，17 USDC 预留冻结。

@@ -129,7 +129,11 @@ pub fn strategy_summary(policy: &LivePolicy) -> String {
         ),
         SizingMode::Notional => format!("每次最多 {} USDC", policy.max_order_notional),
     };
-    let placement = if policy.maker_only {
+    let placement = if policy.execution_strategy.as_deref() == Some("post_only_gtd_v1") {
+        "直接挂单(GTD)"
+    } else if policy.execution_strategy.as_deref() == Some("fak_first_v1") {
+        "先吃单(FAK),吃不到再挂单"
+    } else if policy.maker_only {
         "只挂 maker 单(不吃单)"
     } else {
         "先吃单(FAK),吃不到再挂单"
@@ -161,6 +165,15 @@ pub fn leader_field_rows(policy: &LivePolicy) -> Vec<FieldRow> {
     use Effect::{Active, Inactive};
     let mode = sizing_mode(policy);
     let mut rows = Vec::new();
+    rows.push(row(
+        "执行方式",
+        match policy.execution_strategy.as_deref() {
+            Some("fak_first_v1") => "FAK 优先，未成交再挂 GTD",
+            Some("post_only_gtd_v1") => "直接挂单 GTD",
+            _ => "沿用账户设置",
+        },
+        "明确设置时优先于账户执行方式和只挂 maker 单选项", Active,
+    ));
     rows.push(row("挂单期限", if policy.gtd_expiry_mode.as_deref() == Some("market_close") { "至市场结束".to_owned() } else if let Some(seconds) = policy.gtd_duration_seconds { format!("{seconds} 秒") } else { "固定 200 秒".to_owned() }, "用于新 GTD 订单", Effect::Active));
 
     let tiers = policy.buy_notional_tiers_json.as_deref().map(|raw| {
@@ -259,7 +272,7 @@ pub fn leader_field_rows(policy: &LivePolicy) -> Vec<FieldRow> {
         } else {
             "先按市价吃单,吃不到再挂单"
         },
-        Active,
+        if policy.execution_strategy.is_some() { Inactive } else { Active },
     ));
 
     rows.push(match (&policy.maker_floor_below_leader, policy.maker_floor_mode.as_deref()) {
@@ -391,6 +404,7 @@ mod tests {
 
     fn ratio_maker() -> LivePolicy {
         LivePolicy {
+            execution_strategy: None,
             gtd_expiry_mode: None,
             gtd_duration_seconds: None,
             buy_notional_tiers_json: None,

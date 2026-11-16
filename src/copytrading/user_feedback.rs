@@ -1,5 +1,5 @@
-//! Durable authenticated feedback; WS facts trigger strict REST settlement.
-//! Inbox processing never changes balances, lots, market slots or attempt status.
+//! Durable authenticated feedback with direct confirmed-member accounting.
+//! REST repairs gaps and proves whole-order completion independently.
 use super::registry::ExecutionRegistry;
 use crate::venue::{
     execution_contract::{CopyExecution, PreparedOrderEnvelope},
@@ -71,10 +71,24 @@ pub async fn enqueue(pool: &SqlitePool, account: i64, events: &[UserEvent]) -> R
                 EventKind::Order {
                     matched, original, ..
                 } => {
-                    event.price == limit
+                    // A FAK envelope keeps the strategy limit (e.g. 0.755); the
+                    // venue reports the tick-aligned signed price (0.75). The
+                    // exact order hash pins identity, so bound the price as
+                    // trades are bounded. A FAK BUY original_size is rounded and
+                    // is not a cap on received shares (as in delayed_fak).
+                    let fak = envelope.order_type == "FAK";
+                    let price_ok = if !fak {
+                        event.price == limit
+                    } else if event.side == "BUY" {
+                        event.price <= limit
+                    } else {
+                        event.price >= limit
+                    };
+                    price_ok
                         && !matched.is_some_and(|n| n < Decimal::ZERO)
                         && !original.is_some_and(|n| n < Decimal::ZERO)
-                        && !matched.zip(*original).is_some_and(|(a, b)| a > b)
+                        && (fak && event.side == "BUY"
+                            || !matched.zip(*original).is_some_and(|(a, b)| a > b))
                 }
                 EventKind::Trade {
                     trade_id, quantity, ..
@@ -411,6 +425,7 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
             acknowledge(pool, attempt, generation, true).await?;
             return Ok(true);
         }
+        account_confirmed_owned(pool, intent, registry).await?;
         enum Observation {
             Fak(Option<crate::venue::OrderReceipt>),
             Gtd(super::orchestrate::GtdStatusFetch),
@@ -440,7 +455,11 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
             }
         };
         crate::venue::telemetry::checkpoint("user_feedback_query_start");
-        let observation = tokio::time::timeout(Duration::from_secs(5), read).await;
+        let observation = tokio::select! {
+            biased;
+            _ = registry.feedback_changed() => return Ok(true),
+            result = tokio::time::timeout(Duration::from_secs(5), read) => result,
+        };
         crate::venue::telemetry::checkpoint("user_feedback_query_return");
         let observation = match observation {
             Ok(Ok(o)) => o,
@@ -536,6 +555,7 @@ pub fn start(
     });
     let worker = tokio::spawn(async move {
         let mut last_sweep = tokio::time::Instant::now() - Duration::from_secs(60);
+        let mut confirmed_error: Option<String> = None;
         let mut repairs = tokio::task::JoinSet::new();
         loop {
             while let Some(result) = repairs.try_join_next() {
@@ -549,7 +569,18 @@ pub fn start(
                     last_sweep = tokio::time::Instant::now();
                 }
                 if apply_pending(&pool, account).await? > 0 {
+                    registry.interrupt_feedback_queries();
                     registry.notify_committed();
+                }
+                // Confirmed accounting failures never skip the repairs below.
+                match apply_confirmed(&pool, account, &registry).await {
+                    Ok(_) => confirmed_error = None,
+                    Err(error) => {
+                        if confirmed_error.as_deref() != Some(error.as_str()) {
+                            eprintln!("user_feedback: confirmed accounting deferred: {error}");
+                        }
+                        confirmed_error = Some(error);
+                    }
                 }
                 while repairs.len() < max_queries.max(1) {
                     let pool = pool.clone();
@@ -569,6 +600,11 @@ pub fn start(
     });
     ServiceGuard(vec![collector, worker])
 }
+
+mod confirmed;
+pub(crate) use confirmed::{
+    account_confirmed_owned, apply_confirmed, fak_ws_terminal, gtd_ws_terminal,
+};
 
 #[cfg(test)]
 mod tests;

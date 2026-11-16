@@ -1646,11 +1646,21 @@ async fn lifecycle_a_lookup_that_ran_always_reaches_the_fuse_when_it_needs_one()
     .await
     .expect("fuse count");
 
+    // EVIDENCE-02: the result is never discarded; without venue terminal
+    // evidence it isolates the token with a visible case (or, without a valid
+    // expiry, still latches the fuse).
+    let isolated: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM reconciliation_cases WHERE account_id = 1 AND resolved_at IS NULL \
+         AND detail LIKE '%token isolated'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("isolation count");
     assert!(
-        lookups == 0 || fuse > 0,
+        lookups == 0 || fuse > 0 || isolated > 0,
         "a lookup that ran and could not establish a resting order's state \
-         past its expiry margin must latch the fuse, not be discarded: \
-         {lookups} lookups, {fuse} open fuses"
+         past its expiry margin must isolate its token or latch the fuse, not be \
+         discarded: {lookups} lookups, {fuse} open fuses, {isolated} isolated"
     );
     assert_eq!(resting.len(), 2);
 }
@@ -2633,15 +2643,26 @@ async fn funding_regression_runner_recovers_existing_orders_while_new_orders_sta
             assert_eq!(log.lookups_for("990002"), 1);
         } else {
             // This fake deliberately returns no receipt. The recovery query
-            // must open a case, without treating missing evidence as no fill.
-            assert_eq!(status, "uncertain");
+            // must open a visible case, without treating missing evidence as
+            // no fill. EVIDENCE-02: it isolates only this token (no account
+            // fuse); the attempt and its obligation stay live.
+            assert_eq!(status, "accepted");
             assert_eq!(
                 common::intent_row(&pool, existing).await.status,
-                "needs_reconcile"
+                "in_progress"
             );
-            assert!(report.events.iter().any(|event| matches!(event,
-                polycopy_engine::copytrading::runner::RunnerEvent::Blocked { intent_id, reason }
-                    if *intent_id == existing && reason == "delayed FAK settlement unresolved")));
+            let open: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id=? AND case_type='unknown_submission' AND resolved_at IS NULL",
+            )
+            .bind(existing)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(open, 1);
+            assert!(!report.events.iter().any(|event| matches!(
+                event,
+                polycopy_engine::copytrading::runner::RunnerEvent::Blocked { .. }
+            )));
         }
         assert!(
             !polycopy_engine::copytrading::shared_funding::admission_open(&pool, 1)

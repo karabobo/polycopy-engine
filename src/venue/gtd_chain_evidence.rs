@@ -201,60 +201,6 @@ impl Rpc {
         self.prove_zero_window(request, false).await
     }
 
-    /// Veto delayed-FAK settlement if any later exact-order fill is already
-    /// visible, including the unfinalized tail. This is not a terminal proof.
-    pub(super) async fn require_no_later_fills(
-        &self,
-        order_hash: &str,
-        end: u64,
-    ) -> Result<(), String> {
-        if order_hash.len() != 66
-            || !order_hash.starts_with("0x")
-            || !order_hash[2..].bytes().all(|c| c.is_ascii_hexdigit())
-        {
-            return Err(invalid("invalid order hash"));
-        }
-        for url in &self.endpoints {
-            let head = hex_number(&self.call(url, "eth_blockNumber", json!([])).await?)?;
-            if head < end.saturating_add(FINALITY) || head - end >= MAX_BLOCKS {
-                return Err(invalid("invalid delayed FAK tail window"));
-            }
-            for first in (end + 1..=head).step_by(100) {
-                for exchange in EXCHANGES {
-                    for topics in [json!([TOPIC, order_hash]), json!([TOPIC])] {
-                        let logs = self.call(url, "eth_getLogs", json!([{
-                            "address":exchange, "fromBlock":format!("0x{first:x}"),
-                            "toBlock":format!("0x{:x}", (first+99).min(head)), "topics": topics
-                        }])).await?;
-                        for log in logs.as_array().ok_or("tail RPC logs not an array")? {
-                            if log["removed"] == true
-                                || hex_number(&log["blockNumber"])? < first
-                                || hex_number(&log["blockNumber"])? > (first + 99).min(head)
-                                || log["address"]
-                                    .as_str()
-                                    .is_none_or(|s| !s.eq_ignore_ascii_case(exchange))
-                                || log["topics"][0]
-                                    .as_str()
-                                    .is_none_or(|s| !s.eq_ignore_ascii_case(TOPIC))
-                            {
-                                return Err(invalid("malformed delayed FAK tail log"));
-                            }
-                            if topics.as_array().unwrap().len() == 2
-                                || log["topics"][1]
-                                    .as_str()
-                                    .is_none_or(|s| s.eq_ignore_ascii_case(order_hash))
-                            {
-                                return Err(invalid(
-                                    "later order fill observed; delayed FAK settlement deferred",
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
 
     /// Funding history only: bounded segments form one complete absence proof.
     /// Nonempty controls are required over the whole lifetime on each exchange;

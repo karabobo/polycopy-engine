@@ -1022,12 +1022,14 @@ async fn pr43_conflicting_fak_receipt_has_a_finite_settlement_wait() {
                 .unwrap(),
             OrchestrateOutcome::Resting
         );
-        assert!(matches!(
+        // EVIDENCE-02: a contradictory receipt past the wait isolates the
+        // token with one visible case and keeps the hold; no account fuse.
+        assert_eq!(
             delayed_fak::apply(&db, fetched(), Utc::now() + chrono::Duration::minutes(46))
                 .await
                 .unwrap(),
-            OrchestrateOutcome::NeedsReconcile(_)
-        ));
+            OrchestrateOutcome::Resting
+        );
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
                 "SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL"
@@ -1081,5 +1083,187 @@ async fn pr43_periodic_sweep_cannot_starve_unvisited_repairs() {
     assert_eq!(
         visited, 12,
         "new sweeps must not promote completed low ids over old pending work"
+    );
+}
+
+#[tokio::test]
+async fn confirmed_stream_interrupts_stalled_rest_before_accounting() {
+    use crate::{copytrading::user_feedback as feed, venue::user_stream::TradeState};
+    struct HangingRead(tokio::sync::Notify);
+    impl CopyExecution for HangingRead {
+        async fn position_for_token_strict(&self, _: &str) -> Result<Decimal, String> {
+            panic!("no position query")
+        }
+        async fn order_for_receipt(&self, _: &OrderId) -> Result<VenueOrderState, String> {
+            panic!("no order query")
+        }
+        async fn query_prepared_envelope(
+            &self,
+            _: &PreparedOrderEnvelope,
+        ) -> Result<Option<OrderReceipt>, String> {
+            panic!("no envelope query")
+        }
+        async fn submit_exact_envelope(
+            &self,
+            _: &PreparedOrderEnvelope,
+        ) -> Result<OrderReceipt, SubmitError> {
+            panic!("no submission")
+        }
+        async fn query_delayed_fak(
+            &self,
+            _: &PreparedOrderEnvelope,
+        ) -> Result<Option<OrderReceipt>, String> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+    let (db, id, _, _) = pending_match_fixture().await;
+    let registry = std::sync::Arc::new(crate::copytrading::registry::ExecutionRegistry::new());
+    feed::schedule_repair(&db, 1).await.unwrap();
+    let venue = HangingRead(tokio::sync::Notify::new());
+    let repair = feed::repair_one(&db, 1, &registry, &venue);
+    tokio::pin!(repair);
+    tokio::select! {
+        _ = &mut repair => panic!("query should remain in flight"),
+        _ = venue.0.notified() => {}
+    }
+    let event = stream_event(&db, id, TradeState::Confirmed).await;
+    feed::enqueue(&db, 1, &[event]).await.unwrap();
+    feed::apply_pending(&db, 1).await.unwrap();
+    registry.interrupt_feedback_queries();
+    tokio::time::timeout(std::time::Duration::from_millis(100), &mut repair)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(feed::apply_confirmed(&db, 1, &registry).await.unwrap(), 1);
+    let qty: String = sqlx::query_scalar("SELECT qty FROM position_lots")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(qty, "2");
+}
+
+async fn ws_events(db: &TestDb, attempt: i64, matched: &str, confirmed: bool) {
+    use crate::venue::user_stream::{EventKind, TradeState, UserEvent};
+    let (raw, market): (String, String) = sqlx::query_as(
+        "SELECT a.envelope_json,e.condition_id FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id \
+         JOIN leader_events e ON e.id=i.event_id WHERE a.id=?",
+    )
+    .bind(attempt)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let envelope: PreparedOrderEnvelope = serde_json::from_str(&raw).unwrap();
+    let base = UserEvent {
+        order_id: envelope.expected_taker_order_id.clone(),
+        market,
+        token: envelope.token_id.clone(),
+        side: envelope.side.clone(),
+        price: envelope.price.parse().unwrap(),
+        event: EventKind::Order {
+            state: "cancellation".into(),
+            matched: Some(matched.parse().unwrap()),
+            original: None,
+        },
+    };
+    let mut events = vec![base.clone()];
+    if confirmed {
+        let mut trade = base;
+        trade.event = EventKind::Trade {
+            trade_id: "ws-member".into(),
+            state: TradeState::Confirmed,
+            quantity: matched.parse().unwrap(),
+        };
+        events.insert(0, trade);
+    }
+    crate::copytrading::user_feedback::enqueue(&db.pool, 1, &events)
+        .await
+        .unwrap();
+    crate::copytrading::user_feedback::apply_pending(&db.pool, 1)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn ws_cancellation_terminal_settles_delayed_fak_without_venue_lookup() {
+    let (db, id, attempt, venue) = pending_match_fixture().await;
+    *venue.0.query_receipt_result.lock().unwrap() =
+        Some(Err("exact order 404 must not be needed".into()));
+    ws_events(&db, attempt, "2", true).await;
+    let fetched = delayed_fak::fetch(&db, &venue, id).await.unwrap().unwrap();
+    assert_eq!(
+        delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(),
+        OrchestrateOutcome::Filled {
+            filled_qty: Decimal::from(2)
+        }
+    );
+    let qty: String = sqlx::query_scalar("SELECT qty FROM position_lots")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(qty.parse::<Decimal>().unwrap(), Decimal::from(2));
+    assert_eq!(venue.0.submit_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn unresolved_delayed_fak_isolates_its_token_then_self_heals_on_venue_terminal() {
+    let (db, id, attempt, venue) = pending_match_fixture().await;
+    *venue.0.query_receipt_result.lock().unwrap() = Some(Ok(None));
+    sqlx::query("UPDATE order_attempts SET submission_started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-50 minutes') WHERE id=?")
+        .bind(attempt).execute(&db.pool).await.unwrap();
+    let fetched = delayed_fak::fetch(&db, &venue, id).await.unwrap().unwrap();
+    assert_eq!(
+        delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(),
+        OrchestrateOutcome::Resting,
+        "no venue terminal must not latch the account fuse"
+    );
+    let row: (String, String, String) = sqlx::query_as(
+        "SELECT i.status,a.status,i.reserved_qty FROM copy_intents i JOIN order_attempts a ON a.intent_id=i.id WHERE a.id=?",
+    )
+    .bind(attempt).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(
+        (row.0.as_str(), row.1.as_str()),
+        ("in_progress", "accepted")
+    );
+    assert!(
+        row.2.parse::<Decimal>().unwrap() > Decimal::ZERO,
+        "the obligation is retained"
+    );
+    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL AND order_attempt_id=?")
+        .bind(attempt).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(open, 1, "the token is isolated by one visible case");
+    // Repeated polls neither duplicate the case nor fuse.
+    sqlx::query("UPDATE order_attempts SET last_polled_at=NULL WHERE id=?")
+        .bind(attempt)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let fetched = delayed_fak::fetch(&db, &venue, id).await.unwrap().unwrap();
+    assert_eq!(
+        delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(),
+        OrchestrateOutcome::Resting
+    );
+    // The venue terminal arrives later on the user channel.
+    ws_events(&db, attempt, "2", true).await;
+    sqlx::query("UPDATE order_attempts SET last_polled_at=NULL WHERE id=?")
+        .bind(attempt)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let fetched = delayed_fak::fetch(&db, &venue, id).await.unwrap().unwrap();
+    assert_eq!(
+        delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(),
+        OrchestrateOutcome::Filled {
+            filled_qty: Decimal::from(2)
+        }
+    );
+    let open: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        open, 0,
+        "the isolation case resolves itself with the venue terminal"
     );
 }

@@ -14,7 +14,7 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| `8.220.180.39` | `aliyun-8-220-180-39` | `158912f`（PR #67）／schema 45；通知服务 `9e1812c`（PR #66）；账本 `polycopy-leader-new-20261112T180504Z.sqlite`（2026-11-13 02:06 CST 切换）；账户策略 `post_only_gtd_v1`；只跟随 leader-new（新账本编号 1），Leader 4 已停：每单 50 份、GTD 1800 秒、单笔 50 USDC、滚动 250 USDC／10 分钟；运行时单笔 50 USDC、24 小时熔断 2000 USDC。2026-11-15 06:24 CST 零头仓位熔断恢复并部署后恢复交易（running-allowed），引擎及通知 active、自动重启 0，未关闭对账事项 0，用户通道 rejected_events=0。核验于 2026-11-15 06:25 CST |
+| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `d997231`（`codex/delayed-plus-kickoff`，PR #70 未合并）／schema 46；previous `790fdb8`；原账本 `polycopy-leader-new-20261112T180504Z.sqlite`；通知服务 `9e1812c`。running-allowed，引擎与通知 active、重启 0，熔断 0；case 7/8/9（intent 159/160/165 的 FAK 隔离）开放，仅隔离各自 token。核验于 2026-11-16 11:08 CST |
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 
@@ -182,6 +182,25 @@ with no order attempt is closed with:
 - `resolve-dust-lot-sell <intent-id>` when the lot is a positive remainder below 0.01 shares (EXEC-13). Such a lot rounds to an empty order and can never be sold. The lot is left unchanged, and from `EXEC-13` onward sizing rejects later sells on it without opening a case.
 
 Both mark the intent `rejected`, never replay the signal, and refuse any other lot size or an intent with an attempt.
+
+A pre-submit case `balance_drift` / `intent state changed during sizing` left by
+the deadline-sweep race fixed in EXEC-15 (the sweep cancelled an owned intent
+while it was being sized) is closed with `resolve-expired-sizing-race <intent-id>`.
+It requires an intent in `needs_reconcile` with no order attempt, no other open
+case, and an expired decision deadline; it marks the intent `cancelled` /
+`decision deadline expired`, releases its unsent hold and market slot, and
+never replays the signal. From EXEC-15 onward the sweep skips intents owned by a
+lane, and sizing reports such a concurrent expiry as `Expired`, not a case.
+
+A GTD escalated before EVIDENCE-02 as `strict_query_failure` / `GTD live-order
+lookup failed after expiry margin…` (attempt `uncertain`, intent
+`needs_reconcile`) is returned to its normal terminal path with
+`requeue-gtd-ws-terminal <attempt-id>` only when the authenticated user channel
+already holds that exact order's CANCELLATION with `size_matched` equal to its
+confirmed members. It restores `accepted` / `in_progress` and closes that case;
+the next poll finalizes or releases from that evidence in the usual transaction.
+It refuses without that evidence, with another open case on the intent, or for a
+superseded attempt, and never submits, replays or reads the chain.
 
 ## Shared funding (opt-in, not yet activated)
 

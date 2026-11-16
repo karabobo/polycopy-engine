@@ -1734,13 +1734,15 @@ async fn expired_gtd_lookup_failure_stops_before_new_intent() {
     assert_eq!(polls, vec![old]);
     assert_eq!(work, vec![fresh]);
     let outcome = poll_accepted_gtd_intent(&db, &failed_lookup, polls[0], Utc::now()).await.unwrap();
-    assert_eq!(outcome, OrchestrateOutcome::Uncertain);
-    assert!(gtd_poll_requires_fuse(&outcome));
-    // Mirror the runner's fail-closed branch: fuse before touching new work.
-    crate::copytrading::persistent::pause_fuse(&db, 1, "GTD poll uncertain", "test runner")
-        .await
-        .unwrap();
-    assert!(crate::copytrading::persistent::ensure_fuse_clear(&db, 1).await.is_err());
+    // EVIDENCE-02: no venue terminal isolates the token instead of fusing;
+    // the open case still stops new work on that token before it starts.
+    assert_eq!(outcome, OrchestrateOutcome::Resting);
+    assert!(!gtd_poll_requires_fuse(&outcome));
+    let (_, work) = list_runnable_intents_by_phase(&db, 1).await.unwrap();
+    assert!(
+        !work.contains(&fresh),
+        "the isolated token admits no new work"
+    );
     let status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ?")
         .bind(fresh).fetch_one(&db.pool).await.unwrap();
     assert_eq!(status, "pending");
@@ -3252,11 +3254,21 @@ async fn an_accepted_attempt_with_no_recoverable_receipt_opens_unknown_submissio
     .await
     .expect("recovery pass");
 
+    // EVIDENCE-02: no venue terminal isolates the token with a visible case
+    // instead of latching the account fuse.
     assert_eq!(
         outcome,
-        OrchestrateOutcome::NeedsReconcile("delayed FAK settlement unresolved"),
+        OrchestrateOutcome::Resting,
         "with audit-baseline Ok(None) the orchestrator must NOT take the Some(receipt) branch"
     );
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NULL",
+    )
+    .bind(intent_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(open, 1);
 
     // No phantom lot on the negative path either.
     let lot_count: i64 = sqlx::query_scalar(
@@ -3512,7 +3524,7 @@ async fn a_query_prepared_envelope_failure_during_recovery_opens_strict_query_re
         )
         .await
         .expect("post-boundary lookup error must fail closed, not propagate locally"),
-        OrchestrateOutcome::NeedsReconcile("delayed FAK settlement unresolved")
+        OrchestrateOutcome::Resting
     );
     assert_eq!(failing_venue.submit_count.load(Ordering::SeqCst), 0);
     assert_eq!(failing_venue.prepare_count.load(Ordering::SeqCst), 0);
@@ -3525,9 +3537,11 @@ async fn a_query_prepared_envelope_failure_during_recovery_opens_strict_query_re
     .fetch_one(&db.pool)
     .await
     .expect("strict query failure must be visible to the operator");
-    assert_eq!(intent_status, "needs_reconcile");
+    // EVIDENCE-02: the token is isolated; the intent and its accepted attempt
+    // keep their obligation and their own polling.
+    assert_eq!(intent_status, "in_progress");
     assert_eq!(case_type, "unknown_submission");
-    assert_eq!(attempt_status(&db, intent_id).await, "uncertain");
+    assert_eq!(attempt_status(&db, intent_id).await, "accepted");
     let lot_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM position_lots WHERE account_id = 1")
             .fetch_one(&db.pool)
@@ -3776,12 +3790,37 @@ async fn gtd_lookup_failure_at_exact_expiry_plus_margin_escalates() {
         .bind(serde_json::to_string(&envelope).unwrap()).bind(intent_id)
         .execute(&db.pool).await.unwrap();
     let failing = FakeVenue::order_lookup_failure("venue returned 404");
-    assert_eq!(execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)),
-        &failing, &failing, &EmptyHistory, intent_id, now).await.unwrap(),
-        OrchestrateOutcome::Uncertain);
-    let status: String = sqlx::query_scalar("SELECT status FROM order_attempts WHERE intent_id = ?")
-        .bind(intent_id).fetch_one(&db.pool).await.unwrap();
-    assert_eq!(status, "uncertain");
+    // EVIDENCE-02: at expiry plus margin without a venue terminal the token is
+    // isolated (one visible case); the attempt keeps its obligation.
+    assert_eq!(
+        execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &failing,
+            &failing,
+            &EmptyHistory,
+            intent_id,
+            now
+        )
+        .await
+        .unwrap(),
+        OrchestrateOutcome::Resting
+    );
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM order_attempts WHERE intent_id = ?")
+            .bind(intent_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "accepted");
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NULL",
+    )
+    .bind(intent_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(open, 1);
 }
 
 #[tokio::test]
@@ -3907,12 +3946,14 @@ async fn a_gtd_poll_lookup_failure_promotes_the_attempt_to_uncertain_instead_of_
         "precondition: `submission_started_at` must be set after a successful submit (the `'uncertain'` recovery matrix path requires it)",
     );
 
-    // This legacy escalation test exercises a GTD whose expiry and
-    // settlement margin have already elapsed. Live GTDs retry instead.
+    // This legacy escalation test exercises a GTD without a valid expiry,
+    // which has no safe retry bound and still escalates. Live GTDs retry;
+    // an expired GTD with a valid expiry isolates its token (EVIDENCE-02,
+    // `expired_gtd_404_isolates_its_token_then_settles_from_ws_cancellation`).
     let raw: String = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
         .bind(intent_id).fetch_one(&db.pool).await.unwrap();
     let mut old_envelope: PreparedOrderEnvelope = serde_json::from_str(&raw).unwrap();
-    old_envelope.expires_at = Some((Utc::now() - chrono::Duration::minutes(10)).to_rfc3339());
+    old_envelope.expires_at = None;
     sqlx::query("UPDATE order_attempts SET envelope_json = ? WHERE intent_id = ?")
         .bind(serde_json::to_string(&old_envelope).unwrap()).bind(intent_id)
         .execute(&db.pool).await.unwrap();
@@ -6859,11 +6900,24 @@ async fn delayed_fak_deadline_survives_restart_and_keeps_funds_for_reconciliatio
         &EmptyHistory, intent_id, now).await.unwrap();
     // A fresh executor sees only the durable accepted attempt, never submits it.
     let restarted = FakeVenue::succeeding(Decimal::from(5));
-    let outcome = execute_one_intent(&db, &FixedBalance(Decimal::from(100)), &restarted, &restarted,
-        &EmptyHistory, intent_id, now + chrono::Duration::minutes(46)).await.unwrap();
-    assert_eq!(outcome, OrchestrateOutcome::NeedsReconcile("delayed FAK settlement unresolved"));
+    let outcome = execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::from(100)),
+        &restarted,
+        &restarted,
+        &EmptyHistory,
+        intent_id,
+        now + chrono::Duration::minutes(46),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        OrchestrateOutcome::Resting,
+        "EVIDENCE-02: isolate the token, no fuse"
+    );
     assert_eq!(restarted.submit_count.load(Ordering::SeqCst), 0);
-    assert_eq!(attempt_status(&db, intent_id).await, "uncertain");
+    assert_eq!(attempt_status(&db, intent_id).await, "accepted");
     let reserved: String = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id=?")
         .bind(intent_id).fetch_one(&db.pool).await.unwrap();
     assert!(reserved.parse::<Decimal>().unwrap() > Decimal::ZERO);
@@ -7078,3 +7132,233 @@ mod feedback_tests;
 
 #[path = "continuation_tests.rs"]
 mod continuation_tests;
+
+#[tokio::test]
+async fn expired_gtd_404_isolates_its_token_then_settles_from_ws_cancellation() {
+    use crate::venue::user_stream::{EventKind, UserEvent};
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    let intent_id = seed_pending_buy(&db).await;
+    set_maker_only_policy(&db, intent_id).await;
+    let venue = FakeVenue::succeeding(Decimal::ZERO);
+    assert_eq!(
+        execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &venue,
+            &venue,
+            &EmptyHistory,
+            intent_id,
+            Utc::now()
+        )
+        .await
+        .unwrap(),
+        OrchestrateOutcome::Resting
+    );
+    // The signed GTD expired long ago and the venue no longer serves it.
+    sqlx::query("UPDATE order_attempts SET envelope_json=json_set(envelope_json,'$.expires_at','2020-01-01T00:00:00Z') WHERE intent_id=?")
+        .bind(intent_id).execute(&db.pool).await.unwrap();
+    let failing = FakeVenue::order_lookup_failure("404 Not Found");
+    assert_eq!(
+        execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &failing,
+            &failing,
+            &EmptyHistory,
+            intent_id,
+            Utc::now()
+        )
+        .await
+        .unwrap(),
+        OrchestrateOutcome::Resting,
+        "EVIDENCE-02: isolate the token, never fuse"
+    );
+    let (attempt, status): (i64, String) =
+        sqlx::query_as("SELECT id,status FROM order_attempts WHERE intent_id=?")
+            .bind(intent_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "accepted");
+    let open = |db: &TestDb| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM reconciliation_cases WHERE resolved_at IS NULL",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(open(&db).await, 1);
+    // The authenticated user channel carries the exact zero-fill cancellation.
+    let (raw, market): (String, String) = sqlx::query_as(
+        "SELECT a.envelope_json,e.condition_id FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id \
+         JOIN leader_events e ON e.id=i.event_id WHERE a.id=?",
+    ).bind(attempt).fetch_one(&db.pool).await.unwrap();
+    let envelope: PreparedOrderEnvelope = serde_json::from_str(&raw).unwrap();
+    let cancel = UserEvent {
+        order_id: envelope.expected_taker_order_id.clone(),
+        market,
+        token: envelope.token_id.clone(),
+        side: envelope.side.clone(),
+        price: envelope.price.parse().unwrap(),
+        event: EventKind::Order {
+            state: "cancellation".into(),
+            matched: Some(Decimal::ZERO),
+            original: None,
+        },
+    };
+    crate::copytrading::user_feedback::enqueue(&db.pool, 1, &[cancel])
+        .await
+        .unwrap();
+    crate::copytrading::user_feedback::apply_pending(&db.pool, 1)
+        .await
+        .unwrap();
+    let outcome = execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::new(100, 0)),
+        &failing,
+        &failing,
+        &EmptyHistory,
+        intent_id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !matches!(
+            outcome,
+            OrchestrateOutcome::Uncertain
+                | OrchestrateOutcome::Blocked(_)
+                | OrchestrateOutcome::NeedsReconcile(_)
+        ),
+        "{outcome:?}"
+    );
+    let status: String = sqlx::query_scalar("SELECT status FROM order_attempts WHERE id=?")
+        .bind(attempt)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_ne!(
+        status, "accepted",
+        "the venue zero-fill terminal closes the GTD"
+    );
+    assert_eq!(
+        open(&db).await,
+        0,
+        "the isolation case resolves with the terminal"
+    );
+    assert_eq!(failing.submit_count.load(Ordering::SeqCst), 0);
+    let lots: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM position_lots")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(lots, 0);
+}
+
+#[tokio::test]
+async fn requeue_gtd_ws_terminal_needs_the_exact_cancellation_and_then_closes_normally() {
+    use crate::copytrading::persistent::requeue_gtd_ws_terminal;
+    use crate::copytrading::PersistentError;
+    use crate::venue::user_stream::{EventKind, UserEvent};
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    let intent_id = seed_pending_buy(&db).await;
+    set_maker_only_policy(&db, intent_id).await;
+    let venue = FakeVenue::succeeding(Decimal::ZERO);
+    execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::new(100, 0)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        intent_id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let attempt: i64 = sqlx::query_scalar("SELECT id FROM order_attempts WHERE intent_id=?")
+        .bind(intent_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    // The pre-EVIDENCE-02 escalation that fused production (case 5).
+    assert!(crate::copytrading::mark_attempt_gtd_lookup_failed(
+        &db.pool,
+        intent_id,
+        attempt,
+        "GTD live-order lookup failed after expiry margin or without a valid expires_at: 404"
+    )
+    .await
+    .unwrap());
+    assert!(
+        matches!(
+            requeue_gtd_ws_terminal(&db.pool, 1, attempt).await,
+            Err(PersistentError::UnresolvedRecovery)
+        ),
+        "no terminal evidence: refuse"
+    );
+    let (raw, market): (String, String) = sqlx::query_as(
+        "SELECT a.envelope_json,e.condition_id FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id \
+         JOIN leader_events e ON e.id=i.event_id WHERE a.id=?",
+    ).bind(attempt).fetch_one(&db.pool).await.unwrap();
+    let envelope: PreparedOrderEnvelope = serde_json::from_str(&raw).unwrap();
+    let cancel = UserEvent {
+        order_id: envelope.expected_taker_order_id.clone(),
+        market,
+        token: envelope.token_id.clone(),
+        side: envelope.side.clone(),
+        price: envelope.price.parse().unwrap(),
+        event: EventKind::Order {
+            state: "cancellation".into(),
+            matched: Some(Decimal::ZERO),
+            original: None,
+        },
+    };
+    crate::copytrading::user_feedback::enqueue(&db.pool, 1, &[cancel])
+        .await
+        .unwrap();
+    crate::copytrading::user_feedback::apply_pending(&db.pool, 1)
+        .await
+        .unwrap();
+    requeue_gtd_ws_terminal(&db.pool, 1, attempt).await.unwrap();
+    let open: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE resolved_at IS NULL")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(open, 0);
+    let failing = FakeVenue::order_lookup_failure("404 Not Found");
+    let outcome = execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::new(100, 0)),
+        &failing,
+        &failing,
+        &EmptyHistory,
+        intent_id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !matches!(
+            outcome,
+            OrchestrateOutcome::Uncertain
+                | OrchestrateOutcome::Blocked(_)
+                | OrchestrateOutcome::NeedsReconcile(_)
+        ),
+        "{outcome:?}"
+    );
+    let status: String = sqlx::query_scalar("SELECT status FROM order_attempts WHERE id=?")
+        .bind(attempt)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_ne!(status, "accepted");
+    assert_eq!(failing.submit_count.load(Ordering::SeqCst), 0);
+}

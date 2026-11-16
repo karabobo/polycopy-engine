@@ -117,3 +117,15 @@ as the engine's health.
 跟随比例或跳过；面板“金额分档”字段显示区间和定量方式，修改预览会列出档位变化。
 JSON 格式、金额单位、上限及快照规则见 `@docs/LEADER_NOTIONAL_TIERS.md` — “配置格式”。
 此功能当前未部署；服务器仍沿用原配置。
+
+## 按 Leader 设置执行方式
+
+每名 Leader 的 `policy.execution_strategy` 可以覆盖账户默认方式：
+
+- `fak_first_v1`：FAK优先，BUY明确无成交后沿用GTD后备流程；期限由该Leader的 `gtd_duration_seconds` 决定。
+- `post_only_gtd_v1`：直接使用post-only GTD。
+- 缺省或 `null`：沿用账户的 `execution_strategy`；账户也未指定时沿用原 `maker_only` 行为。
+
+明确设置的执行方式优先于 `maker_only`，BUY和SELL都按选定方式执行。FAK优先的SELL仍使用原FAK退出流程，没有新增SELL后备单。新配置只作用于之后规划的信号；已有意图及签名订单使用原策略快照。面板可显示、编辑、预览及导出该设置，清空后恢复继承账户方式。
+
+该设置不改变定量、容差、预算、挂单期限或仓位归属，不新增关键路径网络调用。迁移0046仅增加可空的Leader策略字段。

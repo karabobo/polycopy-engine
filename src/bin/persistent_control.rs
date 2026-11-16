@@ -29,14 +29,11 @@ async fn main() {
         inspect_uncertain_attempt_for_operator, mark_attempt_gtd_lookup_failed, open_and_migrate,
         open_reconciliation_case, pause_persistent_fuse, persistent_fuse_status,
         reconfigure_persistent_config, release_definitive_rejection,
-        require_recovered_fill_expiry_settled,
-        resolve_exhausted_fak_no_match,
-        resolve_exhausted_maker_only_crossing,
-        resolve_dust_lot_sell_case, resolve_no_virtual_lot_sell_case,
-        resolve_operator_confirmed_no_fill,
-        resolve_pre_submit_balance_case,
-        resume_persistent_fuse, OperatorUncertainLookup,
-        PersistentRuntimeConfig,
+        require_recovered_fill_expiry_settled, resolve_dust_lot_sell_case,
+        resolve_exhausted_fak_no_match, resolve_exhausted_maker_only_crossing,
+        requeue_gtd_ws_terminal, resolve_expired_sizing_race_case, resolve_no_virtual_lot_sell_case,
+        resolve_operator_confirmed_no_fill, resolve_pre_submit_balance_case,
+        resume_persistent_fuse, OperatorUncertainLookup, PersistentRuntimeConfig,
     };
     use polycopy_engine::{
         engine_lock::EngineLock, venue::intl_clob::StrictAccountBalanceReader,
@@ -51,7 +48,7 @@ async fn main() {
         })?;
         let command = std::env::args().nth(1).ok_or_else(|| {
             polycopy_engine::copytrading::PersistentError::Config(
-                "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]"
+                "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|resolve-expired-sizing-race <intent-id>|requeue-gtd-ws-terminal <attempt-id>|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]"
                     .to_owned(),
             )
         })?;
@@ -144,6 +141,13 @@ async fn main() {
                             println!("exact-order lookup: status={} size_matched={}", order.status, order.size_matched);
                         }
                         Err(_) => println!("exact-order lookup unavailable; not proof of no fill"),
+                    }
+                    match adapter.query_delayed_fak(&envelope).await {
+                        Ok(Some(receipt)) => println!(
+                            "strict FAK receipt: confirmed filled={}", receipt.filled_qty()
+                        ),
+                        Ok(None) => println!("strict FAK receipt: pending"),
+                        Err(error) => println!("strict FAK receipt unavailable: {error}"),
                     }
                 }
                 if envelope.order_type == "GTD" {
@@ -361,6 +365,46 @@ async fn main() {
                 let case_id = resolve_dust_lot_sell_case(&pool, account_id, intent_id).await?;
                 println!(
                     "dust-lot sell case resolved locally: account_id={account_id} intent_id={intent_id} case_id={case_id}; the lot is unchanged and no order was submitted or replayed. Review status and use persistent_control resume <reason> separately."
+                );
+            }
+            "resolve-expired-sizing-race" => {
+                let account_id = account_id_from_env()?;
+                let intent_id = std::env::args()
+                    .nth(2)
+                    .ok_or_else(|| {
+                        polycopy_engine::copytrading::PersistentError::Config(
+                            "resolve-expired-sizing-race requires an intent id".to_owned(),
+                        )
+                    })?
+                    .parse()
+                    .map_err(|_| {
+                        polycopy_engine::copytrading::PersistentError::Config(
+                            "invalid intent id".to_owned(),
+                        )
+                    })?;
+                let case_id = resolve_expired_sizing_race_case(&pool, account_id, intent_id).await?;
+                println!(
+                    "expired sizing-race case resolved locally: account_id={account_id} intent_id={intent_id} case_id={case_id}; the intent is cancelled as expired and no order was submitted or replayed. Review status and use persistent_control resume <reason> separately."
+                );
+            }
+            "requeue-gtd-ws-terminal" => {
+                let account_id = account_id_from_env()?;
+                let attempt_id = std::env::args()
+                    .nth(2)
+                    .ok_or_else(|| {
+                        polycopy_engine::copytrading::PersistentError::Config(
+                            "requeue-gtd-ws-terminal requires an attempt id".to_owned(),
+                        )
+                    })?
+                    .parse()
+                    .map_err(|_| {
+                        polycopy_engine::copytrading::PersistentError::Config(
+                            "invalid attempt id".to_owned(),
+                        )
+                    })?;
+                let case_id = requeue_gtd_ws_terminal(&pool, account_id, attempt_id).await?;
+                println!(
+                    "GTD returned to its terminal path: account_id={account_id} attempt_id={attempt_id} case_id={case_id}; the next poll finalizes from the authenticated user-channel terminal. Nothing was submitted or replayed. Review status and use persistent_control resume <reason> separately."
                 );
             }
             "restore-stranded-gtd" => {
@@ -763,7 +807,7 @@ async fn main() {
             }
             _ => {
                 return Err(polycopy_engine::copytrading::PersistentError::Config(
-                    "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]"
+                    "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|resolve-expired-sizing-race <intent-id>|requeue-gtd-ws-terminal <attempt-id>|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]"
                         .to_owned(),
                 ));
             }

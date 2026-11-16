@@ -589,20 +589,12 @@ impl CopyExecution for IntlClobCopyAdapter {
                         .await
                         .map_err(|_| "delayed FAK complete history unavailable".into())
                 },
-                |history, settled| async move {
-                    let urls = std::env::var("POLYCOPY_GTD_CHAIN_RPCS")
-                        .map_err(|_| "delayed FAK chain RPCs are not configured")?;
-                    let rpc = crate::venue::gtd_chain_evidence::Rpc::new(
-                        urls.split(',').map(|s| s.trim().to_owned()).collect(),
-                    )?;
-                    let maker = self
-                        .funder
-                        .unwrap_or_else(|| self.signer.address())
-                        .to_string();
-                    super::delayed_fak::recover_chain(
-                        envelope, submitted, settled, history, &rpc, &maker,
-                    )
-                    .await
+                // ADR 0003 (2026-11-16): no automatic chain recovery. A FAK
+                // whose exact order is unavailable stays pending until the
+                // venue (order lookup or authenticated user channel) supplies
+                // a terminal; the runner isolates its token meanwhile.
+                |_history, _settled| async move {
+                    Err::<OrderReceipt, String>("delayed FAK has no venue terminal evidence".into())
                 },
             )
             .await

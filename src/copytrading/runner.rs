@@ -872,9 +872,10 @@ where
         // transaction. Without this the in_progress row left behind by a
         // refused admission keeps reconciliation -- and the gate -- closed.
         match retry_local_busy("sweep_expired_pre_submit", || {
-            super::execute::sweep_expired_never_submitted_intents(
+            super::execute::sweep_expired_never_submitted_unowned(
                 &self.deps.pool,
                 self.deps.settings.account_id,
+                Some(&self.deps.registry),
             )
         })
         .await
@@ -1646,12 +1647,15 @@ where
         let identity = load_intent_identity(&deps.pool, owner.intent_id()).await?;
         let outcome = match identity {
             Some(identity) => {
-                let fetched = super::orchestrate::delayed_fak::fetch_any(
-                    &deps.pool,
-                    deps.execution.as_ref(),
-                    intent_id,
-                )
-                .await?;
+                super::user_feedback::account_confirmed_owned(&deps.pool, intent_id, &deps.registry)
+                    .await.map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?;
+                let fetched = tokio::select! {
+                    biased;
+                    _ = deps.registry.feedback_changed() => return Ok(OrchestrateOutcome::NotClaimed),
+                    result = super::orchestrate::delayed_fak::fetch_any(
+                        &deps.pool, deps.execution.as_ref(), intent_id,
+                    ) => result?,
+                };
                 match fetched {
                     None => Ok(OrchestrateOutcome::NotClaimed),
                     Some(fetched) => {

@@ -44,6 +44,7 @@ pub struct LiveVenueCashCache {
 /// stored (same shape as `setup`'s private `StoredPolicy`).
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct LivePolicy {
+    pub execution_strategy: Option<String>,
     pub gtd_expiry_mode: Option<String>,
     pub gtd_duration_seconds: Option<i64>,
     pub buy_notional_tiers_json: Option<String>,
@@ -182,7 +183,7 @@ pub async fn load_live_config(pool: &SqlitePool) -> Result<LiveConfig, sqlx::Err
             "SELECT max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
              tick_size, min_price, max_price, max_order_notional, min_leader_trade_size, \
              rolling_budget_usdc, budget_window_seconds, max_order_shares, balance_within_market, \
-             price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json, gtd_expiry_mode, gtd_duration_seconds \
+             price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json, gtd_expiry_mode, gtd_duration_seconds, execution_strategy \
              FROM leader_policy WHERE leader_id = ?",
         )
         .bind(id)
@@ -268,6 +269,8 @@ struct LeaderOut<'a> {
 #[derive(Debug, Serialize)]
 struct PolicyOut<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
+    execution_strategy: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     gtd_expiry_mode: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gtd_duration_seconds: Option<i64>,
@@ -329,6 +332,7 @@ pub fn export_unified_json(
             enabled: leader.enabled,
             addresses: &leader.addresses,
             policy: PolicyOut {
+                execution_strategy: policy.execution_strategy.as_deref(),
                 gtd_expiry_mode: policy.gtd_expiry_mode.as_deref(),
                 gtd_duration_seconds: policy.gtd_duration_seconds,
                 buy_notional_tiers: policy.buy_notional_tiers_json.as_deref().map(serde_json::from_str).transpose().map_err(|e| format!("invalid buy_notional_tiers: {e}"))?,
@@ -438,6 +442,7 @@ mod tests {
 
     fn base_policy() -> LeaderPolicyInput {
         LeaderPolicyInput {
+            execution_strategy: None,
             gtd_expiry_mode: None,
             gtd_duration_seconds: None,
             buy_notional_tiers: None,
@@ -607,6 +612,43 @@ mod tests {
             .unwrap();
         assert_eq!(applied.leaders[0].change, ChangeKind::Unchanged);
         assert!(crate::copytrading::ops::edit::parse_unified(&exported).is_ok());
+    }
+
+    #[tokio::test]
+    async fn leader_execution_strategy_survives_export_and_clear() {
+        let db = TestDb::new().await;
+        apply_trading_config(&db.pool, &config(), SIGNER, &options()).await.unwrap();
+        let exported = export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new()).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        json["account"]["execution_strategy"] = serde_json::json!("post_only_gtd_v1");
+        json["leaders"][1]["policy"]["execution_strategy"] = serde_json::json!("fak_first_v1");
+        let input: TradingConfig = serde_json::from_value(json).unwrap();
+        apply_trading_config(&db.pool, &input, SIGNER, &options()).await.unwrap();
+        let exported = export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new()).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(json["leaders"][1]["policy"]["execution_strategy"], "fak_first_v1");
+        assert_eq!(json["account"]["execution_strategy"], "post_only_gtd_v1");
+        assert!(crate::copytrading::ops::edit::parse_unified(&exported).is_ok());
+        let reapplied: TradingConfig = serde_json::from_str(&exported).unwrap();
+        let applied = apply_trading_config(&db.pool, &reapplied, SIGNER, &options()).await.unwrap();
+        assert!(applied.leaders.iter().all(|l| l.change == ChangeKind::Unchanged));
+        json["leaders"][1]["policy"]["execution_strategy"] = serde_json::Value::Null;
+        let cleared: TradingConfig = serde_json::from_value(json).unwrap();
+        apply_trading_config(&db.pool, &cleared, SIGNER, &options()).await.unwrap();
+        let exported = export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert!(json["leaders"][1]["policy"]["execution_strategy"].is_null());
+    }
+
+    #[tokio::test]
+    async fn unsupported_leader_execution_strategy_is_rejected_by_config_parser() {
+        let db = TestDb::new().await;
+        apply_trading_config(&db.pool, &config(), SIGNER, &options()).await.unwrap();
+        let exported = export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new()).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        json["leaders"][1]["policy"]["execution_strategy"] = serde_json::json!("unknown_strategy");
+        assert!(serde_json::from_value::<TradingConfig>(json.clone()).is_err());
+        assert!(crate::copytrading::ops::edit::parse_unified(&json.to_string()).is_err());
     }
 
 }

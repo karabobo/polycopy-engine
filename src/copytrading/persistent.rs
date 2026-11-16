@@ -386,10 +386,36 @@ pub async fn assert_startup_clear(
     pool: &SqlitePool,
     account_id: i64,
 ) -> Result<(), PersistentError> {
+    // A delayed-FAK isolation case blocks only its own token and is resolved
+    // by the engine's own polling once venue terminal evidence arrives, so it
+    // must not block startup. The exemption is exact: same case type and
+    // detail, linked to that intent's latest attempt, which is still an
+    // accepted FAK on an in-progress intent. Every other open case blocks.
     let open_cases: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM reconciliation_cases WHERE account_id = ? AND resolved_at IS NULL",
+        "SELECT COUNT(*) FROM reconciliation_cases rc \
+         WHERE rc.account_id = ? AND rc.resolved_at IS NULL \
+           AND NOT ( \
+               rc.case_type IS ? AND rc.order_attempt_id IS NOT NULL \
+               AND EXISTS ( \
+                   SELECT 1 FROM order_attempts oa \
+                   JOIN copy_intents ci ON ci.id = oa.intent_id \
+                   WHERE oa.id = rc.order_attempt_id AND oa.intent_id = rc.intent_id \
+                     AND ci.account_id = rc.account_id AND ci.token_id = rc.token_id \
+                     AND oa.status = 'accepted' AND ci.status = 'in_progress' \
+                     AND ((rc.detail IS ? \
+                           AND COALESCE(json_extract(oa.envelope_json, '$.order_type'), 'FAK') = 'FAK') \
+                       OR (rc.detail IS ? \
+                           AND json_extract(oa.envelope_json, '$.order_type') = 'GTD')) \
+                     AND oa.attempt_number = ( \
+                         SELECT MAX(latest.attempt_number) FROM order_attempts latest \
+                         WHERE latest.intent_id = oa.intent_id) \
+               ) \
+           )",
     )
     .bind(account_id)
+    .bind(super::orchestrate::delayed_fak::ISOLATION_CASE)
+    .bind(super::orchestrate::delayed_fak::ISOLATION_DETAIL)
+    .bind(super::orchestrate::GTD_ISOLATION_DETAIL)
     .fetch_one(pool)
     .await
     .map_err(db_err)?;
@@ -2077,6 +2103,180 @@ pub async fn resolve_dust_lot_sell_case(
     .await
 }
 
+/// Closes the case left by the pre-fix deadline-sweep race (2026-11-16 intent
+/// 166): the sweep cancelled an owned, already-expired intent during sizing,
+/// sizing reported "intent state changed during sizing" as balance drift and
+/// latched the fuse. Proven only when the intent never created any order
+/// attempt and its decision deadline has passed; the intent is then the
+/// expiry it would have been, and nothing is replayed, signed or submitted.
+pub async fn resolve_expired_sizing_race_case(
+    pool: &SqlitePool,
+    account_id: i64,
+    intent_id: i64,
+) -> Result<i64, PersistentError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
+    let rows: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT rc.id, ci.decision_deadline_at FROM reconciliation_cases rc \
+         JOIN copy_intents ci ON ci.id = rc.intent_id \
+         WHERE rc.account_id = ? AND rc.intent_id = ? AND rc.resolved_at IS NULL \
+           AND rc.case_type = 'balance_drift' \
+           AND rc.detail = 'intent state changed during sizing' \
+           AND ci.status = 'needs_reconcile'",
+    )
+    .bind(account_id)
+    .bind(intent_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    let [(case_id, deadline)] = rows.as_slice() else {
+        return Err(PersistentError::UnresolvedRecovery);
+    };
+    let expired = deadline
+        .as_deref()
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .is_some_and(|value| Utc::now() > value);
+    if !expired {
+        return Err(PersistentError::UnresolvedRecovery);
+    }
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM order_attempts WHERE intent_id = ?")
+            .bind(intent_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+    let other_cases: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NULL AND id <> ?",
+    )
+    .bind(intent_id)
+    .bind(case_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if attempts != 0 || other_cases != 0 {
+        return Err(PersistentError::UnresolvedRecovery);
+    }
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let intent_update = sqlx::query(
+        "UPDATE copy_intents SET status = 'cancelled', rejection_reason = 'decision deadline expired', \
+         reserved_qty = '0', updated_at = ? WHERE id = ? AND status = 'needs_reconcile'",
+    )
+    .bind(&now)
+    .bind(intent_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if intent_update.rows_affected() != 1 {
+        return Err(PersistentError::UnresolvedRecovery);
+    }
+    crate::copytrading::shared_funding::release_unsent_with_conn(&mut tx, intent_id)
+        .await
+        .map_err(PersistentError::Database)?;
+    crate::copytrading::market_slots::release_if_unused(&mut tx, intent_id)
+        .await
+        .map_err(PersistentError::Database)?;
+    let case_update = sqlx::query(
+        "UPDATE reconciliation_cases SET resolved_at = ?, resolution = ? \
+         WHERE id = ? AND resolved_at IS NULL",
+    )
+    .bind(&now)
+    .bind("expired during the deadline-sweep sizing race; no order attempt existed")
+    .bind(case_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if case_update.rows_affected() != 1 {
+        return Err(PersistentError::UnresolvedRecovery);
+    }
+    tx.commit().await.map_err(db_err)?;
+    Ok(*case_id)
+}
+
+/// Returns a GTD that the pre-EVIDENCE-02 poll escalated as
+/// `strict_query_failure` (order lookup 404 after expiry) to the normal
+/// terminal path, only when the authenticated user channel already holds the
+/// exact order's terminal (CANCELLATION whose size_matched equals the
+/// confirmed members). The next poll then finalizes from that evidence in the
+/// usual transaction; nothing is signed, submitted, replayed or released here.
+pub async fn requeue_gtd_ws_terminal(
+    pool: &SqlitePool,
+    account_id: i64,
+    attempt_id: i64,
+) -> Result<i64, PersistentError> {
+    if crate::copytrading::user_feedback::gtd_ws_terminal(pool, attempt_id, &["uncertain"])
+        .await
+        .map_err(PersistentError::Database)?
+        .is_none()
+    {
+        return Err(PersistentError::UnresolvedRecovery);
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT rc.id, ci.id FROM reconciliation_cases rc \
+         JOIN order_attempts a ON a.id = rc.order_attempt_id \
+         JOIN copy_intents ci ON ci.id = a.intent_id \
+         WHERE rc.account_id = ? AND rc.order_attempt_id = ? AND rc.resolved_at IS NULL \
+           AND rc.case_type = 'strict_query_failure' \
+           AND rc.detail LIKE 'GTD live-order lookup failed after expiry margin%' \
+           AND a.status = 'uncertain' AND json_extract(a.envelope_json,'$.order_type') = 'GTD' \
+           AND a.failure_detail LIKE 'GTD live-order lookup failed after expiry margin%' \
+           AND ci.status = 'needs_reconcile' \
+           AND NOT EXISTS(SELECT 1 FROM order_attempts later WHERE later.intent_id = ci.id \
+               AND later.attempt_number > a.attempt_number)",
+    )
+    .bind(account_id)
+    .bind(attempt_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    let [(case_id, intent_id)] = rows.as_slice() else {
+        return Err(PersistentError::UnresolvedRecovery);
+    };
+    let other_cases: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NULL AND id <> ?",
+    )
+    .bind(intent_id)
+    .bind(case_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if other_cases != 0 {
+        return Err(PersistentError::UnresolvedRecovery);
+    }
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let attempt = sqlx::query(
+        "UPDATE order_attempts SET status = 'accepted', failure_detail = NULL, updated_at = ? \
+         WHERE id = ? AND status = 'uncertain'",
+    )
+    .bind(&now)
+    .bind(attempt_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    let intent = sqlx::query(
+        "UPDATE copy_intents SET status = 'in_progress', updated_at = ? \
+         WHERE id = ? AND status = 'needs_reconcile'",
+    )
+    .bind(&now)
+    .bind(intent_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    let case = sqlx::query(
+        "UPDATE reconciliation_cases SET resolved_at = ?, resolution = ? WHERE id = ? AND resolved_at IS NULL",
+    )
+    .bind(&now)
+    .bind("authenticated user-channel terminal present; returned to the normal GTD terminal path")
+    .bind(case_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if attempt.rows_affected() != 1 || intent.rows_affected() != 1 || case.rows_affected() != 1 {
+        return Err(PersistentError::UnresolvedRecovery);
+    }
+    tx.commit().await.map_err(db_err)?;
+    Ok(*case_id)
+}
+
 async fn resolve_zero_sell_case(
     pool: &SqlitePool,
     account_id: i64,
@@ -3731,6 +3931,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expired_sizing_race_case_closes_only_a_never_attempted_expired_intent() {
+        let db = TestDb::new().await;
+        seed_base(&db).await;
+        let intent_id = seed_zero_sell_case(&db, "sizing-race", "5.434775").await;
+        sqlx::query("UPDATE reconciliation_cases SET detail='intent state changed during sizing' WHERE intent_id=?")
+            .bind(intent_id).execute(&db.pool).await.unwrap();
+        // Deadline not yet passed: refuse.
+        sqlx::query(
+            "UPDATE copy_intents SET decision_deadline_at='2999-01-01T00:00:00.000Z' WHERE id=?",
+        )
+        .bind(intent_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            resolve_expired_sizing_race_case(&db, 1, intent_id).await,
+            Err(PersistentError::UnresolvedRecovery)
+        ));
+        sqlx::query(
+            "UPDATE copy_intents SET decision_deadline_at='2020-01-01T00:00:00.000Z' WHERE id=?",
+        )
+        .bind(intent_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        resolve_expired_sizing_race_case(&db, 1, intent_id)
+            .await
+            .expect("closes");
+        let row: (String, String, i64, String) = sqlx::query_as(
+            "SELECT i.status, i.rejection_reason, (SELECT COUNT(*) FROM reconciliation_cases WHERE resolved_at IS NULL), \
+             (SELECT qty FROM position_lots WHERE token_id='123456') FROM copy_intents i WHERE i.id=?",
+        )
+        .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(
+            (row.0.as_str(), row.1.as_str(), row.2, row.3.as_str()),
+            ("cancelled", "decision deadline expired", 0, "5.434775")
+        );
+        assert!(
+            matches!(
+                resolve_expired_sizing_race_case(&db, 1, intent_id).await,
+                Err(PersistentError::UnresolvedRecovery)
+            ),
+            "idempotent refusal once closed"
+        );
+    }
+
+    #[tokio::test]
     async fn dust_lot_resolution_refuses_a_sellable_or_missing_lot() {
         let db = TestDb::new().await;
         seed_base(&db).await;
@@ -3938,6 +4185,65 @@ mod tests {
         assert_startup_clear(&db, 1)
             .await
             .expect("startup must be clear after accounting the fill");
+    }
+
+    #[tokio::test]
+    async fn delayed_fak_isolation_case_does_not_block_startup_but_any_variant_does() {
+        use crate::copytrading::orchestrate::delayed_fak::{ISOLATION_CASE, ISOLATION_DETAIL};
+        let db = TestDb::new().await;
+        seed_base(&db).await;
+        let (intent_id, attempt_id) = seed_attempt(
+            &db, "isolated-fak", "2", Utc::now() + chrono::Duration::seconds(60),
+        ).await;
+        sqlx::query("UPDATE order_attempts SET status = 'accepted' WHERE id = ?")
+            .bind(attempt_id).execute(&*db).await.unwrap();
+        crate::copytrading::reconcile::open_superseded_attempt_case(
+            &db, intent_id, attempt_id, ISOLATION_CASE, ISOLATION_DETAIL,
+        ).await.unwrap();
+        assert_startup_clear(&db, 1).await.expect("isolation case alone must not block startup");
+        pause_fuse(&db, 1, "test", "test").await.unwrap();
+        resume_fuse(&db, 1, "test").await.expect("resume ignores the isolation case");
+
+        // Each variant must block again: the exemption is exact.
+        async fn blocked(db: &SqlitePool) -> bool {
+            assert_startup_clear(db, 1).await == Err(PersistentError::UnresolvedRecovery)
+        }
+        sqlx::query("UPDATE reconciliation_cases SET detail = 'other' WHERE order_attempt_id = ?")
+            .bind(attempt_id).execute(&*db).await.unwrap();
+        assert!(blocked(&db).await, "different detail");
+        sqlx::query("UPDATE reconciliation_cases SET detail = ? WHERE order_attempt_id = ?")
+            .bind(ISOLATION_DETAIL).bind(attempt_id).execute(&*db).await.unwrap();
+        sqlx::query("UPDATE copy_intents SET status = 'needs_reconcile' WHERE id = ?")
+            .bind(intent_id).execute(&*db).await.unwrap();
+        assert!(blocked(&db).await, "intent not in progress");
+        sqlx::query("UPDATE copy_intents SET status = 'in_progress' WHERE id = ?")
+            .bind(intent_id).execute(&*db).await.unwrap();
+        sqlx::query("UPDATE order_attempts SET envelope_json = json_set(envelope_json, '$.order_type', 'GTD') WHERE id = ?")
+            .bind(attempt_id).execute(&*db).await.unwrap();
+        assert!(blocked(&db).await, "not a FAK");
+        // The GTD isolation detail is exempt only on a GTD attempt.
+        sqlx::query("UPDATE reconciliation_cases SET detail = ? WHERE order_attempt_id = ?")
+            .bind(crate::copytrading::orchestrate::GTD_ISOLATION_DETAIL).bind(attempt_id)
+            .execute(&*db).await.unwrap();
+        assert_startup_clear(&db, 1).await.expect("GTD isolation case on a GTD is exempt");
+        sqlx::query("UPDATE order_attempts SET envelope_json = json_set(envelope_json, '$.order_type', 'FAK') WHERE id = ?")
+            .bind(attempt_id).execute(&*db).await.unwrap();
+        assert!(blocked(&db).await, "GTD detail on a FAK");
+        sqlx::query("UPDATE reconciliation_cases SET detail = ? WHERE order_attempt_id = ?")
+            .bind(ISOLATION_DETAIL).bind(attempt_id).execute(&*db).await.unwrap();
+        sqlx::query("UPDATE order_attempts SET envelope_json = json_set(envelope_json, '$.order_type', 'GTD') WHERE id = ?")
+            .bind(attempt_id).execute(&*db).await.unwrap();
+        sqlx::query("UPDATE order_attempts SET envelope_json = json_set(envelope_json, '$.order_type', 'FAK') WHERE id = ?")
+            .bind(attempt_id).execute(&*db).await.unwrap();
+        assert_startup_clear(&db, 1).await.expect("restored shape is exempt again");
+        // A second, ordinary open case on the same token still blocks.
+        sqlx::query("INSERT INTO reconciliation_cases (account_id, token_id, intent_id, order_attempt_id, case_type) VALUES (1, '123456', ?, ?, 'unknown_submission')")
+            .bind(intent_id).bind(attempt_id).execute(&*db).await.unwrap();
+        assert!(blocked(&db).await, "ordinary case");
+        sqlx::query("DELETE FROM reconciliation_cases WHERE detail IS NULL").execute(&*db).await.unwrap();
+        sqlx::query("UPDATE order_attempts SET status = 'uncertain' WHERE id = ?")
+            .bind(attempt_id).execute(&*db).await.unwrap();
+        assert!(blocked(&db).await, "attempt no longer accepted");
     }
 
     #[tokio::test]
