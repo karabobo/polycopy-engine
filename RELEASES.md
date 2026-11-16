@@ -19,6 +19,15 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 阿里云菲律宾部署 `d997231`（GTD 查单 404 认交易所终态 / 只隔离代币）— 2026-11-16 11:06 CST
+
+- 按用户授权，把 `codex/fak-delayed-terminal` 的 `9a0583a`（EVIDENCE-02 GTD）合入 PR #70 分支 `codex/delayed-plus-kickoff`，得到 `d997231161983d754bc42624ae2098667379ccdb`，PR #70 三项 CI 通过；未合并 main。原生产为 `790fdb8`。
+- 行为：GTD 查单失败时先读认证用户通道的精确订单 CANCELLATION（`size_matched` 等于已确认成员合计），按原 GTD 终态事务结单或零成交释放；到期加 5 分钟仍无终态只隔离该 token，缺少/无法解析到期时间仍升级对账。同 token 其他只读 GTD 轮询遇隔离只等待。EXEC-17 的启动/`resume` 豁免扩展为精确的（FAK 说明 + 已受理 FAK）或（GTD 说明 + 已受理 GTD），其他事项照旧阻断。新增 `persistent_control requeue-gtd-ws-terminal <attempt-id>`。起因：05:33 CST intent 158 在已收到 `matched=0` 取消回报后仍因查单 404 熔断（另一会话已于 05:42 以链上工具结案）。
+- 验证：合并后完整 Rust 测试 1163 通过、0 失败、1 项原有性能测试忽略；Clippy（-D warnings）与文档检查通过。PR #70 上一次 CI 失败的 `funding_evidence::historical_zero_covers_a_long_order_lifetime_with_complete_controls` 依赖当前时间，本次 CI 与本地均通过，非本次改动。
+- 本地 Linux 构建、13 个产物 SHA256、上传与 `lock_probe` 通过。无迁移、无依赖/SDK 改动、无新增关键路径网络调用；schema 46。
+- 备份目录 `/var/lib/polycopy-engine/deploy-d997231-20261116T030500Z/`：`before-pause`、`before-switch`、`before-resume` 三份（完整性 ok）与公共配置归档（不含凭证）。11:05 暂停、引擎自然退出后切换 `current=d997231`、`previous=790fdb8`，以暂停状态预热现金缓存后 11:06 `resume`。
+- 核验：PID 1860801 运行 `d997231` 产物、重启 0；`running-allowed`，熔断 0；通知服务 active；恢复后 90 秒内无熔断、无用户通道身份拒收。case 7/8/9（intent 159/160/165 的 FAK 隔离）仍开放且按 EXEC-17 豁免，只隔离各自 token。GTD 新路径尚无生产自然样本验证。服务器上另有未启用的 `releases/2d95ea0…`（已运行过）与 `releases/9a0583a…`（仅上传，未运行）目录。
+
 ## 阿里云菲律宾部署 `790fdb8`（隔离事项不阻断启动）及 intent 158 恢复 — 2026-11-16 10:33 CST
 
 - 05:32 前另一会话已在本机部署用户分支 `codex/fak-delayed-terminal` 的 `2d95ea03579546eb8ac2e3d2765b23aea5c48ed5`（延迟 FAK 终态仅隔离 token、移除链上恢复）；本条补记其运行事实，未合并 main。
