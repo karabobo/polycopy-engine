@@ -4,6 +4,7 @@
 
 pub(crate) mod continuation;
 pub(crate) mod delayed_fak;
+pub use delayed_fak::{resolve_isolated_fak, IsolatedFakResolution};
 mod gtd_eligibility;
 pub(crate) mod post_only_repricing;
 

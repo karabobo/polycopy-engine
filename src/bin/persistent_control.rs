@@ -31,7 +31,7 @@ async fn main() {
         reconfigure_persistent_config, release_definitive_rejection,
         require_recovered_fill_expiry_settled, resolve_dust_lot_sell_case,
         resolve_exhausted_fak_no_match, resolve_exhausted_maker_only_crossing,
-        requeue_gtd_ws_terminal, resolve_expired_sizing_race_case, resolve_no_virtual_lot_sell_case,
+        requeue_gtd_ws_terminal, resolve_expired_sizing_race_case, resolve_isolated_fak, resolve_no_virtual_lot_sell_case,
         resolve_operator_confirmed_no_fill, resolve_pre_submit_balance_case,
         resume_persistent_fuse, OperatorUncertainLookup, PersistentRuntimeConfig,
     };
@@ -48,7 +48,7 @@ async fn main() {
         })?;
         let command = std::env::args().nth(1).ok_or_else(|| {
             polycopy_engine::copytrading::PersistentError::Config(
-                "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|resolve-expired-sizing-race <intent-id>|requeue-gtd-ws-terminal <attempt-id>|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]"
+                "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|resolve-expired-sizing-race <intent-id>|requeue-gtd-ws-terminal <attempt-id>|resolve-isolated-fak <attempt-id> [--apply]|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]"
                     .to_owned(),
             )
         })?;
@@ -386,6 +386,47 @@ async fn main() {
                 println!(
                     "expired sizing-race case resolved locally: account_id={account_id} intent_id={intent_id} case_id={case_id}; the intent is cancelled as expired and no order was submitted or replayed. Review status and use persistent_control resume <reason> separately."
                 );
+            }
+            "resolve-isolated-fak" => {
+                let account_id = account_id_from_env()?;
+                let args = std::env::args().skip(2).collect::<Vec<_>>();
+                let (attempt_id, apply) = match args.as_slice() {
+                    [id] => (id, false),
+                    [id, flag] if flag == "--apply" => (id, true),
+                    _ => return Err(polycopy_engine::copytrading::PersistentError::Config(
+                        "usage: persistent_control resolve-isolated-fak <attempt-id> [--apply]".to_owned())),
+                };
+                let attempt_id = attempt_id.parse::<i64>().map_err(|_| {
+                    polycopy_engine::copytrading::PersistentError::Config("invalid attempt id".to_owned())
+                })?;
+                let adapter = IntlClobCopyAdapter::from_env().await.map_err(|error| {
+                    polycopy_engine::copytrading::PersistentError::Config(format!(
+                        "strict trade-history lookup could not authenticate: {error}"
+                    ))
+                })?;
+                adapter.verify_account_identity(&pool, account_id).await?;
+                let result = resolve_isolated_fak(
+                    &pool,
+                    adapter.read_adapter(),
+                    account_id,
+                    attempt_id,
+                    chrono::Utc::now(),
+                    apply,
+                )
+                .await
+                .map_err(|error| polycopy_engine::copytrading::PersistentError::Config(format!(
+                    "isolated FAK remains open: {error}"
+                )))?;
+                match result.outcome {
+                    None => println!(
+                        "dry run: attempt_id={attempt_id} intent_id={} history_trades={} filled_qty={}; authenticated history equals the confirmed WS members. Re-run with --apply to close it.",
+                        result.intent_id, result.history_trades, result.filled_qty
+                    ),
+                    Some(outcome) => println!(
+                        "isolated FAK closed: attempt_id={attempt_id} intent_id={} history_trades={} filled_qty={} outcome={outcome:?}; the token isolation case is resolved. Review status and use persistent_control resume <reason> separately.",
+                        result.intent_id, result.history_trades, result.filled_qty
+                    ),
+                }
             }
             "requeue-gtd-ws-terminal" => {
                 let account_id = account_id_from_env()?;

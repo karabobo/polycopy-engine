@@ -255,6 +255,20 @@ pub(crate) async fn ws_terminal(
     order_type: &str,
     statuses: &[&str],
 ) -> Result<Option<WsTerminal>, String> {
+    terminal_from(pool, attempt, order_type, statuses, None).await
+}
+
+/// `history` = `None`: the exact-order WS CANCELLATION closes the order.
+/// `Some(rows)`: an operator supplies the authenticated REST trades for this
+/// exact order hash (all confirmed); they replace the CANCELLATION only if
+/// they equal the durable confirmed WS members trade by trade.
+async fn terminal_from(
+    pool: &SqlitePool,
+    attempt: i64,
+    order_type: &str,
+    statuses: &[&str],
+    history: Option<&[(String, Decimal, Decimal)]>,
+) -> Result<Option<WsTerminal>, String> {
     let row: Option<(String, String, String, String)> = sqlx::query_as(
         "SELECT a.envelope_json, a.status, i.token_id, e.condition_id FROM order_attempts a \
          JOIN copy_intents i ON i.id=a.intent_id JOIN leader_events e ON e.id=i.event_id \
@@ -295,7 +309,7 @@ pub(crate) async fn ws_terminal(
             );
         }
     }
-    if !cancelled {
+    if history.is_none() && !cancelled {
         return Ok(None);
     }
     let rows: Vec<(String, String, bool, bool, bool)> = sqlx::query_as(
@@ -337,8 +351,22 @@ pub(crate) async fn ws_terminal(
             .ok_or("terminal quantity overflow")?;
         members.push((trade_id, price, size));
     }
-    if quantity != order_matched {
-        return Ok(None);
+    match history {
+        None if quantity != order_matched => return Ok(None),
+        None => {}
+        Some(rows) => {
+            // Any order event that reported a match must agree with the total.
+            if order_matched != Decimal::ZERO && order_matched != quantity {
+                return Ok(None);
+            }
+            let mut local = members.clone();
+            let mut remote = rows.to_vec();
+            local.sort_by(|a, b| a.0.cmp(&b.0));
+            remote.sort_by(|a, b| a.0.cmp(&b.0));
+            if local != remote {
+                return Ok(None);
+            }
+        }
     }
     let bounded = envelope.side == "SELL" || envelope.order_type == "GTD";
     if bounded && quantity > decimal(&envelope.size)? {
@@ -360,6 +388,26 @@ pub(crate) async fn fak_ws_terminal(
     let Some(terminal) = ws_terminal(pool, attempt, "FAK", &["accepted"]).await? else {
         return Ok(None);
     };
+    fak_receipt(terminal).map(Some)
+}
+
+/// Operator FAK terminal: authenticated REST trades for the exact order hash
+/// (read after the settlement wait) that equal the confirmed WS members. A FAK
+/// cannot rest, so a complete, matching history closes it; an empty history
+/// with no WS member is its zero fill.
+pub(crate) async fn fak_history_terminal(
+    pool: &SqlitePool,
+    attempt: i64,
+    history: &[(String, Decimal, Decimal)],
+) -> Result<Option<crate::venue::OrderReceipt>, String> {
+    let Some(terminal) = terminal_from(pool, attempt, "FAK", &["accepted"], Some(history)).await?
+    else {
+        return Ok(None);
+    };
+    fak_receipt(terminal).map(Some)
+}
+
+fn fak_receipt(terminal: WsTerminal) -> Result<crate::venue::OrderReceipt, String> {
     let mut principal = Decimal::ZERO;
     for (_, price, size) in &terminal.members {
         principal = principal
@@ -383,11 +431,10 @@ pub(crate) async fn fak_ws_terminal(
         taker,
     )?;
     if quantity == Decimal::ZERO {
-        return Ok(Some(receipt));
+        return Ok(receipt);
     }
     receipt
         .with_executed_principal(principal)
-        .map(Some)
         .map_err(|e| e.to_string())
 }
 

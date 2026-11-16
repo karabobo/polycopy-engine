@@ -14,7 +14,7 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `d997231`（`codex/delayed-plus-kickoff`，PR #70 未合并）／schema 46；previous `790fdb8`；原账本 `polycopy-leader-new-20261112T180504Z.sqlite`；通知服务 `9e1812c`。running-allowed，引擎与通知 active、重启 0，熔断 0；case 7/8/9（intent 159/160/165 的 FAK 隔离）开放，仅隔离各自 token。核验于 2026-11-16 11:08 CST |
+| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `d997231`（main `f9f1462` 合并）／schema 46；previous `790fdb8`；原账本 `polycopy-leader-new-20261112T180504Z.sqlite`；通知服务 `9e1812c`。running-allowed，引擎与通知 active、重启 0，熔断 0，未结事项 0（case 7/8/9 已用 `resolve-isolated-fak` 人工结案）。核验于 2026-11-16 12:36 CST |
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 
@@ -201,6 +201,22 @@ confirmed members. It restores `accepted` / `in_progress` and closes that case;
 the next poll finalizes or releases from that evidence in the usual transaction.
 It refuses without that evidence, with another open case on the intent, or for a
 superseded attempt, and never submits, replays or reads the chain.
+
+An accepted FAK isolated by EVIDENCE-02 (`unknown_submission` / `accepted FAK
+has no venue terminal evidence after settlement wait; token isolated`) whose
+CANCELLATION never arrives (for example, events rejected before EVIDENCE-02 are
+not replayed, and a fully consumed FAK may have no remainder to cancel) is
+closed by an operator with `resolve-isolated-fak <attempt-id> [--apply]` while
+the engine is stopped. After the 45-minute settlement wait it reads the
+authenticated account's complete unfiltered trade history from submission to
+now and requires every trade naming the exact order hash to be a confirmed,
+in-limit taker fill of that token that equals the durable confirmed WS members
+trade by trade (no trade and no member is the zero fill). Any maker reference,
+unconfirmed or extra trade refuses. The receipt goes through the normal
+delayed-FAK path: a zero fill closes the attempt (an expired intent is
+cancelled and releases its hold), a fill finalizes, and the isolation case is
+resolved with an operator resolution. Without `--apply` it writes nothing. It
+never submits, cancels, replays or reads the chain; `resume` stays separate.
 
 ## Shared funding (opt-in, not yet activated)
 
