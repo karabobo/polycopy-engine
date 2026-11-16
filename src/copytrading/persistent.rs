@@ -395,14 +395,17 @@ pub async fn assert_startup_clear(
         "SELECT COUNT(*) FROM reconciliation_cases rc \
          WHERE rc.account_id = ? AND rc.resolved_at IS NULL \
            AND NOT ( \
-               rc.case_type IS ? AND rc.detail IS ? AND rc.order_attempt_id IS NOT NULL \
+               rc.case_type IS ? AND rc.order_attempt_id IS NOT NULL \
                AND EXISTS ( \
                    SELECT 1 FROM order_attempts oa \
                    JOIN copy_intents ci ON ci.id = oa.intent_id \
                    WHERE oa.id = rc.order_attempt_id AND oa.intent_id = rc.intent_id \
                      AND ci.account_id = rc.account_id AND ci.token_id = rc.token_id \
                      AND oa.status = 'accepted' AND ci.status = 'in_progress' \
-                     AND COALESCE(json_extract(oa.envelope_json, '$.order_type'), 'FAK') = 'FAK' \
+                     AND ((rc.detail IS ? \
+                           AND COALESCE(json_extract(oa.envelope_json, '$.order_type'), 'FAK') = 'FAK') \
+                       OR (rc.detail IS ? \
+                           AND json_extract(oa.envelope_json, '$.order_type') = 'GTD')) \
                      AND oa.attempt_number = ( \
                          SELECT MAX(latest.attempt_number) FROM order_attempts latest \
                          WHERE latest.intent_id = oa.intent_id) \
@@ -412,6 +415,7 @@ pub async fn assert_startup_clear(
     .bind(account_id)
     .bind(super::orchestrate::delayed_fak::ISOLATION_CASE)
     .bind(super::orchestrate::delayed_fak::ISOLATION_DETAIL)
+    .bind(super::orchestrate::GTD_ISOLATION_DETAIL)
     .fetch_one(pool)
     .await
     .map_err(db_err)?;
@@ -2181,6 +2185,92 @@ pub async fn resolve_expired_sizing_race_case(
     .await
     .map_err(db_err)?;
     if case_update.rows_affected() != 1 {
+        return Err(PersistentError::UnresolvedRecovery);
+    }
+    tx.commit().await.map_err(db_err)?;
+    Ok(*case_id)
+}
+
+/// Returns a GTD that the pre-EVIDENCE-02 poll escalated as
+/// `strict_query_failure` (order lookup 404 after expiry) to the normal
+/// terminal path, only when the authenticated user channel already holds the
+/// exact order's terminal (CANCELLATION whose size_matched equals the
+/// confirmed members). The next poll then finalizes from that evidence in the
+/// usual transaction; nothing is signed, submitted, replayed or released here.
+pub async fn requeue_gtd_ws_terminal(
+    pool: &SqlitePool,
+    account_id: i64,
+    attempt_id: i64,
+) -> Result<i64, PersistentError> {
+    if crate::copytrading::user_feedback::gtd_ws_terminal(pool, attempt_id, &["uncertain"])
+        .await
+        .map_err(PersistentError::Database)?
+        .is_none()
+    {
+        return Err(PersistentError::UnresolvedRecovery);
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT rc.id, ci.id FROM reconciliation_cases rc \
+         JOIN order_attempts a ON a.id = rc.order_attempt_id \
+         JOIN copy_intents ci ON ci.id = a.intent_id \
+         WHERE rc.account_id = ? AND rc.order_attempt_id = ? AND rc.resolved_at IS NULL \
+           AND rc.case_type = 'strict_query_failure' \
+           AND rc.detail LIKE 'GTD live-order lookup failed after expiry margin%' \
+           AND a.status = 'uncertain' AND json_extract(a.envelope_json,'$.order_type') = 'GTD' \
+           AND a.failure_detail LIKE 'GTD live-order lookup failed after expiry margin%' \
+           AND ci.status = 'needs_reconcile' \
+           AND NOT EXISTS(SELECT 1 FROM order_attempts later WHERE later.intent_id = ci.id \
+               AND later.attempt_number > a.attempt_number)",
+    )
+    .bind(account_id)
+    .bind(attempt_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    let [(case_id, intent_id)] = rows.as_slice() else {
+        return Err(PersistentError::UnresolvedRecovery);
+    };
+    let other_cases: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NULL AND id <> ?",
+    )
+    .bind(intent_id)
+    .bind(case_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if other_cases != 0 {
+        return Err(PersistentError::UnresolvedRecovery);
+    }
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let attempt = sqlx::query(
+        "UPDATE order_attempts SET status = 'accepted', failure_detail = NULL, updated_at = ? \
+         WHERE id = ? AND status = 'uncertain'",
+    )
+    .bind(&now)
+    .bind(attempt_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    let intent = sqlx::query(
+        "UPDATE copy_intents SET status = 'in_progress', updated_at = ? \
+         WHERE id = ? AND status = 'needs_reconcile'",
+    )
+    .bind(&now)
+    .bind(intent_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    let case = sqlx::query(
+        "UPDATE reconciliation_cases SET resolved_at = ?, resolution = ? WHERE id = ? AND resolved_at IS NULL",
+    )
+    .bind(&now)
+    .bind("authenticated user-channel terminal present; returned to the normal GTD terminal path")
+    .bind(case_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if attempt.rows_affected() != 1 || intent.rows_affected() != 1 || case.rows_affected() != 1 {
         return Err(PersistentError::UnresolvedRecovery);
     }
     tx.commit().await.map_err(db_err)?;
@@ -4131,6 +4221,18 @@ mod tests {
         sqlx::query("UPDATE order_attempts SET envelope_json = json_set(envelope_json, '$.order_type', 'GTD') WHERE id = ?")
             .bind(attempt_id).execute(&*db).await.unwrap();
         assert!(blocked(&db).await, "not a FAK");
+        // The GTD isolation detail is exempt only on a GTD attempt.
+        sqlx::query("UPDATE reconciliation_cases SET detail = ? WHERE order_attempt_id = ?")
+            .bind(crate::copytrading::orchestrate::GTD_ISOLATION_DETAIL).bind(attempt_id)
+            .execute(&*db).await.unwrap();
+        assert_startup_clear(&db, 1).await.expect("GTD isolation case on a GTD is exempt");
+        sqlx::query("UPDATE order_attempts SET envelope_json = json_set(envelope_json, '$.order_type', 'FAK') WHERE id = ?")
+            .bind(attempt_id).execute(&*db).await.unwrap();
+        assert!(blocked(&db).await, "GTD detail on a FAK");
+        sqlx::query("UPDATE reconciliation_cases SET detail = ? WHERE order_attempt_id = ?")
+            .bind(ISOLATION_DETAIL).bind(attempt_id).execute(&*db).await.unwrap();
+        sqlx::query("UPDATE order_attempts SET envelope_json = json_set(envelope_json, '$.order_type', 'GTD') WHERE id = ?")
+            .bind(attempt_id).execute(&*db).await.unwrap();
         sqlx::query("UPDATE order_attempts SET envelope_json = json_set(envelope_json, '$.order_type', 'FAK') WHERE id = ?")
             .bind(attempt_id).execute(&*db).await.unwrap();
         assert_startup_clear(&db, 1).await.expect("restored shape is exempt again");

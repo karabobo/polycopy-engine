@@ -1646,11 +1646,21 @@ async fn lifecycle_a_lookup_that_ran_always_reaches_the_fuse_when_it_needs_one()
     .await
     .expect("fuse count");
 
+    // EVIDENCE-02: the result is never discarded; without venue terminal
+    // evidence it isolates the token with a visible case (or, without a valid
+    // expiry, still latches the fuse).
+    let isolated: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM reconciliation_cases WHERE account_id = 1 AND resolved_at IS NULL \
+         AND detail LIKE '%token isolated'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("isolation count");
     assert!(
-        lookups == 0 || fuse > 0,
+        lookups == 0 || fuse > 0 || isolated > 0,
         "a lookup that ran and could not establish a resting order's state \
-         past its expiry margin must latch the fuse, not be discarded: \
-         {lookups} lookups, {fuse} open fuses"
+         past its expiry margin must isolate its token or latch the fuse, not be \
+         discarded: {lookups} lookups, {fuse} open fuses, {isolated} isolated"
     );
     assert_eq!(resting.len(), 2);
 }

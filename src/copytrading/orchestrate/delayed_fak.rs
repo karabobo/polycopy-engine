@@ -189,33 +189,12 @@ async fn settlement_wait(
     // its reservation, confirmed accounting and its own polling. The account
     // keeps trading other markets; the case resolves itself when terminal
     // venue evidence arrives. Never infer zero fill from 404 or a timer.
-    crate::copytrading::reconcile::open_superseded_attempt_case(
-        pool,
-        intent,
-        attempt,
-        ISOLATION_CASE,
-        ISOLATION_DETAIL,
-    )
-    .await
-    .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e.to_string())))?;
+    isolate_token(pool, intent, attempt, ISOLATION_DETAIL).await?;
     Ok(OrchestrateOutcome::Resting)
 }
 
+/// Exact FAK isolation case shape; `assert_startup_clear`/`resume` exempt
+/// only this shape on an accepted FAK (EXEC-17).
 pub(crate) const ISOLATION_CASE: &str = "unknown_submission";
 pub(crate) const ISOLATION_DETAIL: &str =
     "accepted FAK has no venue terminal evidence after settlement wait; token isolated";
-
-async fn resolve_isolation(pool: &SqlitePool, attempt: i64) -> Result<(), OrchestrateError> {
-    sqlx::query(
-        "UPDATE reconciliation_cases SET resolved_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'), \
-         resolution='venue terminal evidence applied' \
-         WHERE order_attempt_id=? AND case_type=? AND detail=? AND resolved_at IS NULL",
-    )
-    .bind(attempt)
-    .bind(ISOLATION_CASE)
-    .bind(ISOLATION_DETAIL)
-    .execute(pool)
-    .await
-    .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e.to_string())))?;
-    Ok(())
-}

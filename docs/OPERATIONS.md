@@ -192,6 +192,16 @@ case, and an expired decision deadline; it marks the intent `cancelled` /
 never replays the signal. From EXEC-15 onward the sweep skips intents owned by a
 lane, and sizing reports such a concurrent expiry as `Expired`, not a case.
 
+A GTD escalated before EVIDENCE-02 as `strict_query_failure` / `GTD live-order
+lookup failed after expiry margin…` (attempt `uncertain`, intent
+`needs_reconcile`) is returned to its normal terminal path with
+`requeue-gtd-ws-terminal <attempt-id>` only when the authenticated user channel
+already holds that exact order's CANCELLATION with `size_matched` equal to its
+confirmed members. It restores `accepted` / `in_progress` and closes that case;
+the next poll finalizes or releases from that evidence in the usual transaction.
+It refuses without that evidence, with another open case on the intent, or for a
+superseded attempt, and never submits, replays or reads the chain.
+
 ## Shared funding (opt-in, not yet activated)
 
 No account uses the shared-funding ledger until the owner explicitly enrolls it.
