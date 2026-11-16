@@ -19,6 +19,15 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 阿里云菲律宾：人工结案隔离 FAK case 7/8/9 — 2026-11-16 12:35 CST
+
+- PR #70 已于本日合入 main（`f9f1462`，合并提交，线上 `d997231` 在 main 上）。
+- 引擎二进制不变，仍为 `d997231`。仅上传 PR #71 的 `a887843cd136f35a801d1ec7cf692896d60cafe6`（Linux 构建、产物 SHA256、`lock_probe` 通过），并只用其中的 `persistent_control resolve-isolated-fak`，`current` 未切换。
+- 备份目录 `/var/lib/polycopy-engine/resolve-isolated-fak-20261116T043303Z/`：`before-pause`、`before-close`、`before-resume`（完整性均 ok）。12:33 暂停，等引擎自然退出后先逐条预演，再 `--apply`：
+  - attempt 49 / intent 160（case 7）、attempt 48 / intent 159（case 8）：认证账户提交至今的完整不过滤成交历史中没有引用该订单哈希的成交，本地也没有已确认成员，判为零成交。尝试 `finalized`，意图按过期取消，持仓预留归零。
+  - attempt 52 / intent 165（case 9）：历史 1 笔 5.434775 份，与已确认 WS 成员逐笔一致，按原路径结单（意图 `completed`，持仓 5.434775）。
+- 核验：12:35 `resume`。PID 1872562 运行 `d997231`、重启 0；`running-allowed`，熔断 0，未结事项 0；通知服务 active；恢复后 90 秒内无熔断或启动阻断日志。
+
 ## 阿里云菲律宾部署 `d997231`（GTD 查单 404 认交易所终态 / 只隔离代币）— 2026-11-16 11:06 CST
 
 - 按用户授权，把 `codex/fak-delayed-terminal` 的 `9a0583a`（EVIDENCE-02 GTD）合入 PR #70 分支 `codex/delayed-plus-kickoff`，得到 `d997231161983d754bc42624ae2098667379ccdb`，PR #70 三项 CI 通过；未合并 main。原生产为 `790fdb8`。
