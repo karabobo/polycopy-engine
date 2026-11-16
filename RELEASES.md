@@ -19,6 +19,13 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 阿里云菲律宾部署 `416ac64`（main，含 `resolve-isolated-fak`）— 2026-11-16 13:46 CST
+
+- 部署 main `416ac641751862be9204d369579959587cb761a7`（PR #71 合并提交）。原生产为 `d997231`。与 `d997231` 相比只多 PR #71：新增运维命令 `persistent_control resolve-isolated-fak`，并把 WS 终态收集拆出历史核对模式；引擎自身的终态规则不变。无迁移、无依赖/SDK 改动；schema 46。
+- 合并时 PR #71 三项 CI 通过；本地完整 Rust 测试 1165 通过、0 失败；Clippy（-D warnings）与文档检查通过。本地 Linux 构建、产物 SHA256、上传与 `lock_probe` 通过。
+- 备份目录 `/var/lib/polycopy-engine/deploy-416ac64-20261116T054420Z/`：`before-pause`、`before-switch`、`before-resume`（完整性均 ok）与公共配置归档（不含凭证）。13:44 暂停，引擎自然退出后切换 `current=416ac64`、`previous=d997231`，以暂停状态预热后 13:46 `resume`。
+- 核验：PID 1881764 运行 `416ac64` 产物、重启 0；`running-allowed`，熔断 0，未结事项 0；通知服务 active；恢复后 90 秒内无熔断、启动阻断或身份拒收日志，用户通道查询正常。
+
 ## 阿里云菲律宾：人工结案隔离 FAK case 7/8/9 — 2026-11-16 12:35 CST
 
 - PR #70 已于本日合入 main（`f9f1462`，合并提交，线上 `d997231` 在 main 上）。
