@@ -1,5 +1,6 @@
 //! Poll accepted FAKs; proved zero-fill records a durable GTD continuation.
 use super::*;
+use std::str::FromStr;
 
 const SETTLEMENT_WAIT: chrono::Duration = chrono::Duration::minutes(45);
 
@@ -198,3 +199,197 @@ async fn settlement_wait(
 pub(crate) const ISOLATION_CASE: &str = "unknown_submission";
 pub(crate) const ISOLATION_DETAIL: &str =
     "accepted FAK has no venue terminal evidence after settlement wait; token isolated";
+
+/// What [`resolve_isolated_fak`] found and, with `apply`, did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsolatedFakResolution {
+    pub intent_id: i64,
+    /// Confirmed shares in the exact-order history (equal to the WS members).
+    pub filled_qty: Decimal,
+    pub history_trades: usize,
+    /// `None` on a dry run.
+    pub outcome: Option<OrchestrateOutcome>,
+}
+
+/// Operator close of one isolated accepted FAK (EVIDENCE-02). A FAK cannot
+/// rest, so once the settlement wait is over the authenticated account's
+/// complete, unfiltered trade history for the exact order hash is its final
+/// fill. That history must equal the durable confirmed WS members trade by
+/// trade (none for a zero fill); any maker reference, unconfirmed, mismatched
+/// or out-of-limit trade refuses. The resulting receipt goes through the same
+/// [`apply`] path as a WS terminal: zero fill closes (an expired intent is
+/// cancelled and releases its hold), a fill finalizes, and the isolation case
+/// resolves. No order, cancellation or chain read is made. Without `apply`
+/// nothing is written.
+pub async fn resolve_isolated_fak<R>(
+    pool: &SqlitePool,
+    reader: &R,
+    account_id: i64,
+    attempt_id: i64,
+    now: DateTime<Utc>,
+    apply_changes: bool,
+) -> Result<IsolatedFakResolution, String>
+where
+    R: crate::venue::intl_clob::StrictTradeHistoryReader + ?Sized,
+{
+    use crate::venue::intl_clob::{AccountTradeRole, AccountTradeSide, AccountTradeStatus};
+    let row: Option<(i64, String, Option<String>, Option<String>, String)> = sqlx::query_as(
+        "SELECT oa.intent_id, oa.envelope_json, oa.submission_started_at, oa.venue_order_id, ci.status \
+         FROM order_attempts oa JOIN copy_intents ci ON ci.id = oa.intent_id \
+         WHERE oa.id = ? AND ci.account_id = ? AND oa.status = 'accepted'",
+    )
+    .bind(attempt_id)
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let (intent_id, raw, submitted, venue_order_id, intent_status) =
+        row.ok_or("no accepted attempt with this id for this account")?;
+    let envelope: PreparedOrderEnvelope =
+        serde_json::from_str(&raw).map_err(|_| "invalid attempt envelope")?;
+    if envelope.order_type != "FAK" || intent_status != "in_progress" {
+        return Err("attempt is not an in-progress accepted FAK".into());
+    }
+    let order_id = envelope.expected_taker_order_id.clone();
+    if order_id.trim().is_empty() || venue_order_id.as_deref() != Some(order_id.as_str()) {
+        return Err("attempt has no venue order id equal to its signed order hash".into());
+    }
+    let latest = load_latest_attempt(pool, intent_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if latest.map(|a| a.id) != Some(attempt_id) {
+        return Err("attempt is not the intent's latest attempt".into());
+    }
+    let isolated: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM reconciliation_cases WHERE order_attempt_id = ? \
+         AND intent_id = ? AND case_type = ? AND detail = ? AND resolved_at IS NULL)",
+    )
+    .bind(attempt_id)
+    .bind(intent_id)
+    .bind(ISOLATION_CASE)
+    .bind(ISOLATION_DETAIL)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if !isolated {
+        return Err("attempt has no open FAK token-isolation case".into());
+    }
+    let started = submitted
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|s| s.with_timezone(&Utc))
+        .ok_or("attempt has no valid submission time")?;
+    if started > now || now.signed_duration_since(started) < SETTLEMENT_WAIT {
+        return Err("the FAK settlement wait has not elapsed".into());
+    }
+    let token = crate::venue::intl_clob::OutcomeTokenId::from_str(&envelope.token_id)
+        .map_err(|_| "invalid envelope token id")?;
+    let after = started
+        - chrono::Duration::seconds(crate::copytrading::reconcile::TRADE_HISTORY_TIMESTAMP_SKEW_SECONDS);
+    let trades = reader
+        .trades_between_unfiltered(&token, after, now)
+        .await
+        .map_err(|e| format!("strict unfiltered trade history failed: {e}"))?;
+    let side = match envelope.side.as_str() {
+        "BUY" => AccountTradeSide::Buy,
+        "SELL" => AccountTradeSide::Sell,
+        _ => return Err("invalid envelope side".into()),
+    };
+    let limit = Decimal::from_str(&envelope.price).map_err(|_| "invalid envelope price")?;
+    let mut members: Vec<(String, Decimal, Decimal)> = Vec::new();
+    for trade in &trades {
+        if trade.maker_orders.iter().any(|m| m.order_id == order_id) {
+            return Err(format!(
+                "trade {} lists this FAK as a maker order; refusing",
+                trade.trade_id
+            ));
+        }
+        if trade.taker_order_id != order_id {
+            continue;
+        }
+        let within_limit = match side {
+            AccountTradeSide::Buy => trade.price <= limit,
+            _ => trade.price >= limit,
+        };
+        if trade.token_id.to_string() != envelope.token_id
+            || trade.side != side
+            || trade.role != AccountTradeRole::Taker
+            || trade.status != AccountTradeStatus::Confirmed
+            || trade.match_time < after
+            || trade.match_time > now
+            || !within_limit
+            || trade.size <= Decimal::ZERO
+        {
+            return Err(format!(
+                "trade {} for this order is not a confirmed in-limit taker fill of this token; refusing",
+                trade.trade_id
+            ));
+        }
+        let member = (trade.trade_id.clone(), trade.price, trade.size);
+        match members.iter().find(|m| m.0 == member.0) {
+            Some(seen) if *seen != member => {
+                return Err(format!("conflicting duplicate trade {}", member.0))
+            }
+            Some(_) => {}
+            None => members.push(member),
+        }
+    }
+    let receipt = super::super::user_feedback::fak_history_terminal(pool, attempt_id, &members)
+        .await?
+        .ok_or(
+            "authenticated history does not equal the confirmed WS members for this order; refusing",
+        )?;
+    let filled_qty = members.iter().map(|m| m.2).sum();
+    let mut resolution = IsolatedFakResolution {
+        intent_id,
+        filled_qty,
+        history_trades: members.len(),
+        outcome: None,
+    };
+    if !apply_changes {
+        return Ok(resolution);
+    }
+    let outcome = apply(
+        pool,
+        FakFetch {
+            intent_id,
+            attempt_id,
+            observation: Ok(Some(receipt)),
+        },
+        now,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let open: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM reconciliation_cases WHERE order_attempt_id = ? \
+         AND case_type = ? AND detail = ? AND resolved_at IS NULL)",
+    )
+    .bind(attempt_id)
+    .bind(ISOLATION_CASE)
+    .bind(ISOLATION_DETAIL)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if open {
+        return Err(format!(
+            "evidence was applied but the attempt is still open ({outcome:?}); nothing was closed"
+        ));
+    }
+    sqlx::query(
+        "UPDATE reconciliation_cases SET resolution = ? WHERE order_attempt_id = ? \
+         AND case_type = ? AND detail = ? AND resolution = 'venue terminal evidence applied'",
+    )
+    .bind(format!(
+        "operator: authenticated trade history for the exact order equals the confirmed WS members ({} trades, {} shares)",
+        members.len(),
+        filled_qty
+    ))
+    .bind(attempt_id)
+    .bind(ISOLATION_CASE)
+    .bind(ISOLATION_DETAIL)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    resolution.outcome = Some(outcome);
+    Ok(resolution)
+}

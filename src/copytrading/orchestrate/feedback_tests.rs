@@ -1267,3 +1267,220 @@ async fn unresolved_delayed_fak_isolates_its_token_then_self_heals_on_venue_term
         "the isolation case resolves itself with the venue terminal"
     );
 }
+
+struct UnfilteredHistory(Vec<AccountTrade>);
+#[async_trait]
+impl StrictTradeHistoryReader for UnfilteredHistory {
+    async fn trades_for_token_between(
+        &self,
+        _token: &OutcomeTokenId,
+        _after: DateTime<Utc>,
+        _before: DateTime<Utc>,
+    ) -> Result<Vec<AccountTrade>, StrictTradeHistoryError> {
+        Err(StrictTradeHistoryError::InvalidWindow)
+    }
+    async fn trades_between_unfiltered(
+        &self,
+        _token: &OutcomeTokenId,
+        _after: DateTime<Utc>,
+        _before: DateTime<Utc>,
+    ) -> Result<Vec<AccountTrade>, StrictTradeHistoryError> {
+        Ok(self.0.clone())
+    }
+}
+
+/// An accepted delayed FAK that the settlement wait isolated (EVIDENCE-02),
+/// optionally with one confirmed WS member of 2 shares at 0.5.
+async fn isolated_delayed_fak(confirmed_member: bool) -> (TestDb, i64, i64) {
+    use crate::{copytrading::user_feedback as feed, venue::user_stream::TradeState};
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    let id = seed_pending_buy(&db).await;
+    let venue = FakeVenue::succeeding(Decimal::from(2));
+    *venue.submit_result.lock().unwrap() = Err(SubmitError::Delayed("accepted".into()));
+    execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::from(100)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let attempt = load_latest_attempt(&db, id).await.unwrap().unwrap().id;
+    if confirmed_member {
+        let event = stream_event(&db, id, TradeState::Confirmed).await;
+        feed::enqueue(&db, 1, &[event]).await.unwrap();
+        feed::apply_pending(&db, 1).await.unwrap();
+    }
+    sqlx::query("UPDATE order_attempts SET submission_started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-50 minutes') WHERE id=?")
+        .bind(attempt).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE copy_intents SET decision_deadline_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-49 minutes') WHERE id=?")
+        .bind(id).execute(&db.pool).await.unwrap();
+    *venue.query_receipt_result.lock().unwrap() = Some(Ok(None));
+    let fetched = delayed_fak::fetch(&db, &venue, id).await.unwrap().unwrap();
+    assert_eq!(
+        delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(),
+        OrchestrateOutcome::Resting
+    );
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL AND order_attempt_id=? AND detail=?",
+    )
+    .bind(attempt)
+    .bind(delayed_fak::ISOLATION_DETAIL)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(open, 1);
+    (db, id, attempt)
+}
+
+async fn exact_taker_trade(db: &TestDb, attempt: i64, size: Decimal) -> AccountTrade {
+    let raw: String = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE id=?")
+        .bind(attempt)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let envelope: PreparedOrderEnvelope = serde_json::from_str(&raw).unwrap();
+    AccountTrade {
+        trade_id: "synthetic-feedback-trade".into(),
+        taker_order_id: envelope.expected_taker_order_id,
+        token_id: <OutcomeTokenId as std::str::FromStr>::from_str(&envelope.token_id).unwrap(),
+        side: crate::venue::intl_clob::AccountTradeSide::Buy,
+        price: Decimal::new(5, 1),
+        size,
+        match_time: Utc::now() - chrono::Duration::minutes(45),
+        role: crate::venue::intl_clob::AccountTradeRole::Taker,
+        status: crate::venue::intl_clob::AccountTradeStatus::Confirmed,
+        maker_orders: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn operator_closes_an_isolated_zero_fak_only_from_empty_exact_order_history() {
+    let (db, id, attempt) = isolated_delayed_fak(false).await;
+    // Any trade naming this order refuses the zero fill.
+    let mut maker = exact_taker_trade(&db, attempt, Decimal::ONE).await;
+    maker.maker_orders = vec![crate::venue::intl_clob::AccountTradeMakerFill {
+        order_id: maker.taker_order_id.clone(),
+        asset_id: maker.token_id.clone(),
+        matched_amount: Decimal::ONE,
+        price: Decimal::new(5, 1),
+        side: crate::venue::intl_clob::AccountTradeSide::Sell,
+    }];
+    maker.taker_order_id = "0xother".into();
+    for history in [
+        vec![maker],
+        vec![exact_taker_trade(&db, attempt, Decimal::ONE).await],
+    ] {
+        assert!(delayed_fak::resolve_isolated_fak(
+            &db,
+            &UnfilteredHistory(history),
+            1,
+            attempt,
+            Utc::now(),
+            true
+        )
+        .await
+        .is_err());
+    }
+    let dry = delayed_fak::resolve_isolated_fak(
+        &db,
+        &UnfilteredHistory(Vec::new()),
+        1,
+        attempt,
+        Utc::now(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!((dry.filled_qty, dry.outcome), (Decimal::ZERO, None));
+    assert_eq!(attempt_status(&db, id).await, "accepted", "a dry run writes nothing");
+    let done = delayed_fak::resolve_isolated_fak(
+        &db,
+        &UnfilteredHistory(Vec::new()),
+        1,
+        attempt,
+        Utc::now(),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(done.outcome.is_some());
+    assert_eq!(attempt_status(&db, id).await, "finalized");
+    let (status, reserved): (String, String) =
+        sqlx::query_as("SELECT status,reserved_qty FROM copy_intents WHERE id=?")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), reserved.as_str()), ("cancelled", "0"));
+    let open: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(open, 0);
+    let resolution: String = sqlx::query_scalar(
+        "SELECT resolution FROM reconciliation_cases WHERE order_attempt_id=?",
+    )
+    .bind(attempt)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(resolution.starts_with("operator: authenticated trade history"));
+}
+
+#[tokio::test]
+async fn operator_closes_an_isolated_filled_fak_only_when_history_equals_ws_members() {
+    let (db, id, attempt) = isolated_delayed_fak(true).await;
+    let mut unconfirmed = exact_taker_trade(&db, attempt, Decimal::from(2)).await;
+    unconfirmed.status = crate::venue::intl_clob::AccountTradeStatus::Matched;
+    for history in [
+        Vec::new(),
+        vec![exact_taker_trade(&db, attempt, Decimal::from(3)).await],
+        vec![unconfirmed],
+    ] {
+        assert!(delayed_fak::resolve_isolated_fak(
+            &db,
+            &UnfilteredHistory(history),
+            1,
+            attempt,
+            Utc::now(),
+            true
+        )
+        .await
+        .is_err());
+        assert_eq!(attempt_status(&db, id).await, "accepted");
+    }
+    let done = delayed_fak::resolve_isolated_fak(
+        &db,
+        &UnfilteredHistory(vec![exact_taker_trade(&db, attempt, Decimal::from(2)).await]),
+        1,
+        attempt,
+        Utc::now(),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        done.outcome,
+        Some(OrchestrateOutcome::Filled {
+            filled_qty: Decimal::from(2)
+        })
+    );
+    let qty: String = sqlx::query_scalar("SELECT qty FROM position_lots")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(qty.parse::<Decimal>().unwrap(), Decimal::from(2));
+    let open: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(open, 0);
+}

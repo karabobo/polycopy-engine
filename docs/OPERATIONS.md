@@ -202,6 +202,22 @@ the next poll finalizes or releases from that evidence in the usual transaction.
 It refuses without that evidence, with another open case on the intent, or for a
 superseded attempt, and never submits, replays or reads the chain.
 
+An accepted FAK isolated by EVIDENCE-02 (`unknown_submission` / `accepted FAK
+has no venue terminal evidence after settlement wait; token isolated`) whose
+CANCELLATION never arrives (for example, events rejected before EVIDENCE-02 are
+not replayed, and a fully consumed FAK may have no remainder to cancel) is
+closed by an operator with `resolve-isolated-fak <attempt-id> [--apply]` while
+the engine is stopped. After the 45-minute settlement wait it reads the
+authenticated account's complete unfiltered trade history from submission to
+now and requires every trade naming the exact order hash to be a confirmed,
+in-limit taker fill of that token that equals the durable confirmed WS members
+trade by trade (no trade and no member is the zero fill). Any maker reference,
+unconfirmed or extra trade refuses. The receipt goes through the normal
+delayed-FAK path: a zero fill closes the attempt (an expired intent is
+cancelled and releases its hold), a fill finalizes, and the isolation case is
+resolved with an operator resolution. Without `--apply` it writes nothing. It
+never submits, cancels, replays or reads the chain; `resume` stays separate.
+
 ## Shared funding (opt-in, not yet activated)
 
 No account uses the shared-funding ledger until the owner explicitly enrolls it.
