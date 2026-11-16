@@ -201,6 +201,15 @@ apart, also respecting the existing five-attempt window. Market reads occur on
 the resting-order polling path; no network call is added to initial submission.
 The original decision deadline and signed expiry are never extended. No cycle
 starts with less than 180 seconds left on the original signed GTD expiry.
+Because the decision deadline bounds replacement, an order that is not
+repriced inside that window rests unchanged until its signed expiry.
+
+While the decision deadline is open, each evaluation of a resting order logs
+one `reprice_eval` line: old price, replacements used, the quote's best bid and
+ask, the candidate price and the outcome (`cancel_requested` or
+`skip:<reason>`, e.g. `min interval`, `no improvement`, `book stale`,
+`replacement funds`). Nothing is logged after the deadline, and the log never
+changes a decision.
 
 The protocol persists `cancel_pending` before requesting exact-order cancellation.
 Only an authenticated acknowledgement naming that order plus a strictly later

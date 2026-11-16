@@ -219,18 +219,55 @@ pub async fn apply_with_repricing<
         return apply_gtd_status(pool, fetched, now).await;
     }
     let result = apply_gtd_status(pool, fetched, now).await?;
-    if result != OrchestrateOutcome::Resting
-        || s.phase != "resting"
-        || s.replacements >= s.max_replacements
-        || attempts_in_window(pool, id).await?
-            >= crate::copytrading::reconcile::MAX_ATTEMPTS_PER_WINDOW
-        || now.timestamp_millis() - s.last_action_ms < s.min_interval_ms
-        || !lifetime(&s, &claimed, now)
-        || !admission(pool, &claimed, marker).await?
-    {
+    if result != OrchestrateOutcome::Resting || s.phase != "resting" {
         return Ok(result);
     }
-    let Some((candidate, quantity, _)) = quote(pool, envelopes, &claimed, &s).await? else {
+    // Diagnostics: log each evaluation only while the decision deadline is
+    // open (the only time a replacement can start), so a 30-minute resting
+    // order does not log once per poll. Logging never changes a decision.
+    let window_open = claimed
+        .decision_deadline_at
+        .as_deref()
+        .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
+        .is_some_and(|v| v > now);
+    let mut trace = QuoteTrace::default();
+    let log = |trace: &QuoteTrace, outcome: &str| {
+        if window_open {
+            let line = evaluation_line(
+                id,
+                attempt.id,
+                &attempt.envelope.price,
+                s.replacements,
+                trace,
+                outcome,
+            );
+            #[cfg(test)]
+            EVAL_LINES.with(|lines| lines.borrow_mut().push(line.clone()));
+            eprintln!("{line}");
+        }
+    };
+    let gate = if s.replacements >= s.max_replacements {
+        Some("max replacements")
+    } else if attempts_in_window(pool, id).await?
+        >= crate::copytrading::reconcile::MAX_ATTEMPTS_PER_WINDOW
+    {
+        Some("attempt window")
+    } else if now.timestamp_millis() - s.last_action_ms < s.min_interval_ms {
+        Some("min interval")
+    } else if !lifetime(&s, &claimed, now) {
+        Some("lifetime")
+    } else if !admission(pool, &claimed, marker).await? {
+        Some("admission closed")
+    } else {
+        None
+    };
+    if let Some(reason) = gate {
+        log(&trace, &format!("skip:{reason}"));
+        return Ok(result);
+    }
+    let Some((candidate, quantity, _)) = quote(pool, envelopes, &claimed, &s, &mut trace).await?
+    else {
+        log(&trace, &format!("skip:{}", trace.skip.unwrap_or("no quote")));
         return Ok(result);
     };
     let old = dec(&attempt.envelope.price)?;
@@ -240,11 +277,13 @@ pub async fn apply_with_repricing<
         candidate < old
     };
     if !improves {
+        log(&trace, "skip:no improvement");
         return Ok(result);
     }
     // Check again after the book request. Persist intent before the DELETE;
     // a crash on either side can only resume polling, never submit a new order.
     if !admission(pool, &claimed, marker).await? || !lifetime(&s, &claimed, Utc::now()) {
+        log(&trace, "skip:recheck after book");
         return Ok(result);
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
@@ -257,6 +296,7 @@ pub async fn apply_with_repricing<
     .await;
     if !matches!(healthy, Ok(Some(ref view)) if claimed.side != super::super::execute::Side::Buy || view.available >= candidate * quantity)
     {
+        log(&trace, "skip:replacement funds");
         return Ok(OrchestrateOutcome::Resting);
     }
     let changed=sqlx::query("UPDATE post_only_repricing SET phase='cancel_pending',cancel_attempt_id=?,cancel_ack_ms=NULL,replacements=replacements+1,last_action_ms=? WHERE intent_id=? AND phase='resting' AND replacements<max_replacements AND EXISTS(SELECT 1 FROM order_attempts WHERE id=? AND status='accepted') AND NOT EXISTS(SELECT 1 FROM order_attempts WHERE intent_id=? AND id>?)")
@@ -265,6 +305,7 @@ pub async fn apply_with_repricing<
     if changed.rows_affected() != 1 {
         return Ok(OrchestrateOutcome::NotClaimed);
     }
+    log(&trace, "cancel_requested");
     if !marker.allows_repricing() {
         return Ok(OrchestrateOutcome::Resting);
     }
@@ -357,29 +398,86 @@ async fn confirm_cancel(
     tx.commit().await.map_err(db)
 }
 
+/// What a repricing quote saw and, when it produced no candidate, why.
+/// Diagnostic only: it never feeds a pricing or funding decision.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct QuoteTrace {
+    pub best_bid: Option<Decimal>,
+    pub best_ask: Option<Decimal>,
+    pub candidate: Option<Decimal>,
+    pub skip: Option<&'static str>,
+}
+
+impl QuoteTrace {
+    fn skip(&mut self, reason: &'static str) {
+        self.skip = Some(reason);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only copy of emitted evaluation lines (current-thread runtime).
+    pub(super) static EVAL_LINES: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn opt(v: Option<Decimal>) -> String {
+    v.map_or_else(|| "none".to_owned(), |d| d.to_string())
+}
+
+/// One evaluation line for a resting post-only order inside its repricing
+/// window. `outcome` is either `cancel_requested` or `skip:<reason>`.
+pub(super) fn evaluation_line(
+    intent: i64,
+    attempt: i64,
+    old: &str,
+    replacements: i64,
+    trace: &QuoteTrace,
+    outcome: &str,
+) -> String {
+    format!(
+        "intent {intent}: reprice_eval attempt={attempt} old_price={old} replacements={replacements} \
+         best_bid={} best_ask={} candidate={} outcome={outcome}",
+        opt(trace.best_bid),
+        opt(trace.best_ask),
+        opt(trace.candidate),
+    )
+}
+
 async fn quote<F: EnvelopeFactory>(
     pool: &SqlitePool,
     envelopes: &F,
     claimed: &ClaimedIntent,
     s: &State,
+    trace: &mut QuoteTrace,
 ) -> Result<Option<(Decimal, Decimal, PrefetchedMakerBook)>, OrchestrateError> {
     let policy = super::super::execute::load_policy_snapshot(pool, claimed.intent_id).await?;
     if policy.execution_strategy.as_deref() != Some("post_only_gtd_v1") {
+        trace.skip("not post_only_gtd_v1");
         return Ok(None);
     }
     let market = match envelopes.market_spec_for_gtd(&claimed.condition_id).await {
         Ok(v) => v,
-        Err(_) => return Ok(None),
+        Err(_) => {
+            trace.skip("market metadata unavailable");
+            return Ok(None);
+        }
     };
     let book = match envelopes
         .fetch_best_ask_for_maker_only(&claimed.token_id, claimed.leader_price)
         .await
     {
         Ok(v) => v,
-        Err(_) => return Ok(None),
+        Err(_) => {
+            trace.skip("book unavailable");
+            return Ok(None);
+        }
     };
+    trace.best_bid = book.best_bid;
+    trace.best_ask = book.best_ask;
     let age = Utc::now() - book.fetched_at;
     if age < chrono::Duration::zero() || age > chrono::Duration::seconds(2) {
+        trace.skip("book stale");
         return Ok(None);
     }
     let opposite = if claimed.side == super::super::execute::Side::Buy {
@@ -388,6 +486,7 @@ async fn quote<F: EnvelopeFactory>(
         book.best_bid
     };
     let Some(opposite) = opposite else {
+        trace.skip("book lacks opposite side");
         return Ok(None);
     };
     let price = match (super::super::strategy::MakerPrice {
@@ -401,13 +500,18 @@ async fn quote<F: EnvelopeFactory>(
     .resolve()
     {
         Ok(v) => v,
-        Err(_) => return Ok(None),
+        Err(_) => {
+            trace.skip("no maker price within limits");
+            return Ok(None);
+        }
     };
+    trace.candidate = Some(price);
     if claimed.side == super::super::execute::Side::Buy
         && policy.maker_floor_mode.as_deref() == Some("enforce")
     {
         if let Some(floor) = policy.maker_floor_below_leader.as_deref() {
             if claimed.leader_price - price > dec(floor)? {
+                trace.skip("maker floor");
                 return Ok(None);
             }
         }
@@ -420,6 +524,7 @@ async fn quote<F: EnvelopeFactory>(
         || (claimed.side == super::super::execute::Side::Buy
             && spent + remaining * price > dec(&s.original_budget)?)
     {
+        trace.skip("remaining size or budget");
         return Ok(None);
     }
     Ok(Some((price, remaining, (policy, Ok(book)))))
@@ -472,7 +577,9 @@ pub(super) async fn resume_ready<
     {
         return Ok(Some(stop_ready(pool, id).await?));
     }
-    let Some((price, qty, book)) = quote(pool, envelopes, claimed, &s).await? else {
+    let Some((price, qty, book)) =
+        quote(pool, envelopes, claimed, &s, &mut QuoteTrace::default()).await?
+    else {
         return Ok(Some(stop_ready(pool, id).await?));
     };
     let buy = claimed.side == super::super::execute::Side::Buy;

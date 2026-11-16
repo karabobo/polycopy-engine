@@ -1369,3 +1369,77 @@ async fn pr43_replacement_marker_rechecks_late_old_order_feedback() {
     .unwrap();
     assert_eq!(attempt, old.id);
 }
+
+fn take_eval_lines() -> Vec<String> {
+    super::post_only_repricing::EVAL_LINES.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
+}
+
+#[tokio::test]
+async fn reprice_evaluation_logs_book_and_skip_reason_only_inside_the_window() {
+    let (db, id, venue) = fixture().await;
+    let start = Utc::now();
+    sqlx::query("UPDATE copy_intents SET decision_deadline_at=? WHERE id=?")
+        .bind((start + chrono::Duration::seconds(10)).to_rfc3339())
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    take_eval_lines();
+    assert_eq!(step(&db, id, &venue, start).await, OrchestrateOutcome::Resting);
+    // Too soon after placement: the gate reason is logged, no book read.
+    assert_eq!(step(&db, id, &venue, Utc::now()).await, OrchestrateOutcome::Resting);
+    let lines = take_eval_lines();
+    assert!(
+        lines.iter().any(|l| l.contains("outcome=skip:min interval") && l.contains("best_ask=none")),
+        "{lines:?}"
+    );
+    // Book unchanged (ask 0.49 -> candidate 0.48 = old price): no improvement.
+    assert_eq!(
+        step(&db, id, &venue, start + chrono::Duration::seconds(3)).await,
+        OrchestrateOutcome::Resting
+    );
+    let lines = take_eval_lines();
+    assert!(
+        lines.iter().any(|l| l.contains("old_price=0.48")
+            && l.contains("best_ask=0.49")
+            && l.contains("candidate=0.48")
+            && l.contains("outcome=skip:no improvement")),
+        "{lines:?}"
+    );
+    assert_eq!(venue.cancel_count.load(Ordering::SeqCst), 0);
+    // Book moved: the cancellation request is logged with the new candidate.
+    *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(52, 2)));
+    assert_eq!(
+        step(&db, id, &venue, start + chrono::Duration::seconds(6)).await,
+        OrchestrateOutcome::Resting
+    );
+    let lines = take_eval_lines();
+    assert!(
+        lines.iter().any(|l| l.contains("best_ask=0.52")
+            && l.contains("candidate=0.51")
+            && l.contains("outcome=cancel_requested")),
+        "{lines:?}"
+    );
+    assert_eq!(venue.cancel_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn reprice_evaluation_is_silent_after_the_decision_deadline() {
+    let (db, id, venue) = fixture().await;
+    let start = Utc::now();
+    sqlx::query("UPDATE copy_intents SET decision_deadline_at=? WHERE id=?")
+        .bind((start + chrono::Duration::seconds(10)).to_rfc3339())
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(step(&db, id, &venue, start).await, OrchestrateOutcome::Resting);
+    take_eval_lines();
+    *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(52, 2)));
+    assert_eq!(
+        step(&db, id, &venue, start + chrono::Duration::seconds(60)).await,
+        OrchestrateOutcome::Resting
+    );
+    assert!(take_eval_lines().is_empty(), "no per-poll logging after the window");
+    assert_eq!(venue.cancel_count.load(Ordering::SeqCst), 0, "decision unchanged");
+}
