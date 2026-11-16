@@ -19,6 +19,13 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 阿里云菲律宾部署 `696f884`（post-only 改价评估日志）— 2026-11-17 02:38 CST
+
+- 按用户要求合并 PR #73 并部署 main `696f884d48270b0746f6f3bb329c0393cd45ce46`；相对原生产 `416ac64` 只新增 EXEC-18 `reprice_eval` 诊断日志：仅在决策截止前，每次评估已挂 post-only 订单记录旧价、盘口、候选价及 `cancel_requested`/`skip:<reason>`。改价判定顺序与结果不变；无迁移、无依赖/SDK 改动、无新增关键路径网络调用；schema 46。
+- 验证：本地完整 Rust 测试 1167 通过、0 失败，严格 Clippy 通过，文档检查通过；PR #73 CI 三项通过。本地 Linux 构建、产物 SHA256、上传与 `lock_probe` 通过。
+- 部署前无在途意图、非终态尝试或未结事项。02:37 行政暂停，引擎按熔断退出（21）；备份 `…-20261116T183741Z-pre-deploy-696f884.sqlite`（完整性 ok）后持引擎锁切换 `current=696f884`、`previous=416ac64`，启动预热后 02:38 显式恢复。
+- 核验：PID 1977140 运行 `696f884` 产物、重启 0；状态 `running-allowed`，熔断 0、未结事项 0；活动 WS 有数据，用户通道已重连；通知服务 active。新日志的实盘样本待下一笔 post-only 订单出现。
+
 ## 阿里云菲律宾部署 `416ac64`（main，含 `resolve-isolated-fak`）— 2026-11-16 13:46 CST
 
 - 部署 main `416ac641751862be9204d369579959587cb761a7`（PR #71 合并提交）。原生产为 `d997231`。与 `d997231` 相比只多 PR #71：新增运维命令 `persistent_control resolve-isolated-fak`，并把 WS 终态收集拆出历史核对模式；引擎自身的终态规则不变。无迁移、无依赖/SDK 改动；schema 46。
