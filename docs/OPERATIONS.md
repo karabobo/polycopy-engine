@@ -14,7 +14,7 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `d997231`（main `f9f1462` 合并）／schema 46；previous `790fdb8`；原账本 `polycopy-leader-new-20261112T180504Z.sqlite`；通知服务 `9e1812c`。running-allowed，引擎与通知 active、重启 0，熔断 0，未结事项 0（case 7/8/9 已用 `resolve-isolated-fak` 人工结案）。核验于 2026-11-16 12:36 CST |
+| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `416ac64`（main）／schema 46；previous `d997231`；原账本 `polycopy-leader-new-20261112T180504Z.sqlite`；通知服务 `9e1812c`。running-allowed，引擎与通知 active、重启 0，熔断 0，未结事项 0。核验于 2026-11-16 13:48 CST |
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 
