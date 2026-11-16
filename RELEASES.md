@@ -19,6 +19,15 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 阿里云菲律宾部署 `790fdb8`（隔离事项不阻断启动）及 intent 158 恢复 — 2026-11-16 10:33 CST
+
+- 05:32 前另一会话已在本机部署用户分支 `codex/fak-delayed-terminal` 的 `2d95ea03579546eb8ac2e3d2765b23aea5c48ed5`（延迟 FAK 终态仅隔离 token、移除链上恢复）；本条补记其运行事实，未合并 main。
+- intent 158（attempt 47）为开赛撤单 GTD 熔断，与 02:21 条目同因（`2d95ea0` 未含 EXEC-14）。备份 `…-20261115T213819Z-pre-reconcile-gtd-158.sqlite` 后，`reconcile-uncertain 47` 开 case 6，副本演练差异核对无误，生产 `reconcile-gtd-chain-no-fill 47` 原子关闭 case 5/6 并释放预留；05:38 恢复交易。
+- 06:01 按用户授权部署 `codex/delayed-plus-kickoff` 的 `d0f6654`（合并 main 的 EXEC-14 + EXEC-16 审查修复；PR #70，CI 通过）。备份 `…-20261115T220117Z-pre-deploy-d0f6654.sqlite`，暂停退出后持引擎锁切换。启动以退出码 23 失败：`2d95ea0` 在 05:42 为延迟 FAK attempt 48/49/52（intent 159/160/165）开立的隔离事项 case 7/8/9 被启动检查视为未结恢复状态，`resume` 同样拒绝。回滚 `2d95ea0` 同样受阻，引擎 06:01–10:32 停止且暂停。
+- 修复 EXEC-17（`790fdb8`）：`assert_startup_clear` 与 `resume` 精确豁免仍为已受理 FAK、意图 `in_progress`、为该意图最新尝试的隔离事项（类型与说明完全一致）；其他事项、`submitting`/`uncertain` 尝试仍阻断。回归测试覆盖各变体，并捕获到 NULL 说明经三值逻辑漏过的问题（改用 `IS` 比较）。完整 Rust 测试 1161 通过、0 失败，严格 Clippy 通过，PR #70 CI 三项通过。上线前以只读 SQL 在生产账本核对：新规则下阻断事项为空，仅豁免 case 7/8/9。
+- 本地 Linux 构建、13 个产物 SHA256、上传与 `lock_probe` 通过。无迁移、无依赖/SDK 改动、无新增关键路径网络调用；schema 46。备份 `…-20261116T023156Z-pre-deploy-790fdb8.sqlite`（完整性 ok），持引擎锁切换 `current=790fdb8`，保留 `previous=2d95ea0`（最后一个实际运行的版本）。
+- 核验：PID 1856012 运行 `790fdb8` 产物、重启 0；10:33 显式 `resume`，状态 `running-allowed`；活动 WS 有数据、通知服务 active。case 7/8/9 仍开放，仅隔离各自 token，三个意图继续本地轮询（交易所查询按 60 秒节流）；attempt 52 已确认 5.434775 份已入账，48/49 无用户通道回报，待交易所终态证据自动结案。
+
 ## 阿里云菲律宾部署 `a1963d2`（CONFIRMED 回报直接入账）— 2026-11-16 04:39 CST
 
 - 按用户授权部署 `codex/fix-fak-confirmed-settlement` 的 `a1963d2aaa7f8879699dbbdd9bc3885f3be2da5c`（实现提交 `97f0b80`，FAK 本金单位校验补充 `a1963d2`）；未合并 main。原生产为 `c638296`。
