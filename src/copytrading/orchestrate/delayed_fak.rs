@@ -233,7 +233,8 @@ where
     R: crate::venue::intl_clob::StrictTradeHistoryReader + ?Sized,
 {
     use crate::venue::intl_clob::{AccountTradeRole, AccountTradeSide, AccountTradeStatus};
-    let row: Option<(i64, String, Option<String>, Option<String>, String)> = sqlx::query_as(
+    type IsolatedRow = (i64, String, Option<String>, Option<String>, String);
+    let row: Option<IsolatedRow> = sqlx::query_as(
         "SELECT oa.intent_id, oa.envelope_json, oa.submission_started_at, oa.venue_order_id, ci.status \
          FROM order_attempts oa JOIN copy_intents ci ON ci.id = oa.intent_id \
          WHERE oa.id = ? AND ci.account_id = ? AND oa.status = 'accepted'",
