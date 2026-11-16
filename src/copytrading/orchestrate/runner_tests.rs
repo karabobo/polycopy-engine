@@ -71,13 +71,26 @@ async fn real_orchestration_runs_hot_then_three_same_token_polls_and_latches_err
     let log = slow.log.lock().unwrap().clone();
     assert_eq!(log.iter().filter(|event| **event == "poll-end").count(), 3);
     assert!(log.iter().position(|e| *e == "submit-start").unwrap() < log.iter().position(|e| *e == "poll-end").unwrap());
-    // Preserve the existing grace rule: only an expired lookup failure
-    // requiring reconciliation latches the fuse, not an in-grace retry.
+    // EVIDENCE-02: an expired lookup failure without venue terminal evidence
+    // isolates its token with a visible case; it no longer latches the fuse.
     sqlx::query("UPDATE order_attempts SET envelope_json = json_set(envelope_json, '$.expires_at', '2000-01-01T00:00:00Z') WHERE intent_id = ?")
         .bind(polls[0]).execute(&db.pool).await.unwrap();
-    *slow.inner.order_lookup_result.lock().unwrap() = Some(Err("injected lookup failure".to_owned()));
-    let outcome = poll_with_fuse(&db, &slow, 1, polls[0], Utc::now()).await;
-    assert!(matches!(outcome, Err(OrchestrateError::Persistent(crate::copytrading::persistent::PersistentError::FuseOpen))));
-    assert!(crate::copytrading::persistent::ensure_fuse_clear(&db, 1).await.is_err());
+    *slow.inner.order_lookup_result.lock().unwrap() =
+        Some(Err("injected lookup failure".to_owned()));
+    let outcome = poll_with_fuse(&db, &slow, 1, polls[0], Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(outcome, OrchestrateOutcome::Resting);
+    assert!(crate::copytrading::persistent::ensure_fuse_clear(&db, 1)
+        .await
+        .is_ok());
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NULL",
+    )
+    .bind(polls[0])
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(open, 1);
     clock_guard.abort();
 }

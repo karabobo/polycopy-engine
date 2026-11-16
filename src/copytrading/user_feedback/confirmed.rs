@@ -169,17 +169,25 @@ fn decimal(raw: &str) -> Result<Decimal, String> {
         .map_err(|_| "invalid confirmed-member decimal".into())
 }
 
-/// Venue terminal evidence for one accepted FAK from the authenticated user
-/// channel alone (ADR 0003, 2026-11-16): an exact-order CANCELLATION closes
-/// the order, and its `size_matched` must equal the confirmed member total.
-/// `size_matched = 0` with no trade member is the venue's zero-fill terminal.
-/// Any unconfirmed, failed or conflicting member, or a total that does not
-/// match, is not terminal yet: the caller keeps waiting and keeps every
-/// obligation. No order lookup, history query or chain read is made.
-pub(crate) async fn fak_ws_terminal(
+/// Exact-order terminal evidence from the authenticated user channel alone
+/// (ADR 0003, 2026-11-16): a CANCELLATION closes the order and its
+/// `size_matched` must equal the confirmed member total. Any unconfirmed,
+/// failed or conflicting member, or a total that does not match, is not
+/// terminal: callers keep waiting and keep every obligation. No order lookup,
+/// history query or chain read is made.
+pub(crate) struct WsTerminal {
+    pub envelope: PreparedOrderEnvelope,
+    pub matched: Decimal,
+    /// (trade_id, price, size) of every member; all confirmed.
+    pub members: Vec<(String, Decimal, Decimal)>,
+}
+
+pub(crate) async fn ws_terminal(
     pool: &SqlitePool,
     attempt: i64,
-) -> Result<Option<crate::venue::OrderReceipt>, String> {
+    order_type: &str,
+    statuses: &[&str],
+) -> Result<Option<WsTerminal>, String> {
     let row: Option<(String, String, String, String)> = sqlx::query_as(
         "SELECT a.envelope_json, a.status, i.token_id, e.condition_id FROM order_attempts a \
          JOIN copy_intents i ON i.id=a.intent_id JOIN leader_events e ON e.id=i.event_id \
@@ -194,7 +202,7 @@ pub(crate) async fn fak_ws_terminal(
     };
     let envelope: PreparedOrderEnvelope =
         serde_json::from_str(&raw).map_err(|_| "invalid terminal envelope")?;
-    if status != "accepted" || envelope.order_type != "FAK" {
+    if !statuses.contains(&status.as_str()) || envelope.order_type != order_type {
         return Ok(None);
     }
     let payloads: Vec<String> = sqlx::query_scalar(
@@ -223,8 +231,8 @@ pub(crate) async fn fak_ws_terminal(
     if !cancelled {
         return Ok(None);
     }
-    let members: Vec<(String, bool, bool, bool)> = sqlx::query_as(
-        "SELECT identity_json,confirmed,failed,conflict FROM user_trade_members WHERE attempt_id=?",
+    let rows: Vec<(String, String, bool, bool, bool)> = sqlx::query_as(
+        "SELECT trade_id,identity_json,confirmed,failed,conflict FROM user_trade_members WHERE attempt_id=?",
     )
     .bind(attempt)
     .fetch_all(pool)
@@ -232,8 +240,8 @@ pub(crate) async fn fak_ws_terminal(
     .map_err(db_err)?;
     let limit = decimal(&envelope.price)?;
     let mut quantity = Decimal::ZERO;
-    let mut principal = Decimal::ZERO;
-    for (identity, confirmed, failed, conflict) in members {
+    let mut members = Vec::with_capacity(rows.len());
+    for (trade_id, identity, confirmed, failed, conflict) in rows {
         if !confirmed || failed || conflict {
             return Ok(None);
         }
@@ -260,28 +268,53 @@ pub(crate) async fn fak_ws_terminal(
         quantity = quantity
             .checked_add(size)
             .ok_or("terminal quantity overflow")?;
+        members.push((trade_id, price, size));
+    }
+    if quantity != order_matched {
+        return Ok(None);
+    }
+    let bounded = envelope.side == "SELL" || envelope.order_type == "GTD";
+    if bounded && quantity > decimal(&envelope.size)? {
+        return Ok(None);
+    }
+    Ok(Some(WsTerminal {
+        envelope,
+        matched: quantity,
+        members,
+    }))
+}
+
+/// FAK terminal receipt from [`ws_terminal`]. `size_matched = 0` with no
+/// member is the venue zero-fill terminal for the zero continuation.
+pub(crate) async fn fak_ws_terminal(
+    pool: &SqlitePool,
+    attempt: i64,
+) -> Result<Option<crate::venue::OrderReceipt>, String> {
+    let Some(terminal) = ws_terminal(pool, attempt, "FAK", &["accepted"]).await? else {
+        return Ok(None);
+    };
+    let mut principal = Decimal::ZERO;
+    for (_, price, size) in &terminal.members {
         principal = principal
             .checked_add(
                 price
-                    .checked_mul(size)
+                    .checked_mul(*size)
                     .ok_or("terminal principal overflow")?
                     .round_dp_with_strategy(6, RoundingStrategy::MidpointAwayFromZero),
             )
             .ok_or("terminal principal overflow")?;
     }
-    if quantity != order_matched {
-        return Ok(None);
-    }
-    if envelope.side == "SELL" && quantity > decimal(&envelope.size)? {
-        return Ok(None);
-    }
-    let (maker, taker) = if envelope.side == "BUY" {
+    let quantity = terminal.matched;
+    let (maker, taker) = if terminal.envelope.side == "BUY" {
         (principal, quantity)
     } else {
         (quantity, principal)
     };
-    let receipt =
-        crate::venue::intl_clob_exec::receipt_from_submitted_envelope(&envelope, maker, taker)?;
+    let receipt = crate::venue::intl_clob_exec::receipt_from_submitted_envelope(
+        &terminal.envelope,
+        maker,
+        taker,
+    )?;
     if quantity == Decimal::ZERO {
         return Ok(Some(receipt));
     }
@@ -289,4 +322,34 @@ pub(crate) async fn fak_ws_terminal(
         .with_executed_principal(principal)
         .map(Some)
         .map_err(|e| e.to_string())
+}
+
+/// GTD terminal state from [`ws_terminal`], in the order-query shape the
+/// resting-GTD poll already finalizes (including its member verification).
+pub(crate) async fn gtd_ws_terminal(
+    pool: &SqlitePool,
+    attempt: i64,
+    statuses: &[&str],
+) -> Result<Option<crate::venue::types::VenueOrderState>, String> {
+    use crate::venue::types::{GtdSettlement, OrderId, VenueOrderState};
+    let Some(terminal) = ws_terminal(pool, attempt, "GTD", statuses).await? else {
+        return Ok(None);
+    };
+    let gtd_settlement = if terminal.members.is_empty() {
+        GtdSettlement::Confirmed
+    } else {
+        GtdSettlement::ConfirmedMembers(
+            terminal
+                .members
+                .iter()
+                .map(|(id, _, size)| (id.clone(), *size))
+                .collect(),
+        )
+    };
+    Ok(Some(VenueOrderState {
+        order_id: OrderId(terminal.envelope.expected_taker_order_id.clone()),
+        status: "cancelled".into(),
+        size_matched: terminal.matched,
+        gtd_settlement,
+    }))
 }

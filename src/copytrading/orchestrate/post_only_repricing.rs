@@ -132,10 +132,9 @@ pub async fn apply_with_repricing<
     if s.phase == "stopped" {
         return apply_gtd_status(pool, fetched, now).await;
     }
+    // EVIDENCE-02: a poll on an isolated token waits instead of fusing.
     if token_has_open_reconciliation_lock(pool, id).await? {
-        return Ok(OrchestrateOutcome::Blocked(
-            "account/token needs reconciliation",
-        ));
+        return Ok(OrchestrateOutcome::Resting);
     }
     let Some(attempt) = load_latest_attempt(pool, id).await? else {
         return Ok(OrchestrateOutcome::NotClaimed);

@@ -539,11 +539,11 @@ pub async fn apply_gtd_status(
 ) -> Result<OrchestrateOutcome, OrchestrateError> {
     // Re-checked at apply time as well as fetch time: an account/token can
     // open a reconciliation case while the venue lookup is in flight, and a
-    // result that arrived across that window must not be written.
+    // result that arrived across that window must not be written. The poll
+    // waits (EVIDENCE-02): another intent's case isolates the token, it does
+    // not latch the account fuse.
     if token_has_open_reconciliation_lock(pool, fetched.intent_id).await? {
-        return Ok(OrchestrateOutcome::Blocked(
-            "account/token needs reconciliation",
-        ));
+        return Ok(OrchestrateOutcome::Resting);
     }
     let Some(attempt) = load_latest_attempt(pool, fetched.intent_id).await? else {
         return Ok(OrchestrateOutcome::NotClaimed);
@@ -1393,6 +1393,18 @@ async fn poll_resting_gtd(
     attempt: AttemptRow,
     now: DateTime<Utc>,
 ) -> Result<OrchestrateOutcome, OrchestrateError> {
+    let attempt_id = attempt.id;
+    let outcome = poll_resting_gtd_inner(pool, fetched, attempt, now).await?;
+    resolve_isolation(pool, attempt_id).await?;
+    Ok(outcome)
+}
+
+async fn poll_resting_gtd_inner(
+    pool: &SqlitePool,
+    fetched: GtdStatusFetch,
+    attempt: AttemptRow,
+    now: DateTime<Utc>,
+) -> Result<OrchestrateOutcome, OrchestrateError> {
     let GtdStatusFetch {
         intent_id, observation, ..
     } = fetched;
@@ -1401,9 +1413,19 @@ async fn poll_resting_gtd(
     // subsequent ticks may retry the read, but must never resubmit the order.
     // Only after expiry plus settlement margin may a persistent lookup error
     // escalate to operator reconciliation.
-    let state = match observation {
-        Ok(state) => state,
-        Err(detail) => {
+    let ws = if observation.is_err() {
+        super::user_feedback::gtd_ws_terminal(pool, attempt.id, &["accepted"])
+            .await
+            .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?
+    } else {
+        None
+    };
+    let state = match (observation, ws) {
+        (Ok(state), _) => state,
+        // The order lookup is unavailable (e.g. 404 after a venue cancel), but
+        // the authenticated user channel already holds the exact terminal.
+        (Err(_), Some(state)) => state,
+        (Err(detail), None) => {
             let expiry = attempt.envelope.expires_at.as_deref()
                 .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
                 .map(|value| value.with_timezone(&Utc));
@@ -1415,8 +1437,20 @@ async fn poll_resting_gtd(
                     });
                 }
             }
-            // Missing/malformed expiry cannot establish a safe retry bound.
-            // Escalate without guessing; the attempt stays blocked for review.
+            // EVIDENCE-02: no venue terminal after expiry plus margin isolates
+            // this token only; a missing/malformed expiry keeps the strict
+            // escalation below because no safe bound exists.
+            if expiry.is_some() {
+                eprintln!("intent {intent_id}: GTD lookup failed after expiry margin: {detail}");
+                isolate_token(
+                    pool,
+                    intent_id,
+                    attempt.id,
+                    "accepted GTD has no venue terminal evidence after expiry margin; token isolated",
+                )
+                .await?;
+                return Ok(OrchestrateOutcome::Resting);
+            }
             let failure_detail = format!(
                 "GTD live-order lookup failed after expiry margin or without a valid expires_at: {detail}"
             );
@@ -2674,6 +2708,50 @@ fn is_terminal_filled_order_status(status: &str) -> bool {
         normalized.as_str(),
         "matched" | "filled" | "confirmed" | "mined"
     )
+}
+
+/// EVIDENCE-02: an order without venue terminal evidence isolates only its
+/// account/token. The case blocks new work on the token (see
+/// `list_runnable_intents`) and stays visible; the intent keeps its accepted
+/// attempt, reservation and own polling, and no account fuse is latched.
+pub(super) async fn isolate_token(
+    pool: &SqlitePool,
+    intent: i64,
+    attempt: i64,
+    detail: &str,
+) -> Result<(), OrchestrateError> {
+    debug_assert!(detail.ends_with(ISOLATION_SUFFIX));
+    crate::copytrading::reconcile::open_superseded_attempt_case(
+        pool,
+        intent,
+        attempt,
+        ISOLATION_CASE,
+        detail,
+    )
+    .await
+    .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e.to_string())))
+}
+
+const ISOLATION_CASE: &str = "unknown_submission";
+const ISOLATION_SUFFIX: &str = "; token isolated";
+
+/// Closes this attempt's isolation case once venue terminal evidence has been
+/// applied (the attempt is no longer accepted).
+pub(super) async fn resolve_isolation(pool: &SqlitePool, attempt: i64) -> Result<(), OrchestrateError> {
+    sqlx::query(
+        "UPDATE reconciliation_cases SET resolved_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'), \
+         resolution='venue terminal evidence applied' \
+         WHERE order_attempt_id=? AND case_type=? AND detail LIKE ? AND resolved_at IS NULL \
+         AND NOT EXISTS(SELECT 1 FROM order_attempts WHERE id=? AND status='accepted')",
+    )
+    .bind(attempt)
+    .bind(ISOLATION_CASE)
+    .bind(format!("%{ISOLATION_SUFFIX}"))
+    .bind(attempt)
+    .execute(pool)
+    .await
+    .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e.to_string())))?;
+    Ok(())
 }
 
 async fn token_has_open_reconciliation_lock(
