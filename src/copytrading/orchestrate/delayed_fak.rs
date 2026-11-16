@@ -201,8 +201,8 @@ async fn settlement_wait(
     Ok(OrchestrateOutcome::Resting)
 }
 
-const ISOLATION_CASE: &str = "unknown_submission";
-const ISOLATION_DETAIL: &str =
+pub(crate) const ISOLATION_CASE: &str = "unknown_submission";
+pub(crate) const ISOLATION_DETAIL: &str =
     "accepted FAK has no venue terminal evidence after settlement wait; token isolated";
 
 async fn resolve_isolation(pool: &SqlitePool, attempt: i64) -> Result<(), OrchestrateError> {

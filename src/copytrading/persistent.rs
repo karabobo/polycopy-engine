@@ -386,10 +386,32 @@ pub async fn assert_startup_clear(
     pool: &SqlitePool,
     account_id: i64,
 ) -> Result<(), PersistentError> {
+    // A delayed-FAK isolation case blocks only its own token and is resolved
+    // by the engine's own polling once venue terminal evidence arrives, so it
+    // must not block startup. The exemption is exact: same case type and
+    // detail, linked to that intent's latest attempt, which is still an
+    // accepted FAK on an in-progress intent. Every other open case blocks.
     let open_cases: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM reconciliation_cases WHERE account_id = ? AND resolved_at IS NULL",
+        "SELECT COUNT(*) FROM reconciliation_cases rc \
+         WHERE rc.account_id = ? AND rc.resolved_at IS NULL \
+           AND NOT ( \
+               rc.case_type IS ? AND rc.detail IS ? AND rc.order_attempt_id IS NOT NULL \
+               AND EXISTS ( \
+                   SELECT 1 FROM order_attempts oa \
+                   JOIN copy_intents ci ON ci.id = oa.intent_id \
+                   WHERE oa.id = rc.order_attempt_id AND oa.intent_id = rc.intent_id \
+                     AND ci.account_id = rc.account_id AND ci.token_id = rc.token_id \
+                     AND oa.status = 'accepted' AND ci.status = 'in_progress' \
+                     AND COALESCE(json_extract(oa.envelope_json, '$.order_type'), 'FAK') = 'FAK' \
+                     AND oa.attempt_number = ( \
+                         SELECT MAX(latest.attempt_number) FROM order_attempts latest \
+                         WHERE latest.intent_id = oa.intent_id) \
+               ) \
+           )",
     )
     .bind(account_id)
+    .bind(super::orchestrate::delayed_fak::ISOLATION_CASE)
+    .bind(super::orchestrate::delayed_fak::ISOLATION_DETAIL)
     .fetch_one(pool)
     .await
     .map_err(db_err)?;
@@ -4073,6 +4095,53 @@ mod tests {
         assert_startup_clear(&db, 1)
             .await
             .expect("startup must be clear after accounting the fill");
+    }
+
+    #[tokio::test]
+    async fn delayed_fak_isolation_case_does_not_block_startup_but_any_variant_does() {
+        use crate::copytrading::orchestrate::delayed_fak::{ISOLATION_CASE, ISOLATION_DETAIL};
+        let db = TestDb::new().await;
+        seed_base(&db).await;
+        let (intent_id, attempt_id) = seed_attempt(
+            &db, "isolated-fak", "2", Utc::now() + chrono::Duration::seconds(60),
+        ).await;
+        sqlx::query("UPDATE order_attempts SET status = 'accepted' WHERE id = ?")
+            .bind(attempt_id).execute(&*db).await.unwrap();
+        crate::copytrading::reconcile::open_superseded_attempt_case(
+            &db, intent_id, attempt_id, ISOLATION_CASE, ISOLATION_DETAIL,
+        ).await.unwrap();
+        assert_startup_clear(&db, 1).await.expect("isolation case alone must not block startup");
+        pause_fuse(&db, 1, "test", "test").await.unwrap();
+        resume_fuse(&db, 1, "test").await.expect("resume ignores the isolation case");
+
+        // Each variant must block again: the exemption is exact.
+        async fn blocked(db: &SqlitePool) -> bool {
+            assert_startup_clear(db, 1).await == Err(PersistentError::UnresolvedRecovery)
+        }
+        sqlx::query("UPDATE reconciliation_cases SET detail = 'other' WHERE order_attempt_id = ?")
+            .bind(attempt_id).execute(&*db).await.unwrap();
+        assert!(blocked(&db).await, "different detail");
+        sqlx::query("UPDATE reconciliation_cases SET detail = ? WHERE order_attempt_id = ?")
+            .bind(ISOLATION_DETAIL).bind(attempt_id).execute(&*db).await.unwrap();
+        sqlx::query("UPDATE copy_intents SET status = 'needs_reconcile' WHERE id = ?")
+            .bind(intent_id).execute(&*db).await.unwrap();
+        assert!(blocked(&db).await, "intent not in progress");
+        sqlx::query("UPDATE copy_intents SET status = 'in_progress' WHERE id = ?")
+            .bind(intent_id).execute(&*db).await.unwrap();
+        sqlx::query("UPDATE order_attempts SET envelope_json = json_set(envelope_json, '$.order_type', 'GTD') WHERE id = ?")
+            .bind(attempt_id).execute(&*db).await.unwrap();
+        assert!(blocked(&db).await, "not a FAK");
+        sqlx::query("UPDATE order_attempts SET envelope_json = json_set(envelope_json, '$.order_type', 'FAK') WHERE id = ?")
+            .bind(attempt_id).execute(&*db).await.unwrap();
+        assert_startup_clear(&db, 1).await.expect("restored shape is exempt again");
+        // A second, ordinary open case on the same token still blocks.
+        sqlx::query("INSERT INTO reconciliation_cases (account_id, token_id, intent_id, order_attempt_id, case_type) VALUES (1, '123456', ?, ?, 'unknown_submission')")
+            .bind(intent_id).bind(attempt_id).execute(&*db).await.unwrap();
+        assert!(blocked(&db).await, "ordinary case");
+        sqlx::query("DELETE FROM reconciliation_cases WHERE detail IS NULL").execute(&*db).await.unwrap();
+        sqlx::query("UPDATE order_attempts SET status = 'uncertain' WHERE id = ?")
+            .bind(attempt_id).execute(&*db).await.unwrap();
+        assert!(blocked(&db).await, "attempt no longer accepted");
     }
 
     #[tokio::test]
