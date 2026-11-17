@@ -174,6 +174,15 @@ pub fn leader_field_rows(policy: &LivePolicy) -> Vec<FieldRow> {
         },
         "明确设置时优先于账户执行方式和只挂 maker 单选项", Active,
     ));
+    rows.push(row(
+        "首笔金额过滤",
+        match policy.min_first_buy_notional_usdc.as_deref() {
+            Some(min) => format!("只跟首笔买入，且首笔 ≥ {min} USDC"),
+            None => "未启用".to_owned(),
+        },
+        "仅用于买入；按 Leader 在该代币上的第一笔买入判断",
+        Active,
+    ));
     rows.push(row("挂单期限", if policy.gtd_expiry_mode.as_deref() == Some("market_close") { "至市场结束".to_owned() } else if let Some(seconds) = policy.gtd_duration_seconds { format!("{seconds} 秒") } else { "固定 200 秒".to_owned() }, "用于新 GTD 订单", Effect::Active));
 
     let tiers = policy.buy_notional_tiers_json.as_deref().map(|raw| {
@@ -405,6 +414,7 @@ mod tests {
     fn ratio_maker() -> LivePolicy {
         LivePolicy {
             execution_strategy: None,
+            min_first_buy_notional_usdc: None,
             gtd_expiry_mode: None,
             gtd_duration_seconds: None,
             buy_notional_tiers_json: None,

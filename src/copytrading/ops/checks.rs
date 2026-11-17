@@ -340,6 +340,7 @@ mod tests {
     fn policy(max: &str) -> LivePolicy {
         LivePolicy {
             execution_strategy: None,
+            min_first_buy_notional_usdc: None,
             gtd_expiry_mode: None,
             gtd_duration_seconds: None,
             buy_notional_tiers_json: None,
