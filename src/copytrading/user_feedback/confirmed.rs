@@ -143,7 +143,7 @@ pub(crate) async fn account_confirmed_owned(
         let limit = decimal(&envelope.price)?;
         let mut quantity = Decimal::ZERO;
         let mut principal = Decimal::ZERO;
-        let mut confirmed_members: u32 = 0;
+        let mut confirmed_members: usize = 0;
         for (raw, confirmed, _, _) in members {
             if !confirmed {
                 continue;
@@ -196,25 +196,7 @@ pub(crate) async fn account_confirmed_owned(
         if (envelope.side == "SELL" || envelope.order_type == "GTD") && quantity > size {
             return Err("confirmed quantity exceeds signed order".into());
         }
-        if envelope.side == "BUY" {
-            let budget = match &envelope.buy_budget_usdc {
-                Some(raw) => decimal(raw)?,
-                None if envelope.order_type == "FAK" && !envelope.buy_shares_exact => size,
-                None => size.checked_mul(limit).ok_or("signed budget overflow")?,
-            };
-            if principal > budget {
-                // The venue rounds each member's amount to one USDC
-                // micro-unit and never debits more than the signed maker
-                // amount, so price x size may exceed the budget by at most
-                // one micro-USDC per member (EXEC-19). Anything larger is a
-                // real conflict and keeps the fuse behaviour.
-                let residue = Decimal::new(i64::from(confirmed_members), 6);
-                if principal - budget > residue {
-                    return Err("confirmed principal exceeds signed budget".into());
-                }
-                principal = budget;
-            }
-        }
+        let principal = bounded_buy_principal(&envelope, principal, confirmed_members)?;
         // Remaining quantity is not inferred from a FAK member. The explicit
         // nonterminal accounting mode retains all unproven order obligations.
         let receipt = if envelope.order_type == "FAK" {
@@ -245,6 +227,42 @@ pub(crate) async fn account_confirmed_owned(
 fn decimal(raw: &str) -> Result<Decimal, String> {
     raw.parse::<Decimal>()
         .map_err(|_| "invalid confirmed-member decimal".into())
+}
+
+/// BUY principal rebuilt from confirmed members, bounded by the signed budget.
+/// The venue rounds each member's amount to one USDC micro-unit and never
+/// debits more than the signed maker amount, so price x size may exceed the
+/// budget by at most one micro-USDC per member: that is booked as the budget
+/// (EXEC-19). Anything larger is a real conflict and stays an error. Every
+/// receipt rebuilt from members (direct confirmed accounting and the WS and
+/// operator-history FAK terminals) uses this one rule (EXEC-20).
+fn bounded_buy_principal(
+    envelope: &PreparedOrderEnvelope,
+    principal: Decimal,
+    members: usize,
+) -> Result<Decimal, String> {
+    if envelope.side != "BUY" {
+        return Ok(principal);
+    }
+    let size = decimal(&envelope.size)?;
+    let budget = match &envelope.buy_budget_usdc {
+        Some(raw) => decimal(raw)?,
+        None if envelope.order_type == "FAK" && !envelope.buy_shares_exact => size,
+        None => size
+            .checked_mul(decimal(&envelope.price)?)
+            .ok_or("signed budget overflow")?,
+    };
+    if principal <= budget {
+        return Ok(principal);
+    }
+    let residue = Decimal::new(
+        i64::try_from(members).map_err(|_| "member count overflow")?,
+        6,
+    );
+    if principal - budget > residue {
+        return Err("confirmed principal exceeds signed budget".into());
+    }
+    Ok(budget)
 }
 
 /// Exact-order terminal evidence from the authenticated user channel alone
@@ -430,6 +448,7 @@ fn fak_receipt(terminal: WsTerminal) -> Result<crate::venue::OrderReceipt, Strin
             )
             .ok_or("terminal principal overflow")?;
     }
+    let principal = bounded_buy_principal(&terminal.envelope, principal, terminal.members.len())?;
     let quantity = terminal.matched;
     let (maker, taker) = if terminal.envelope.side == "BUY" {
         (principal, quantity)
