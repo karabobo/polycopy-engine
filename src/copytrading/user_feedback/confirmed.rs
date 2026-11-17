@@ -143,10 +143,12 @@ pub(crate) async fn account_confirmed_owned(
         let limit = decimal(&envelope.price)?;
         let mut quantity = Decimal::ZERO;
         let mut principal = Decimal::ZERO;
+        let mut confirmed_members: u32 = 0;
         for (raw, confirmed, _, _) in members {
             if !confirmed {
                 continue;
             }
+            confirmed_members += 1;
             let (order, condition, asset, side, price, size): (
                 String,
                 String,
@@ -201,7 +203,16 @@ pub(crate) async fn account_confirmed_owned(
                 None => size.checked_mul(limit).ok_or("signed budget overflow")?,
             };
             if principal > budget {
-                return Err("confirmed principal exceeds signed budget".into());
+                // The venue rounds each member's amount to one USDC
+                // micro-unit and never debits more than the signed maker
+                // amount, so price x size may exceed the budget by at most
+                // one micro-USDC per member (EXEC-19). Anything larger is a
+                // real conflict and keeps the fuse behaviour.
+                let residue = Decimal::new(i64::from(confirmed_members), 6);
+                if principal - budget > residue {
+                    return Err("confirmed principal exceeds signed budget".into());
+                }
+                principal = budget;
             }
         }
         // Remaining quantity is not inferred from a FAK member. The explicit

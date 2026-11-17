@@ -699,6 +699,94 @@ async fn confirmed_stream_cash_tracks_actual_principal_once_and_keeps_budget() {
     assert_eq!(reserved, "10");
 }
 
+fn budget_fak_trade(trade_id: &str, price: &str, quantity: &str) -> UserEvent {
+    let mut event = trade(TradeState::Confirmed);
+    event.price = price.parse().unwrap();
+    event.event = EventKind::Trade {
+        trade_id: trade_id.into(),
+        state: TradeState::Confirmed,
+        quantity: quantity.parse().unwrap(),
+    };
+    event
+}
+
+async fn budget_fak_fixture(limit: &str) -> Fixture {
+    let f = fixture().await;
+    sqlx::query("UPDATE order_attempts SET envelope_json=json_set(envelope_json,'$.buy_shares_exact',json('false'),'$.price',?)")
+        .bind(limit).execute(&f.pool).await.unwrap();
+    sqlx::query("UPDATE accounts SET venue_cash_cache_enabled=1")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE copy_intents SET planned_price=?,planned_notional_usdc='5',planned_fee_usdc='0',taker_fee_rate='0',taker_fee_exponent=1")
+        .bind(limit).execute(&f.pool).await.unwrap();
+    f
+}
+
+// A 5 USDC budget FAK BUY at 0.734 filled 6.849316 shares at 0.73 (production
+// intent 255, 2026-11-17): the venue rounded 5/0.73 up to the share micro-unit,
+// so price x size is 5.00000068 and rounds to 5.000001. The venue cannot debit
+// more than the signed maker amount; the fuse latched on this residue (EXEC-19).
+#[tokio::test]
+async fn confirmed_budget_fak_principal_residue_within_one_micro_usdc_per_member_is_the_budget() {
+    let f = budget_fak_fixture("0.734").await;
+    let registry = Arc::new(ExecutionRegistry::new());
+    enqueue(
+        &f.pool,
+        1,
+        &[budget_fak_trade("residue", "0.73", "6.849316")],
+    )
+    .await
+    .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 1);
+    let (filled, principal): (String, String) = sqlx::query_as(
+        "SELECT a.accounted_filled_qty,w.principal FROM order_attempts a JOIN venue_cash_receipt_watermarks w ON w.attempt_id=a.id WHERE a.id=1",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(filled, "6.849316");
+    assert_eq!(principal.parse::<Decimal>().unwrap(), Decimal::from(5));
+    let spend: Vec<String> = sqlx::query_scalar(
+        "SELECT principal_usdc FROM venue_cash_pending_spends WHERE attempt_id=1",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        spend
+            .iter()
+            .map(|x| x.parse::<Decimal>().unwrap())
+            .sum::<Decimal>(),
+        Decimal::from(5),
+        "cash spend never exceeds the signed maker budget"
+    );
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn confirmed_budget_fak_principal_beyond_the_member_residue_still_fails() {
+    let f = budget_fak_fixture("0.734").await;
+    let registry = Arc::new(ExecutionRegistry::new());
+    // 0.73 x 6.849318 = 5.00000214: two micro-USDC over with one member.
+    enqueue(
+        &f.pool,
+        1,
+        &[budget_fak_trade("excess", "0.73", "6.849318")],
+    )
+    .await
+    .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    assert!(apply_confirmed(&f.pool, 1, &registry).await.is_err());
+    let filled: String =
+        sqlx::query_scalar("SELECT accounted_filled_qty FROM order_attempts WHERE id=1")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(filled, "0");
+}
+
 fn order_event(state: &str, matched: &str) -> UserEvent {
     let mut event = trade(TradeState::Matched);
     event.event = EventKind::Order {
