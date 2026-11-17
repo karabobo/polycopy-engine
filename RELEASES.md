@@ -19,6 +19,13 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 阿里云菲律宾部署 `2c5ae22`（EXEC-20 FAK 终态本金舍入）— 2026-11-17 17:17 CST
+
+- 按用户要求合并 PR #78 并部署 main `2c5ae229aea7466033274f31108ec2b6dff1fc1c`；相对 `3f117e6` 只改 `user_feedback/confirmed.rs`：抽出 `bounded_buy_principal`，直接入账与 WS 撤单终态、`resolve-isolated-fak` 历史结案共用 EXEC-19 本金舍入规则，FAK 终态超出签名预算更多时报错。无迁移、无依赖/SDK 改动、无新增关键路径网络调用；schema 46。
+- 验证：本地完整 Rust 测试 1172 通过、0 失败，严格 Clippy 与文档检查通过；回归测试修复前失败、修复后通过；PR #78 CI 三项通过。本地 Linux 构建、产物 SHA256、上传与 `lock_probe` 通过。
+- 部署前无在途意图、非终态尝试或未结事项。17:16 行政暂停，引擎按熔断退出（21）；备份 `…-20261117T091637Z-pre-deploy-2c5ae22.sqlite`（完整性 ok）后持引擎锁切换 `current=2c5ae22`、`previous=3f117e6`，启动后显式恢复。
+- 核验：PID 2085290 运行 `2c5ae22` 产物、重启 0；`running-allowed`，未结事项 0，错误日志 0；活动 WS 有数据，通知服务 active。attempt 79 现金水位多记的 1 微单位保持不变（方向保守，未手改账本）。
+
 ## 阿里云菲律宾部署 `3f117e6`（EXEC-19 熔断修复与改价准入原因）— 2026-11-17 10:41 CST
 
 - 03:15:56 引擎熔断停机（退出码 21）：intent 255（attempt 79，预算 5 USDC 的 FAK BUY）确认成交 0.73 × 6.849316，逐成员还原本金 5.000001 超出签名预算 1 微单位，报 `confirmed principal exceeds signed budget`。只读 `dump-trades 79` 确认精确订单 1 笔吃单 0.73 × 6.849316，与用户通道一致。
