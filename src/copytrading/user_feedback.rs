@@ -231,18 +231,78 @@ async fn project_execution(conn: &mut SqliteConnection, attempt: i64) -> Result<
     Ok(())
 }
 
+/// Cooldown `acknowledge` adds after every check, so a served row's
+/// `next_check_ms - RECHECK_COOLDOWN_MS` is the time it was last checked.
+pub(crate) const RECHECK_COOLDOWN_MS: i64 = 2000;
+
+const SWEEP_WINDOW: &str = "SELECT a.id,a.status IN ('submitting','accepted','uncertain'),\
+     CAST((julianday('now')-julianday(a.updated_at))*86400000 AS INTEGER),\
+     r.generation>r.checked_generation,r.next_check_ms \
+     FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id \
+     LEFT JOIN user_feedback_rechecks r ON r.attempt_id=a.id \
+     WHERE i.account_id=? AND a.submission_started_at IS NOT NULL \
+     AND (a.status IN ('submitting','accepted','uncertain') \
+     OR a.updated_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 day'))";
+
+type SweepRow = (i64, bool, i64, Option<bool>, Option<i64>);
+
+/// Recheck interval for a terminal attempt by time since it was last updated
+/// (EXEC-21): every sweep for 5 minutes, then every 5 minutes until 1 hour,
+/// every 15 minutes until 6 hours and hourly until the 24-hour window ends.
+fn terminal_recheck_interval_ms(age_ms: i64) -> i64 {
+    const MINUTE: i64 = 60_000;
+    match age_ms {
+        a if a < 5 * MINUTE => 0,
+        a if a < 60 * MINUTE => 5 * MINUTE,
+        a if a < 6 * 60 * MINUTE => 15 * MINUTE,
+        _ => 60 * MINUTE,
+    }
+}
+
+async fn sweep_queue(conn: &mut SqliteConnection, attempt: i64, now: i64) -> Result<(), String> {
+    // A sweep must not promote already-served rows ahead of older work.
+    // Pending generations retain their queue position, including retries.
+    sqlx::query("INSERT INTO user_feedback_rechecks(attempt_id,next_check_ms) VALUES(?,?) ON CONFLICT(attempt_id) DO UPDATE SET generation=generation+1,next_check_ms=CASE WHEN generation>checked_generation THEN next_check_ms ELSE excluded.next_check_ms END")
+        .bind(attempt).bind(now).execute(conn).await.map_err(db_err)?;
+    Ok(())
+}
+
 /// Missing messages have no replay cursor in this protocol. Every reconnect,
-/// parse failure, and process startup schedules all persisted submitted orders.
-/// The periodic sweep also covers an unobserved connection gap.
+/// parse failure, and process startup schedules all persisted submitted orders
+/// and every terminal attempt updated in the last 24 hours.
 pub async fn schedule_repair(pool: &SqlitePool, account: i64) -> Result<(), String> {
+    schedule(pool, account, false).await
+}
+
+/// The 60-second sweep covers an unobserved connection gap. Open attempts are
+/// queued every sweep; a terminal attempt only when its decaying interval has
+/// elapsed since its last check (EXEC-21).
+pub async fn schedule_periodic_repair(pool: &SqlitePool, account: i64) -> Result<(), String> {
+    schedule(pool, account, true).await
+}
+
+async fn schedule(pool: &SqlitePool, account: i64, periodic: bool) -> Result<(), String> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
-    let attempts:Vec<i64>=sqlx::query_scalar("SELECT a.id FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id WHERE i.account_id=? AND a.submission_started_at IS NOT NULL AND (a.status IN ('submitting','accepted','uncertain') OR a.updated_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 day'))")
-        .bind(account).fetch_all(&mut *tx).await.map_err(db_err)?;
-    for a in attempts {
-        // A sweep must not promote already-served rows ahead of older work.
-        // Pending generations retain their queue position, including retries.
-        sqlx::query("INSERT INTO user_feedback_rechecks(attempt_id,next_check_ms) VALUES(?,?) ON CONFLICT(attempt_id) DO UPDATE SET generation=generation+1,next_check_ms=CASE WHEN generation>checked_generation THEN next_check_ms ELSE excluded.next_check_ms END")
-            .bind(a).bind(chrono::Utc::now().timestamp_millis()).execute(&mut *tx).await.map_err(db_err)?;
+    let rows: Vec<SweepRow> = sqlx::query_as(SWEEP_WINDOW)
+        .bind(account)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    let now = chrono::Utc::now().timestamp_millis();
+    for (attempt, open, age_ms, pending, next_check_ms) in rows {
+        if periodic && !open {
+            let due = match (pending, next_check_ms) {
+                (None, _) | (_, None) => true,
+                (Some(true), _) => false,
+                (Some(false), Some(next)) => {
+                    now - (next - RECHECK_COOLDOWN_MS) >= terminal_recheck_interval_ms(age_ms)
+                }
+            };
+            if !due {
+                continue;
+            }
+        }
+        sweep_queue(&mut tx, attempt, now).await?;
     }
     tx.commit().await.map_err(db_err)
 }
@@ -278,7 +338,7 @@ async fn acknowledge(
     complete: bool,
 ) -> Result<(), String> {
     sqlx::query("UPDATE user_feedback_rechecks SET checked_generation=CASE WHEN ? THEN MAX(checked_generation,?) ELSE checked_generation END,next_check_ms=? WHERE attempt_id=?")
-        .bind(complete).bind(generation).bind(chrono::Utc::now().timestamp_millis()+2000).bind(attempt).execute(pool).await.map_err(db_err)?;
+        .bind(complete).bind(generation).bind(chrono::Utc::now().timestamp_millis()+RECHECK_COOLDOWN_MS).bind(attempt).execute(pool).await.map_err(db_err)?;
     Ok(())
 }
 
@@ -565,7 +625,7 @@ pub fn start(
             }
             let run = async {
                 if last_sweep.elapsed() >= Duration::from_secs(60) {
-                    schedule_repair(&pool, account).await?;
+                    schedule_periodic_repair(&pool, account).await?;
                     last_sweep = tokio::time::Instant::now();
                 }
                 if apply_pending(&pool, account).await? > 0 {
