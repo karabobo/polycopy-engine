@@ -19,6 +19,14 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 阿里云菲律宾部署 `3f117e6`（EXEC-19 熔断修复与改价准入原因）— 2026-11-17 10:41 CST
+
+- 03:15:56 引擎熔断停机（退出码 21）：intent 255（attempt 79，预算 5 USDC 的 FAK BUY）确认成交 0.73 × 6.849316，逐成员还原本金 5.000001 超出签名预算 1 微单位，报 `confirmed principal exceeds signed budget`。只读 `dump-trades 79` 确认精确订单 1 笔吃单 0.73 × 6.849316，与用户通道一致。
+- 按用户要求合并 PR #75（EXEC-18 改价准入原因细分）与 PR #76（EXEC-19：超出不超过“确认成员数 × 0.000001 USDC”按签名预算入账，更大超出仍熔断），部署 main `3f117e6d42a5daf73dc10128fb79c0578f9617f2`。无迁移、无依赖/SDK 改动、无新增关键路径网络调用；schema 46。
+- 验证：本地完整 Rust 测试通过、严格 Clippy 与文档检查通过；回归测试修复前失败、修复后通过；PR #75（`rest_ws_execution` 一项 15 秒超时，重跑通过）与 #76 CI 通过。本地 Linux 构建、产物 SHA256、上传与 `lock_probe` 通过。
+- 引擎已停止；备份 `…-20261117T023956Z-pre-deploy-3f117e6.sqlite`（完整性 ok）后持引擎锁切换 `current=3f117e6`、`previous=696f884`，10:40 启动（暂停预热），经用户批准 10:41 清除熔断并恢复。
+- 核验：PID 2036083 运行 `3f117e6` 产物、重启 0；`running-allowed`；attempt 79 入账 6.849316 份，现金水位与待覆盖支出本金均为 5；持仓批次 6.849316。错误日志 0，活动 WS 有数据，通知服务 active。恢复后 intent 255 按 EVIDENCE-02 开出隔离事项 case 10（精确订单查询 404，仅隔离该 token），待 `resolve-isolated-fak` 处理。
+
 ## 阿里云菲律宾部署 `696f884`（post-only 改价评估日志）— 2026-11-17 02:38 CST
 
 - 按用户要求合并 PR #73 并部署 main `696f884d48270b0746f6f3bb329c0393cd45ce46`；相对原生产 `416ac64` 只新增 EXEC-18 `reprice_eval` 诊断日志：仅在决策截止前，每次评估已挂 post-only 订单记录旧价、盘口、候选价及 `cancel_requested`/`skip:<reason>`。改价判定顺序与结果不变；无迁移、无依赖/SDK 改动、无新增关键路径网络调用；schema 46。
