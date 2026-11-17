@@ -948,3 +948,58 @@ async fn fully_accounted_confirmed_members_skip_the_write_transaction() {
         0
     );
 }
+
+// The WS-terminal and `resolve-isolated-fak` history closes rebuilt the same
+// intent-255 principal as 5.000001 and booked it (2026-11-17, case 10): both
+// terminal receipts must use the EXEC-19 member rounding bound (EXEC-20).
+#[tokio::test]
+async fn fak_terminal_receipts_book_member_rounding_residue_as_the_signed_budget() {
+    let f = budget_fak_fixture("0.734").await;
+    enqueue(
+        &f.pool,
+        1,
+        &[budget_fak_trade("residue", "0.73", "6.849316")],
+    )
+    .await
+    .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    let history = [(
+        "residue".to_owned(),
+        "0.73".parse::<Decimal>().unwrap(),
+        "6.849316".parse::<Decimal>().unwrap(),
+    )];
+    let receipt = fak_history_terminal(&f.pool, 1, &history)
+        .await
+        .unwrap()
+        .expect("history equals the confirmed member");
+    assert_eq!(receipt.filled_qty(), "6.849316".parse().unwrap());
+    assert_eq!(receipt.executed_principal(), Some(Decimal::from(5)));
+    enqueue(&f.pool, 1, &[order_event("cancellation", "6.849316")])
+        .await
+        .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    let receipt = fak_ws_terminal(&f.pool, 1)
+        .await
+        .unwrap()
+        .expect("venue terminal");
+    assert_eq!(receipt.executed_principal(), Some(Decimal::from(5)));
+}
+
+#[tokio::test]
+async fn fak_terminal_receipt_beyond_the_member_residue_still_fails() {
+    let f = budget_fak_fixture("0.734").await;
+    enqueue(
+        &f.pool,
+        1,
+        &[budget_fak_trade("excess", "0.73", "6.849318")],
+    )
+    .await
+    .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    let history = [(
+        "excess".to_owned(),
+        "0.73".parse::<Decimal>().unwrap(),
+        "6.849318".parse::<Decimal>().unwrap(),
+    )];
+    assert!(fak_history_terminal(&f.pool, 1, &history).await.is_err());
+}
