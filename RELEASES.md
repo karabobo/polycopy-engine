@@ -19,6 +19,13 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 阿里云菲律宾部署 `42add41`（EXEC-21 已结案尝试递减复查）— 2026-11-17 18:20 CST
+
+- 按用户要求合并 PR #80 并部署 main `42add416dfbe1749a4c3a5d2556010656315c61d`；相对 `2c5ae22` 只改 `user_feedback.rs` 的补查排队：每 60 秒的周期扫描对已结案尝试按结案时长递减复查（5 分钟内每次、1 小时内每 5 分钟、6 小时内每 15 分钟、之后每小时），未决尝试、启动/重连/解析错误补查及新回报不变。无迁移、无依赖/SDK 改动、无新增网络调用；schema 46。
+- 验证：本地完整 Rust 测试 1174 通过、0 失败，严格 Clippy 与文档检查通过；PR #80 CI 三项通过。本地 Linux 构建、产物 SHA256、上传与 `lock_probe` 通过。
+- 部署前无在途意图、非终态尝试或未结事项。18:19 行政暂停，引擎按熔断退出（21）；备份 `…-20261117T102000Z-pre-deploy-42add41.sqlite`（完整性 ok）后持引擎锁切换 `current=42add41`、`previous=2c5ae22`，启动后 18:20 显式恢复。
+- 核验：PID 2094248 运行 `42add41` 产物、重启 0；`running-allowed`，未结事项 0，错误日志 0；活动 WS 有数据，REST 游标追到当前，通知服务 active。补查 REST 查询：部署前 10 分钟 288 次；启动缺口补查 18:20 一次 34 次，此后 18:22–18:27 共 3 次。
+
 ## 阿里云菲律宾部署 `2c5ae22`（EXEC-20 FAK 终态本金舍入）— 2026-11-17 17:17 CST
 
 - 按用户要求合并 PR #78 并部署 main `2c5ae229aea7466033274f31108ec2b6dff1fc1c`；相对 `3f117e6` 只改 `user_feedback/confirmed.rs`：抽出 `bounded_buy_principal`，直接入账与 WS 撤单终态、`resolve-isolated-fak` 历史结案共用 EXEC-19 本金舍入规则，FAK 终态超出签名预算更多时报错。无迁移、无依赖/SDK 改动、无新增关键路径网络调用；schema 46。
