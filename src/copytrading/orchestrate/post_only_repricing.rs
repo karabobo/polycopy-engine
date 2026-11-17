@@ -36,6 +36,19 @@ async fn admission(
     claimed: &ClaimedIntent,
     marker: &impl SubmitAttemptMarker,
 ) -> Result<bool, OrchestrateError> {
+    Ok(admission_block(pool, claimed, marker).await?.is_none())
+}
+
+/// The first failing repricing-admission check, in the original
+/// short-circuit order, or `None` when repricing may start.
+async fn admission_block(
+    pool: &SqlitePool,
+    claimed: &ClaimedIntent,
+    marker: &impl SubmitAttemptMarker,
+) -> Result<Option<&'static str>, OrchestrateError> {
+    if !marker.allows_repricing() {
+        return Ok(Some("supervisor admission closed"));
+    }
     let fused: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM persistent_execution_fuse WHERE account_id=?)",
     )
@@ -43,14 +56,22 @@ async fn admission(
     .fetch_one(pool)
     .await
     .map_err(db)?;
-    Ok(marker.allows_repricing()
-        && !fused
-        && super::super::shared_funding::is_enrolled(pool, claimed.account_id)
-            .await
-            .map_err(ExecuteError::Database)?
-        && super::super::shared_funding::admission_open(pool, claimed.account_id)
-            .await
-            .map_err(ExecuteError::Database)?)
+    if fused {
+        return Ok(Some("fuse open"));
+    }
+    if !super::super::shared_funding::is_enrolled(pool, claimed.account_id)
+        .await
+        .map_err(ExecuteError::Database)?
+    {
+        return Ok(Some("not enrolled in shared funding"));
+    }
+    if !super::super::shared_funding::admission_open(pool, claimed.account_id)
+        .await
+        .map_err(ExecuteError::Database)?
+    {
+        return Ok(Some("funding gate not ready"));
+    }
+    Ok(None)
 }
 fn lifetime(s: &State, claimed: &ClaimedIntent, now: DateTime<Utc>) -> bool {
     // Preserve the original expiry while respecting the venue's minimum GTD
@@ -256,10 +277,8 @@ pub async fn apply_with_repricing<
         Some("min interval")
     } else if !lifetime(&s, &claimed, now) {
         Some("lifetime")
-    } else if !admission(pool, &claimed, marker).await? {
-        Some("admission closed")
     } else {
-        None
+        admission_block(pool, &claimed, marker).await?
     };
     if let Some(reason) = gate {
         log(&trace, &format!("skip:{reason}"));
@@ -282,8 +301,12 @@ pub async fn apply_with_repricing<
     }
     // Check again after the book request. Persist intent before the DELETE;
     // a crash on either side can only resume polling, never submit a new order.
-    if !admission(pool, &claimed, marker).await? || !lifetime(&s, &claimed, Utc::now()) {
-        log(&trace, "skip:recheck after book");
+    if let Some(reason) = admission_block(pool, &claimed, marker).await? {
+        log(&trace, &format!("skip:recheck {reason}"));
+        return Ok(result);
+    }
+    if !lifetime(&s, &claimed, Utc::now()) {
+        log(&trace, "skip:recheck lifetime");
         return Ok(result);
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;

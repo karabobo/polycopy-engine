@@ -1443,3 +1443,60 @@ async fn reprice_evaluation_is_silent_after_the_decision_deadline() {
     assert!(take_eval_lines().is_empty(), "no per-poll logging after the window");
     assert_eq!(venue.cancel_count.load(Ordering::SeqCst), 0, "decision unchanged");
 }
+
+#[tokio::test]
+async fn reprice_evaluation_names_the_failing_admission_check() {
+    let (db, id, venue) = fixture().await;
+    let start = Utc::now();
+    sqlx::query("UPDATE copy_intents SET decision_deadline_at=? WHERE id=?")
+        .bind((start + chrono::Duration::seconds(30)).to_rfc3339())
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(step(&db, id, &venue, start).await, OrchestrateOutcome::Resting);
+    *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(52, 2)));
+    // Unenrolled account (the production venue-cash mode): named, no book read.
+    let enrolled: Vec<(i64, String)> =
+        sqlx::query_as("SELECT account_id, gate FROM shared_funding_accounts")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert!(!enrolled.is_empty(), "fixture is enrolled");
+    sqlx::query("PRAGMA foreign_keys=OFF").execute(&db.pool).await.unwrap();
+    sqlx::query("CREATE TEMP TABLE saved_sfa AS SELECT * FROM shared_funding_accounts")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM shared_funding_accounts").execute(&db.pool).await.unwrap();
+    take_eval_lines();
+    assert_eq!(
+        step(&db, id, &venue, start + chrono::Duration::seconds(3)).await,
+        OrchestrateOutcome::Resting
+    );
+    let lines = take_eval_lines();
+    assert!(
+        lines.iter().any(|l| l.contains("outcome=skip:not enrolled in shared funding")
+            && l.contains("best_ask=none")),
+        "{lines:?}"
+    );
+    sqlx::query("INSERT INTO shared_funding_accounts SELECT * FROM saved_sfa")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // Enrolled but gate not ready.
+    sqlx::query("UPDATE shared_funding_accounts SET gate='maintenance'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        step(&db, id, &venue, start + chrono::Duration::seconds(6)).await,
+        OrchestrateOutcome::Resting
+    );
+    let lines = take_eval_lines();
+    assert!(
+        lines.iter().any(|l| l.contains("outcome=skip:funding gate not ready")),
+        "{lines:?}"
+    );
+    assert_eq!(venue.cancel_count.load(Ordering::SeqCst), 0, "decisions unchanged");
+}
