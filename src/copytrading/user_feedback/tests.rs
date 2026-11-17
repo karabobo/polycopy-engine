@@ -1003,3 +1003,98 @@ async fn fak_terminal_receipt_beyond_the_member_residue_still_fails() {
     )];
     assert!(fak_history_terminal(&f.pool, 1, &history).await.is_err());
 }
+
+async fn set_recheck(f: &Fixture, generation: i64, checked_ms_ago: i64) {
+    let now = chrono::Utc::now().timestamp_millis();
+    sqlx::query("INSERT INTO user_feedback_rechecks(attempt_id,generation,checked_generation,next_check_ms) VALUES(1,?,?,?) ON CONFLICT(attempt_id) DO UPDATE SET generation=excluded.generation,checked_generation=excluded.checked_generation,next_check_ms=excluded.next_check_ms")
+        .bind(generation).bind(generation).bind(now - checked_ms_ago + RECHECK_COOLDOWN_MS)
+        .execute(&f.pool).await.unwrap();
+}
+
+async fn terminal_since(f: &Fixture, modifier: &str) {
+    sqlx::query("UPDATE order_attempts SET status='finalized',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now',?) WHERE id=1")
+        .bind(modifier).execute(&f.pool).await.unwrap();
+}
+
+async fn recheck_generation(f: &Fixture) -> (i64, bool) {
+    sqlx::query_as("SELECT generation,generation>checked_generation FROM user_feedback_rechecks WHERE attempt_id=1")
+        .fetch_one(&f.pool).await.unwrap()
+}
+
+// Every 60 s sweep re-queried all 28 terminal attempts of the last 24 hours on
+// production (2026-11-17: 280 REST lookups per 10 minutes with no new fills).
+// The periodic sweep now rechecks a terminal attempt at a decaying interval by
+// its age; open attempts and gap repairs still recheck everything (EXEC-21).
+#[tokio::test]
+async fn periodic_sweep_rechecks_terminal_attempts_at_a_decaying_interval() {
+    let f = fixture().await;
+    // Open attempt: every sweep still queues it.
+    set_recheck(&f, 5, 10_000).await;
+    schedule_periodic_repair(&f.pool, 1).await.unwrap();
+    assert_eq!(recheck_generation(&f).await, (6, true));
+    // Two hours after terminal: 15-minute interval.
+    terminal_since(&f, "-2 hours").await;
+    set_recheck(&f, 5, 5 * 60_000).await;
+    schedule_periodic_repair(&f.pool, 1).await.unwrap();
+    assert_eq!(
+        recheck_generation(&f).await,
+        (5, false),
+        "checked 5 min ago"
+    );
+    set_recheck(&f, 5, 16 * 60_000).await;
+    schedule_periodic_repair(&f.pool, 1).await.unwrap();
+    assert_eq!(
+        recheck_generation(&f).await,
+        (6, true),
+        "checked 16 min ago"
+    );
+    // Ten hours after terminal: hourly.
+    terminal_since(&f, "-10 hours").await;
+    set_recheck(&f, 5, 30 * 60_000).await;
+    schedule_periodic_repair(&f.pool, 1).await.unwrap();
+    assert_eq!(recheck_generation(&f).await, (5, false));
+    set_recheck(&f, 5, 61 * 60_000).await;
+    schedule_periodic_repair(&f.pool, 1).await.unwrap();
+    assert_eq!(recheck_generation(&f).await, (6, true));
+    // Just terminal: every sweep.
+    terminal_since(&f, "-2 minutes").await;
+    set_recheck(&f, 5, 61_000).await;
+    schedule_periodic_repair(&f.pool, 1).await.unwrap();
+    assert_eq!(recheck_generation(&f).await, (6, true));
+    // Twenty minutes after terminal: five-minute interval.
+    terminal_since(&f, "-20 minutes").await;
+    set_recheck(&f, 5, 3 * 60_000).await;
+    schedule_periodic_repair(&f.pool, 1).await.unwrap();
+    assert_eq!(recheck_generation(&f).await, (5, false));
+}
+
+#[tokio::test]
+async fn gap_repair_still_rechecks_every_recent_terminal_attempt_immediately() {
+    let f = fixture().await;
+    terminal_since(&f, "-10 hours").await;
+    set_recheck(&f, 5, 60_000).await;
+    schedule_repair(&f.pool, 1).await.unwrap();
+    assert_eq!(recheck_generation(&f).await, (6, true));
+    // A pending generation keeps its queue position on later periodic sweeps.
+    let before: i64 = sqlx::query_scalar("SELECT next_check_ms FROM user_feedback_rechecks")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    schedule_periodic_repair(&f.pool, 1).await.unwrap();
+    let after: (i64, i64) =
+        sqlx::query_as("SELECT generation,next_check_ms FROM user_feedback_rechecks")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        after,
+        (6, before),
+        "no extra generation while one is pending"
+    );
+    // Outside the 24-hour window neither sweep queues it.
+    terminal_since(&f, "-25 hours").await;
+    set_recheck(&f, 5, 2 * 3_600_000).await;
+    schedule_repair(&f.pool, 1).await.unwrap();
+    schedule_periodic_repair(&f.pool, 1).await.unwrap();
+    assert_eq!(recheck_generation(&f).await, (5, false));
+}
