@@ -26,6 +26,7 @@ When a new month's first entry is added, move the previous month's entries to
 - 验证：本地完整 Rust 测试通过、严格 Clippy 与文档检查通过；回归测试修复前失败、修复后通过；PR #75（`rest_ws_execution` 一项 15 秒超时，重跑通过）与 #76 CI 通过。本地 Linux 构建、产物 SHA256、上传与 `lock_probe` 通过。
 - 引擎已停止；备份 `…-20261117T023956Z-pre-deploy-3f117e6.sqlite`（完整性 ok）后持引擎锁切换 `current=3f117e6`、`previous=696f884`，10:40 启动（暂停预热），经用户批准 10:41 清除熔断并恢复。
 - 核验：PID 2036083 运行 `3f117e6` 产物、重启 0；`running-allowed`；attempt 79 入账 6.849316 份，现金水位与待覆盖支出本金均为 5；持仓批次 6.849316。错误日志 0，活动 WS 有数据，通知服务 active。恢复后 intent 255 按 EVIDENCE-02 开出隔离事项 case 10（精确订单查询 404，仅隔离该 token），待 `resolve-isolated-fak` 处理。
+- 10:46 按用户要求处理 case 10：行政暂停、引擎退出后备份 `…-20261117T024604Z-pre-resolve-case10-stopped.sqlite`（完整性 ok）；`resolve-isolated-fak 79` 试运行显示认证成交历史 1 笔、6.849316 份，与确认成员一致，`--apply` 终结 attempt 79，intent 255 `completed`、预留归零，case 10 以运维结论关闭。该路径按成交历史还原本金为 5.000001（未套用 EXEC-19 规则），现金水位与待覆盖支出因此多记 1 微单位，方向保守，未手改账本。10:47 启动并撤销本次行政暂停：PID 2037938，`running-allowed`，未结事项 0，错误日志 0。
 
 ## 阿里云菲律宾部署 `696f884`（post-only 改价评估日志）— 2026-11-17 02:38 CST
 
