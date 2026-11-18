@@ -486,6 +486,9 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
             return Ok(true);
         }
         account_confirmed_owned(pool, intent, registry).await?;
+        if confirmed::account_fak_terminal_owned(pool,intent,registry).await? {
+            owner.committed(); return Ok(true);
+        }
         enum Observation {
             Fak(Option<crate::venue::OrderReceipt>),
             Gtd(super::orchestrate::GtdStatusFetch),

@@ -4975,7 +4975,7 @@ async fn fak_fallback_crossings_respect_attempt_and_deadline_bounds() {
                 gate: None,
             }, id, Utc::now()).await.unwrap();
         if expired {
-            sqlx::query("UPDATE copy_intents SET decision_deadline_at = '2000-01-01T00:00:00Z' WHERE id = ?").bind(id).execute(&db.pool).await.unwrap();
+            sqlx::query("UPDATE copy_intents SET gtd_expires_at = '2000-01-01T00:00:00Z' WHERE id = ?").bind(id).execute(&db.pool).await.unwrap();
         }
         for _ in 0..8 {
             execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
@@ -6957,7 +6957,7 @@ async fn delayed_fak_allows_finality_after_thirty_minute_evidence_window() {
 }
 
 #[tokio::test]
-async fn expired_delayed_fak_zero_settlement_releases_reservation_once_without_gtd() {
+async fn delayed_fak_zero_after_signal_expiry_retains_reservation_for_one_gtd() {
     let db = TestDb::new().await;
     seed_account_and_schedule(&db).await;
     seed_leader(&db, 1).await;
@@ -6990,7 +6990,7 @@ async fn expired_delayed_fak_zero_settlement_releases_reservation_once_without_g
     let replay = delayed_fak::fetch(&db, &venue, id).await.unwrap().unwrap();
     assert_eq!(
         delayed_fak::apply(&db, result, Utc::now()).await.unwrap(),
-        OrchestrateOutcome::Expired
+        OrchestrateOutcome::Resting
     );
     assert_eq!(
         delayed_fak::apply(&db, replay, Utc::now()).await.unwrap(),
@@ -7002,12 +7002,8 @@ async fn expired_delayed_fak_zero_settlement_releases_reservation_once_without_g
             .fetch_one(&db.pool)
             .await
             .unwrap();
-    assert_eq!(
-        reserved
-            .map(|s| s.parse::<Decimal>().unwrap())
-            .unwrap_or_default(),
-        Decimal::ZERO
-    );
+    assert!(reserved.unwrap().parse::<Decimal>().unwrap() > Decimal::ZERO);
+    assert!(continuation::scheduled(&db,id).await.unwrap());
     assert_eq!(attempt_status(&db, id).await, "finalized");
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
     assert_eq!(venue.prepare_count.load(Ordering::SeqCst), 1);

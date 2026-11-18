@@ -10,8 +10,10 @@ pub(crate) async fn apply_confirmed(
 ) -> Result<u64, String> {
     let intents: Vec<i64> = sqlx::query_scalar(
         "SELECT DISTINCT i.id FROM copy_intents i JOIN order_attempts a ON a.intent_id=i.id \
-         JOIN user_trade_members m ON m.attempt_id=a.id WHERE i.account_id=? \
-         AND a.status='accepted' AND m.confirmed=1 ORDER BY i.id",
+         WHERE i.account_id=? AND a.status='accepted' AND ( \
+         EXISTS(SELECT 1 FROM user_trade_members m WHERE m.attempt_id=a.id AND m.confirmed=1) OR \
+         (json_extract(a.envelope_json,'$.order_type')='FAK' AND EXISTS(SELECT 1 FROM user_feedback_inbox u WHERE u.attempt_id=a.id \
+         AND json_extract(u.payload_json,'$.event.state') IN ('cancellation','canceled','cancelled')))) ORDER BY i.id",
     )
     .bind(account)
     .fetch_all(pool)
@@ -25,7 +27,12 @@ pub(crate) async fn apply_confirmed(
         };
         // One intent's contradictory member must not stall the others: keep
         // going and report the first failure after the whole pass.
-        match account_confirmed_owned(pool, intent, registry).await {
+        let result = async {
+            let booked = account_confirmed_owned(pool, intent, registry).await?;
+            let closed = account_fak_terminal_owned(pool, intent, registry).await?;
+            Ok::<bool,String>(booked || closed)
+        }.await;
+        match result {
             Ok(true) => {
                 owner.committed();
                 applied += 1;
@@ -40,6 +47,28 @@ pub(crate) async fn apply_confirmed(
         Some(error) => Err(error),
         None => Ok(applied),
     }
+}
+
+/// Reuse the venue terminal classifier and the normal receipt/continuation
+/// transaction. Caller owns the intent; this path uses no HTTP query permit.
+pub(crate) async fn account_fak_terminal_owned(
+    pool:&SqlitePool,intent:i64,registry:&Arc<ExecutionRegistry>,
+)->Result<bool,String> {
+    let row:Option<(i64,i64,i64,String,String)>=sqlx::query_as("SELECT a.id,i.account_id,i.leader_id,i.token_id,e.condition_id FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id JOIN leader_events e ON e.id=i.event_id WHERE i.id=? AND i.status='in_progress' AND a.status='accepted' AND json_extract(a.envelope_json,'$.order_type')='FAK' AND NOT EXISTS(SELECT 1 FROM order_attempts later WHERE later.intent_id=i.id AND later.attempt_number>a.attempt_number)")
+        .bind(intent).fetch_optional(pool).await.map_err(db_err)?;
+    let Some((attempt,account,leader,token,market))=row else{return Ok(false);};
+    let Some(receipt)=fak_ws_terminal(pool,attempt).await? else{return Ok(false);};
+    let token_guard=registry.token_guard(account,&token);
+    let _token=token_guard.lock().await;
+    let market_guard=registry.market_guard(account,leader,&market);
+    let _market=market_guard.lock().await;
+    super::super::orchestrate::delayed_fak::apply(pool,super::super::orchestrate::delayed_fak::FakFetch {
+        intent_id:intent,attempt_id:attempt,observation:Ok(Some(receipt)),
+    },chrono::Utc::now()).await.map_err(|e|e.to_string())?;
+    let closed=sqlx::query_scalar::<_,bool>("SELECT status='finalized' FROM order_attempts WHERE id=?")
+        .bind(attempt).fetch_one(pool).await.map_err(db_err)?;
+    if closed {registry.notify_committed();}
+    Ok(closed)
 }
 
 /// Read-only precheck: true when an accepted attempt of `intent` has confirmed
@@ -327,12 +356,13 @@ async fn terminal_from(
     for payload in payloads {
         let event: UserEvent =
             serde_json::from_str(&payload).map_err(|_| "invalid durable user feedback")?;
+        if matches!(&event.event, EventKind::Trade {state:TradeState::Failed,..}) {return Ok(None);}
         if let EventKind::Order { state, matched, .. } = event.event {
             if matched.is_some_and(|m| m < Decimal::ZERO) {
                 return Ok(None);
             }
             order_matched = order_matched.max(matched.unwrap_or(Decimal::ZERO));
-            cancelled |= matches!(
+            cancelled |= matched.is_some() && matches!(
                 state.to_ascii_lowercase().as_str(),
                 "cancellation" | "canceled" | "cancelled"
             );
@@ -352,7 +382,7 @@ async fn terminal_from(
     let mut quantity = Decimal::ZERO;
     let mut members = Vec::with_capacity(rows.len());
     for (trade_id, identity, confirmed, failed, conflict) in rows {
-        if !confirmed || failed || conflict {
+        if (history.is_none() && !confirmed) || failed || conflict {
             return Ok(None);
         }
         let (order, condition, asset, side, price, size): (
@@ -421,7 +451,7 @@ pub(crate) async fn fak_ws_terminal(
 }
 
 /// Operator FAK terminal: authenticated REST trades for the exact order hash
-/// (read after the settlement wait) that equal the confirmed WS members. A FAK
+/// (read after the settlement wait) that equal the durable WS members. A FAK
 /// cannot rest, so a complete, matching history closes it; an empty history
 /// with no WS member is its zero fill.
 pub(crate) async fn fak_history_terminal(

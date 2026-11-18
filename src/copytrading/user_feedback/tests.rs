@@ -1098,3 +1098,194 @@ async fn gap_repair_still_rechecks_every_recent_terminal_attempt_immediately() {
     schedule_periodic_repair(&f.pool, 1).await.unwrap();
     assert_eq!(recheck_generation(&f).await, (5, false));
 }
+
+fn canceled_zero() -> UserEvent {
+    let mut event = trade(TradeState::Matched);
+    event.event = EventKind::Order {
+        state: "cancellation".into(),
+        matched: Some(Decimal::ZERO),
+        original: Some(Decimal::from(10)),
+    };
+    event
+}
+
+#[tokio::test]
+async fn authenticated_zero_cancellation_closes_fak_without_query_after_signal_expiry() {
+    let f = fixture().await;
+    sqlx::query("UPDATE copy_intents SET decision_deadline_at='2000-01-01T00:00:00Z'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    enqueue(&f.pool, 1, &[canceled_zero()]).await.unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    let registry = Arc::new(ExecutionRegistry::new());
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM order_attempts WHERE id=1")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap(),
+        "finalized"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM copy_intents WHERE id=1")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap(),
+        "in_progress"
+    );
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fak_gtd_continuations")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn zero_cancellation_cannot_override_positive_or_missing_quantity_evidence() {
+    for kind in 0..4 {
+        let f = fixture().await;
+        let mut zero = canceled_zero();
+        if kind == 0 {
+            zero.event = EventKind::Order {
+                state: "cancellation".into(),
+                matched: None,
+                original: None,
+            };
+        }
+        if kind == 1 {
+            zero.event = EventKind::Order {
+                state: "update".into(),
+                matched: Some(Decimal::ZERO),
+                original: None,
+            };
+        }
+        enqueue(&f.pool, 1, &[zero]).await.unwrap();
+        if kind == 2 {
+            enqueue(&f.pool, 1, &[trade(TradeState::Matched)])
+                .await
+                .unwrap();
+        }
+        if kind == 3 {
+            let mut positive = canceled_zero();
+            positive.event = EventKind::Order {
+                state: "update".into(),
+                matched: Some(Decimal::ONE),
+                original: None,
+            };
+            enqueue(&f.pool, 1, &[positive]).await.unwrap();
+        }
+        apply_pending(&f.pool, 1).await.unwrap();
+        assert_eq!(
+            apply_confirmed(&f.pool, 1, &Arc::new(ExecutionRegistry::new()))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT status FROM order_attempts")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap(),
+            "accepted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fak_buy_order_updates_use_tick_price_and_allow_rounded_display_size() {
+    let f = fixture().await;
+    sqlx::query("UPDATE copy_intents SET tick_size='0.01'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE order_attempts SET envelope_json=json_set(envelope_json,'$.price','0.724')",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut event = canceled_zero();
+    event.price = Decimal::new(72, 2);
+    event.event = EventKind::Order {
+        state: "update".into(),
+        matched: Some(Decimal::new(6944442, 6)),
+        original: Some(Decimal::new(69444, 4)),
+    };
+    enqueue(&f.pool, 1, &[event.clone()]).await.unwrap();
+    event.price = Decimal::new(73, 2);
+    assert!(enqueue(&f.pool, 1, &[event.clone()]).await.is_err());
+    event.price = Decimal::new(72, 2);
+    sqlx::query("UPDATE order_attempts SET envelope_json=json_set(envelope_json,'$.side','SELL')")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    event.side = "SELL".into();
+    assert!(enqueue(&f.pool, 1, &[event]).await.is_err());
+}
+
+#[tokio::test]
+async fn zero_terminal_transaction_rolls_back_and_retries_from_durable_inbox() {
+    let f = fixture().await;
+    enqueue(&f.pool, 1, &[canceled_zero()]).await.unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    sqlx::raw_sql("CREATE TRIGGER fail_zero BEFORE UPDATE OF status ON order_attempts WHEN NEW.status='finalized' BEGIN SELECT RAISE(ABORT,'injected terminal failure'); END;").execute(&f.pool).await.unwrap();
+    let registry = Arc::new(ExecutionRegistry::new());
+    assert!(apply_confirmed(&f.pool, 1, &registry).await.is_err());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fak_gtd_continuations")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM order_attempts")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap(),
+        "accepted"
+    );
+    sqlx::query("DROP TRIGGER fail_zero")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 1);
+}
+
+#[test]
+fn order_status_canceled_is_terminal_but_unmatched_alone_is_not() {
+    for (status, expected) in [("CANCELED", "cancellation"), ("UNMATCHED", "update")] {
+        let raw=serde_json::json!({"event_type":"order","type":"UPDATE","status":status,"id":"synthetic-order","market":format!("0x{}","00".repeat(32)),"asset_id":"1001","side":"BUY","price":"0.5","size_matched":"0"}).to_string();
+        let decoded = crate::venue::user_stream::decode_message(&raw).unwrap();
+        assert!(matches!(&decoded.events[0].event,EventKind::Order {state,..} if state==expected));
+    }
+}
+
+#[tokio::test]
+async fn cancellation_missing_cumulative_quantity_is_not_zero_evidence() {
+    let f=fixture().await;
+    let mut event=order_event("cancellation","0");
+    event.event=EventKind::Order {state:"cancellation".into(),matched:None,original:Some(Decimal::from(10))};
+    enqueue(&f.pool,1,&[event]).await.unwrap();
+    assert!(fak_ws_terminal(&f.pool,1).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn authenticated_confirmed_rest_can_complete_a_ws_member_left_matched_by_shutdown() {
+    let f=fixture().await;
+    enqueue(&f.pool,1,&[trade(TradeState::Matched)]).await.unwrap();
+    apply_pending(&f.pool,1).await.unwrap();
+    assert!(fak_ws_terminal(&f.pool,1).await.unwrap().is_none());
+    let members=vec![("trade-1".into(),Decimal::new(5,1),Decimal::from(2))];
+    assert!(fak_history_terminal(&f.pool,1,&[]).await.unwrap().is_none());
+    let receipt=fak_history_terminal(&f.pool,1,&members).await.unwrap().expect("confirmed REST fills can establish confirmation after a stream gap");
+    assert_eq!(receipt.filled_qty(),Decimal::from(2));
+    enqueue(&f.pool,1,&[trade(TradeState::Failed)]).await.unwrap();
+    assert!(fak_history_terminal(&f.pool,1,&members).await.unwrap().is_none());
+    apply_pending(&f.pool,1).await.unwrap();
+    assert!(fak_history_terminal(&f.pool,1,&members).await.unwrap().is_none());
+}

@@ -445,6 +445,9 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
                 target_sell.min(leader_lot).min(account_sellable).max(Decimal::ZERO),
             );
             if sell_qty <= Decimal::ZERO {
+                if other_reservations > Decimal::ZERO {
+                    return Ok(SizingOutcome::Rejected("sell position is already reserved by an earlier order"));
+                }
                 // A lot this account filled moments ago is not drift: the
                 // venue's balance view simply trails its own matching engine.
                 // Measured on the live ledger, a mirrored exit read the new
@@ -1002,12 +1005,8 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
     claimed: &ClaimedIntent,
     sweep_limit_price: Decimal,
 ) -> Result<SizingOutcome, ExecuteError> {
-    match &claimed.decision_deadline_at {
-        Some(deadline) => match chrono::DateTime::parse_from_rfc3339(deadline) {
-            Ok(parsed) if chrono::Utc::now() <= parsed => {}
-            Ok(_) | Err(_) => return Ok(SizingOutcome::Expired),
-        },
-        None => return Ok(SizingOutcome::Expired),
+    if !super::orchestrate::continuation::deadline_open(&mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?, claimed.intent_id, chrono::Utc::now()).await.map_err(ExecuteError::Database)? {
+        return Ok(SizingOutcome::Expired);
     }
     if claimed.side != Side::Buy {
         return Ok(SizingOutcome::Rejected("no-FAK best-ask retry is BUY-only"));
@@ -1249,7 +1248,7 @@ fn apply_tolerance(
 /// two decimal places, so any lot below this rounds to an empty order.
 pub(crate) const MIN_ORDER_QTY: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
 
-fn round_order_qty_down(qty: Decimal) -> Decimal {
+pub(crate) fn round_order_qty_down(qty: Decimal) -> Decimal {
     qty.round_dp_with_strategy(2, RoundingStrategy::ToZero)
 }
 
@@ -2077,6 +2076,7 @@ pub async fn cancel_expired_never_submitted_intent(
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
     if eligible == 0
+        || super::orchestrate::continuation::deadline_open(&mut tx, intent_id, chrono::Utc::now()).await.map_err(ExecuteError::Database)?
         || !super::orchestrate::continuation::zero_still_valid(&mut tx, intent_id)
             .await
             .map_err(ExecuteError::Database)?
@@ -4992,6 +4992,19 @@ mod tests {
                 .await
                 .unwrap();
         assert!(planned.is_none());
+    }
+
+    #[tokio::test]
+    async fn reserved_sell_repeated_signal_does_not_open_balance_drift() {
+        let db=TestDb::new().await;seed_account_and_schedule(&db).await;seed_leader(&db,1).await;
+        sqlx::query("INSERT INTO position_lots(account_id,leader_id,token_id,qty,updated_at) VALUES(1,1,'123456','10.204041','2020-01-01T00:00:00Z')").execute(&*db).await.unwrap();
+        let prior=seed_pending_intent(&db,1,"123456","SELL","10.20","0.98").await;
+        sqlx::query("UPDATE copy_intents SET status='in_progress',reserved_qty='10.20' WHERE id=?").bind(prior).execute(&*db).await.unwrap();
+        let next=seed_pending_intent(&db,1,"123456","SELL","1082.67","0.98").await;
+        let outcome=execute_intent(&db,&FixedBalanceReader::new("10.204041".parse().unwrap(),Decimal::from(100)),&FullFillSubmitter,next).await.unwrap().unwrap();
+        assert_eq!(outcome,ExecutionOutcome::Rejected("sell position is already reserved by an earlier order"));
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM reconciliation_cases").fetch_one(&*db).await.unwrap(),0);
+        assert_eq!(sqlx::query_scalar::<_,String>("SELECT reserved_qty FROM copy_intents WHERE id=?").bind(prior).fetch_one(&*db).await.unwrap(),"10.20");
     }
 
 }

@@ -73,11 +73,9 @@ pub(crate) async fn fetch<E: CopyExecution>(
             observation: Ok(Some(receipt)),
         }));
     }
-    let mature =
-        submitted.is_some_and(|s| now.signed_duration_since(s) >= chrono::Duration::minutes(30));
     let observation = match submitted {
         Some(started) if started <= now => tokio::time::timeout(
-            std::time::Duration::from_secs(if mature { 120 } else { 5 }),
+            std::time::Duration::from_secs(5),
             execution.recover_delayed_fak(&attempt.envelope, started, now),
         )
         .await
@@ -214,11 +212,10 @@ pub struct IsolatedFakResolution {
 /// Operator close of one isolated accepted FAK (EVIDENCE-02). A FAK cannot
 /// rest, so once the settlement wait is over the authenticated account's
 /// complete, unfiltered trade history for the exact order hash is its final
-/// fill. That history must equal the durable confirmed WS members trade by
+/// fill. That confirmed history must equal the durable WS members trade by
 /// trade (none for a zero fill); any maker reference, unconfirmed, mismatched
 /// or out-of-limit trade refuses. The resulting receipt goes through the same
-/// [`apply`] path as a WS terminal: zero fill closes (an expired intent is
-/// cancelled and releases its hold), a fill finalizes, and the isolation case
+/// [`apply`] path as a WS terminal: zero fill schedules the original GTD continuation, a fill finalizes, and the isolation case
 /// resolves. No order, cancellation or chain read is made. Without `apply`
 /// nothing is written.
 pub async fn resolve_isolated_fak<R>(
@@ -338,7 +335,7 @@ where
     let receipt = super::super::user_feedback::fak_history_terminal(pool, attempt_id, &members)
         .await?
         .ok_or(
-            "authenticated history does not equal the confirmed WS members for this order; refusing",
+            "authenticated confirmed history does not match the durable WS members for this order; refusing",
         )?;
     let filled_qty = members.iter().map(|m| m.2).sum();
     let mut resolution = IsolatedFakResolution {
@@ -381,7 +378,7 @@ where
          AND case_type = ? AND detail = ? AND resolution = 'venue terminal evidence applied'",
     )
     .bind(format!(
-        "operator: authenticated trade history for the exact order equals the confirmed WS members ({} trades, {} shares)",
+        "operator: authenticated trade history for the exact order equals the durable WS members ({} trades, {} shares)",
         members.len(),
         filled_qty
     ))

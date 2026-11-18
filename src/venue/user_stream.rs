@@ -266,6 +266,8 @@ pub fn decode_message(raw: &str) -> Result<Decoded, DecodeError> {
                     Some(OrderMessageType::Cancellation) => "cancellation",
                     _ => return Err(o.bad("unknown order event", "type")),
                 };
+                let status: Option<String> = o.optional("status")?;
+                let state = if status.as_deref().is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(),"canceled"|"cancelled")) { "cancellation" } else { state };
                 out.push(UserEvent {
                     order_id: o.text("id")?,
                     market: o.required::<B256>("market")?.to_string(),
