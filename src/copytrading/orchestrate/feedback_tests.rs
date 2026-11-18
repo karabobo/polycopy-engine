@@ -1417,7 +1417,9 @@ async fn operator_closes_an_isolated_zero_fak_only_from_empty_exact_order_histor
             .fetch_one(&db.pool)
             .await
             .unwrap();
-    assert_eq!((status.as_str(), reserved.as_str()), ("cancelled", "0"));
+    assert_eq!(status,"in_progress");
+    assert!(reserved.parse::<Decimal>().unwrap()>Decimal::ZERO);
+    assert!(continuation::scheduled(&db,id).await.unwrap());
     let open: i64 =
         sqlx::query_scalar("SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL")
             .fetch_one(&db.pool)

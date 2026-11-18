@@ -180,8 +180,9 @@ A pre-submit SELL case `balance_drift` / `computed sell quantity is not positive
 with no order attempt is closed with:
 - `resolve-no-virtual-lot-sell <intent-id>` when the leader/token virtual lot is absent or zero;
 - `resolve-dust-lot-sell <intent-id>` when the lot is a positive remainder below 0.01 shares (EXEC-13). Such a lot rounds to an empty order and can never be sold. The lot is left unchanged, and from `EXEC-13` onward sizing rejects later sells on it without opening a case.
+- `resolve-reserved-sell <intent-id>` when an older submitted SELL of this leader/token still reserves the entire rounded lot (EXEC-22). It refuses missing/insufficient reservations, an attempted later intent or another case type; it rejects only the later signal and leaves the earlier order, reservation and lot unchanged.
 
-Both mark the intent `rejected`, never replay the signal, and refuse any other lot size or an intent with an attempt.
+These commands mark the intent `rejected`, never replay the signal, and refuse any other lot size or an intent with an attempt.
 
 A pre-submit case `balance_drift` / `intent state changed during sizing` left by
 the deadline-sweep race fixed in EXEC-15 (the sweep cancelled an owned intent

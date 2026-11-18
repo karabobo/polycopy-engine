@@ -15,9 +15,6 @@ mod gtd_chain_no_fill;
 #[path = "persistent_control/gtd_chain_historical_fill.rs"]
 mod gtd_chain_historical_fill;
 
-#[cfg(feature = "execute")]
-#[path = "persistent_control/fak_diagnostics.rs"]
-mod fak_diagnostics;
 
 #[cfg(feature = "execute")]
 #[tokio::main(flavor = "current_thread")]
@@ -48,7 +45,7 @@ async fn main() {
         })?;
         let command = std::env::args().nth(1).ok_or_else(|| {
             polycopy_engine::copytrading::PersistentError::Config(
-                "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|resolve-expired-sizing-race <intent-id>|requeue-gtd-ws-terminal <attempt-id>|resolve-isolated-fak <attempt-id> [--apply]|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]"
+                "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|resolve-reserved-sell <intent-id>|resolve-expired-sizing-race <intent-id>|requeue-gtd-ws-terminal <attempt-id>|resolve-isolated-fak <attempt-id> [--apply]|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]"
                     .to_owned(),
             )
         })?;
@@ -131,13 +128,11 @@ async fn main() {
                     ))
                 })?;
                 adapter.verify_account_identity(&pool, account_id_from_env()?).await?;
-                let mut order_conflicts = false;
                 if envelope.order_type == "FAK" {
                     use polycopy_engine::copytrading::CopyExecution;
                     use polycopy_engine::venue::types::OrderId;
                     match adapter.order_for_receipt(&OrderId(order_id.clone())).await {
                         Ok(order) => {
-                            order_conflicts = fak_diagnostics::order_conflicts_with_absence(&order, &order_id);
                             println!("exact-order lookup: status={} size_matched={}", order.status, order.size_matched);
                         }
                         Err(_) => println!("exact-order lookup unavailable; not proof of no fill"),
@@ -156,7 +151,6 @@ async fn main() {
                         Err(error) => println!("exact GTD settlement diagnostic unavailable: {error}"),
                     }
                 }
-                let mut exact_history_matches = 0;
                 for (label, trades) in [
                     ("asset-filtered", adapter.read_adapter().trades_for_token_between(&token, after, before).await),
                     ("unfiltered", adapter.read_adapter().trades_between_unfiltered(&token, after, before).await),
@@ -168,7 +162,6 @@ async fn main() {
                     let relevant: Vec<_> = trades.iter().filter(|trade|
                         trade.taker_order_id == order_id || trade.maker_orders.iter().any(|fill| fill.order_id == order_id)
                     ).collect();
-                    exact_history_matches += relevant.len();
                     println!("{label}: trades={total} exact_order_id_trades={} (empty is not proof of no fill)", relevant.len());
                     for trade in relevant {
                         println!("exact-order trade side={:?} role={:?} status={:?} match_time={}",
@@ -182,27 +175,7 @@ async fn main() {
                         }
                     }
                 }
-                if envelope.order_type == "FAK" {
-                    if let Ok(urls) = std::env::var("POLYCOPY_GTD_CHAIN_RPCS") {
-                        if exact_history_matches != 0 || order_conflicts {
-                            return Err(polycopy_engine::copytrading::PersistentError::UnresolvedRecovery);
-                        }
-                        use polycopy_engine::venue::gtd_chain_evidence::{Rpc, ScanRequest};
-                        let fail = |_: String| polycopy_engine::copytrading::PersistentError::Config("FAK chain absence scan incomplete or conflicting; no no-fill conclusion".into());
-                        let rpc = Rpc::new(urls.split(',').map(|s| s.trim().to_owned()).collect()).map_err(fail)?;
-                        let submitted = after + chrono::Duration::seconds(1);
-                        let settled = submitted + chrono::Duration::minutes(30);
-                        let first = rpc.first_block_at(after.timestamp().try_into().map_err(|_| polycopy_engine::copytrading::PersistentError::UnresolvedRecovery)?).await.map_err(fail)?;
-                        let last = rpc.first_block_at(fak_diagnostics::end_timestamp(settled).map_err(|_| polycopy_engine::copytrading::PersistentError::UnresolvedRecovery)?).await.map_err(fail)?;
-                        let funder: String = sqlx::query_scalar("SELECT funder_address FROM accounts WHERE id=?")
-                            .bind(account_id).fetch_one(&pool).await
-                            .map_err(|error| polycopy_engine::copytrading::PersistentError::Database(error.to_string()))?;
-                        rpc.prove_zero(ScanRequest { order_hash: &order_id, maker: &funder,
-                            token: &token_raw, start: first, end: last, submitted, settled })
-                            .await.map_err(fail)?;
-                        println!("FAK exact-hash absence: independent RPC scan passed, blocks={first}..{last}; ledger unchanged");
-                    }
-                }
+
             }
             "init-config" => {
                 let config = PersistentRuntimeConfig::from_env()?;
@@ -367,6 +340,13 @@ async fn main() {
                     "dust-lot sell case resolved locally: account_id={account_id} intent_id={intent_id} case_id={case_id}; the lot is unchanged and no order was submitted or replayed. Review status and use persistent_control resume <reason> separately."
                 );
             }
+            "resolve-reserved-sell" => {
+                let account_id=account_id_from_env()?;
+                let intent_id=std::env::args().nth(2).ok_or_else(||polycopy_engine::copytrading::PersistentError::Config("resolve-reserved-sell requires an intent id".into()))?
+                    .parse().map_err(|_|polycopy_engine::copytrading::PersistentError::Config("invalid intent id".into()))?;
+                let case_id=polycopy_engine::copytrading::persistent::resolve_reserved_sell_case(&pool,account_id,intent_id).await?;
+                println!("reserved SELL repeat resolved: intent_id={intent_id} case_id={case_id}; prior order and lot unchanged, signal not replayed");
+            }
             "resolve-expired-sizing-race" => {
                 let account_id = account_id_from_env()?;
                 let intent_id = std::env::args()
@@ -419,7 +399,7 @@ async fn main() {
                 )))?;
                 match result.outcome {
                     None => println!(
-                        "dry run: attempt_id={attempt_id} intent_id={} history_trades={} filled_qty={}; authenticated history equals the confirmed WS members. Re-run with --apply to close it.",
+                        "dry run: attempt_id={attempt_id} intent_id={} history_trades={} filled_qty={}; authenticated confirmed history equals the durable WS members. Re-run with --apply to close it.",
                         result.intent_id, result.history_trades, result.filled_qty
                     ),
                     Some(outcome) => println!(
@@ -848,7 +828,7 @@ async fn main() {
             }
             _ => {
                 return Err(polycopy_engine::copytrading::PersistentError::Config(
-                    "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|resolve-expired-sizing-race <intent-id>|requeue-gtd-ws-terminal <attempt-id>|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]"
+                    "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|resolve-reserved-sell <intent-id>|resolve-expired-sizing-race <intent-id>|requeue-gtd-ws-terminal <attempt-id>|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]"
                         .to_owned(),
                 ));
             }

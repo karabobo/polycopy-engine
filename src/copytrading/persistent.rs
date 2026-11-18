@@ -634,34 +634,13 @@ pub async fn reserve_budget_and_mark_submitting(
         if fuse_open != 0 {
             return Err(PersistentError::FuseOpen);
         }
-        // P2-2 symmetry: mirror execute.rs size_and_reserve's fail-closed
-        // deadline check. A missing OR malformed deadline is treated as
-        // expired so an intent whose freshness cannot be proven never
-        // crosses the persistent budget reservation boundary. Both the
-        // None arm and the Err(parse) arm surface as DecisionExpired for
-        // exact symmetry with execute.rs (whose Err(parse) arm returns
-        // SizingOutcome::Expired -- not a separate MalformedDeadline
-        // variant). The None case is currently unreachable via plan.rs
-        // but the guard exists for symmetry and for defense in depth.
-        match row.1.as_deref() {
-            None => return Err(PersistentError::DecisionExpired),
-            Some(deadline) => {
-                let deadline = DateTime::parse_from_rfc3339(deadline)
-                    .map_err(|_| PersistentError::DecisionExpired)?
-                    .with_timezone(&Utc);
-                if now > deadline {
-                    sqlx::query(
-                        "UPDATE copy_intents SET status = 'cancelled', \
-                         rejection_reason = 'decision deadline expired', \
-                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
-                    )
-                    .bind(intent_id)
-                    .execute(&mut *conn)
-                    .await
-                    .map_err(db_err)?;
-                    return Err(PersistentError::DecisionExpired);
-                }
+        if !super::orchestrate::continuation::deadline_open(&mut conn, intent_id, now)
+            .await.map_err(PersistentError::Database)? {
+            if row.1.as_deref().and_then(|v|DateTime::parse_from_rfc3339(v).ok()).is_some_and(|d|now>d) {
+                sqlx::query("UPDATE copy_intents SET status='cancelled',rejection_reason='decision deadline expired',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?")
+                    .bind(intent_id).execute(&mut *conn).await.map_err(db_err)?;
             }
+            return Err(PersistentError::DecisionExpired);
         }
         if row.3 != "in_progress" {
             return Err(PersistentError::InvalidAttemptTransition);
@@ -2076,7 +2055,7 @@ pub async fn resolve_no_virtual_lot_sell_case(
         pool,
         account_id,
         intent_id,
-        |lot| lot <= Decimal::ZERO,
+        |lot, _| lot <= Decimal::ZERO,
         "no tracked virtual lot for leader sell; signal is not replayed",
         "verified no virtual lot for leader/token; no order attempt existed",
     )
@@ -2096,11 +2075,24 @@ pub async fn resolve_dust_lot_sell_case(
         pool,
         account_id,
         intent_id,
-        |lot| lot > Decimal::ZERO && lot < crate::copytrading::execute::MIN_ORDER_QTY,
+        |lot, _| lot > Decimal::ZERO && lot < crate::copytrading::execute::MIN_ORDER_QTY,
         "tracked lot is below the minimum order quantity; signal is not replayed",
         "verified dust virtual lot below the minimum order quantity; no order attempt existed",
     )
     .await
+}
+
+/// Reject a never-submitted repeat SELL whose rounded leader lot is already
+/// reserved by an older submitted SELL. The earlier order and lot stay intact.
+pub async fn resolve_reserved_sell_case(
+    pool: &SqlitePool, account_id: i64, intent_id: i64,
+) -> Result<i64, PersistentError> {
+    resolve_zero_sell_case(pool,account_id,intent_id,
+        |lot,reserved| lot >= crate::copytrading::execute::MIN_ORDER_QTY && reserved > Decimal::ZERO
+            && reserved >= crate::copytrading::execute::round_order_qty_down(lot),
+        "sell position is already reserved by an earlier order; signal is not replayed",
+        "verified earlier submitted SELL reserves the rounded leader lot; later signal had no order attempt",
+    ).await
 }
 
 /// Closes the case left by the pre-fix deadline-sweep race (2026-11-16 intent
@@ -2281,7 +2273,7 @@ async fn resolve_zero_sell_case(
     pool: &SqlitePool,
     account_id: i64,
     intent_id: i64,
-    lot_qualifies: impl Fn(Decimal) -> bool,
+    lot_qualifies: impl Fn(Decimal, Decimal) -> bool,
     rejection_reason: &str,
     resolution: &str,
 ) -> Result<i64, PersistentError> {
@@ -2326,7 +2318,15 @@ async fn resolve_zero_sell_case(
             .parse::<Decimal>()
             .map_err(|_| PersistentError::MalformedBudgetState)?,
     };
-    if !lot_qualifies(lot) {
+    let prior:Vec<String>=sqlx::query_scalar("SELECT i.reserved_qty FROM copy_intents i WHERE i.account_id=? AND i.leader_id=? AND i.token_id=? AND i.id<? AND i.side='SELL' AND i.status='in_progress' AND EXISTS(SELECT 1 FROM order_attempts a WHERE a.intent_id=i.id AND a.status IN ('submitting','accepted','uncertain') AND a.submission_started_at IS NOT NULL)")
+        .bind(account_id).bind(leader_id).bind(token_id).bind(intent_id).fetch_all(&mut *tx).await.map_err(db_err)?;
+    let mut reserved=Decimal::ZERO;
+    for raw in prior {
+        let qty:Decimal=raw.parse().map_err(|_|PersistentError::MalformedBudgetState)?;
+        if qty<Decimal::ZERO {return Err(PersistentError::MalformedBudgetState);}
+        reserved=reserved.checked_add(qty).ok_or(PersistentError::MalformedBudgetState)?;
+    }
+    if !lot_qualifies(lot,reserved) {
         return Err(PersistentError::UnresolvedRecovery);
     }
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -4937,4 +4937,22 @@ mod tests {
             EXIT_BUDGET_STATE
         );
     }
+    #[tokio::test]
+    async fn reserved_sell_recovery_preserves_prior_order_and_lot_and_refuses_missing_coverage() {
+        for coverage in ["9","10.20"] {
+            let db=TestDb::new().await;seed_base(&db).await;
+            let prior=seed_zero_sell_case(&db,"prior-sell","10.204041").await;
+            sqlx::query("UPDATE copy_intents SET status='in_progress',reserved_qty=? WHERE id=?").bind(coverage).bind(prior).execute(&db.pool).await.unwrap();
+            sqlx::query("UPDATE reconciliation_cases SET resolved_at='2026-01-01T00:00:00Z' WHERE intent_id=?").bind(prior).execute(&db.pool).await.unwrap();
+            sqlx::query("INSERT INTO order_attempts(intent_id,attempt_number,envelope_json,status,requested_qty,submission_started_at) VALUES(?,1,'{}','accepted','10.20','2026-01-01T00:00:00Z')").bind(prior).execute(&db.pool).await.unwrap();
+            let next=seed_zero_sell_case(&db,"repeat-sell","10.204041").await;
+            let result=resolve_reserved_sell_case(&db,1,next).await;
+            if coverage=="9" {assert_eq!(result,Err(PersistentError::UnresolvedRecovery));}
+            else {result.unwrap();assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM copy_intents WHERE id=?").bind(next).fetch_one(&db.pool).await.unwrap(),"rejected");}
+            assert_eq!(sqlx::query_scalar::<_,String>("SELECT qty FROM position_lots WHERE leader_id=1 AND token_id='123456'").fetch_one(&db.pool).await.unwrap(),"10.204041");
+            assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM order_attempts WHERE intent_id=?").bind(prior).fetch_one(&db.pool).await.unwrap(),"accepted");
+            assert_eq!(sqlx::query_scalar::<_,String>("SELECT reserved_qty FROM copy_intents WHERE id=?").bind(prior).fetch_one(&db.pool).await.unwrap(),coverage);
+        }
+    }
+
 }
