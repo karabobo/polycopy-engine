@@ -14,7 +14,7 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `6d3d767`／schema 46；账本 `polycopy-leader-new-20261112T180504Z.sqlite`。账户默认 `post_only_gtd_v1`，leader-new 原配置保留；9807 单独 `fak_first_v1`、BUY 固定 5 USDC、容差 0.005、首次提交窗口 3 秒、明确零成交后 GTD 140 秒，允许重复入场、关闭配平，SELL 退出该 Leader/代币的可用仓位。2026-11-18 17:00:55 CST 部署并恢复：配置/地址、旧策略快照和签名订单核对一致；PID 2259882，引擎及通知 active、重启 0，熔断/未结事项 0，用户通道 connected、现金缓存新鲜；旧 SELL 184 已结算 10.20 份、余量 0.004041，无重下单。新自然 FAK→GTD 样本待验证；核验于 17:01:37 CST。SSH 因本机 Clash Verge 代理路径断开，已持久化该 IP 的直连规则并验证登录 |
+| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `3d181e4`／schema 47；账本 `polycopy-leader-new-20261112T180504Z.sqlite`。账户默认 `post_only_gtd_v1`，单笔上限 100 USDC、24 小时预算 3000 USDC。leader-new 只跟每个代币的首笔 BUY 且首笔 ≥ 2000 USDC，每单 100 份、单笔 100 USDC、滚动 1000 USDC/10 分钟，其余原配置保留；9807 配置不变（`fak_first_v1`、BUY 固定 5 USDC、容差 0.005、首次提交 3 秒、零成交后 GTD 140 秒）。2026-11-19 02:17:41 CST 行政暂停部署，02:20:52 以暂停状态启动 PID 2332023 并核验现金缓存，02:22 恢复：`running-allowed`，引擎及通知 active、重启 0，未结事项 0；9807 的 4 笔部署前 DELAYED FAK BUY（intent 654–657）仍待交易所终态。核验于 02:23 CST |
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 

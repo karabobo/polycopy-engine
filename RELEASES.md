@@ -19,6 +19,14 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 阿里云菲律宾部署 `3d181e4`（CONFIG-08 leader-new 只跟大额首笔、每单 100 份）— 2026-11-19 02:22 CST
+
+- 按用户要求合并 PR #82 并部署 main `3d181e4c04b66030b841c3230f36fbc2cb1ca604`；相对生产 `6d3d767` 只多 CONFIG-08：迁移 0047 为 `leader_policy` 增加可空 `min_first_buy_notional_usdc` 及 `leader_events(leader_id, token_id, side)` 索引，规划时只让该 Leader 在代币上的首笔 BUY 且金额达标的信号进入定量；SELL 不变，被过滤的 BUY 不占入场名额。无依赖/SDK 改动；规划阶段新增一次本地 SQLite 查询，无新增网络调用。
+- 验证：合并 main 后本地完整串行 Rust 测试 1186 通过、0 失败，严格 Clippy 与文档检查通过；PR #82 CI 三项通过。本地 Linux 构建、13 个程序 SHA256、上传复核与 `lock_probe` 通过。
+- 暂停前复查发现 9807 有 4 笔 18:15 UTC 提交的 DELAYED FAK BUY（intent 654–657，attempt 199–202）及 1 条待定 SELL；暂停已发出，未改动这些行，由新进程按原恢复路径继续。02:17:41 行政暂停，引擎按熔断退出（21）；备份 `/var/lib/polycopy-engine/config08-20261118T181828Z/`（`before-switch.sqlite` 完整性 ok、配置归档与 SHA256）后持引擎锁切换 `current=3d181e4`、`previous=6d3d767`。
+- 用未改动的配置运行 `copy_config_apply` 应用迁移 0047（schema 47，结果 unchanged）；随后经 `ops_panel` 编辑流程（预演通过，面板另行备份 `/etc/polycopy-engine/archive/20261119-022014/` 与 `backups/polycopy-20261119-022014.sqlite`）只改：leader-new 首笔阈值 2000、每单 100 份、单笔 100 USDC、滚动 1000 USDC/600 秒；账户单笔 100 USDC、24 小时预算 3000 USDC。面板重新生成 env、`reconfigure` 并三处复查一致；9807 与账户其他配置未变。
+- 02:20:52 以暂停状态启动 PID 2332023（`3d181e4` 产物），现金缓存刷新正常后 02:22 显式恢复：`running-allowed`，重启 0，通知 active，未结事项 0。9807 SELL 658/659 在暂停前已因同代币前序 DELAYED BUY 排队超时取消，660/661 为停机期间的信号、按时效拒绝；4 笔 DELAYED BUY 仍待交易所终态。leader-new 首笔过滤的实盘样本待观察；服务器当前状态见 `@docs/OPERATIONS.md` — “服务器与命令目标”。
+
 ## 阿里云菲律宾部署 6d3d767（FAK 续接与重复 SELL 恢复）— 2026-11-18 17:00 CST
 
 - 恢复 SSH：本机 Clash Verge TUN 将 SSH 经美国代理转发，连接在服务端版本交换前关闭；对照添加目标 `8.220.180.39/32` 的 DIRECT 规则后成功认证。规则保存在当前订阅的独立 prepend 文件，重新激活后在运行规则中核验；未修改服务器 sshd、认证或其他目的地址的路由。原代理配置本地备份保留。
