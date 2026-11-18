@@ -390,6 +390,62 @@ impl Decision {
     }
 }
 
+/// Leader-level BUY filter (`leader_policy.min_first_buy_notional_usdc`).
+/// When set, only the Leader's first observed BUY on this token can be copied,
+/// and only when its own `size x price` reaches the threshold. A later, larger
+/// add after a small first buy is not treated as a new entry. "First" is
+/// judged from this database's `leader_events` (all aliases of the Leader,
+/// audit-only rows included), ordered by `occurred_at` then `id`. Local
+/// indexed lookup only; no network call. Rejections happen before the BUY
+/// entry slot is claimed.
+async fn first_buy_filter(
+    pool: &SqlitePool,
+    event: &LeaderEventRow,
+    size: rust_decimal::Decimal,
+) -> Result<Option<&'static str>, PlanError> {
+    let raw: Option<String> = sqlx::query_scalar(
+        "SELECT min_first_buy_notional_usdc FROM leader_policy WHERE leader_id = ?",
+    )
+    .bind(event.leader_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| PlanError::Database(error.to_string()))?
+    .flatten();
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let min: rust_decimal::Decimal = raw
+        .parse()
+        .map_err(|_| PlanError::InvalidDecimal("leader_policy.min_first_buy_notional_usdc"))?;
+    let earlier: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM leader_events WHERE leader_id = ?1 AND token_id = ?2 \
+         AND side = 'BUY' AND id <> ?3 AND (occurred_at < ?4 OR (occurred_at = ?4 AND id < ?3)))",
+    )
+    .bind(event.leader_id)
+    .bind(&event.token_id)
+    .bind(event.id)
+    .bind(&event.occurred_at)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| PlanError::Database(error.to_string()))?;
+    if earlier {
+        return Ok(Some(
+            "leader buy is not the leader's first buy on this token",
+        ));
+    }
+    let price: rust_decimal::Decimal = event
+        .price
+        .parse()
+        .map_err(|_| PlanError::InvalidDecimal("leader_events.price"))?;
+    let notional = size
+        .checked_mul(price)
+        .ok_or(PlanError::InvalidDecimal("leader notional overflow"))?;
+    if notional < min {
+        return Ok(Some("leader first buy notional below policy minimum"));
+    }
+    Ok(None)
+}
+
 /// Validates one event against the leader's policy and the account/leader
 /// enable state, and computes the deterministic shard for it. Never
 /// silently skips: every path returns a `Decision`, accepted or rejected
@@ -452,6 +508,9 @@ async fn evaluate_event(
     }
 
     if event.side == "BUY" {
+        if let Some(reason) = first_buy_filter(pool, event, size).await? {
+            return Ok(reject(shard_id, reason));
+        }
         if let Some(raw) = &policy.buy_notional_tiers_json {
             let tiers: Vec<super::notional_tiers::BuyNotionalTier> = serde_json::from_str(raw)
                 .map_err(|_| PlanError::InvalidDecimal("buy_notional_tiers"))?;
@@ -1653,6 +1712,120 @@ mod tests {
                 "live policy changes must not reselect an already-planned tier"
             );
         }
+    }
+
+    async fn reason_for(db: &TestDb, event_id: i64) -> (String, Option<String>) {
+        sqlx::query_as("SELECT status, rejection_reason FROM copy_intents WHERE event_id = ?")
+            .bind(event_id)
+            .fetch_one(&**db)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn first_buy_notional_filter_copies_only_a_large_first_buy_per_token() {
+        let db = TestDb::new().await;
+        seed_account_and_leader(&db).await;
+        seed_policy(&db, 3600, "0").await;
+        sqlx::query("UPDATE leader_policy SET min_first_buy_notional_usdc='1000', max_order_shares='100' WHERE leader_id=1")
+            .execute(&*db).await.unwrap();
+        let at = |secs: i64| (chrono::Utc::now() - chrono::Duration::seconds(secs)).to_rfc3339();
+        // Token 123: the first buy is 999.99 USDC (1999.98 x 0.5), a later
+        // 5000 USDC add is not a first buy, so neither is copied.
+        let small_first = insert_event(&db, "1999.98", &at(30)).await;
+        let big_add = insert_event(&db, "10000", &at(20)).await;
+        // Token 456: the first buy is exactly the threshold and is copied.
+        let big_first = insert_event(&db, "2000", &at(10)).await;
+        sqlx::query("UPDATE leader_events SET token_id='456', condition_id='0xcond2' WHERE id=?")
+            .bind(big_first)
+            .execute(&*db)
+            .await
+            .unwrap();
+        // A SELL is never filtered by this BUY-only rule.
+        let sell = insert_event(&db, "1", &at(5)).await;
+        sqlx::query("UPDATE leader_events SET side='SELL' WHERE id=?")
+            .bind(sell)
+            .execute(&*db)
+            .await
+            .unwrap();
+        plan_next_batch(&db, 1).await.unwrap();
+
+        assert_eq!(
+            reason_for(&db, small_first).await,
+            (
+                "rejected".into(),
+                Some("leader first buy notional below policy minimum".into())
+            )
+        );
+        assert_eq!(
+            reason_for(&db, big_add).await,
+            (
+                "rejected".into(),
+                Some("leader buy is not the leader's first buy on this token".into())
+            )
+        );
+        assert_eq!(reason_for(&db, big_first).await.0, "pending");
+        let sell_reason = reason_for(&db, sell).await.1;
+        assert!(
+            !sell_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("first buy")),
+            "{sell_reason:?}"
+        );
+        let raw: String =
+            sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE event_id=?")
+                .bind(big_first)
+                .fetch_one(&*db)
+                .await
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<PolicySnapshot>(&raw)
+                .unwrap()
+                .max_order_shares
+                .as_deref(),
+            Some("100")
+        );
+        // Filtered BUYs never take the token's entry slot.
+        let locks: Vec<String> =
+            sqlx::query_scalar("SELECT token_id FROM market_direction_order_locks")
+                .fetch_all(&*db)
+                .await
+                .unwrap();
+        assert_eq!(locks, vec!["456".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn first_buy_filter_counts_earlier_same_second_and_audit_only_buys() {
+        let db = TestDb::new().await;
+        seed_account_and_leader(&db).await;
+        seed_policy(&db, 3600, "0").await;
+        sqlx::query("UPDATE leader_policy SET min_first_buy_notional_usdc='10' WHERE leader_id=1")
+            .execute(&*db)
+            .await
+            .unwrap();
+        let same = chrono::Utc::now().to_rfc3339();
+        // An audit-only earlier buy is not planned but still makes the next
+        // buy a non-first buy; same-second ties break by event id.
+        let audit = insert_event(&db, "100", &same).await;
+        sqlx::query("UPDATE leader_events SET realtime_observed=0 WHERE id=?")
+            .bind(audit)
+            .execute(&*db)
+            .await
+            .unwrap();
+        let tie = insert_event(&db, "100", &same).await;
+        plan_next_batch(&db, 1).await.unwrap();
+        assert_eq!(
+            reason_for(&db, tie).await.1.as_deref(),
+            Some("leader buy is not the leader's first buy on this token")
+        );
+        // Disabling the filter restores the previous behaviour for new signals.
+        sqlx::query("UPDATE leader_policy SET min_first_buy_notional_usdc=NULL WHERE leader_id=1")
+            .execute(&*db)
+            .await
+            .unwrap();
+        let later = insert_event(&db, "1", &chrono::Utc::now().to_rfc3339()).await;
+        plan_next_batch(&db, 1).await.unwrap();
+        assert_eq!(reason_for(&db, later).await, ("pending".into(), None));
     }
 
     #[tokio::test]

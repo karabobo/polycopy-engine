@@ -45,6 +45,7 @@ pub struct LiveVenueCashCache {
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct LivePolicy {
     pub execution_strategy: Option<String>,
+    pub min_first_buy_notional_usdc: Option<String>,
     pub gtd_expiry_mode: Option<String>,
     pub gtd_duration_seconds: Option<i64>,
     pub buy_notional_tiers_json: Option<String>,
@@ -183,7 +184,7 @@ pub async fn load_live_config(pool: &SqlitePool) -> Result<LiveConfig, sqlx::Err
             "SELECT max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
              tick_size, min_price, max_price, max_order_notional, min_leader_trade_size, \
              rolling_budget_usdc, budget_window_seconds, max_order_shares, balance_within_market, \
-             price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json, gtd_expiry_mode, gtd_duration_seconds, execution_strategy \
+             price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json, gtd_expiry_mode, gtd_duration_seconds, execution_strategy, min_first_buy_notional_usdc \
              FROM leader_policy WHERE leader_id = ?",
         )
         .bind(id)
@@ -271,6 +272,8 @@ struct PolicyOut<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     execution_strategy: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    min_first_buy_notional_usdc: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     gtd_expiry_mode: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gtd_duration_seconds: Option<i64>,
@@ -333,6 +336,7 @@ pub fn export_unified_json(
             addresses: &leader.addresses,
             policy: PolicyOut {
                 execution_strategy: policy.execution_strategy.as_deref(),
+                min_first_buy_notional_usdc: policy.min_first_buy_notional_usdc.as_deref(),
                 gtd_expiry_mode: policy.gtd_expiry_mode.as_deref(),
                 gtd_duration_seconds: policy.gtd_duration_seconds,
                 buy_notional_tiers: policy.buy_notional_tiers_json.as_deref().map(serde_json::from_str).transpose().map_err(|e| format!("invalid buy_notional_tiers: {e}"))?,
@@ -443,6 +447,7 @@ mod tests {
     fn base_policy() -> LeaderPolicyInput {
         LeaderPolicyInput {
             execution_strategy: None,
+            min_first_buy_notional_usdc: None,
             gtd_expiry_mode: None,
             gtd_duration_seconds: None,
             buy_notional_tiers: None,
@@ -638,6 +643,68 @@ mod tests {
         let exported = export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new()).unwrap();
         let json: serde_json::Value = serde_json::from_str(&exported).unwrap();
         assert!(json["leaders"][1]["policy"]["execution_strategy"].is_null());
+    }
+
+    #[tokio::test]
+    async fn first_buy_notional_filter_round_trips_normalizes_and_rejects_bad_values() {
+        let db = TestDb::new().await;
+        apply_trading_config(&db.pool, &config(), SIGNER, &options())
+            .await
+            .unwrap();
+        let exported =
+            export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new())
+                .unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert!(json["leaders"][1]["policy"]
+            .get("min_first_buy_notional_usdc")
+            .is_none());
+        json["leaders"][1]["policy"]["min_first_buy_notional_usdc"] = serde_json::json!("2000.00");
+        let input: TradingConfig = serde_json::from_value(json.clone()).unwrap();
+        apply_trading_config(&db.pool, &input, SIGNER, &options())
+            .await
+            .unwrap();
+        let exported =
+            export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new())
+                .unwrap();
+        let reexported: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(
+            reexported["leaders"][1]["policy"]["min_first_buy_notional_usdc"],
+            "2000"
+        );
+        assert!(reexported["leaders"][0]["policy"]
+            .get("min_first_buy_notional_usdc")
+            .is_none());
+        assert!(crate::copytrading::ops::edit::parse_unified(&exported).is_ok());
+        let reapplied: TradingConfig = serde_json::from_str(&exported).unwrap();
+        let applied = apply_trading_config(&db.pool, &reapplied, SIGNER, &options())
+            .await
+            .unwrap();
+        assert!(applied
+            .leaders
+            .iter()
+            .all(|l| l.change == ChangeKind::Unchanged));
+        for bad in ["0", "-1", "abc"] {
+            json["leaders"][1]["policy"]["min_first_buy_notional_usdc"] = serde_json::json!(bad);
+            let input: TradingConfig = serde_json::from_value(json.clone()).unwrap();
+            assert!(
+                apply_trading_config(&db.pool, &input, SIGNER, &options())
+                    .await
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        json["leaders"][1]["policy"]["min_first_buy_notional_usdc"] = serde_json::Value::Null;
+        let cleared: TradingConfig = serde_json::from_value(json).unwrap();
+        apply_trading_config(&db.pool, &cleared, SIGNER, &options())
+            .await
+            .unwrap();
+        let exported =
+            export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new())
+                .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert!(json["leaders"][1]["policy"]
+            .get("min_first_buy_notional_usdc")
+            .is_none());
     }
 
     #[tokio::test]

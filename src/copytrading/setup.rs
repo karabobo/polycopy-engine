@@ -180,6 +180,11 @@ pub struct LeaderPolicyInput {
     /// Override the account strategy for new signals; None inherits it.
     #[serde(default)]
     pub execution_strategy: Option<super::strategy::ExecutionStrategy>,
+    /// Optional BUY filter in USDC: copy only the Leader's first BUY on a
+    /// token, and only when that BUY's size x price reaches this amount.
+    /// Absent/null disables it. SELL is unaffected.
+    #[serde(default)]
+    pub min_first_buy_notional_usdc: Option<String>,
     #[serde(default)]
     pub gtd_expiry_mode: Option<String>,
     #[serde(default)]
@@ -724,8 +729,8 @@ async fn insert_policy(
          (leader_id, max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
           tick_size, min_price, max_price, max_order_notional, min_leader_trade_size, \
           rolling_budget_usdc, budget_window_seconds, max_order_shares, balance_within_market, \
-          price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json, gtd_expiry_mode, gtd_duration_seconds, execution_strategy) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json, gtd_expiry_mode, gtd_duration_seconds, execution_strategy, min_first_buy_notional_usdc) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(leader_id)
     .bind(policy.max_signal_age_seconds)
@@ -750,6 +755,7 @@ async fn insert_policy(
     .bind(&policy.gtd_expiry_mode)
     .bind(policy.gtd_duration_seconds)
     .bind(&policy.execution_strategy)
+    .bind(&policy.min_first_buy_notional_usdc)
     .execute(&mut **tx)
     .await
     .map_err(ConfigError::Database)?;
@@ -763,6 +769,7 @@ async fn insert_policy(
 #[derive(Debug, PartialEq, sqlx::FromRow)]
 struct StoredPolicy {
     execution_strategy: Option<String>,
+    min_first_buy_notional_usdc: Option<String>,
     gtd_expiry_mode: Option<String>,
     gtd_duration_seconds: Option<i64>,
     buy_notional_tiers_json: Option<String>,
@@ -795,7 +802,7 @@ async fn update_policy_if_changed(
         "SELECT max_signal_age_seconds, decision_window_seconds, price_tolerance_bps, \
          tick_size, min_price, max_price, max_order_notional, min_leader_trade_size, \
          rolling_budget_usdc, budget_window_seconds, max_order_shares, balance_within_market, \
-         price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json, gtd_expiry_mode, gtd_duration_seconds, execution_strategy \
+         price_tolerance_abs, size_ratio, allow_repeated_market_direction, maker_only, maker_floor_below_leader, maker_floor_mode, buy_notional_tiers_json, gtd_expiry_mode, gtd_duration_seconds, execution_strategy, min_first_buy_notional_usdc \
          FROM leader_policy WHERE leader_id = ?",
     )
     .bind(leader_id)
@@ -805,6 +812,7 @@ async fn update_policy_if_changed(
 
     let desired = StoredPolicy {
         execution_strategy: policy.execution_strategy.clone(),
+        min_first_buy_notional_usdc: policy.min_first_buy_notional_usdc.clone(),
         gtd_expiry_mode: policy.gtd_expiry_mode.clone(),
         gtd_duration_seconds: policy.gtd_duration_seconds,
         buy_notional_tiers_json: policy.buy_notional_tiers_json.clone(),
@@ -838,7 +846,7 @@ async fn update_policy_if_changed(
              max_order_notional = ?, min_leader_trade_size = ?, \
              rolling_budget_usdc = ?, budget_window_seconds = ?, max_order_shares = ?, \
              balance_within_market = ?, price_tolerance_abs = ?, \
-             size_ratio = ?, allow_repeated_market_direction = ?, maker_only = ?, maker_floor_below_leader = ?, maker_floor_mode = ?, buy_notional_tiers_json = ?, gtd_expiry_mode = ?, gtd_duration_seconds = ?, execution_strategy = ?, \
+             size_ratio = ?, allow_repeated_market_direction = ?, maker_only = ?, maker_floor_below_leader = ?, maker_floor_mode = ?, buy_notional_tiers_json = ?, gtd_expiry_mode = ?, gtd_duration_seconds = ?, execution_strategy = ?, min_first_buy_notional_usdc = ?, \
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE leader_id = ?",
         )
         .bind(policy.max_signal_age_seconds)
@@ -863,6 +871,7 @@ async fn update_policy_if_changed(
         .bind(&policy.gtd_expiry_mode)
         .bind(policy.gtd_duration_seconds)
         .bind(&policy.execution_strategy)
+        .bind(&policy.min_first_buy_notional_usdc)
         .bind(leader_id)
         .execute(&mut **tx)
         .await
@@ -875,6 +884,7 @@ async fn update_policy_if_changed(
 
 struct NormalizedPolicy {
     execution_strategy: Option<String>,
+    min_first_buy_notional_usdc: Option<String>,
     gtd_expiry_mode: Option<String>,
     gtd_duration_seconds: Option<i64>,
     buy_notional_tiers_json: Option<String>,
@@ -1024,6 +1034,15 @@ fn normalize_policy(
         })
         .transpose()?;
 
+    let min_first_buy_notional_usdc = policy
+        .min_first_buy_notional_usdc
+        .as_deref()
+        .map(|raw| {
+            parse_positive_decimal(raw, "min_first_buy_notional_usdc")
+                .map(|value| value.normalize().to_string())
+        })
+        .transpose()?;
+
     validate_maker_floor(policy)?;
     let maker_floor_below_leader = policy.maker_floor_below_leader.as_deref()
         .map(|raw| raw.parse::<Decimal>().expect("validated floor").normalize().to_string());
@@ -1036,6 +1055,7 @@ fn normalize_policy(
 
     Ok(NormalizedPolicy {
         execution_strategy: policy.execution_strategy.map(|s| s.as_str().to_owned()),
+        min_first_buy_notional_usdc,
         gtd_expiry_mode,
         gtd_duration_seconds: policy.gtd_duration_seconds,
         buy_notional_tiers_json,
@@ -1282,6 +1302,7 @@ mod tests {
     fn policy(max_order_notional: &str) -> LeaderPolicyInput {
         LeaderPolicyInput {
             execution_strategy: None,
+            min_first_buy_notional_usdc: None,
             gtd_expiry_mode: None,
             gtd_duration_seconds: None,
             buy_notional_tiers: None,

@@ -116,7 +116,7 @@ as the engine's health.
 每名 Leader 可通过 `policy.buy_notional_tiers` 分别配置 BUY 档位，每档选择固定 USDC 本金、
 跟随比例或跳过；面板“金额分档”字段显示区间和定量方式，修改预览会列出档位变化。
 JSON 格式、金额单位、上限及快照规则见 `@docs/LEADER_NOTIONAL_TIERS.md` — “配置格式”。
-此功能当前未部署；服务器仍沿用原配置。
+8.220.180.39 的 9807 已使用单档固定金额配置。
 
 ## 按 Leader 设置执行方式
 
@@ -129,3 +129,15 @@ JSON 格式、金额单位、上限及快照规则见 `@docs/LEADER_NOTIONAL_TIE
 明确设置的执行方式优先于 `maker_only`，BUY和SELL都按选定方式执行。FAK优先的SELL仍使用原FAK退出流程，没有新增SELL后备单。新配置只作用于之后规划的信号；已有意图及签名订单使用原策略快照。面板可显示、编辑、预览及导出该设置，清空后恢复继承账户方式。
 
 该设置不改变定量、容差、预算、挂单期限或仓位归属，不新增关键路径网络调用。迁移0046仅增加可空的Leader策略字段。
+
+## 按 Leader 首笔金额过滤
+
+每名 Leader 的 `policy.min_first_buy_notional_usdc`（USDC，正数，缺省或 `null` 为不启用）用于只跟大额首笔：
+
+- 只有该 Leader 在某个代币上的第一笔 BUY 可以被跟，并且这笔的 `size × price` 不低于设定值。
+- 首笔金额不够时整个代币不再跟：之后同一代币的加仓即使更大也拒绝，原因为 `leader buy is not the leader's first buy on this token`；首笔不足的原因为 `leader first buy notional below policy minimum`。
+- “首笔”按本账本 `leader_events` 中该 Leader 所有地址的 BUY 判断（含只用于审计、未规划的事件），按 `occurred_at` 再按事件编号排序。启用前已有的买入、或尚未入库的更早成交不计入；回填晚到的更早成交不会撤回已规划的信号，该代币仍受一次入场名额限制。
+- 被过滤的 BUY 在占用市场入场名额前拒绝，不占名额。SELL 不受影响。
+- 跟单数量仍由原有定量（例如 `max_order_shares`）决定，金额分档仍可同时使用。
+
+过滤只在规划时生效，已规划的意图不受之后修改影响；判断只读本地数据库（迁移 0047 增加 `leader_events(leader_id, token_id, side)` 索引），不增加关键路径网络调用。面板“首笔金额过滤”字段显示当前值，可编辑、预览和导出。依据：leader-new 9.5 个月历史中，只跟首笔且首笔 ≥2000 USDC 的市场收益明显高于全部跟随或“首笔不足、等下一笔达标再跟”。
