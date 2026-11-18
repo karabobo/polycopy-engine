@@ -772,7 +772,7 @@ where
     // The GTD limit builder accepts a two-decimal share size and a maker
     // amount with tick decimals + two places. Do not force the cost down to
     // whole cents by walking the price away from the leader's limit.
-    let maker_price = if policy.execution_strategy.as_deref()==Some("post_only_gtd_v1") {
+    let maker_price = if !is_buy || policy.execution_strategy.as_deref()==Some("post_only_gtd_v1") {
         let age=Utc::now()-book.fetched_at;
         if age<chrono::Duration::zero() || age>chrono::Duration::seconds(2) {return Err(MakerOnlyError::BestAsk("post-only book is stale".into()));}
         super::strategy::MakerPrice {side:decision.side,limit:decision.limit_price,opposite,tick:market.tick_size,
@@ -818,11 +818,11 @@ where
     // retry price at or below the previous attempt, so a book that moved up
     // could never be re-priced toward up to the signed ceiling.
     let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(|e|MakerOnlyError::Prepare(e.to_string()))?;
+    if !continuation::deadline_open(&mut tx,claimed.intent_id,Utc::now()).await.map_err(MakerOnlyError::Prepare)? {return Err(MakerOnlyError::Expired);}
     let changed=sqlx::query("UPDATE copy_intents SET execution_price_usdc=?,execution_notional_usdc=?,planned_fee_usdc='0',tick_size=?,execution_tif='GTD',gtd_expires_at=?
-        WHERE id=? AND status='in_progress' AND decision_deadline_at>?")
+        WHERE id=? AND status='in_progress'")
         .bind(maker_price.to_string()).bind(exact_cost.to_string()).bind(market.tick_size.to_string())
-        .bind(market.expires_at.to_rfc3339()).bind(claimed.intent_id)
-        .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)).execute(&mut *tx).await.map_err(|e|MakerOnlyError::Prepare(e.to_string()))?;
+        .bind(market.expires_at.to_rfc3339()).bind(claimed.intent_id).execute(&mut *tx).await.map_err(|e|MakerOnlyError::Prepare(e.to_string()))?;
     if changed.rows_affected()!=1 {return Err(MakerOnlyError::Expired);}
     super::shared_funding::reserve_decision_with_conn(&mut tx,claimed.intent_id,if is_buy {exact_cost} else {Decimal::ZERO},Utc::now().timestamp_millis())
         .await.map_err(|message| if message == super::shared_funding::ADMISSION_CLOSED {
@@ -1814,14 +1814,12 @@ async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>
     let Some(retry_claimed) = claim_or_resume_intent(pool, claimed.intent_id).await? else {
         return Ok(Some(OrchestrateOutcome::NotClaimed));
     };
-    if !retry_claimed
-        .decision_deadline_at
-        .as_deref()
-        .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
-        .is_some_and(|v| v > Utc::now())
-    {
+    if !continuation::deadline_open(&mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?, claimed.intent_id, Utc::now()).await.map_err(ExecuteError::Database)? {
         cancel_expired_intent(pool, claimed.intent_id).await?;
         return Ok(Some(OrchestrateOutcome::Expired));
+    }
+    if retry_claimed.side == super::execute::Side::Sell {
+        return prepare_sell_fallback(pool,balance_reader,envelopes,&retry_claimed,now).await;
     }
     let outcome = async {
     let Some((target_qty, _, _)) = retry_claimed.existing_decision else {
@@ -1956,9 +1954,9 @@ async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>
     // FAK fallback has the same pre-sign durable decision contract as the
     // explicit post-only strategy. Do not hold this transaction across signing.
     let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(|e|ExecuteError::Database(e.to_string()))?;
-    let changed=sqlx::query("UPDATE copy_intents SET execution_tif='GTD',gtd_expires_at=?,execution_notional_usdc=?,tick_size=? WHERE id=? AND status='in_progress' AND decision_deadline_at>?")
-        .bind(market.expires_at.to_rfc3339()).bind((decision.qty*decision.limit_price).to_string()).bind(market.tick_size.to_string()).bind(claimed.intent_id)
-        .bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)).execute(&mut *tx).await.map_err(|e|ExecuteError::Database(e.to_string()))?;
+    if !continuation::deadline_open(&mut tx,claimed.intent_id,Utc::now()).await.map_err(ExecuteError::Database)? {return Ok(OrchestrateOutcome::Expired);}
+    let changed=sqlx::query("UPDATE copy_intents SET execution_tif='GTD',gtd_expires_at=?,execution_notional_usdc=?,tick_size=? WHERE id=? AND status='in_progress'")
+        .bind(market.expires_at.to_rfc3339()).bind((decision.qty*decision.limit_price).to_string()).bind(market.tick_size.to_string()).bind(claimed.intent_id).execute(&mut *tx).await.map_err(|e|ExecuteError::Database(e.to_string()))?;
     if changed.rows_affected()!=1 {return Ok(OrchestrateOutcome::Expired);}
     tx.commit().await.map_err(|e|ExecuteError::Database(e.to_string()))?;
     let build_span = super::timing::span(super::timing::Stage::FallbackBuild);
@@ -1981,6 +1979,86 @@ async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>
     Ok::<_, OrchestrateError>(OrchestrateOutcome::Resting)
     }.await?;
     Ok(if outcome == OrchestrateOutcome::Resting { None } else { Some(outcome) })
+}
+
+/// Continue the original SELL quantity, bounded by its leader lot and the
+/// strict account balance. No other leader's inventory enters this order.
+async fn prepare_sell_fallback<B: StrictAccountBalanceReader, F: EnvelopeFactory>(
+    pool: &SqlitePool,
+    balances: &B,
+    envelopes: &F,
+    claimed: &ClaimedIntent,
+    now: DateTime<Utc>,
+) -> Result<Option<OrchestrateOutcome>, OrchestrateError> {
+    let Some((qty, limit, _)) = claimed.existing_decision else {
+        return Err(OrchestrateError::Prepare(
+            "SELL fallback lacks persisted decision".into(),
+        ));
+    };
+    let token = claimed
+        .token_id
+        .parse::<crate::venue::intl_clob::OutcomeTokenId>()
+        .map_err(|e| OrchestrateError::Prepare(e.to_string()))?;
+    let available = balances
+        .position_for_token_strict(&token)
+        .await
+        .map_err(|e| {
+            OrchestrateError::Prepare(format!("strict SELL fallback balance unavailable: {e}"))
+        })?;
+    let lot: Option<String> = sqlx::query_scalar(
+        "SELECT qty FROM position_lots WHERE account_id=? AND leader_id=? AND token_id=?",
+    )
+    .bind(claimed.account_id)
+    .bind(claimed.leader_id)
+    .bind(&claimed.token_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ExecuteError::Database(e.to_string()))?;
+    let lot = lot
+        .as_deref()
+        .unwrap_or("0")
+        .parse::<Decimal>()
+        .map_err(|_| ExecuteError::InvalidDecimal("SELL fallback lot"))?;
+    let qty = super::execute::round_order_qty_down(qty.min(available).min(lot));
+    if qty <= Decimal::ZERO {
+        reject_pre_submit_intent(
+            pool,
+            claimed.intent_id,
+            "no available leader position for SELL fallback",
+        )
+        .await?;
+        return Ok(Some(OrchestrateOutcome::Rejected));
+    }
+    let decision = SizedDecision {
+        intent_id: claimed.intent_id,
+        token_id: claimed.token_id.clone(),
+        side: claimed.side,
+        qty,
+        limit_price: limit,
+        buy_budget: None,
+        buy_shares_exact: false,
+        maker_only: true,
+    };
+    let maker =
+        match prepare_maker_only_envelope(envelopes, pool, claimed, &decision, now, None).await {
+            Ok(maker) => maker,
+            Err(MakerOnlyError::Expired) => {
+                cancel_expired_intent(pool, claimed.intent_id).await?;
+                return Ok(Some(OrchestrateOutcome::Expired));
+            }
+            Err(error) => {
+                reject_pre_submit_intent(
+                    pool,
+                    claimed.intent_id,
+                    &format!("SELL GTD fallback unavailable: {error:?}"),
+                )
+                .await?;
+                return Ok(Some(OrchestrateOutcome::Rejected));
+            }
+        };
+    let number = next_attempt_number(pool, claimed.intent_id).await?;
+    load_or_prepare_attempt(pool, claimed.intent_id, number, &maker.envelope).await?;
+    Ok(None)
 }
 
 fn floor_to_valid_maker_price(
@@ -2018,9 +2096,8 @@ where
     B: StrictAccountBalanceReader,
     F: EnvelopeFactory,
 {
-    if claimed.side == super::execute::Side::Buy
-        && (no_fak_rejection_count(pool, claimed.intent_id).await? > 0
-            || continuation::scheduled(pool, claimed.intent_id).await?)
+    if (claimed.side == super::execute::Side::Buy && no_fak_rejection_count(pool, claimed.intent_id).await? > 0)
+        || continuation::scheduled(pool, claimed.intent_id).await?
     {
         return match prepare_fallback_gtd(pool, balance_reader, envelopes, claimed, now, None)
             .await?
@@ -2212,13 +2289,8 @@ where
     }
     // Preparation may have consumed the entire decision window. All marker
     // types share this last pre-boundary check with a freshly sampled clock.
-    let deadline: Option<String> = sqlx::query_scalar(
-        "SELECT decision_deadline_at FROM copy_intents WHERE id = ?",
-    ).bind(intent_id).fetch_one(pool).await
-        .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
     let now = Utc::now();
-    if !deadline.as_deref().and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-        .is_some_and(|deadline| deadline >= now) {
+    if !continuation::deadline_open(&mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?, intent_id, now).await.map_err(ExecuteError::Database)? {
         cancel_expired_intent(pool, intent_id).await?;
         release_pre_boundary_failure(pool, attempt.id, "decision deadline expired before submission").await?;
         return Ok(OrchestrateOutcome::Expired);

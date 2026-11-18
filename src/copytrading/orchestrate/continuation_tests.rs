@@ -134,14 +134,14 @@ async fn continuation_expiry_releases_and_old_zero_receipt_cannot_reopen_it() {
     let fetched = delayed_fak::fetch(&db, &venue, id).await.unwrap().unwrap();
     delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap();
     sqlx::query(
-        "UPDATE copy_intents SET decision_deadline_at='2000-01-01T00:00:00.000Z' WHERE id=?",
+        "UPDATE copy_intents SET decision_deadline_at='2000-01-01T00:00:00.000Z',gtd_expires_at='2000-01-01T00:00:00.000Z' WHERE id=?",
     )
     .bind(id)
     .execute(&db.pool)
     .await
     .unwrap();
     assert_eq!(
-        super::super::super::execute::sweep_expired_never_submitted_intents(&db, 1)
+        crate::copytrading::execute::sweep_expired_never_submitted_intents(&db, 1)
             .await
             .unwrap(),
         1
@@ -245,6 +245,8 @@ async fn zero_continuation_transfers_one_hold_and_one_rolling_budget_in_both_fun
                 .with_executed_principal(Decimal::ZERO)
                 .unwrap();
         *venue.query_receipt_result.lock().unwrap() = Some(Ok(Some(receipt.clone())));
+        sqlx::query("UPDATE copy_intents SET decision_deadline_at='2000-01-01T00:00:00Z' WHERE id=?")
+            .bind(id).execute(&db.pool).await.unwrap();
         let fetched = delayed_fak::fetch(&db, &venue, id).await.unwrap().unwrap();
         delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap();
         if enrolled {
@@ -380,7 +382,7 @@ async fn expired_continuation_releases_shared_hold_before_or_after_zero_commit()
             delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap();
         }
         sqlx::query(
-            "UPDATE copy_intents SET decision_deadline_at='2000-01-01T00:00:00.000Z' WHERE id=?",
+            "UPDATE copy_intents SET decision_deadline_at='2000-01-01T00:00:00.000Z',gtd_expires_at='2000-01-01T00:00:00.000Z' WHERE id=?",
         )
         .bind(id)
         .execute(&db.pool)
@@ -390,8 +392,9 @@ async fn expired_continuation_releases_shared_hold_before_or_after_zero_commit()
             let fetched = delayed_fak::fetch(&db, &venue, id).await.unwrap().unwrap();
             assert_eq!(
                 delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(),
-                OrchestrateOutcome::Expired
+                OrchestrateOutcome::Resting
             );
+            assert_eq!(crate::copytrading::execute::sweep_expired_never_submitted_intents(&db,1).await.unwrap(),1);
         } else {
             assert_eq!(
                 crate::copytrading::execute::sweep_expired_never_submitted_intents(&db, 1)
@@ -486,4 +489,121 @@ async fn zero_quantity_with_positive_spend_never_creates_a_continuation() {
     assert!(delayed_fak::apply(&db, fetched, Utc::now()).await.is_err());
     assert!(!continuation::scheduled(&db, id).await.unwrap());
     assert_eq!(attempt_status(&db, id).await, "accepted");
+}
+
+#[tokio::test]
+async fn confirmed_zero_after_signal_deadline_keeps_continuation_and_140_second_gtd() {
+    let (db, id, venue) = delayed_zero_fixture().await;
+    sqlx::query("UPDATE copy_intents SET decision_deadline_at='2000-01-01T00:00:00Z',config_snapshot_json=json_set(config_snapshot_json,'$.gtd_duration_seconds',140,'$.gtd_expiry_mode','fixed_200s') WHERE id=?")
+        .bind(id).execute(&db.pool).await.unwrap();
+    let fetched = delayed_fak::fetch(&db, &venue, id).await.unwrap().unwrap();
+    delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM copy_intents WHERE id=?")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        "in_progress"
+    );
+    assert_eq!(
+        crate::copytrading::execute::sweep_expired_never_submitted_intents(&db, 1)
+            .await
+            .unwrap(),
+        0
+    );
+    *venue.submit_result.lock().unwrap() =
+        Ok(
+            OrderReceipt::from_fak_buy_shares(Decimal::from(5), Decimal::from(5), Decimal::ZERO)
+                .unwrap(),
+        );
+    let before = Utc::now();
+    execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::from(100)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let attempt = load_latest_attempt(&db, id).await.unwrap().unwrap();
+    assert_eq!(attempt.envelope.order_type, "GTD");
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst), 2);
+    let expires =
+        chrono::DateTime::parse_from_rfc3339(attempt.envelope.expires_at.as_deref().unwrap())
+            .unwrap();
+    assert!((expires.with_timezone(&Utc) - before).num_seconds() >= 199);
+    assert!((expires.with_timezone(&Utc) - before).num_seconds() <= 201);
+}
+
+#[tokio::test]
+async fn delayed_sell_zero_continues_original_leader_position_as_gtd() {
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    sqlx::query(
+        "INSERT INTO position_lots(account_id,leader_id,token_id,qty) VALUES(1,1,'123456','5')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let id = seed_pending_sell(&db).await;
+    sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.execution_strategy','fak_first_v1','$.gtd_duration_seconds',140) WHERE id=?").bind(id).execute(&db.pool).await.unwrap();
+    let venue = FakeVenue::succeeding(Decimal::ZERO);
+    let factory = VersionedFactory {
+        venue: &venue,
+        pool: &db.pool,
+        intent: id,
+    };
+    *venue.submit_result.lock().unwrap() = Err(SubmitError::Delayed("pending".into()));
+    execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::from(100)),
+        &venue,
+        &factory,
+        &EmptyHistory,
+        id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    *venue.query_receipt_result.lock().unwrap() = Some(Ok(Some(
+        OrderReceipt::from_fak_sell_shares(Decimal::from(5), Decimal::from(5), Decimal::ZERO)
+            .unwrap(),
+    )));
+    sqlx::query("UPDATE copy_intents SET decision_deadline_at='2000-01-01T00:00:00Z' WHERE id=?")
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let fetched = delayed_fak::fetch(&db, &venue, id).await.unwrap().unwrap();
+    delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap();
+    *venue.submit_result.lock().unwrap() =
+        Ok(
+            OrderReceipt::from_fak_sell_shares(Decimal::from(5), Decimal::from(5), Decimal::ZERO)
+                .unwrap(),
+        );
+    execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::from(100)),
+        &venue,
+        &factory,
+        &EmptyHistory,
+        id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let attempt = load_latest_attempt(&db, id).await.unwrap().unwrap();
+    assert_eq!(attempt.envelope.order_type, "GTD");
+    assert_eq!(attempt.envelope.side, "SELL");
+    assert_eq!(
+        attempt.envelope.size.parse::<Decimal>().unwrap(),
+        Decimal::from(5)
+    );
+    assert!(attempt.envelope.price.parse::<Decimal>().unwrap() >= Decimal::new(55, 2));
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst), 2);
 }

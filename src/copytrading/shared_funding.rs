@@ -285,11 +285,9 @@ pub async fn reserve_decision_with_conn(
     {
         return Err("invalid funding reservation amount".into());
     }
-    let deadline = row
-        .get::<Option<String>, _>("decision_deadline_at")
-        .and_then(|v| chrono::DateTime::parse_from_rfc3339(&v).ok());
+    let now = chrono::DateTime::from_timestamp_millis(now_ms).ok_or("invalid funding time")?;
     if row.get::<String, _>("status") != "in_progress"
-        || deadline.is_none_or(|v| v.timestamp_millis() <= now_ms)
+        || !super::orchestrate::continuation::deadline_open(conn, intent_id, now).await?
     {
         return Err("funding decision is not active or has expired".into());
     }
