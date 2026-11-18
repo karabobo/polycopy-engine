@@ -19,6 +19,17 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 阿里云菲律宾部署 6d3d767（FAK 续接与重复 SELL 恢复）— 2026-11-18 17:00 CST
+
+- 恢复 SSH：本机 Clash Verge TUN 将 SSH 经美国代理转发，连接在服务端版本交换前关闭；对照添加目标 `8.220.180.39/32` 的 DIRECT 规则后成功认证。规则保存在当前订阅的独立 prepend 文件，重新激活后在运行规则中核验；未修改服务器 sshd、认证或其他目的地址的路由。原代理配置本地备份保留。
+- 实际生产基线为 `42add416dfbe1749a4c3a5d2556010656315c61d`，保留其本金精度、逐意图错误隔离、代币隔离、开赛期限截断和递减复查；在 `codex/deploy-fak-deadline` 整合 `353c115` 的修复后发布 `6d3d767df87f15250702c9bfbd297754f8ace70c`。未合并 main，未声称远端 CI 通过。
+- 有效 FAK 认证终态在本地直接复用原回执/续接事务，不占 HTTP 查询许可；取消回报缺少累计量时不视为零。3 秒只约束首次提交，明确零成交后按 Leader 原期限续接 GTD；9807 为 140 秒，BUY/SELL 都保持原限价和数量/本金约束。首次下单不新增网络调用，SELL 后备单前重新严格查询可卖量。移除 `dump-trades` 隐式链上扫描，FAK 自动恢复继续仅使用交易所证据。
+- 停机实际原因是 2026-11-18 05:42 CST 的重复 SELL：intent 559／attempt 184 预留 10.20 份，intent 560 的无可卖余量被误判为 `balance_drift`（case 11）。增加正常拒绝与事务化 `resolve-reserved-sell`，仅在同 Leader/token 的前一已提交订单足额预留时关闭未下单的重复信号；不重放该信号，不改前单或持仓。
+- 认证 REST 历史证实旧 SELL 184 在 2026-11-18 05:42:13 CST 已以 0.972 卖出 10.20 份，停机时 WS 只留下 MATCHED。现有 `resolve-isolated-fak` 允许完整认证 CONFIRMED 历史与持久化 WS 成员逐笔一致后补足确认；已失败、冲突、身份/数量不一致仍拒绝。先预演再应用：184 结算入账 10.20 份，余量 0.004041，恰好一条 settlement 事件，无重下单；case 11 和相应隔离事项均关闭。
+- 验证：完整 `cargo test --all-features --locked -- --test-threads=1`，1183 项通过、0 失败、1 项原有性能测试忽略；全目标严格 Clippy、文档检查及 11 项文档工具测试通过。并行运行中未改动的规划积压测试超出 4 秒，完整串行重跑通过；未放宽该测试。全仓格式检查仍存在差异。Linux x86-64/glibc 2.35 本地构建 13 个程序并逐个 SHA256 核验，上传后校验及 `lock_probe` 加载检查通过。无迁移、依赖或 SDK 改动，schema 46 保持。
+- 备份及核验：`/var/lib/polycopy-engine/fak-terminal-20261118T082703Z/` 保存原始备份、切换前/恢复前/旧单结算前备份、配置备份及操作证据；SQLite integrity/quick_check 均通过。配置文件与 public env SHA256、两个 Leader 的完整策略与地址、账户/调度、既有意图快照及签名信封前缀核对一致；未修改凭证或恢复旧数据库。
+- 17:00:55 CST 最终恢复；17:01:37 CST 引擎 PID 2259882 和飞书服务 active、重启 0，用户回报通道重新连接，现金快照持续刷新，熔断/未关闭事项均为 0。部署后暂无新订单，新自然 FAK→GTD 样本尚未验证；服务器当前状态只维护于 `@docs/OPERATIONS.md` — “服务器与命令目标”。
+
 ## 阿里云菲律宾部署 `42add41`（EXEC-21 已结案尝试递减复查）— 2026-11-17 18:20 CST
 
 - 按用户要求合并 PR #80 并部署 main `42add416dfbe1749a4c3a5d2556010656315c61d`；相对 `2c5ae22` 只改 `user_feedback.rs` 的补查排队：每 60 秒的周期扫描对已结案尝试按结案时长递减复查（5 分钟内每次、1 小时内每 5 分钟、6 小时内每 15 分钟、之后每小时），未决尝试、启动/重连/解析错误补查及新回报不变。无迁移、无依赖/SDK 改动、无新增网络调用；schema 46。

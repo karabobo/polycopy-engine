@@ -14,7 +14,7 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `42add41`（main）／schema 46；previous `2c5ae22`；原账本 `polycopy-leader-new-20261112T180504Z.sqlite`；通知服务 `9e1812c`。含 EXEC-21 递减复查、EXEC-20/19 本金舍入与 EXEC-18 改价准入原因。running-allowed，引擎与通知 active、重启 0；熔断 0，未结事项 0。核验于 2026-11-17 18:27 CST |
+| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `6d3d767`／schema 46；账本 `polycopy-leader-new-20261112T180504Z.sqlite`。账户默认 `post_only_gtd_v1`，leader-new 原配置保留；9807 单独 `fak_first_v1`、BUY 固定 5 USDC、容差 0.005、首次提交窗口 3 秒、明确零成交后 GTD 140 秒，允许重复入场、关闭配平，SELL 退出该 Leader/代币的可用仓位。2026-11-18 17:00:55 CST 部署并恢复：配置/地址、旧策略快照和签名订单核对一致；PID 2259882，引擎及通知 active、重启 0，熔断/未结事项 0，用户通道 connected、现金缓存新鲜；旧 SELL 184 已结算 10.20 份、余量 0.004041，无重下单。新自然 FAK→GTD 样本待验证；核验于 17:01:37 CST。SSH 因本机 Clash Verge 代理路径断开，已持久化该 IP 的直连规则并验证登录 |
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 
