@@ -589,12 +589,13 @@ impl CopyExecution for IntlClobCopyAdapter {
                         .await
                         .map_err(|_| "delayed FAK complete history unavailable".into())
                 },
-                // ADR 0003 (2026-11-16): no automatic chain recovery. A FAK
-                // whose exact order is unavailable stays pending until the
-                // venue (order lookup or authenticated user channel) supplies
-                // a terminal; the runner isolates its token meanwhile.
-                |_history, _settled| async move {
-                    Err::<OrderReceipt, String>("delayed FAK has no venue terminal evidence".into())
+                // ADR 0003 (2026-11-16): no automatic chain recovery. With the
+                // exact order unavailable, only the complete authenticated
+                // history can close it: no trade for the order hash is a zero
+                // fill; confirmed fills stay pending (token isolated) for the
+                // operator path.
+                |history, _settled| {
+                    std::future::ready(super::delayed_fak::history_only_zero(envelope, history))
                 },
             )
             .await

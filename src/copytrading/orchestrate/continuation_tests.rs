@@ -689,3 +689,41 @@ async fn continuation_window_without_duration_uses_the_fixed_gtd_lifetime() {
         1
     );
 }
+
+/// The history-only zero (exact order unavailable, empty authenticated
+/// history) must still lose to a durable user-channel match for the order.
+#[tokio::test]
+async fn history_only_zero_is_refused_while_the_user_channel_reports_a_match() {
+    let (db, id, venue) = delayed_zero_fixture().await;
+    let old = load_latest_attempt(&db, id).await.unwrap().unwrap();
+    let event = crate::venue::user_stream::UserEvent {
+        order_id: old.envelope.expected_taker_order_id.clone(),
+        market: "0xcond".into(),
+        token: old.envelope.token_id.clone(),
+        side: "BUY".into(),
+        price: old.envelope.price.parse().unwrap(),
+        event: crate::venue::user_stream::EventKind::Order {
+            state: "update".into(),
+            matched: Some(Decimal::ONE),
+            original: Some(Decimal::from(5)),
+        },
+    };
+    assert_eq!(
+        crate::copytrading::user_feedback::enqueue(&db, 1, &[event])
+            .await
+            .unwrap(),
+        1
+    );
+    let fetched = delayed_fak::fetch(&db, &venue, id).await.unwrap().unwrap();
+    let outcome = delayed_fak::apply(&db, fetched, Utc::now()).await;
+    assert!(!matches!(outcome, Ok(OrchestrateOutcome::Filled { .. })));
+    let continued: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM fak_gtd_continuations WHERE intent_id=?)",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(!continued, "a reported match must block the zero continuation");
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
+}
