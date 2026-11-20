@@ -19,6 +19,12 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 停用 9807 — 2026-11-21 03:24 CST
+
+- 用户看过收益分析后要求停用：11-12 以来 9807 跟单 49 个市场、买入 486 USDC、亏 34.9（−7.2%），成交价与 Leader 几乎一致（中位差 0），只成交 97/348 条 BUY 和 49/337 条 SELL 信号。
+- 跟单前无在途意图、未结事项 0。经 `ops_panel` 编辑流程只改 `lonnie-hawkinss-9807.enabled=false`，预演通过；面板备份 `/etc/polycopy-engine/archive/20261121-032422/` 与 `backups/polycopy-20261121-032422.sqlite`，`copy_config_apply`、env 重新生成（`ALLOWED_LEADER_IDS=1`）、`reconfigure` 后三处复查一致。
+- 03:24:42 重启 PID 2694928（`d2c0718`）：`running-allowed`，重启 0，未结事项 0，无告警。9807 的策略字段与 53 个虚拟持仓批次保留（均在已结算市场，钱包无对应持仓），停用后不再跟其买卖。
+
 ## 阿里云菲律宾部署 `d2c0718`（EXEC-25 DELAYED FAK 按认证历史判零）— 2026-11-21 01:35 CST
 
 - 按用户要求合并 PR #87（main `78aa705`）：精确查单不可用且提交满 30 分钟时，完整、不过滤的认证成交历史中没有任何一笔以该订单哈希为吃单或挂单方，即为零成交；复制层仍在用户通道已有成交成员时拒绝。历史中有确认成交而查不到精确订单的仍隔离，走人工路径。不读链上，无迁移、依赖或 SDK 改动，下单关键路径无新增网络调用。PR #87 CI 三项通过。
