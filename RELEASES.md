@@ -19,6 +19,15 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 阿里云菲律宾部署 `6456148`（EXEC-24 迟到零成交不续接；隔离 FAK 批量结案）— 2026-11-21 00:24 CST
+
+- 背景：`3d181e4` 部署后 9807 每笔 DELAYED FAK 都收到缺少累计成交量的 CANCELLATION，45 分钟后逐个隔离代币。2026-11-19 10:10 CST 暂停预演 36 笔 `resolve-isolated-fak`，全部为零成交（认证成交历史无该订单哈希），未写入即恢复；备份 `/var/lib/polycopy-engine/isolated-fak-20261119T021026Z/`。
+- 2026-11-20 18:40 CST 另一会话已部署 `1438d4c`（`3d181e4` + PR #85 未合并分支，迁移 48 `user order cancellations`），本记录此前未包含该次部署。
+- 2026-11-20 23:36 CST 按用户批准暂停并备份（`/var/lib/polycopy-engine/isolated-fak-apply-20261120T153633Z/before-apply.sqlite`，完整性 ok），预演 53 个未结隔离事项全部零成交，随后 `--apply` 全部结案（未结事项 0）。发现每笔都记录了尚无 `gtd_expires_at` 的续接，`deadline_open` 视为永不过期，恢复会补下 140 秒 GTD，故保持暂停。
+- 修复 PR #86（main `88123d1`）：续接只能在最近 FAK 提交后的 Leader GTD 时长内开始（快照 `gtd_duration_seconds`，缺省 200 秒）。两项回归测试先红后绿，完整串行测试 1188 通过，CI 通过。
+- 部署失误：未先核对 `current`，把 `current` 切到不含迁移 48 的 `88123d1`；00:05:50 启动在迁移校验处拒绝（退出 22），未写库。随后构建 `6456148`（`88123d1` 合并 PR #85 分支，迁移 48 文件与生产一致），完整串行测试 1189 通过、严格 Clippy 通过；该合并提交未经远端 CI，也未进入 main。本地 Linux 构建、上传复核与 `lock_probe` 通过。
+- 持引擎锁切换 `current=6456148`、`previous=1438d4c`；00:24:08 暂停状态启动 PID 2670376，schema 48，现金缓存新鲜后显式恢复。53 笔意图均以 `decision deadline expired` 取消并释放预留，未产生任何 GTD 尝试；未结事项 0，引擎与通知 active、重启 0。缺少累计量的取消回报仍会导致隔离，根因待修。
+
 ## 阿里云菲律宾部署 `3d181e4`（CONFIG-08 leader-new 只跟大额首笔、每单 100 份）— 2026-11-19 02:22 CST
 
 - 按用户要求合并 PR #82 并部署 main `3d181e4c04b66030b841c3230f36fbc2cb1ca604`；相对生产 `6d3d767` 只多 CONFIG-08：迁移 0047 为 `leader_policy` 增加可空 `min_first_buy_notional_usdc` 及 `leader_events(leader_id, token_id, side)` 索引，规划时只让该 Leader 在代币上的首笔 BUY 且金额达标的信号进入定量；SELL 不变，被过滤的 BUY 不占入场名额。无依赖/SDK 改动；规划阶段新增一次本地 SQLite 查询，无新增网络调用。
