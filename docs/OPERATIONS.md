@@ -14,7 +14,7 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `6d3d767`／schema 46；账本 `polycopy-leader-new-20261112T180504Z.sqlite`。账户默认 `post_only_gtd_v1`，leader-new 原配置保留；9807 单独 `fak_first_v1`、BUY 固定 5 USDC、容差 0.005、首次提交窗口 3 秒、明确零成交后 GTD 140 秒，允许重复入场、关闭配平，SELL 退出该 Leader/代币的可用仓位。2026-11-18 17:00:55 CST 部署并恢复：配置/地址、旧策略快照和签名订单核对一致；PID 2259882，引擎及通知 active、重启 0，熔断/未结事项 0，用户通道 connected、现金缓存新鲜；旧 SELL 184 已结算 10.20 份、余量 0.004041，无重下单。新自然 FAK→GTD 样本待验证；核验于 17:01:37 CST。SSH 因本机 Clash Verge 代理路径断开，已持久化该 IP 的直连规则并验证登录 |
+| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `1438d4c`／schema 48，账本 `polycopy-leader-new-20261112T180504Z.sqlite`。2026-11-20 18:43:38 已恢复运行。两个 Leader 的配置及地址核对一致，9807 为 FAK 优先、5 USDC、首次 3 秒、容差 0.005、后备 GTD 140 秒。引擎、通知、用户回报及信号补查正常。全局熔断 0，原有 53 笔 FAK 隔离，撤单原文自本次上线起留存。 |
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 
