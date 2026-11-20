@@ -19,6 +19,12 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 阿里云菲律宾部署 1438d4c（撤单原文）— 2026-11-20 18:43 CST
+
+从实际运行版本 `3d181e4` 切换至 `1438d4c`，迁移 0048 仅新增撤单诊断表。1187 项 Rust 测试通过、1 项忽略，严格 Clippy、文档检查和发布提交的 CI 三项通过。13 个 Linux 程序已逐一校验。
+
+18:43:38 已恢复跟单，引擎 PID 2627478，认证用户通道已重新连接，两个 Leader 补查已推进，现金缓存已预热，全局熔断 0。两个 Leader 和地址、策略、调度与账户配置指纹一致。53 个既有隔离事项保留，核验时新表 0 条。在线备份位于服务器 backups 目录，配置、停机备份和切换核验见 `/var/lib/polycopy-engine/raw-cancel-20261120T104324Z/`。服务停止后 systemd 的 reset-failed 未找到已卸载单元，随后直接启动成功。
+
 ## 阿里云菲律宾部署 6d3d767（FAK 续接与重复 SELL 恢复）— 2026-11-18 17:00 CST
 
 - 恢复 SSH：本机 Clash Verge TUN 将 SSH 经美国代理转发，连接在服务端版本交换前关闭；对照添加目标 `8.220.180.39/32` 的 DIRECT 规则后成功认证。规则保存在当前订阅的独立 prepend 文件，重新激活后在运行规则中核验；未修改服务器 sshd、认证或其他目的地址的路由。原代理配置本地备份保留。

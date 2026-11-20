@@ -313,6 +313,22 @@ pub struct DurableSink {
     pub notify: Arc<tokio::sync::Notify>,
 }
 impl EventSink for DurableSink {
+    async fn cancellation(&self, order_id: &str, raw: &str) -> Result<(), String> {
+        sqlx::query(
+            "INSERT INTO user_order_cancellations(attempt_id,raw_json)
+             SELECT a.id, ? FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id
+             WHERE i.account_id=? AND json_extract(a.envelope_json,'$.expected_taker_order_id')=?
+             ON CONFLICT(attempt_id,raw_json) DO NOTHING",
+        )
+        .bind(raw)
+        .bind(self.account)
+        .bind(order_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     async fn connected(&self, connected: bool) -> Result<(), String> {
         sqlx::query("INSERT INTO user_stream_health(account_id,connected,gaps,updated_at) VALUES(?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(account_id) DO UPDATE SET connected=excluded.connected,gaps=gaps+excluded.gaps,updated_at=excluded.updated_at")
             .bind(self.account).bind(connected).bind(!connected).execute(&self.pool).await.map_err(db_err)?;
