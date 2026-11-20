@@ -35,6 +35,12 @@ When a new month's first entry is added, move the previous month's entries to
 - 部署失误：未先核对 `current`，把 `current` 切到不含迁移 48 的 `88123d1`；00:05:50 启动在迁移校验处拒绝（退出 22），未写库。随后构建 `6456148`（`88123d1` 合并 PR #85 分支，迁移 48 文件与生产一致），完整串行测试 1189 通过、严格 Clippy 通过；该合并提交未经远端 CI，也未进入 main。本地 Linux 构建、上传复核与 `lock_probe` 通过。
 - 持引擎锁切换 `current=6456148`、`previous=1438d4c`；00:24:08 暂停状态启动 PID 2670376，schema 48，现金缓存新鲜后显式恢复。53 笔意图均以 `decision deadline expired` 取消并释放预留，未产生任何 GTD 尝试；未结事项 0，引擎与通知 active、重启 0。缺少累计量的取消回报仍会导致隔离，根因待修。
 
+## 阿里云菲律宾部署 1438d4c（撤单原文）— 2026-11-20 18:43 CST
+
+从实际运行版本 `3d181e4` 切换至 `1438d4c`，迁移 0048 仅新增撤单诊断表。1187 项 Rust 测试通过、1 项忽略，严格 Clippy、文档检查和发布提交的 CI 三项通过。13 个 Linux 程序已逐一校验。
+
+18:43:38 已恢复跟单，引擎 PID 2627478，认证用户通道已重新连接，两个 Leader 补查已推进，现金缓存已预热，全局熔断 0。两个 Leader 和地址、策略、调度与账户配置指纹一致。53 个既有隔离事项保留，核验时新表 0 条。在线备份位于服务器 backups 目录，配置、停机备份和切换核验见 `/var/lib/polycopy-engine/raw-cancel-20261120T104324Z/`。服务停止后 systemd 的 reset-failed 未找到已卸载单元，随后直接启动成功。
+
 ## 阿里云菲律宾部署 `3d181e4`（CONFIG-08 leader-new 只跟大额首笔、每单 100 份）— 2026-11-19 02:22 CST
 
 - 按用户要求合并 PR #82 并部署 main `3d181e4c04b66030b841c3230f36fbc2cb1ca604`；相对生产 `6d3d767` 只多 CONFIG-08：迁移 0047 为 `leader_policy` 增加可空 `min_first_buy_notional_usdc` 及 `leader_events(leader_id, token_id, side)` 索引，规划时只让该 Leader 在代币上的首笔 BUY 且金额达标的信号进入定量；SELL 不变，被过滤的 BUY 不占入场名额。无依赖/SDK 改动；规划阶段新增一次本地 SQLite 查询，无新增网络调用。

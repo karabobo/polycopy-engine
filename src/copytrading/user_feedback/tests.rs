@@ -1289,3 +1289,27 @@ async fn authenticated_confirmed_rest_can_complete_a_ws_member_left_matched_by_s
     apply_pending(&f.pool,1).await.unwrap();
     assert!(fak_history_terminal(&f.pool,1,&members).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn raw_cancellations_survive_rejected_batch_and_preserve_wire_quantities() {
+    let f = fixture().await;
+    let sink = DurableSink { pool: f.pool.clone(), account: 1, notify: Default::default() };
+    let mut expected = Vec::new();
+    for qty in ["", r#","size_matched":null"#, r#","size_matched":"" "#, r#","size_matched":0.000"#] {
+        let raw = format!(r#"{{"event_type":"order", "id":"synthetic-order","type":"UPDATE","status":"CANCELED"{qty}}}"#);
+        let unknown = raw.replace("synthetic-order", "manual-order");
+        let frame = format!("[{unknown},{raw}]");
+        // Missing market rejects financial feedback. The received cancellation still exists.
+        for _ in 0..2 {
+            assert!(crate::venue::user_stream::receive_message(&frame, &sink).await.is_err());
+        }
+        expected.push(raw);
+    }
+    let stored: Vec<String> = sqlx::query_scalar(
+        "SELECT raw_json FROM user_order_cancellations WHERE attempt_id=1 ORDER BY id"
+    ).fetch_all(&f.pool).await.unwrap();
+    assert_eq!(stored, expected);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM user_feedback_inbox")
+        .fetch_one(&f.pool).await.unwrap();
+    assert_eq!(rows, 0);
+}
