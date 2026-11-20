@@ -168,6 +168,23 @@ pub(super) fn confirmed_history(
 }
 
 
+/// Exchange-only terminal for a FAK whose exact order is unavailable once the
+/// 30-minute settlement point has passed (ADR 0003: no chain proof). A FAK
+/// cannot rest, so a complete, unfiltered authenticated history with no trade
+/// naming this order hash in either role is its zero fill, the same evidence
+/// `resolve-isolated-fak` accepts. The copy layer still refuses the zero while
+/// any durable user-channel member exists. Confirmed fills without the exact
+/// order are not settled here and stay for the operator path.
+pub(super) fn history_only_zero(
+    envelope: &PreparedOrderEnvelope,
+    confirmed: Option<(Decimal, Decimal)>,
+) -> Result<OrderReceipt, String> {
+    match confirmed {
+        None => receipt_from_submitted_envelope(envelope, Decimal::ZERO, Decimal::ZERO),
+        Some(_) => Err("delayed FAK has confirmed fills but no exact order terminal".into()),
+    }
+}
+
 /// Query failures do not suppress the independent complete-history read.
 pub(super) async fn recover<O, H, P, F>(
     envelope: &PreparedOrderEnvelope,
@@ -290,6 +307,24 @@ mod tests {
         }
     }
 
+
+    /// 2026-11-18..20 production: DELAYED 9807 FAKs got a CANCELLATION without
+    /// a matched quantity and the exact order lookup failed, so every one sat
+    /// 45 minutes and isolated its token although the complete authenticated
+    /// history had no trade for the order hash (53 operator-proved zero fills).
+    #[test]
+    fn unavailable_order_with_empty_complete_history_is_a_zero_fill() {
+        let (e, _, mut t) = fixture();
+        let zero = history_only_zero(&e, confirmed_history(&e, &[]).unwrap()).unwrap();
+        assert_eq!(zero.filled_qty(), Decimal::ZERO);
+        assert_eq!(zero.remaining_qty(), Decimal::ZERO);
+        // A confirmed fill without the exact order stays unresolved here.
+        let filled = confirmed_history(&e, &t).unwrap();
+        assert!(history_only_zero(&e, filled).is_err());
+        // Any pending or maker-side appearance is never proof of zero.
+        t[0].status = AccountTradeStatus::Mined;
+        assert!(confirmed_history(&e, &t).is_err());
+    }
 
     fn fixture() -> (PreparedOrderEnvelope, OpenOrderResponse, Vec<AccountTrade>) {
         let e = PreparedOrderEnvelope {
