@@ -248,15 +248,26 @@ pub fn decode(raw: &str) -> Result<Vec<UserEvent>, DecodeError> {
 /// not order/trade events (acknowledgements, notices, future types). A bad
 /// order/trade entry still rejects the whole message.
 pub fn decode_message(raw: &str) -> Result<Decoded, DecodeError> {
-    let value: Value = serde_json::from_str(raw).map_err(|_| "invalid user message")?;
-    let values = match value {
-        Value::Array(v) if v.len() <= 256 => v,
-        v if v.is_object() => vec![v],
-        _ => return Err("invalid user batch".into()),
-    };
+    let value = parse_message(raw)?;
+    decode_entries(entries(&value)?)
+}
+
+fn parse_message(raw: &str) -> Result<Value, DecodeError> {
+    serde_json::from_str(raw).map_err(|_| "invalid user message".into())
+}
+
+fn entries(value: &Value) -> Result<&[Value], DecodeError> {
+    match value {
+        Value::Array(values) if values.len() <= 256 => Ok(values),
+        Value::Object(_) => Ok(std::slice::from_ref(value)),
+        _ => Err("invalid user batch".into()),
+    }
+}
+
+fn decode_entries(values: &[Value]) -> Result<Decoded, DecodeError> {
     let mut out = Vec::new();
     let mut skipped = Vec::new();
-    for value in &values {
+    for value in values {
         match value.get("event_type").and_then(Value::as_str) {
             Some("order") => {
                 let o = object(value, "order")?;
@@ -370,8 +381,59 @@ pub fn decode_message(raw: &str) -> Result<Decoded, DecodeError> {
 }
 
 pub trait EventSink: Send + Sync {
+    fn cancellation(&self, order_id: &str, raw: &str)
+        -> impl Future<Output = Result<(), String>> + Send;
     fn connected(&self, connected: bool) -> impl Future<Output = Result<(), String>> + Send;
     fn events(&self, events: Vec<UserEvent>) -> impl Future<Output = Result<(), String>> + Send;
+}
+
+/// Preserve the individual inbound order object even when a sibling or an
+/// unfamiliar quantity prevents the batch from becoming execution evidence.
+pub(crate) async fn receive_message<S: EventSink>(raw: &str, sink: &S) -> Result<(), &'static str> {
+    let value = parse_message(raw).map_err(|e| e.reason)?;
+    let items = entries(&value).map_err(|e| e.reason)?;
+    let mut originals: Option<Vec<&serde_json::value::RawValue>> = None;
+    for (index, item) in items.iter().enumerate() {
+        if item.get("event_type").and_then(Value::as_str) != Some("order") {
+            continue;
+        }
+        let is_cancel = item.get("type").and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("cancellation"))
+            || item.get("status").and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("canceled") || s.eq_ignore_ascii_case("cancelled"));
+        if !is_cancel {
+            continue;
+        }
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let object = if value.is_array() {
+            let objects = match &originals {
+                Some(objects) => objects,
+                None => originals.insert(serde_json::from_str(raw).map_err(|_| "invalid user batch")?),
+            };
+            objects[index].get()
+        } else {
+            raw
+        };
+        if let Err(error) = sink.cancellation(id, object).await {
+            eprintln!("user_feedback: cancellation archive failed: {error}");
+        }
+    }
+    let decoded = decode_entries(items).map_err(|error| {
+        eprintln!("user_feedback: rejected user message: {error}");
+        error.reason
+    })?;
+    if !decoded.skipped.is_empty() {
+        eprintln!("user_feedback: ignored non order/trade entries: {}", decoded.skipped.join(","));
+    }
+    if !decoded.events.is_empty() {
+        sink.events(decoded.events).await.map_err(|error| {
+            eprintln!("user_feedback: event persistence failed: {error}");
+            "event persistence failed"
+        })?;
+    }
+    Ok(())
 }
 
 /// One owned socket, bounded messages and awaited persistence. Dropping this
@@ -413,24 +475,7 @@ pub async fn session<S: EventSink>(
                 Some(Ok(Message::Text(text))) if text == "PONG" => { pong = tokio::time::Instant::now(); }
                 Some(Ok(Message::Text(text))) => {
                     if text.len() > 1_048_576 { return Err("user message too large"); }
-                    let decoded = decode_message(&text).map_err(|error| {
-                        eprintln!("user_feedback: rejected user message: {error}");
-                        error.reason
-                    })?;
-                    if !decoded.skipped.is_empty() {
-                        eprintln!(
-                            "user_feedback: ignored non order/trade entries: {}",
-                            decoded.skipped.join(",")
-                        );
-                    }
-                    let events = decoded.events;
-                    if events.is_empty() {
-                        continue;
-                    }
-                    sink.events(events).await.map_err(|error| {
-                        eprintln!("user_feedback: event persistence failed: {error}");
-                        "event persistence failed"
-                    })?;
+                    receive_message(&text, sink).await?;
                 }
                 Some(Ok(Message::Ping(v))) => { send(&mut socket, Message::Pong(v)).await?; }
                 Some(Ok(Message::Pong(_))) => { pong = tokio::time::Instant::now(); }

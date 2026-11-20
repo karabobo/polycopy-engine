@@ -177,7 +177,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 # canary.rs (unconditionally compiled) needs these regardless of which
 # venue/storage feature is enabled, so they are not optional.
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 sqlx = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio", "macros", "migrate"], optional = true }
 tokio = { version = "1", default-features = false, features = ["macros", "rt"], optional = true }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"], optional = true }
