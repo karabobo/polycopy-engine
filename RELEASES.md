@@ -19,6 +19,13 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 阿里云菲律宾部署 `d2c0718`（EXEC-25 DELAYED FAK 按认证历史判零）— 2026-11-21 01:35 CST
+
+- 按用户要求合并 PR #87（main `78aa705`）：精确查单不可用且提交满 30 分钟时，完整、不过滤的认证成交历史中没有任何一笔以该订单哈希为吃单或挂单方，即为零成交；复制层仍在用户通道已有成交成员时拒绝。历史中有确认成交而查不到精确订单的仍隔离，走人工路径。不读链上，无迁移、依赖或 SDK 改动，下单关键路径无新增网络调用。PR #87 CI 三项通过。
+- 生产已有 PR #85 的迁移 48，故部署 `d2c0718` = `78aa705` 合并 PR #85 分支 `409eb31`（相对 `1438d4c` 只多文档，迁移 48 不变）。该合并提交完整串行测试 1191 通过、严格 Clippy 通过；未经远端 CI，未进入 main。本地 Linux 构建、上传复核与 `lock_probe` 通过。
+- 部署前无在途意图、未结事项 0。01:35 行政暂停，引擎按熔断退出（21）；备份 `/var/lib/polycopy-engine/exec25-20261120T173529Z/before-switch.sqlite`（完整性 ok）。核对 `current=6456148` 后持引擎锁切换 `current=d2c0718`、`previous=6456148`。
+- 01:35:41 暂停状态启动 PID 2679498，schema 48，现金缓存新鲜后显式恢复：`running-allowed`，重启 0，通知 active，未结事项 0，无告警日志。新自然 DELAYED FAK 样本待观察。
+
 ## 阿里云菲律宾部署 `6456148`（EXEC-24 迟到零成交不续接；隔离 FAK 批量结案）— 2026-11-21 00:24 CST
 
 - 背景：`3d181e4` 部署后 9807 每笔 DELAYED FAK 都收到缺少累计成交量的 CANCELLATION，45 分钟后逐个隔离代币。2026-11-19 10:10 CST 暂停预演 36 笔 `resolve-isolated-fak`，全部为零成交（认证成交历史无该订单哈希），未写入即恢复；备份 `/var/lib/polycopy-engine/isolated-fak-20261119T021026Z/`。

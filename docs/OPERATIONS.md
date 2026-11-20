@@ -14,7 +14,7 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `6456148`（main `88123d1` 合并 PR #85 分支 `codex/archive-cancellation-json`，尚未进 main）／schema 48；`previous=1438d4c`。账本 `polycopy-leader-new-20261112T180504Z.sqlite`。账户默认 `post_only_gtd_v1`，单笔上限 100 USDC、24 小时预算 3000 USDC。leader-new 只跟每个代币的首笔 BUY 且首笔 ≥ 2000 USDC，每单 100 份、单笔 100 USDC、滚动 1000 USDC/10 分钟；9807 配置不变（`fak_first_v1`、BUY 固定 5 USDC、首次提交 3 秒、零成交后 GTD 140 秒）。2026-11-21 00:24:08 CST 以暂停状态启动 PID 2670376 并核验现金缓存后恢复：`running-allowed`，引擎及通知 active、重启 0，未结事项 0。DELAYED FAK 取消回报缺少累计量仍会在 45 分钟后隔离代币（根因未修）。核验于 00:25 CST |
+| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `d2c0718`（main `78aa705` 合并 PR #85 分支 `codex/archive-cancellation-json`，尚未进 main）／schema 48；`previous=6456148`。账本 `polycopy-leader-new-20261112T180504Z.sqlite`。账户默认 `post_only_gtd_v1`，单笔上限 100 USDC、24 小时预算 3000 USDC。leader-new 只跟每个代币的首笔 BUY 且首笔 ≥ 2000 USDC，每单 100 份、单笔 100 USDC、滚动 1000 USDC/10 分钟；9807 配置不变（`fak_first_v1`、BUY 固定 5 USDC、首次提交 3 秒、零成交后 GTD 140 秒）。2026-11-21 01:35:41 CST 以暂停状态启动 PID 2679498 并核验现金缓存后恢复：`running-allowed`，引擎及通知 active、重启 0，未结事项 0。DELAYED FAK 精确查单不可用时，提交满 30 分钟后按完整认证历史判零（EXEC-25），新自然样本待观察。核验于 01:37 CST |
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 
