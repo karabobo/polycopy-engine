@@ -9,26 +9,56 @@ pub(super) async fn scheduled(pool: &SqlitePool, intent: i64) -> Result<bool, Or
         .map_err(|e| ExecuteError::Database(e.to_string()).into())
 }
 
+/// Without an explicit Leader duration a continuation GTD lives this long.
+const DEFAULT_CONTINUATION_WINDOW_SECONDS: i64 = 200;
+
 /// Only a proved zero-fill/rejection continues the original order after the
 /// first-submit deadline. A prepared GTD still expires at its own deadline.
+/// Before the GTD is prepared, the continuation may only start within the
+/// Leader's GTD duration counted from the latest FAK submission: a zero fill
+/// proved hours later (operator `resolve-isolated-fak`) is an expired signal,
+/// not a fresh 140-second order.
 pub(crate) async fn deadline_open(
     conn: &mut sqlx::SqliteConnection,
     intent: i64,
     now: DateTime<Utc>,
 ) -> Result<bool, String> {
-    let (first, gtd, followup): (Option<String>, Option<String>, bool) = sqlx::query_as(
+    type Row = (
+        Option<String>,
+        Option<String>,
+        bool,
+        Option<String>,
+        Option<i64>,
+    );
+    let (first, gtd, followup, fak_submitted, duration): Row = sqlx::query_as(
         "SELECT i.decision_deadline_at,i.gtd_expires_at, \
          EXISTS(SELECT 1 FROM fak_gtd_continuations c WHERE c.intent_id=i.id) OR \
          EXISTS(SELECT 1 FROM order_attempts a WHERE a.intent_id=i.id AND a.status='rejected' \
          AND json_extract(a.envelope_json,'$.order_type')='FAK' AND a.submission_started_at IS NOT NULL \
-         AND a.failure_detail LIKE '%no orders found to match with FAK order%') \
+         AND a.failure_detail LIKE '%no orders found to match with FAK order%'), \
+         (SELECT a.submission_started_at FROM order_attempts a WHERE a.intent_id=i.id \
+          AND json_extract(a.envelope_json,'$.order_type')='FAK' AND a.submission_started_at IS NOT NULL \
+          ORDER BY a.attempt_number DESC LIMIT 1), \
+         CAST(json_extract(i.config_snapshot_json,'$.gtd_duration_seconds') AS INTEGER) \
          FROM copy_intents i WHERE i.id=?")
         .bind(intent).fetch_one(conn).await.map_err(|e|e.to_string())?;
-    let deadline = if followup { gtd } else { first };
-    Ok(match deadline {
-        Some(raw) => DateTime::parse_from_rfc3339(&raw).is_ok_and(|d| now <= d),
-        None => followup,
-    })
+    let open_until = |raw: &str| DateTime::parse_from_rfc3339(raw).is_ok_and(|d| now <= d);
+    if !followup {
+        return Ok(first.as_deref().is_some_and(open_until));
+    }
+    if let Some(gtd) = gtd {
+        return Ok(open_until(&gtd));
+    }
+    let Some(started) = fak_submitted
+        .as_deref()
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+    else {
+        return Ok(false);
+    };
+    let window = duration
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(DEFAULT_CONTINUATION_WINDOW_SECONDS);
+    Ok(now <= started.with_timezone(&Utc) + chrono::Duration::seconds(window))
 }
 
 pub(super) async fn record_zero(
