@@ -607,3 +607,85 @@ async fn delayed_sell_zero_continues_original_leader_position_as_gtd() {
     assert!(attempt.envelope.price.parse::<Decimal>().unwrap() >= Decimal::new(55, 2));
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 2);
 }
+
+/// 2026-11-20 production: `resolve-isolated-fak` proved 53 DELAYED 9807 FAKs
+/// zero-filled 1-50 hours after submission. Each recorded a continuation with
+/// no GTD expiry yet, which read as "never expires": the sweep skipped them and
+/// a resume would have posted fresh 140-second GTD BUYs for stale signals. A
+/// continuation may only start within the Leader's GTD duration counted from
+/// the FAK submission.
+#[tokio::test]
+async fn late_proved_zero_cannot_start_a_continuation_after_the_leader_gtd_window() {
+    let (db, id, venue) = delayed_zero_fixture().await;
+    sqlx::query("UPDATE copy_intents SET decision_deadline_at='2000-01-01T00:00:00Z',config_snapshot_json=json_set(config_snapshot_json,'$.gtd_duration_seconds',140) WHERE id=?")
+        .bind(id).execute(&db.pool).await.unwrap();
+    let hour_ago = (Utc::now() - chrono::Duration::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    sqlx::query("UPDATE order_attempts SET submission_started_at=? WHERE intent_id=?")
+        .bind(&hour_ago)
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let fetched = delayed_fak::fetch(&db, &venue, id).await.unwrap().unwrap();
+    delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap();
+    assert_eq!(
+        crate::copytrading::execute::sweep_expired_never_submitted_intents(&db, 1)
+            .await
+            .unwrap(),
+        1,
+        "a continuation past the Leader GTD window is expired"
+    );
+    *venue.submit_result.lock().unwrap() =
+        Ok(
+            OrderReceipt::from_fak_buy_shares(Decimal::from(5), Decimal::from(5), Decimal::ZERO)
+                .unwrap(),
+        );
+    execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::from(100)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let row: (String, String) =
+        sqlx::query_as("SELECT status,reserved_qty FROM copy_intents WHERE id=?")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(row, ("cancelled".into(), "0".into()));
+    assert_eq!(
+        venue.submit_count.load(Ordering::SeqCst),
+        1,
+        "no GTD submitted"
+    );
+}
+
+/// Without an explicit duration the window is the fixed 200-second GTD.
+#[tokio::test]
+async fn continuation_window_without_duration_uses_the_fixed_gtd_lifetime() {
+    let (db, id, venue) = delayed_zero_fixture().await;
+    let old = (Utc::now() - chrono::Duration::seconds(201))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    sqlx::query("UPDATE copy_intents SET decision_deadline_at='2000-01-01T00:00:00Z',config_snapshot_json=json_remove(config_snapshot_json,'$.gtd_duration_seconds') WHERE id=?")
+        .bind(id).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE order_attempts SET submission_started_at=? WHERE intent_id=?")
+        .bind(&old)
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let fetched = delayed_fak::fetch(&db, &venue, id).await.unwrap().unwrap();
+    delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap();
+    assert_eq!(
+        crate::copytrading::execute::sweep_expired_never_submitted_intents(&db, 1)
+            .await
+            .unwrap(),
+        1
+    );
+}
