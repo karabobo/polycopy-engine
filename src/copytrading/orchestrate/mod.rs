@@ -22,7 +22,8 @@ use crate::copytrading::VenueOrderState;
 use crate::{
     copytrading::{
         execute::{
-            cancel_expired_intent, claim_or_resume_intent, finalize_gtd_receipt, finalize_receipt, next_attempt_number,
+            cancel_expired_intent, cancel_expired_intent_with_conn, claim_or_resume_intent,
+            finalize_gtd_receipt, finalize_receipt, next_attempt_number,
             open_reconciliation_case as open_execute_case, reject_pre_submit_intent,
             reprice_fixed_share_buy_after_no_fak, size_and_reserve, ClaimedIntent, ExecuteError,
             SizedDecision, SizingOutcome,
@@ -1953,8 +1954,20 @@ async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>
     }
     // FAK fallback has the same pre-sign durable decision contract as the
     // explicit post-only strategy. Do not hold this transaction across signing.
-    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(|e|ExecuteError::Database(e.to_string()))?;
-    if !continuation::deadline_open(&mut tx,claimed.intent_id,Utc::now()).await.map_err(ExecuteError::Database)? {return Ok(OrchestrateOutcome::Expired);}
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| ExecuteError::Database(e.to_string()))?;
+    if !continuation::deadline_open(&mut tx, claimed.intent_id, Utc::now())
+        .await
+        .map_err(ExecuteError::Database)?
+    {
+        cancel_expired_intent_with_conn(&mut tx, claimed.intent_id).await?;
+        tx.commit()
+            .await
+            .map_err(|e| ExecuteError::Database(e.to_string()))?;
+        return Ok(OrchestrateOutcome::Expired);
+    }
     let changed=sqlx::query("UPDATE copy_intents SET execution_tif='GTD',gtd_expires_at=?,execution_notional_usdc=?,tick_size=? WHERE id=? AND status='in_progress'")
         .bind(market.expires_at.to_rfc3339()).bind((decision.qty*decision.limit_price).to_string()).bind(market.tick_size.to_string()).bind(claimed.intent_id).execute(&mut *tx).await.map_err(|e|ExecuteError::Database(e.to_string()))?;
     if changed.rows_affected()!=1 {return Ok(OrchestrateOutcome::Expired);}
