@@ -19,6 +19,9 @@ ExecStart=/opt/polycopy-engine/current/target/release/copy_persistent
 Restart=on-failure
 RestartSec=30s
 RestartPreventExitStatus=20 21 22 23 24
+# SIGTERM starts a graceful drain bounded by the runner's 30 s finalization
+# deadline; keep this above it so SIGKILL is only a last resort.
+TimeoutStopSec=60s
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 RestrictSUIDSGID=yes
