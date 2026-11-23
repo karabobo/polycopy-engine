@@ -88,6 +88,13 @@ When a new month's first entry is added, move the previous month's entries to
 - 21:22 通知服务改用 main 的 `tools/notify/notify.py`（SHA256 `af51ab891c6a6f49bb564a4f0d51d19053ba1d8e4d9c44e6110ec54909748929`，0644），只重启通知服务：active、重启 0，游标 1081。
 - 9807 仍停用，33d0 尚无 DELAYED 样本；撤单后 5 秒判零与新鲜卖一价后备 GTD 的实盘表现待自然样本验证。
 
+## 阿里云菲律宾 `leader-new` 首笔阈值调整为 1000 USDC — 2026-11-24 02:19 CST
+
+- 按用户明确授权，仅将 8.220.180.39 现役账本中 `leader-new`（`leader_id=1`）的 `min_first_buy_notional_usdc` 由 `2000` 调整为 `1000`；其余策略字段、`lonnie-hawkinss-9807`（`id=2` 停用）、`kch-temp`（`id=3` 启用）、账户/运行参数、`persistent-public.env`、二进制版本（`d2c0718`）与 schema 48 均保持不变。
+- 预演与备份：在隔离临时库副本上完成 `copy_config_apply` 试运行通过；变更前核验在途意图 0、未终结尝试 0、未结事项 0、熔断 0。归档原配置至 `/etc/polycopy-engine/archive/20261124-021847-leader-new-first-buy-1000/`，暂停引擎自然退出后备份 `/var/lib/polycopy-engine/backups/polycopy-leader-new-20261112T180504Z-20261123T181847Z-pre-first-buy-1000.sqlite`（`integrity_check=ok`）。
+- 应用与核验：持引擎锁执行 `copy_config_apply`（`account 1 Unchanged`、`leader 1 Updated policy_changed=true`、`leader 2/3 Unchanged`）；指纹 `trading-config.json` `5f738006…` → `a842e65e…`，`persistent-public.env` 不变（`2c92811e…`）。暂停态启动 PID 3204896，核验现金缓存新鲜刷新（`$936.42`）后显式 `resume`：`running-allowed`，引擎与通知服务均 active、重启 0，未结事项 0，熔断 0。服务器当前状态见 `@docs/OPERATIONS.md` — “服务器与命令目标”。
+
+
 ## 阿里云菲律宾新增跟随 Leader `kch-temp`（固定 $50 / 首笔 ≥$5000）— 2026-11-24 02:01 CST
 
 - 按用户明确授权，在 8.220.180.39 现役账本 `polycopy-leader-new-20261112T180504Z.sqlite`（版本仍为 `d2c0718`、schema 48，无二进制/迁移/SDK 改动）新增跟随对象 `kch-temp`（显示名 `Kch-Temp`，`leader_id=3`，公开地址 `0x9243…658e`）。
