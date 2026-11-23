@@ -88,11 +88,19 @@ When a new month's first entry is added, move the previous month's entries to
 - 21:22 通知服务改用 main 的 `tools/notify/notify.py`（SHA256 `af51ab891c6a6f49bb564a4f0d51d19053ba1d8e4d9c44e6110ec54909748929`，0644），只重启通知服务：active、重启 0，游标 1081。
 - 9807 仍停用，33d0 尚无 DELAYED 样本；撤单后 5 秒判零与新鲜卖一价后备 GTD 的实盘表现待自然样本验证。
 
+## 阿里云菲律宾新增跟随 Leader `kch-temp`（固定 $50 / 首笔 ≥$5000）— 2026-11-24 02:01 CST
+
+- 按用户明确授权，在 8.220.180.39 现役账本 `polycopy-leader-new-20261112T180504Z.sqlite`（版本仍为 `d2c0718`、schema 48，无二进制/迁移/SDK 改动）新增跟随对象 `kch-temp`（显示名 `Kch-Temp`，`leader_id=3`，公开地址 `0x9243…658e`）。
+- 策略配置：继承账户 `post_only_gtd_v1`、`min_first_buy_notional_usdc=5000`、`buy_notional_tiers` 单档固定 `50` USDC、`max_order_notional=50`、`price_tolerance_abs=0.01`、`gtd_duration_seconds=1800`、`max_signal_age_seconds=5`、`decision_window_seconds=5`、单 Leader 滚动预算 `500 USDC / 600 秒`。原有 `leader-new`（`id=1`）、已停用的 `lonnie-hawkinss-9807`（`id=2`）及账户/运行限额保持不变；`POLYCOPY_PERSISTENT_ALLOWED_LEADER_IDS` 由 `1` 同步为 `1,3`。
+- 预演与备份：变更前在隔离临时库副本上完成 `copy_config_apply` 与 `persistent_control reconfigure` 试运行通过；变更前核验在途意图 0、未终结尝试 0、未结事项 0、熔断 0。归档原配置至 `/etc/polycopy-engine/archive/20261124-020102-add-kch-temp/`，暂停引擎自然退出后备份 `/var/lib/polycopy-engine/backups/polycopy-leader-new-20261112T180504Z-20261123T180102Z-pre-add-kch-temp.sqlite`（`integrity_check=ok`）。
+- 应用与核验：持引擎锁执行 `copy_config_apply`（`account 1 Unchanged`，`leader 1/2 Unchanged`，`leader 3 Created`）与 `persistent_control reconfigure`（`allowed_leaders=1,3`）；配置指纹更新为 `trading-config.json` `5f738006…`（原 `7be121b5…`）、`persistent-public.env` `2c92811e…`（原 `bee141f2…`），文件属主与权限不变。暂停状态启动 PID 3202565，确认现金缓存刷新至最新（`$936.42`）后于 02:01 CST 显式 `resume`：`running-allowed`，引擎与通知服务均 active、重启 0，Activity WS 三路已连接收包，未结事项 0，熔断 0。新 Leader 实盘自然信号待观察；服务器当前状态见 `@docs/OPERATIONS.md` — “服务器与命令目标”。
+
 ## 8.220.180.39 停用 9807 — 2026-11-21 03:24 CST
 
 - 用户看过收益分析后要求停用：11-12 以来 9807 跟单 49 个市场、买入 486 USDC、亏 34.9（−7.2%），成交价与 Leader 几乎一致（中位差 0），只成交 97/348 条 BUY 和 49/337 条 SELL 信号。
 - 跟单前无在途意图、未结事项 0。经 `ops_panel` 编辑流程只改 `lonnie-hawkinss-9807.enabled=false`，预演通过；面板备份 `/etc/polycopy-engine/archive/20261121-032422/` 与 `backups/polycopy-20261121-032422.sqlite`，`copy_config_apply`、env 重新生成（`ALLOWED_LEADER_IDS=1`）、`reconfigure` 后三处复查一致。
 - 03:24:42 重启 PID 2694928（`d2c0718`）：`running-allowed`，重启 0，未结事项 0，无告警。9807 的策略字段与 53 个虚拟持仓批次保留（均在已结算市场，钱包无对应持仓），停用后不再跟其买卖。
+
 
 ## 阿里云菲律宾部署 `d2c0718`（EXEC-25 DELAYED FAK 按认证历史判零）— 2026-11-21 01:35 CST
 
