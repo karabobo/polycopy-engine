@@ -88,6 +88,14 @@ When a new month's first entry is added, move the previous month's entries to
 - 21:22 通知服务改用 main 的 `tools/notify/notify.py`（SHA256 `af51ab891c6a6f49bb564a4f0d51d19053ba1d8e4d9c44e6110ec54909748929`，0644），只重启通知服务：active、重启 0，游标 1081。
 - 9807 仍停用，33d0 尚无 DELAYED 样本；撤单后 5 秒判零与新鲜卖一价后备 GTD 的实盘表现待自然样本验证。
 
+## 阿里云菲律宾新增 FAK 跟随对象 `authentic-ski-33d0`（50% 比例 / `fak_first_v1`）— 2026-11-24 11:54 CST
+
+- 按用户明确授权，在 8.220.180.39 现役账本新增跟随对象 `authentic-ski-33d0`（显示名 `Authentic-Ski-FAK`，`leader_id=4`，公开地址 `0x9cbb…33d0`，5 分钟 BTC/ETH 短周期为主；90 天公开历史 1,551 场已结算首笔 ROI `+8.76%`、单笔中位数 `$20.68`）。二进制版本仍为 `d2c0718`、schema 48，无代码/迁移/SDK 改动。
+- 策略配置：`execution_strategy=fak_first_v1`、`size_ratio=0.5`（按 50% 比例跟买与跟卖）、`maker_only=false`（启用真实市场 tick）、`gtd_duration_seconds=140`（零成交后备挂单）、`max_order_notional=50`、`price_tolerance_abs=0.02`、`allow_repeated_market_direction=true`、`max_signal_age_seconds=5`、`decision_window_seconds=5`、单 Leader 滚动预算 `300 USDC / 600 秒`。原有 `leader-new`（`id=1`）、停用的 `lonnie-hawkinss-9807`（`id=2`）、`kch-temp`（`id=3`）与账户限额均不变；`POLYCOPY_PERSISTENT_ALLOWED_LEADER_IDS` 由 `1,3` 同步为 `1,3,4`。
+- 预演与备份：在隔离临时库副本上完成 `copy_config_apply` 与 `reconfigure` 预演通过；变更前核验在途意图 0、未终结尝试 0、未结事项 0、熔断 0。归档原配置至 `/etc/polycopy-engine/archive/20261124-115411-add-authentic-ski-33d0/`，暂停引擎自然退出后备份 `/var/lib/polycopy-engine/backups/polycopy-leader-new-20261112T180504Z-20261124T035411Z-pre-add-authentic-ski-33d0.sqlite`（`integrity_check=ok`）。
+- 应用与核验：持引擎锁执行 `copy_config_apply`（`account 1` 与 `leader 1/2/3 Unchanged`，`leader 4 Created`）及 `persistent_control reconfigure`（`allowed_leaders=1,3,4`）；指纹 `trading-config.json` `a842e65e…` → `7fc249fc…`，`persistent-public.env` `2c92811e…` → `ef3e8783…`。暂停态启动 PID 3274544，确认现金缓存新鲜刷新（`$889.42`）后显式 `resume`：`running-allowed`，引擎与通知服务均 active、重启 0，未结事项 0，熔断 0。新自然 FAK / DELAYED / GTD 续接样本待观察；服务器当前状态见 `@docs/OPERATIONS.md` — “服务器与命令目标”。
+
+
 ## 阿里云菲律宾 `leader-new` 首笔阈值调整为 1000 USDC — 2026-11-24 02:19 CST
 
 - 按用户明确授权，仅将 8.220.180.39 现役账本中 `leader-new`（`leader_id=1`）的 `min_first_buy_notional_usdc` 由 `2000` 调整为 `1000`；其余策略字段、`lonnie-hawkinss-9807`（`id=2` 停用）、`kch-temp`（`id=3` 启用）、账户/运行参数、`persistent-public.env`、二进制版本（`d2c0718`）与 schema 48 均保持不变。
