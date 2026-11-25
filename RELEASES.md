@@ -19,6 +19,20 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 阿里云菲律宾部署 `1ad8f4c`（EXEC-26 撤单后 5 秒判零、后备 GTD 按新鲜卖一价；NOTIFY-01 通知修正）— 2026-11-25 21:21 CST
+
+- 按用户要求合并 PR #94（main `1ad8f4c`，已包含 PR #93 的全部提交）：
+  - EXEC-26：DELAYED FAK 收到不带累计量的认证撤单、且没有任何成交迹象时，撤单入库 5 秒后即按完整认证历史判零，不再等提交满 30 分钟。
+  - 后备 BUY GTD 改为按 2 秒内的卖一价减一个 tick 定价，不高于原 FAK 限价；读不到盘口或卖方一侧为空时不挂单。
+  - NOTIFY-01：提交即成交的 FAK 不再发“等待确认”卡；卖出成交卡显示实际收入；FAK 转 GTD 的卡片单独标明。
+- 无迁移、依赖或 SDK 改动，下单关键路径无新增网络调用。
+- 验证：PR #94 头 `e355a1b`（与 `1ad8f4c` 代码树相同）CI 三项通过。PR #93 头 `f154269` 的 CI 首次运行中，`rest_ws_execution` 的一项定时测试在 15 秒上限内超时；该测试与本次改动无关，本地 3 次分别 4–6 秒通过，已重新运行。本地 Linux 构建 13 个程序、SHA256 校验、上传复核与 `lock_probe` 通过。
+- 部署前核对：`current=d2c0718`；无未完成意图、无在途尝试、未结事项 0。21:19:53 行政暂停，引擎按熔断退出（21）。
+- 备份 `/var/lib/polycopy-engine/exec26-20261125T132000Z/`：`before-switch.sqlite` 完整性 ok、schema 48、409 个尝试；另有配置、旧通知脚本及通知游标，均附 SHA256。
+- 持引擎锁切换 `current=1ad8f4c`、`previous=d2c0718`。21:20:25 以暂停状态启动 PID 3519286，可执行文件路径核对为新版本，schema 48；现金缓存 `$868.73` 由新进程刷新且时效 2 秒内（最近一次失败记录为部署前约 6 小时）。配置指纹与部署前一致。21:21 显式恢复：`running-allowed`，重启 0，各 WS 连接正常；暂停前提交的 leader-new GTD（intent 1080）由新进程正常结算。
+- 21:22 通知服务改用 main 的 `tools/notify/notify.py`（SHA256 `af51ab891c6a6f49bb564a4f0d51d19053ba1d8e4d9c44e6110ec54909748929`，0644），只重启通知服务：active、重启 0，游标 1081。
+- 9807 仍停用，33d0 尚无 DELAYED 样本；撤单后 5 秒判零与新鲜卖一价后备 GTD 的实盘表现待自然样本验证。
+
 ## 阿里云菲律宾部署 `d2c0718`（EXEC-25 DELAYED FAK 按认证历史判零）— 2026-11-21 01:35 CST
 
 - 按用户要求合并 PR #87（main `78aa705`）：精确查单不可用且提交满 30 分钟时，完整、不过滤的认证成交历史中没有任何一笔以该订单哈希为吃单或挂单方，即为零成交；复制层仍在用户通道已有成交成员时拒绝。历史中有确认成交而查不到精确订单的仍隔离，走人工路径。不读链上，无迁移、依赖或 SDK 改动，下单关键路径无新增网络调用。PR #87 CI 三项通过。
