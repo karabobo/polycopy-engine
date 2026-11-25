@@ -727,3 +727,157 @@ async fn history_only_zero_is_refused_while_the_user_channel_reports_a_match() {
     assert!(!continued, "a reported match must block the zero continuation");
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
 }
+
+/// Records the history gate the orchestrator hands the venue, and closes a
+/// zero only once that gate has opened (the real adapter additionally needs
+/// an empty complete authenticated history; see `venue::delayed_fak`).
+struct CancellationGated {
+    venue: FakeVenue,
+    gates: std::sync::Mutex<Vec<Option<DateTime<Utc>>>>,
+}
+impl CopyExecution for CancellationGated {
+    async fn position_for_token_strict(&self, token: &str) -> Result<Decimal, String> {
+        self.venue.position_for_token_strict(token).await
+    }
+    async fn order_for_receipt(&self, id: &OrderId) -> Result<VenueOrderState, String> {
+        self.venue.order_for_receipt(id).await
+    }
+    async fn query_prepared_envelope(
+        &self,
+        envelope: &PreparedOrderEnvelope,
+    ) -> Result<Option<OrderReceipt>, String> {
+        self.venue.query_prepared_envelope(envelope).await
+    }
+    async fn submit_exact_envelope(
+        &self,
+        envelope: &PreparedOrderEnvelope,
+    ) -> Result<OrderReceipt, SubmitError> {
+        self.venue.submit_exact_envelope(envelope).await
+    }
+    async fn recover_delayed_fak(
+        &self,
+        _envelope: &PreparedOrderEnvelope,
+        _submitted: DateTime<Utc>,
+        now: DateTime<Utc>,
+        zero_from: Option<DateTime<Utc>>,
+    ) -> Result<Option<OrderReceipt>, String> {
+        self.gates.lock().unwrap().push(zero_from);
+        if zero_from.is_some_and(|gate| now >= gate) {
+            return OrderReceipt::from_fak_buy_shares(Decimal::from(5), Decimal::from(5), Decimal::ZERO)
+                .map(Some)
+                .map_err(|e| e.to_string());
+        }
+        Ok(None)
+    }
+}
+
+async fn enqueue_fak_event(db: &TestDb, id: i64, event: crate::venue::user_stream::EventKind) {
+    let attempt = load_latest_attempt(db, id).await.unwrap().unwrap();
+    let market: String = sqlx::query_scalar(
+        "SELECT e.condition_id FROM copy_intents i JOIN leader_events e ON e.id=i.event_id WHERE i.id=?",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let event = crate::venue::user_stream::UserEvent {
+        order_id: attempt.envelope.expected_taker_order_id.clone(),
+        market,
+        token: attempt.envelope.token_id.clone(),
+        side: attempt.envelope.side.clone(),
+        price: attempt.envelope.price.parse().unwrap(),
+        event,
+    };
+    crate::copytrading::user_feedback::enqueue(db, 1, &[event]).await.unwrap();
+    crate::copytrading::user_feedback::apply_pending(db, 1).await.unwrap();
+}
+
+fn cancellation_without_quantity() -> crate::venue::user_stream::EventKind {
+    crate::venue::user_stream::EventKind::Order {
+        state: "cancellation".into(),
+        matched: None,
+        original: Some(Decimal::from(5)),
+    }
+}
+
+async fn backdate_inbox(db: &TestDb, seconds: i64) {
+    sqlx::query("UPDATE user_feedback_inbox SET received_at=strftime('%Y-%m-%dT%H:%M:%fZ','now',?)")
+        .bind(format!("-{seconds} seconds"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+}
+
+/// EXEC-26, 9807 production 2026-11-18..20: DELAYED FAKs got a CANCELLATION
+/// without `size_matched` about 1.3 s after submit and no trade; each waited
+/// 45 minutes, isolated its token and was operator-proved a zero. Now the
+/// zero may be decided 5 s after the cancellation, then continues as one GTD
+/// priced from the fresh best ask.
+#[tokio::test]
+async fn delayed_fak_cancellation_without_quantity_closes_zero_after_five_second_grace() {
+    let (db, id, venue) = delayed_zero_fixture().await;
+    let gated = CancellationGated { venue, gates: Default::default() };
+    // No cancellation yet: the 30-minute point still governs.
+    let fetched = delayed_fak::fetch(&db, &gated, id).await.unwrap().unwrap();
+    assert_eq!(delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(), OrchestrateOutcome::Resting);
+    enqueue_fak_event(&db, id, cancellation_without_quantity()).await;
+    // Inside the grace nothing settles.
+    let fetched = delayed_fak::fetch(&db, &gated, id).await.unwrap().unwrap();
+    assert_eq!(delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(), OrchestrateOutcome::Resting);
+    assert_eq!(attempt_status(&db, id).await, "accepted");
+    backdate_inbox(&db, 6).await;
+    let fetched = delayed_fak::fetch(&db, &gated, id).await.unwrap().unwrap();
+    assert_eq!(delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(), OrchestrateOutcome::Resting);
+    assert!(continuation::scheduled(&db, id).await.unwrap(), "zero recorded as a continuation");
+    {
+        let gates = gated.gates.lock().unwrap();
+        assert_eq!(gates[0], None);
+        let (inside, after) = (gates[1].unwrap(), gates[2].unwrap());
+        assert!(inside > Utc::now(), "gate is cancellation + 5 s");
+        let lag = Utc::now() - after;
+        assert!(lag >= chrono::Duration::milliseconds(500) && lag < chrono::Duration::seconds(5));
+    }
+    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL")
+        .fetch_one(&db.pool).await.unwrap();
+    assert_eq!(open, 0, "no token isolation");
+    // The continuation rests one GTD one tick under the fresh best ask (0.40).
+    *gated.venue.submit_result.lock().unwrap() =
+        Ok(OrderReceipt::from_fak_buy_shares(Decimal::from(5), Decimal::from(5), Decimal::ZERO).unwrap());
+    execute_one_intent(&db, &FixedBalance(Decimal::from(100)), &gated, &gated.venue, &EmptyHistory, id, Utc::now())
+        .await
+        .unwrap();
+    let gtd = load_latest_attempt(&db, id).await.unwrap().unwrap().envelope;
+    assert_eq!(gtd.order_type, "GTD");
+    assert_eq!(gtd.price.parse::<Decimal>().unwrap(), Decimal::new(39, 2));
+    assert_eq!(gated.venue.submit_count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn delayed_fak_cancellation_gate_stays_closed_with_any_trade_or_positive_quantity() {
+    use crate::venue::user_stream::{EventKind, TradeState};
+    for case in ["trade", "positive"] {
+        let (db, id, venue) = delayed_zero_fixture().await;
+        let gated = CancellationGated { venue, gates: Default::default() };
+        if case == "trade" {
+            enqueue_fak_event(&db, id, EventKind::Trade {
+                trade_id: "synthetic-delayed-trade".into(),
+                state: TradeState::Matched,
+                quantity: Decimal::from(2),
+            }).await;
+            enqueue_fak_event(&db, id, cancellation_without_quantity()).await;
+        } else {
+            enqueue_fak_event(&db, id, cancellation_without_quantity()).await;
+            enqueue_fak_event(&db, id, EventKind::Order {
+                state: "update".into(),
+                matched: Some(Decimal::ONE),
+                original: Some(Decimal::from(5)),
+            }).await;
+        }
+        backdate_inbox(&db, 60).await;
+        let fetched = delayed_fak::fetch(&db, &gated, id).await.unwrap().unwrap();
+        assert_eq!(delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(), OrchestrateOutcome::Resting, "{case}");
+        assert_eq!(gated.gates.lock().unwrap().as_slice(), &[None], "{case}");
+        assert!(!continuation::scheduled(&db, id).await.unwrap(), "{case}");
+        assert_eq!(gated.venue.submit_count.load(Ordering::SeqCst), 1, "{case}");
+    }
+}

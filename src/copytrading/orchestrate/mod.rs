@@ -1806,6 +1806,9 @@ where
     submit_prepared(pool, execution, marker, claimed.intent_id, attempt, now).await
 }
 
+/// Rejection reason when a FAK-to-GTD fallback has no fresh best ask.
+pub(crate) const FALLBACK_NEEDS_FRESH_ASK: &str = "post-only GTD fallback needs a fresh best ask";
+
 async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>(
     pool: &SqlitePool, balance_reader: &B, envelopes: &F, claimed: &ClaimedIntent,
     now: DateTime<Utc>, book: Option<Result<BookObservation, String>>,
@@ -1889,15 +1892,26 @@ async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>
     let original_limit = original_limit.parse::<Decimal>()
         .map_err(|_| ExecuteError::InvalidDecimal("original FAK price"))?;
     let price_cap = floor_to_valid_maker_price(original_limit, market.tick_size, target_qty)?;
+    // EXEC-26 (owner, 2026-11-25): the fallback is priced from a fresh best
+    // ask, never from the original FAK limit alone. A prefetched book older
+    // than the post-only freshness bound is read again; no fresh ask means
+    // no GTD rather than resting at a stale price.
+    let fresh = |book: &BookObservation| {
+        let age = Utc::now() - book.fetched_at;
+        age >= chrono::Duration::zero() && age <= chrono::Duration::seconds(2)
+    };
     let book = match book {
-        Some(book) => book,
-        None => {
+        Some(Ok(book)) if fresh(&book) => Ok(book),
+        _ => {
             let _span = super::timing::span(super::timing::Stage::FallbackBookWait);
             envelopes.fetch_best_ask_for_maker_only(&claimed.token_id, claimed.leader_price).await
         },
     };
-    let maker_price = book.ok().and_then(|book| book.best_ask)
-        .map_or(price_cap, |ask| price_cap.min(ask - market.tick_size));
+    let Some(ask) = book.ok().filter(|book| fresh(book)).and_then(|book| book.best_ask) else {
+        reject_pre_submit_intent(pool, claimed.intent_id, FALLBACK_NEEDS_FRESH_ASK).await?;
+        return Ok(OrchestrateOutcome::Rejected);
+    };
+    let maker_price = price_cap.min(ask - market.tick_size);
     let maker_price = (maker_price / market.tick_size).floor() * market.tick_size;
     if maker_price <= Decimal::ZERO {
         reject_pre_submit_intent(pool, claimed.intent_id, "no positive tick-aligned maker price below the best ask").await?;
