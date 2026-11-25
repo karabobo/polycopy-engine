@@ -337,6 +337,13 @@ class Kinds(unittest.TestCase):
         self.assertEqual(full["header"]["title"]["content"], "挂单成交")
 
 
+class FreshAskFallback(unittest.TestCase):
+    def test_fallback_without_fresh_ask_is_translated(self):
+        reason = "post-only GTD fallback needs a fresh best ask"
+        self.assertIn("不按旧价挂单", notify._reason(reason))
+        self.assertEqual(notify.refusal_category(reason), "盘口不可用")
+
+
 class Flow(unittest.TestCase):
     def setUp(self):
         self.rows = []

@@ -538,6 +538,8 @@ REASON_TEXT = {
         "吃单未成交、转挂单后又出现一次吃单未成交(异常路径,已修复),未跟上",
     "no positive tick-aligned maker price below the best ask":
         "卖一价太低,算不出有效的挂单价,未挂单",
+    "post-only GTD fallback needs a fresh best ask":
+        "FAK 未成交,转挂单时读不到最新卖一价,不按旧价挂单,未跟上",
     "taker fee parameters unavailable":
         "取不到该市场的吃单手续费参数,未下单",
     "leader sell arrived before this account's own fill was visible on the venue":
@@ -957,6 +959,7 @@ def refusal_category(raw: str) -> str:
         ("taker fee parameters unavailable", "手续费参数不可用"),
         ("computed buy notional is below", "低于最小下单金额"),
         ("no-FAK best-ask retry is BUY-only", "下单路径不支持"),
+        ("post-only GTD fallback needs a fresh best ask", "盘口不可用"),
     ):
         if raw.startswith(prefix):
             return category

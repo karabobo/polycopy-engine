@@ -450,6 +450,47 @@ pub(crate) async fn fak_ws_terminal(
     fak_receipt(terminal).map(Some)
 }
 
+/// Grace after an authenticated FAK CANCELLATION before its trade absence
+/// counts (EXEC-26). 9807 production: trades for DELAYED FAKs arrived
+/// 1.26–7.1 s after submit and cancellations 1.24–2.5 s, never both on one
+/// order; the owner set 5 s on 2026-11-25.
+pub(crate) const FAK_CANCELLATION_GRACE: chrono::Duration = chrono::Duration::seconds(5);
+
+/// Earliest instant a DELAYED FAK may be closed from an empty complete
+/// authenticated history: its first user-channel CANCELLATION plus
+/// [`FAK_CANCELLATION_GRACE`]. `None` unless the attempt is an accepted FAK
+/// with such a cancellation, none of its cancellations reports a positive
+/// cumulative quantity, and no user-channel trade, member or conflict exists
+/// for it. The venue history check and the copy-layer member veto still
+/// apply afterwards; this only moves when they may run.
+pub(crate) async fn fak_cancellation_zero_from(
+    pool: &SqlitePool,
+    attempt: i64,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+    let first: Option<String> = sqlx::query_scalar(
+        "SELECT MIN(u.received_at) FROM user_feedback_inbox u JOIN order_attempts a ON a.id=u.attempt_id \
+         WHERE u.attempt_id=? AND a.status='accepted' AND json_extract(a.envelope_json,'$.order_type')='FAK' \
+         AND json_extract(u.payload_json,'$.event.kind')='order' \
+         AND json_extract(u.payload_json,'$.event.state') IN ('cancellation','canceled','cancelled') \
+         AND NOT EXISTS(SELECT 1 FROM user_feedback_inbox x WHERE x.attempt_id=u.attempt_id AND (x.conflict<>0 \
+             OR json_extract(x.payload_json,'$.event.kind')<>'order' \
+             OR (json_extract(x.payload_json,'$.event.matched') IS NOT NULL \
+                 AND CAST(json_extract(x.payload_json,'$.event.matched') AS NUMERIC)<>0))) \
+         AND NOT EXISTS(SELECT 1 FROM user_trade_members m WHERE m.attempt_id=u.attempt_id)",
+    )
+    .bind(attempt)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(first) = first else {
+        return Ok(None);
+    };
+    let received = chrono::DateTime::parse_from_rfc3339(&first)
+        .map_err(|_| "invalid cancellation receipt time".to_string())?
+        .with_timezone(&chrono::Utc);
+    Ok(Some(received + FAK_CANCELLATION_GRACE))
+}
+
 /// Operator FAK terminal: authenticated REST trades for the exact order hash
 /// (read after the settlement wait) that equal the durable WS members. A FAK
 /// cannot rest, so a complete, matching history closes it; an empty history
