@@ -243,7 +243,9 @@ def intent_rows(db: sqlite3.Connection, after_id: int, watching: list[int]) -> l
         "        AND o.source IN ('activity_ws','activity_backfill') ORDER BY (o.source='activity_ws') DESC,o.id)),"
         "       e.realtime_observed,"
         "       EXISTS(SELECT 1 FROM leader_event_observations o WHERE o.leader_event_id=e.id AND o.source='activity_backfill'),"
-        "       (SELECT a.failure_detail FROM order_attempts a WHERE a.intent_id=i.id ORDER BY a.id DESC LIMIT 1)"
+        "       (SELECT a.failure_detail FROM order_attempts a WHERE a.intent_id=i.id ORDER BY a.id DESC LIMIT 1),"
+        "       (SELECT s.execution_state FROM order_attempts a LEFT JOIN order_execution_state s"
+        "        ON s.attempt_id = a.id WHERE a.intent_id = i.id ORDER BY a.id DESC LIMIT 1)"
         f" FROM copy_intents i JOIN leader_events e ON e.id = i.event_id"
         f" WHERE {clause} ORDER BY i.id",
         (after_id,),
@@ -278,6 +280,7 @@ def intent_rows(db: sqlite3.Connection, after_id: int, watching: list[int]) -> l
                 "expires_at": envelope.get("expires_at"),
                 "filled_qty": row[9],
                 "attempt_status": row[10] or "",
+                "execution_state": row[15] or "",
             }
         )
     return intents
@@ -769,6 +772,8 @@ def outcome_kind(intent: dict) -> str:
     - "maker_filled": a resting GTD filled, fully or in part;
     - "maker_expired": a resting GTD ended without a fill;
     - "not_copied": refused or failed before or at the venue;
+    - "fak_matched": the venue matched a FAK at submit and its trade is
+      still confirming (seconds); the fill card follows, so nothing now;
     - "pending": nothing to say yet.
     """
 
@@ -791,7 +796,7 @@ def outcome_kind(intent: dict) -> str:
             return "maker_expired"
         return "not_copied"
     if not gtd and intent["attempt_status"] == "accepted":
-        return "fak_pending"
+        return "fak_matched" if intent.get("execution_state") == "matched" else "fak_pending"
     if gtd and intent["attempt_status"] == "accepted":
         return "resting"
     return "pending"
@@ -844,10 +849,14 @@ def fak_card(intent: dict, label: str, short_address: str) -> dict[str, Any]:
 
 
 def fak_pending_card(intent: dict, label: str, short_address: str) -> dict[str, Any]:
+    if intent.get("execution_state") == "delayed":
+        detail = "交易所返回 DELAYED（吃单延迟撮合），成交结果尚未确认；资金仍预留。确认后另发结果通知。"
+    else:
+        detail = "交易所已受理，成交结果尚未确认；资金仍预留。确认后另发结果通知。"
     return _card("FAK 已受理 · 等待结果确认", "orange", [
         _field("Leader", _who(intent, label, short_address), short=False),
         *_intent_context_fields(intent),
-        _field("状态", "交易所已受理，成交结果尚未确认；资金仍预留。确认后另发结果通知。", short=False),
+        _field("状态", detail, short=False),
     ], intent.get("event_slug", ""))
 
 

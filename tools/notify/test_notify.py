@@ -104,6 +104,7 @@ class ExecutionSources(unittest.TestCase):
                    (json.dumps({"order_type": "FAK"}),))
         row = notify.intent_rows(db, 0, [])[0]
         self.assertEqual(row["filled_qty"], "0")
+        self.assertEqual(row["execution_state"], "")
         self.assertEqual(notify.outcome_kind(row), "fak_unfilled")
         row["filled_qty"] = None
         self.assertEqual(notify.outcome_kind(row), "result_unknown")
@@ -385,6 +386,28 @@ class Flow(unittest.TestCase):
         self.assertEqual(sender.titles()[-1], "FAK 已结束 · 未成交")
         self.assertNotIn("花费", json.dumps(sender.sent[-1][2], ensure_ascii=False))
         self.assertEqual(state["watching"], [])
+
+    def test_matched_fak_awaiting_confirmation_gets_only_the_fill_card(self):
+        # 2026-11-24/25 production (authentic-ski-33d0): every FAK the venue
+        # matched at submit got an orange "result not confirmed" card ~1 s in
+        # and the green fill card ~8 s later when the trade confirmed.
+        sender, state = FakeSender(), {"intent_cursor": 0, "watching": []}
+        self.rows = [intent(order_type="FAK", execution_state="matched")]
+        notify.process_intents(None, state, sender, {})
+        self.assertEqual(sender.titles(), [])
+        self.assertEqual(state["watching"], [1])
+        self.rows = [intent(order_type="FAK", status="completed", attempt_status="finalized",
+                            execution_state="closed", filled_qty="9.148147")]
+        notify.process_intents(None, state, sender, {})
+        self.assertEqual(sender.titles(), ["FAK 吃单跟单成交"])
+        self.assertEqual(state["watching"], [])
+
+    def test_delayed_fak_pending_card_names_the_delay(self):
+        sender, state = FakeSender(), {"intent_cursor": 0, "watching": []}
+        self.rows = [intent(order_type="FAK", execution_state="delayed")]
+        notify.process_intents(None, state, sender, {})
+        self.assertEqual(sender.titles(), ["FAK 已受理 · 等待结果确认"])
+        self.assertIn("DELAYED", json.dumps(sender.sent[0][2], ensure_ascii=False))
 
     def test_failed_pending_and_final_notifications_are_retried(self):
         sender, state = FakeSender(), {"intent_cursor": 0, "watching": []}

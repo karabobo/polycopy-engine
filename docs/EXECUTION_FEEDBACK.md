@@ -145,7 +145,7 @@ python3 tools/analyze_execution_pair.py timing.log --first 12 --second 12 --seco
 
 旧通知器在 FAK accepted 期间不发状态通知，并把 completed 直接映射为“FAK 成交”，会把零成交结案误报为成交。修复后：
 
-- FAK 受理后，在下一轮通知扫描发送一次“已受理 · 等待结果确认”；明确仍保留资金，之后另发结算结果。
+- FAK 受理后，在下一轮通知扫描发送一次“已受理 · 等待结果确认”；明确仍保留资金，之后另发结算结果。提交即 MATCHED、仅等待成交确认（最新尝试 `order_execution_state.execution_state = matched`，通常数秒）的 FAK 不发这张卡，只在确认后发成交卡；DELAYED 的卡片注明交易所返回 DELAYED（NOTIFY-01）。
 - 前单未决时发送一次“等待前单结果 · 尚未下单”，到期或已有确认成交分别说明；发送失败保留重试。
 - 按已确认数量区分成交、零成交和缺失数据；零成交不展示预算为实际花费。
 - 待结算及最终结果通知失败时继续观察并重试；使用原去重键。预算拒绝重试不重复计数。
