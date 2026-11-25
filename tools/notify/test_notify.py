@@ -104,6 +104,7 @@ class ExecutionSources(unittest.TestCase):
                    (json.dumps({"order_type": "FAK"}),))
         row = notify.intent_rows(db, 0, [])[0]
         self.assertEqual(row["filled_qty"], "0")
+        self.assertEqual(row["execution_state"], "")
         self.assertEqual(notify.outcome_kind(row), "fak_unfilled")
         row["filled_qty"] = None
         self.assertEqual(notify.outcome_kind(row), "result_unknown")
@@ -194,6 +195,101 @@ class ExecutionSources(unittest.TestCase):
                     self.assertEqual(row["title"], expected_title)
                     self.assertEqual(row["outcome"], "Up")
                     self.assertEqual(row["event_slug"], "synthetic-market")
+
+
+def card_fields(card):
+    out = {}
+    for element in card["elements"]:
+        for field in element.get("fields", []):
+            label, _, value = field["text"]["content"].partition("\n")
+            out[label.strip("*")] = value
+    return out
+
+
+class FakCardsFromLedger(unittest.TestCase):
+    """Cards read from a real-schema ledger (synthetic ids)."""
+
+    def attempt(self, db, attempt_id, number, envelope, status, filled="0", failure=None):
+        db.execute(
+            "INSERT INTO order_attempts (id,intent_id,attempt_number,envelope_json,status,requested_qty,"
+            "accounted_filled_qty,failure_detail) VALUES (?,1,?,?,?,'10',?,?)",
+            (attempt_id, number, json.dumps(envelope), status, filled, failure),
+        )
+
+    def feedback(self, db, attempt_id, source, principal):
+        db.execute(
+            "INSERT INTO order_feedback_events (attempt_id,event_key,payload_json,source,applied_at)"
+            " VALUES (?,?,?,?,'2026-01-01T00:00:00Z')",
+            (attempt_id, f"synthetic-{source}", json.dumps({"execution": "matched", "principal": principal}), source),
+        )
+
+    def test_sell_fak_card_shows_actual_proceeds_and_price(self):
+        # 2026-11-24 attempt 377 (authentic-ski-33d0): SELL 4.5 @ limit 0.23
+        # filled at 0.24 for 1.08 USDC, but the card showed "-" for both.
+        db = notification_db()
+        self.addCleanup(db.close)
+        notice_event(db, 1, status="completed")
+        db.execute("UPDATE copy_intents SET side='SELL' WHERE id=1")
+        db.execute("UPDATE leader_events SET side='SELL', price='0.25' WHERE id=1")
+        self.attempt(db, 1, 1, {"order_type": "FAK", "side": "SELL", "price": "0.23", "size": "4.5",
+                                "buy_budget_usdc": None}, "finalized", filled="4.5")
+        self.feedback(db, 1, "user_ws_confirmed", "1.08")
+        self.feedback(db, 1, "settlement", None)
+        row = notify.intent_rows(db, 0, [])[0]
+        card = notify.fak_card(row, "x", "")
+        text = json.dumps(card, ensure_ascii=False)
+        self.assertIn("收入", text)
+        self.assertIn("1.08 USDC", text)
+        self.assertEqual(card_fields(card)["实收均价"], "0.24")
+        self.assertNotIn("花费", text)
+
+    def test_buy_fak_card_spends_confirmed_principal_not_budget(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        notice_event(db, 1, status="completed")
+        self.attempt(db, 1, 1, {"order_type": "FAK", "side": "BUY", "price": "0.83", "size": "9",
+                                "buy_budget_usdc": "8.00"}, "finalized", filled="9.148147")
+        self.feedback(db, 1, "settlement", "7.409999")
+        card = notify.fak_card(notify.intent_rows(db, 0, [])[0], "x", "")
+        text = json.dumps(card, ensure_ascii=False)
+        self.assertIn("7.41 USDC", text)
+        self.assertEqual(card_fields(card)["实付均价"], "0.81")
+
+    def test_fak_rejected_then_gtd_gets_its_own_fallback_cards(self):
+        # 2026-11-24 intent 1063: FAK refused "no orders found to match",
+        # 140 s GTD rested and expired; only generic maker cards were sent.
+        db = notification_db()
+        self.addCleanup(db.close)
+        notice_event(db, 1, status="in_progress")
+        self.attempt(db, 1, 1, {"order_type": "FAK", "side": "BUY", "price": "0.73", "size": "19"}, "rejected",
+                     failure='error(400) {"error":"no orders found to match with FAK order."}')
+        self.attempt(db, 2, 2, {"order_type": "GTD", "side": "BUY", "price": "0.72", "size": "18.73",
+                                "expires_at": "2026-01-01T00:02:20Z"}, "accepted")
+        row = notify.intent_rows(db, 0, [])[0]
+        self.assertEqual(notify.outcome_kind(row), "resting")
+        card = notify.resting_card(row, "x", "")
+        self.assertEqual(card["header"]["title"]["content"], "FAK 未成交 · 已转挂单")
+        text = json.dumps(card, ensure_ascii=False)
+        self.assertIn("盘口无对手盘", text)
+        self.assertIn("0.73", text)
+        db.execute("UPDATE copy_intents SET status='cancelled',"
+                   " rejection_reason='post-only GTD expired or cancelled without a fill' WHERE id=1")
+        db.execute("UPDATE order_attempts SET status='finalized' WHERE id=2")
+        expired = notify.maker_expired_card(notify.intent_rows(db, 0, [])[0], "x", "")
+        self.assertEqual(expired["header"]["title"]["content"], "FAK 未成交 · 后备挂单到期取消")
+        db.execute("UPDATE copy_intents SET status='completed', rejection_reason=NULL WHERE id=1")
+        db.execute("UPDATE order_attempts SET accounted_filled_qty='18.73' WHERE id=2")
+        filled = notify.maker_filled_card(notify.intent_rows(db, 0, [])[0], "x", "")
+        self.assertEqual(filled["header"]["title"]["content"], "FAK 未成交 · 后备挂单成交")
+        self.assertIn("盘口无对手盘", card_fields(filled)["FAK 结果"])
+
+    def test_plain_gtd_cards_are_unchanged(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        notice_event(db, 1, status="in_progress")
+        self.attempt(db, 1, 1, {"order_type": "GTD", "side": "BUY", "price": "0.5", "size": "10"}, "accepted")
+        card = notify.resting_card(notify.intent_rows(db, 0, [])[0], "x", "")
+        self.assertEqual(card["header"]["title"]["content"], "开始挂单(maker,等对手成交)")
 
 
 class ReasonText(unittest.TestCase):
@@ -392,6 +488,28 @@ class Flow(unittest.TestCase):
         self.assertEqual(sender.titles()[-1], "FAK 已结束 · 未成交")
         self.assertNotIn("花费", json.dumps(sender.sent[-1][2], ensure_ascii=False))
         self.assertEqual(state["watching"], [])
+
+    def test_matched_fak_awaiting_confirmation_gets_only_the_fill_card(self):
+        # 2026-11-24/25 production (authentic-ski-33d0): every FAK the venue
+        # matched at submit got an orange "result not confirmed" card ~1 s in
+        # and the green fill card ~8 s later when the trade confirmed.
+        sender, state = FakeSender(), {"intent_cursor": 0, "watching": []}
+        self.rows = [intent(order_type="FAK", execution_state="matched")]
+        notify.process_intents(None, state, sender, {})
+        self.assertEqual(sender.titles(), [])
+        self.assertEqual(state["watching"], [1])
+        self.rows = [intent(order_type="FAK", status="completed", attempt_status="finalized",
+                            execution_state="closed", filled_qty="9.148147")]
+        notify.process_intents(None, state, sender, {})
+        self.assertEqual(sender.titles(), ["FAK 吃单跟单成交"])
+        self.assertEqual(state["watching"], [])
+
+    def test_delayed_fak_pending_card_names_the_delay(self):
+        sender, state = FakeSender(), {"intent_cursor": 0, "watching": []}
+        self.rows = [intent(order_type="FAK", execution_state="delayed")]
+        notify.process_intents(None, state, sender, {})
+        self.assertEqual(sender.titles(), ["FAK 已受理 · 等待结果确认"])
+        self.assertIn("DELAYED", json.dumps(sender.sent[0][2], ensure_ascii=False))
 
     def test_failed_pending_and_final_notifications_are_retried(self):
         sender, state = FakeSender(), {"intent_cursor": 0, "watching": []}
