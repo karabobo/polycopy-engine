@@ -186,10 +186,15 @@ pub(super) fn history_only_zero(
 }
 
 /// Query failures do not suppress the independent complete-history read.
+///
+/// A history-only verdict is allowed from `submitted + 30 min`, or earlier
+/// from `zero_from` when the caller holds an authenticated user-channel
+/// CANCELLATION for this order with no trade (EXEC-26).
 pub(super) async fn recover<O, H, P, F>(
     envelope: &PreparedOrderEnvelope,
     submitted: chrono::DateTime<chrono::Utc>,
     now: chrono::DateTime<chrono::Utc>,
+    zero_from: Option<chrono::DateTime<chrono::Utc>>,
     order: O,
     history: H,
     prove: P,
@@ -215,6 +220,7 @@ where
     let settled = submitted
         .checked_add_signed(chrono::Duration::minutes(30))
         .ok_or("invalid settlement time")?;
+    let settled = zero_from.map_or(settled, |early| early.max(submitted).min(settled));
     if now < settled {
         return Ok(None);
     }
@@ -258,6 +264,7 @@ mod tests {
                 &e,
                 submitted,
                 now,
+                None,
                 async {
                     if mode == "timeout" {
                         return std::future::pending().await;
@@ -324,6 +331,56 @@ mod tests {
         // Any pending or maker-side appearance is never proof of zero.
         t[0].status = AccountTradeStatus::Mined;
         assert!(confirmed_history(&e, &t).is_err());
+    }
+
+    /// EXEC-26: an authenticated CANCELLATION moves the history-only verdict
+    /// from submit + 30 min to the caller's `zero_from`; before it nothing
+    /// settles, and a confirmed history fill is still never a zero.
+    #[tokio::test]
+    async fn cancellation_gate_allows_history_zero_within_seconds() {
+        let (e, _, trades) = fixture();
+        let submitted = chrono::DateTime::from_timestamp(1700000000, 0).unwrap();
+        let zero_from = submitted + chrono::Duration::milliseconds(6_300);
+        for (now, history, expect) in [
+            (zero_from - chrono::Duration::milliseconds(1), vec![], "none"),
+            (zero_from, vec![], "zero"),
+            (zero_from, trades.clone(), "err"),
+        ] {
+            let ended = std::cell::Cell::new(None);
+            let result = recover(
+                &e,
+                submitted,
+                now,
+                Some(zero_from),
+                async { Err("exact order unavailable".into()) },
+                async { Ok(history) },
+                |totals, end| {
+                    ended.set(Some(end));
+                    std::future::ready(history_only_zero(&e, totals))
+                },
+            )
+            .await;
+            match expect {
+                "none" => assert!(result.unwrap().is_none()),
+                "zero" => {
+                    assert_eq!(result.unwrap().unwrap().filled_qty(), Decimal::ZERO);
+                    assert_eq!(ended.get(), Some(zero_from));
+                }
+                _ => assert!(result.is_err()),
+            }
+        }
+        // A gate before submission or past the 30-minute point is clamped.
+        let late = recover(
+            &e,
+            submitted,
+            submitted + chrono::Duration::minutes(29),
+            Some(submitted + chrono::Duration::hours(2)),
+            async { Err("exact order unavailable".into()) },
+            async { Ok(vec![]) },
+            |totals, _| std::future::ready(history_only_zero(&e, totals)),
+        )
+        .await;
+        assert!(late.unwrap().is_none());
     }
 
     fn fixture() -> (PreparedOrderEnvelope, OpenOrderResponse, Vec<AccountTrade>) {

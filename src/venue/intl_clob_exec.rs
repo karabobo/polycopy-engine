@@ -566,6 +566,7 @@ impl CopyExecution for IntlClobCopyAdapter {
         envelope: &PreparedOrderEnvelope,
         submitted: chrono::DateTime<chrono::Utc>,
         now: chrono::DateTime<chrono::Utc>,
+        zero_from: Option<chrono::DateTime<chrono::Utc>>,
     ) -> impl std::future::Future<Output = Result<Option<OrderReceipt>, String>> + Send {
         async move {
             let token = OutcomeTokenId::from_str(&envelope.token_id)
@@ -577,6 +578,7 @@ impl CopyExecution for IntlClobCopyAdapter {
                 envelope,
                 submitted,
                 now,
+                zero_from,
                 async {
                     self.client
                         .order(&envelope.expected_taker_order_id)
