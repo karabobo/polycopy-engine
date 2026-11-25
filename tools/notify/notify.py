@@ -245,7 +245,17 @@ def intent_rows(db: sqlite3.Connection, after_id: int, watching: list[int]) -> l
         "       EXISTS(SELECT 1 FROM leader_event_observations o WHERE o.leader_event_id=e.id AND o.source='activity_backfill'),"
         "       (SELECT a.failure_detail FROM order_attempts a WHERE a.intent_id=i.id ORDER BY a.id DESC LIMIT 1),"
         "       (SELECT s.execution_state FROM order_attempts a LEFT JOIN order_execution_state s"
-        "        ON s.attempt_id = a.id WHERE a.intent_id = i.id ORDER BY a.id DESC LIMIT 1)"
+        "        ON s.attempt_id = a.id WHERE a.intent_id = i.id ORDER BY a.id DESC LIMIT 1),"
+        # Confirmed USDC paid (BUY) or received (SELL) by the filled attempt:
+        # the latest feedback that states it. A settlement row may omit it.
+        "       (SELECT json_extract(f.payload_json, '$.principal') FROM order_feedback_events f"
+        "        WHERE f.attempt_id = (SELECT a.id FROM order_attempts a WHERE a.intent_id = i.id"
+        "         AND CAST(a.accounted_filled_qty AS NUMERIC) > 0 ORDER BY a.id DESC LIMIT 1)"
+        "        AND json_extract(f.payload_json, '$.principal') IS NOT NULL ORDER BY f.id DESC LIMIT 1),"
+        # The latest FAK attempt, for an intent that continued as a GTD.
+        "       (SELECT json_object('status', a.status, 'price', json_extract(a.envelope_json, '$.price'),"
+        "        'detail', a.failure_detail) FROM order_attempts a WHERE a.intent_id = i.id"
+        "        AND json_extract(a.envelope_json, '$.order_type') = 'FAK' ORDER BY a.attempt_number DESC LIMIT 1)"
         f" FROM copy_intents i JOIN leader_events e ON e.id = i.event_id"
         f" WHERE {clause} ORDER BY i.id",
         (after_id,),
@@ -254,6 +264,12 @@ def intent_rows(db: sqlite3.Connection, after_id: int, watching: list[int]) -> l
     intents = []
     for row in rows:
         payload = _event_metadata(row[11])
+        prior_fak = None
+        if row[17]:
+            try:
+                prior_fak = json.loads(row[17])
+            except ValueError:
+                prior_fak = None
         envelope = {}
         if row[8]:
             try:
@@ -281,6 +297,10 @@ def intent_rows(db: sqlite3.Connection, after_id: int, watching: list[int]) -> l
                 "filled_qty": row[9],
                 "attempt_status": row[10] or "",
                 "execution_state": row[15] or "",
+                "principal": row[16],
+                # Set only when the order now working is a GTD that followed
+                # a zero-fill FAK.
+                "fak_fallback": prior_fak if (envelope.get("order_type") == "GTD" and prior_fak) else None,
             }
         )
     return intents
@@ -825,27 +845,59 @@ def _intent_context_fields(intent: dict) -> list[dict]:
     ]
 
 
+def _confirmed_principal(intent: dict) -> Decimal | None:
+    try:
+        value = Decimal(str(intent.get("principal")))
+    except (InvalidOperation, TypeError):
+        return None
+    return value if value.is_finite() and value >= 0 and intent.get("principal") is not None else None
+
+
 def fak_card(intent: dict, label: str, short_address: str) -> dict[str, Any]:
-    # A FAK BUY spends its USDC budget and the venue fills as many shares as
-    # that buys at or under the limit, so the price actually paid is
-    # budget / shares, often below the limit.
+    # The confirmed principal is what was actually paid (BUY) or received
+    # (SELL). Without it a BUY falls back to its USDC budget: a FAK BUY spends
+    # at most that at or under the limit. A SELL has no budget to show.
+    sell = intent.get("side") == "SELL"
+    amount = _confirmed_principal(intent)
+    if amount is None and not sell and intent.get("budget"):
+        try:
+            amount = Decimal(str(intent["budget"]))
+        except InvalidOperation:
+            amount = None
     effective = None
     try:
-        effective = float(intent["budget"]) / float(intent["filled_qty"])
+        if amount is not None:
+            effective = float(amount) / float(intent["filled_qty"])
     except (TypeError, ValueError, ZeroDivisionError):
         effective = None
-    spent = f"{float(intent['budget']):.2f} USDC" if intent["budget"] else "-"
+    shown = f"{float(amount):.2f} USDC" if amount is not None else "-"
     fields = [
         _field("Leader", _who(intent, label, short_address), short=False),
         *_intent_context_fields(intent),
         _field("成交股数", _decimal(intent["filled_qty"], 4)),
-        _field("花费", spent),
-        _field("实付均价", _decimal(effective) if effective is not None else "-"),
+        _field("收入" if sell else "花费", shown),
+        _field("实收均价" if sell else "实付均价", _decimal(effective) if effective is not None else "-"),
         _field("Leader 价", _decimal(intent["leader_price"])),
         _field("限价", _decimal(intent["limit_price"], 2)),
         _field("比 Leader 价", _versus_leader(effective, intent["leader_price"]) if effective else "-"),
     ]
     return _card("FAK 吃单跟单成交", "green", fields, intent.get("event_slug", ""))
+
+
+def _fak_fallback_fields(intent: dict) -> list[dict]:
+    fak = intent.get("fak_fallback")
+    if not fak:
+        return []
+    if "no orders found to match" in (fak.get("detail") or ""):
+        result = "盘口无对手盘，FAK 被交易所拒绝（零成交）"
+    elif fak.get("status") == "finalized":
+        result = "FAK 延迟撮合后确认零成交"
+    else:
+        result = "FAK 零成交"
+    return [
+        _field("FAK 结果", result, short=False),
+        _field("FAK 限价", _decimal(fak.get("price"), 3)),
+    ]
 
 
 def fak_pending_card(intent: dict, label: str, short_address: str) -> dict[str, Any]:
@@ -894,7 +946,10 @@ def resting_card(intent: dict, label: str, short_address: str) -> dict[str, Any]
         _field("Leader 价", _decimal(intent["leader_price"])),
         _field("比 Leader 价", _versus_leader(intent["limit_price"], intent["leader_price"])),
         _field("到期", _local_time(intent["expires_at"]) if intent["expires_at"] else "-"),
+        *_fak_fallback_fields(intent),
     ]
+    if intent.get("fak_fallback"):
+        return _card("FAK 未成交 · 已转挂单", "blue", fields, intent.get("event_slug", ""))
     return _card("开始挂单(maker,等对手成交)", "blue", fields, intent.get("event_slug", ""))
 
 
@@ -916,8 +971,12 @@ def maker_filled_card(intent: dict, label: str, short_address: str) -> dict[str,
         _field("花费", _notional(intent["filled_qty"], intent["limit_price"])),
         _field("Leader 价", _decimal(intent["leader_price"])),
         _field("比 Leader 价", _versus_leader(intent["limit_price"], intent["leader_price"])),
+        *_fak_fallback_fields(intent),
     ]
-    return _card("挂单部分成交" if partial else "挂单成交", "green", fields, intent.get("event_slug", ""))
+    title = "挂单部分成交" if partial else "挂单成交"
+    if intent.get("fak_fallback"):
+        title = f"FAK 未成交 · 后备{title}"
+    return _card(title, "green", fields, intent.get("event_slug", ""))
 
 
 def maker_expired_card(intent: dict, label: str, short_address: str) -> dict[str, Any]:
@@ -927,8 +986,11 @@ def maker_expired_card(intent: dict, label: str, short_address: str) -> dict[str
         _field("挂单价", _decimal(intent["limit_price"], 3)),
         _field("股数", _decimal(intent["size"], 4)),
         _field("Leader 价", _decimal(intent["leader_price"])),
-        _field("结果", "到期无人成交,挂单已取消,没有买入", short=False),
+        _field("结果", "到期无人成交,挂单已取消,没有" + ("卖出" if intent.get("side") == "SELL" else "买入"), short=False),
+        *_fak_fallback_fields(intent),
     ]
+    if intent.get("fak_fallback"):
+        return _card("FAK 未成交 · 后备挂单到期取消", "grey", fields, intent.get("event_slug", ""))
     return _card("挂单到期取消(未成交)", "grey", fields, intent.get("event_slug", ""))
 
 
