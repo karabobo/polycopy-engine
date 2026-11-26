@@ -191,9 +191,23 @@ impl IntlClobCopyAdapter {
     }
 
     /// Populate the signing client's own metadata caches; never builds or signs.
-    pub async fn warm_token_metadata(&self, token_id: &str) -> Result<(), String> {
+    ///
+    /// `condition_id` is the market named by the leader event. When the token
+    /// is cold, one `/clob-markets/{condition}` read primes tick size,
+    /// neg-risk and fee info for every token of that market, replacing the
+    /// per-token reads whose fee path costs two serial round trips
+    /// (`/markets-by-token` then `/clob-markets`). It is only a hint: a failed
+    /// read, or a market that does not list this token, leaves the normal
+    /// per-token lookups below to fetch what is still missing.
+    pub async fn warm_token_metadata(&self, token_id: &str, condition_id: Option<&str>) -> Result<(), String> {
         let token = token_id.parse::<polymarket_client_sdk_v2::types::U256>()
             .map_err(|error| error.to_string())?;
+        if let Some(condition) = condition_id.filter(|_| self.client.cached_tick_size(token).is_none()) {
+            let (_, _) = tokio::join!(
+                crate::venue::telemetry::measure("metadata_market_info", self.client.clob_market_info(condition)),
+                crate::venue::telemetry::measure("metadata_version", self.client.version()),
+            );
+        }
         let (tick, risk, fee, version) = tokio::join!(
             crate::venue::telemetry::measure("metadata_tick", self.client.tick_size(token)),
             crate::venue::telemetry::measure("metadata_neg_risk", self.client.neg_risk(token)),

@@ -137,7 +137,7 @@ struct DelayedMetadataFactory {
 }
 
 impl EnvelopeFactory for DelayedMetadataFactory {
-    fn warm_metadata<'a>(&'a self, _: &'a str) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+    fn warm_metadata<'a>(&'a self, _: &'a str, _: &'a str) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             self.started.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -224,7 +224,7 @@ struct UnavailablePrefetch {
 }
 
 impl EnvelopeFactory for UnavailablePrefetch {
-    fn warm_metadata<'a>(&'a self, _: &'a str) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+    fn warm_metadata<'a>(&'a self, _: &'a str, _: &'a str) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             if self.timeout {
                 std::future::pending::<()>().await;

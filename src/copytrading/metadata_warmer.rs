@@ -56,7 +56,7 @@ where
 }
 
 async fn warm(adapter: &IntlClobCopyAdapter, token: &str) {
-    match tokio::time::timeout(TIMEOUT, adapter.warm_token_metadata(token)).await {
+    match tokio::time::timeout(TIMEOUT, adapter.warm_token_metadata(token, None)).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => eprintln!("metadata prefetch failed: {error}"),
         Err(_) => eprintln!("metadata prefetch timed out"),
