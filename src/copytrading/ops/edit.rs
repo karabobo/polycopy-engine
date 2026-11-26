@@ -291,6 +291,17 @@ pub struct DryRun {
     pub needs_service_stop: bool,
 }
 
+/// Scratch path for one dry run's database copy. The process-wide sequence
+/// keeps concurrent dry runs apart even when they read the same clock value.
+fn dry_run_copy_path(scratch_dir: &Path, nanos: i64) -> PathBuf {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    scratch_dir.join(format!(
+        "polycopy-ops-dryrun-{}-{nanos}-{sequence}.sqlite",
+        std::process::id(),
+    ))
+}
+
 /// Consistent copy of the live database via `VACUUM INTO`.
 pub async fn snapshot_database(pool: &SqlitePool, dest: &Path) -> Result<(), String> {
     if dest.exists() {
@@ -346,11 +357,10 @@ pub async fn dry_run(
     let ceiling = unified.account_cap()?;
     let lots = open_lot_counts(pool).await?;
 
-    let copy: PathBuf = scratch_dir.join(format!(
-        "polycopy-ops-dryrun-{}-{}.sqlite",
-        std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap_or_default()
-    ));
+    let copy = dry_run_copy_path(
+        scratch_dir,
+        Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+    );
     snapshot_database(pool, &copy).await?;
     let result = async {
         let copy_pool = crate::copytrading::db::open(&copy)
@@ -1012,6 +1022,17 @@ mod tests {
         assert!(error.contains("配置校验失败"), "{error}");
         assert!(error.contains("150"), "{error}");
         assert!(error.contains("100"), "{error}");
+    }
+
+    /// Two dry runs in one process can read the same clock value (coarse CI
+    /// clocks, parallel tests); they must still copy to distinct files, or
+    /// both `VACUUM INTO` the same path and one fails mid-copy.
+    #[test]
+    fn dry_run_copies_never_share_a_path_within_one_clock_tick() {
+        let dir = std::env::temp_dir();
+        let first = dry_run_copy_path(&dir, 42);
+        let second = dry_run_copy_path(&dir, 42);
+        assert_ne!(first, second);
     }
 
     #[tokio::test]
