@@ -157,7 +157,7 @@ async fn warmed_signing_client_builds_and_signs_without_network_calls() {
             assert!(error.contains("closed or not accepting orders"), "{error}");
             assert_eq!(calls.load(Ordering::SeqCst), warmed_count + 1, "cached responses must still pass through derive validation");
         }
-        adapter.warm_token_metadata("123456").await.unwrap();
+        adapter.warm_token_metadata("123456", None).await.unwrap();
         let before = calls.load(Ordering::SeqCst);
         assert!(before > 0);
         use crate::venue::intl_clob::StrictAccountBalanceReader;
@@ -302,4 +302,70 @@ async fn cloned_sdk_clients_reuse_a_keep_alive_connection_for_uncached_reads() {
     let second = tokio::time::timeout(std::time::Duration::from_secs(4), clone.server_time()).await;
     server.join().unwrap();
     assert_eq!(first.unwrap().unwrap(), second.unwrap().unwrap());
+}
+
+/// A cold BUY must not pay two serial round trips (`/markets-by-token` then
+/// `/clob-markets`) for fee metadata when the leader event already names the
+/// market: one `/clob-markets` read primes tick, neg-risk and fee together.
+#[tokio::test]
+async fn cold_warm_with_known_condition_uses_one_market_info_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = paths.clone();
+    let finished = stop.clone();
+    let server = std::thread::spawn(move || {
+        while !finished.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(1)); continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            let bytes = read_request_headers(&mut stream).expect("complete HTTP request headers");
+            let request = String::from_utf8_lossy(&bytes);
+            let path = request.split_whitespace().nth(1).unwrap().to_owned();
+            seen.lock().unwrap().push(path.clone());
+            let condition = format!("0x{}", "11".repeat(32));
+            let body = if path.starts_with("/tick-size") { serde_json::json!({"minimum_tick_size":"0.01"}) }
+                else if path.starts_with("/neg-risk") { serde_json::json!({"neg_risk":false}) }
+                else if path.starts_with("/version") { serde_json::json!({"version":2}) }
+                else if path.starts_with("/markets-by-token") { serde_json::json!({"condition_id":condition,"primary_token_id":"123456","secondary_token_id":"654321"}) }
+                else if path.starts_with("/clob-markets") { serde_json::json!({"c":condition,"t":[{"t":"123456","o":"Yes"},{"t":"654321","o":"No"}],"mts":"0.01","mos":"5","nr":false,"fd":{"r":0,"e":0,"to":false}}) }
+                else { panic!("unexpected venue request: {path}") }.to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        }
+    });
+    let signer = PrivateKeySigner::random().with_chain_id(Some(POLYGON));
+    let credentials = Credentials::new(Default::default(), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(), "test".to_owned());
+    let client = Client::new(&host, Config::default()).unwrap()
+        .authentication_builder(&signer).credentials(credentials).authenticate().await.unwrap();
+    let adapter = IntlClobCopyAdapter { read: IntlClobReadAdapter::new(client.clone()), client, signer, funder: None, signature_type: polymarket_client_sdk_v2::clob::types::SignatureType::Eoa, markets: Default::default() };
+    let result = async {
+        let condition = format!("0x{}", "11".repeat(32));
+        adapter.warm_token_metadata("123456", Some(&condition)).await.unwrap();
+        let first: Vec<String> = paths.lock().unwrap().drain(..).collect();
+        assert!(first.iter().any(|p| p.starts_with("/clob-markets/")), "{first:?}");
+        assert!(
+            first.iter().all(|p| p.starts_with("/clob-markets/") || p.starts_with("/version")),
+            "known condition must replace per-token tick/neg-risk/markets-by-token reads: {first:?}"
+        );
+        assert_eq!(first.iter().filter(|p| p.starts_with("/clob-markets/")).count(), 1, "{first:?}");
+        assert!(first.iter().filter(|p| p.starts_with("/version")).count() <= 1, "{first:?}");
+
+        // Warm again: everything is cached, so no request at all.
+        adapter.warm_token_metadata("123456", Some(&condition)).await.unwrap();
+        assert!(paths.lock().unwrap().is_empty(), "warm token must not hit the venue");
+
+        // A condition that does not list the token is only a hint: the normal
+        // per-token lookups still run and the warm still succeeds.
+        adapter.warm_token_metadata("777777", Some(&condition)).await.unwrap();
+        let fallback: Vec<String> = paths.lock().unwrap().drain(..).collect();
+        assert!(fallback.iter().any(|p| p.starts_with("/tick-size")), "{fallback:?}");
+        assert!(fallback.iter().any(|p| p.starts_with("/neg-risk")), "{fallback:?}");
+    }.await;
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    result
 }
