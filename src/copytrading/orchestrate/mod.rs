@@ -10,7 +10,7 @@ pub(crate) mod post_only_repricing;
 
 use crate::copytrading::book_observation::{observe_book, BookObservation};
 use chrono::{DateTime, Utc};
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{collections::HashSet, future::Future, pin::Pin, sync::Arc};
 
 use crate::copytrading::gate::SupervisorGate;
 
@@ -435,8 +435,10 @@ pub async fn list_runnable_intents_by_phase(
     let all_polls: Vec<i64> = candidates.iter().map(|row| row.0).collect();
     let blocked = super::execution_dependencies::blocked_for_account(pool, account_id)
         .await.map_err(ExecuteError::Database)?;
+    let poll_ids: HashSet<i64> = all_polls.iter().copied().collect();
+    let blocked_ids: HashSet<i64> = blocked.into_iter().collect();
     let work = list_runnable_intents(pool, account_id).await?.into_iter()
-        .filter(|id| !all_polls.contains(id) && !blocked.contains(id)).collect();
+        .filter(|id| !poll_ids.contains(id) && !blocked_ids.contains(id)).collect();
     let now = Utc::now();
     let polls = candidates
         .into_iter()
@@ -448,16 +450,11 @@ pub async fn list_runnable_intents_by_phase(
     Ok((polls, work))
 }
 
-pub async fn list_runnable_intents(
-    pool: &SqlitePool,
-    account_id: i64,
-) -> Result<Vec<i64>, OrchestrateError> {
-    super::market_slots::refresh_waiters(pool, account_id)
-        .await
-        .map_err(ExecuteError::Database)?;
-    sqlx::query_scalar(
-        "SELECT ci.id FROM copy_intents ci \
-         WHERE ci.account_id = ? AND ci.status IN ('pending', 'in_progress') AND NOT EXISTS(SELECT 1 FROM market_entry_waits w WHERE w.intent_id=ci.id) \
+/// `+ci.account_id` keeps SQLite on copy_intents_status (live rows only)
+/// instead of the account-prefixed index, which walks the full history on
+/// every scheduler round.
+pub(crate) const RUNNABLE_INTENTS_SQL: &str = "SELECT ci.id FROM copy_intents ci \
+         WHERE +ci.account_id = ? AND ci.status IN ('pending', 'in_progress') AND NOT EXISTS(SELECT 1 FROM market_entry_waits w WHERE w.intent_id=ci.id) \
            AND NOT EXISTS ( \
                SELECT 1 FROM copy_intents blocked \
                WHERE blocked.account_id = ci.account_id \
@@ -476,12 +473,20 @@ pub async fn list_runnable_intents(
          -- during a burst. Null is last for legacy/corrupt rows; normal
          -- planned intents always carry a durable deadline.
          ORDER BY CASE WHEN ci.decision_deadline_at IS NULL THEN 1 ELSE 0 END, \
-                  ci.decision_deadline_at ASC, ci.id ASC",
-    )
-    .bind(account_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))
+                  ci.decision_deadline_at ASC, ci.id ASC";
+
+pub async fn list_runnable_intents(
+    pool: &SqlitePool,
+    account_id: i64,
+) -> Result<Vec<i64>, OrchestrateError> {
+    super::market_slots::refresh_waiters(pool, account_id)
+        .await
+        .map_err(ExecuteError::Database)?;
+    sqlx::query_scalar(RUNNABLE_INTENTS_SQL)
+        .bind(account_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))
 }
 
 /// Poll only an existing accepted GTD: a stale selection cannot enter the

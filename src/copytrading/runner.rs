@@ -46,7 +46,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use rust_decimal::Decimal;
-use sqlx::SqlitePool;
+use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
 use super::{
     db::{is_sqlite_busy, BUSY_RETRY_DELAYS},
@@ -1776,7 +1776,7 @@ async fn select_work(
     if recovery_only {
         // Filter before choosing lane heads: an earlier pending signal must
         // not starve read-only recovery on the same lane.
-        let recoverable: Vec<i64> = sqlx::query_scalar(
+        let recoverable: std::collections::HashSet<i64> = sqlx::query_scalar::<_, i64>(
             "SELECT a.intent_id FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id
              WHERE i.account_id=? AND a.status IN ('submitting','uncertain','accepted','finalized')
              AND a.attempt_number=(SELECT MAX(latest.attempt_number) FROM order_attempts latest WHERE latest.intent_id=i.id)",
@@ -1784,6 +1784,7 @@ async fn select_work(
         .bind(settings.account_id)
         .fetch_all(pool)
         .await
+        .map(std::collections::HashSet::from_iter)
         .map_err(|error| PersistentError::Database(error.to_string()))?;
         work_ids.retain(|id| recoverable.contains(id));
     }
@@ -1807,22 +1808,47 @@ async fn hydrate(
     settings: &RunnerSettings,
     ids: &[i64],
 ) -> Result<Vec<Candidate>, PersistentError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Candidate selection can return a large backlog. Keep the query count
+    // bounded while avoiding one SQLite round trip per intent. The chunk is
+    // below SQLite's default bind-parameter limit and also keeps the SQL
+    // statement small for recovery scans.
+    const MAX_BIND_IDS: usize = 500;
+    type CandidateRow = (i64, i64, i64, String, String, String, Option<String>, String);
+    let mut by_id = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(MAX_BIND_IDS) {
+        let mut query = QueryBuilder::<Sqlite>::new(
+            "SELECT i.id, i.leader_id, i.shard_id, i.token_id, i.side, e.condition_id, \
+             i.decision_deadline_at, i.config_snapshot_json \
+             FROM copy_intents i JOIN leader_events e ON e.id = i.event_id \
+             WHERE i.id IN (",
+        );
+        let mut separated = query.separated(", ");
+        for id in chunk {
+            separated.push_bind(id);
+        }
+        separated.push_unseparated(")");
+        let rows: Vec<CandidateRow> = query
+            .build_query_as()
+            .fetch_all(pool)
+            .await
+            .map_err(|error| PersistentError::Database(error.to_string()))?;
+
+        for (id, leader_id, shard_id, token_id, side, condition_id, deadline, snapshot_json) in rows {
+            by_id.insert(
+                id,
+                (leader_id, shard_id, token_id, side, condition_id, deadline, snapshot_json),
+            );
+        }
+    }
+
     let mut candidates = Vec::with_capacity(ids.len());
     for id in ids {
-        // The leader and the market travel with the intent because the
-        // dispatcher has to key the same-market guard before it starts the
-        // operation. One query, one row per candidate: the round trip count
-        // stays the same as before.
-        type CandidateRow = (i64, i64, String, String, String, Option<String>, String);
-        let row: Option<CandidateRow> = sqlx::query_as(
-            "SELECT i.leader_id, i.shard_id, i.token_id, i.side, e.condition_id, i.decision_deadline_at, i.config_snapshot_json \
-             FROM copy_intents i JOIN leader_events e ON e.id = i.event_id WHERE i.id = ?",
-        )
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|error| PersistentError::Database(error.to_string()))?;
-        let Some((leader_id, shard_id, token_id, side, condition_id, deadline, snapshot_json)) = row
+        let Some((leader_id, shard_id, token_id, side, condition_id, deadline, snapshot_json)) =
+            by_id.remove(id)
         else {
             continue;
         };
