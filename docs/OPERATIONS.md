@@ -14,7 +14,7 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `1ad8f4c`（main，PR #93 NOTIFY-01 + PR #94 EXEC-26）／schema 48；`previous=d2c0718`。账本 `polycopy-leader-new-20261112T180504Z.sqlite`。账户默认 `post_only_gtd_v1`，单笔上限 100 USDC、24 小时预算 3000 USDC，`ALLOWED_LEADER_IDS=1,3,4`。启用三名 Leader：`leader-new`（`id=1`，首笔 BUY ≥ 1000 USDC，每单 100 份、单笔 100 USDC、滑点 0.02、滚动 1000 USDC/10 分钟）、`kch-temp`（`id=3`，首笔 BUY ≥ 5000 USDC，固定 50 USDC、单笔 50 USDC、滑点 0.01、GTD 1800 秒、滚动 500 USDC/10 分钟）与 `authentic-ski-33d0`（`id=4`，`fak_first_v1`、50% 比例、单笔上限 50 USDC、滑点 0.02、零成交后备 GTD 140 秒、允许同向重复、滚动 300 USDC/10 分钟）；`lonnie-hawkinss-9807`（`id=2`）保持停用。配置与 2026-11-24 11:54 CST 应用的一致（本次部署前后指纹不变）。2026-11-25 21:20:25 CST 以暂停状态启动 PID 3519286 并核验现金缓存（`$868.73`）后 21:21 恢复：`running-allowed`，引擎及通知 active、重启 0，未结事项 0。通知服务 21:22 更新为 main 的 `notify.py`（SHA256 `af51ab89…`）。DELAYED FAK 撤单后 5 秒判零与按新鲜卖一价转 GTD 的自然样本待观察。核验于 2026-11-25 21:23 CST |
+| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `5771fe4`（main，PR #96 PERF-09 + PR #97 PERF-10）／schema 48；`previous=1ad8f4c`。账本 `polycopy-33d0-fresh.sqlite`（2026-11-26 02:14 CST 左右启用，此前未记录）。`leader_config` 中 id 1、2 均启用；交易配置未在本次部署中逐项复核，`persistent-public.env` 与 `trading-config.json` 的 SHA256 部署前后一致。2026-11-27 02:10:46 CST 以暂停状态启动 PID 30231，现金缓存新鲜后 02:11:17 恢复：`running-allowed`，引擎及通知 active、重启 0，未结事项 0。核验于 2026-11-27 02:12 CST |
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 
