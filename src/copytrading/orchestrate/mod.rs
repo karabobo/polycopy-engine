@@ -204,6 +204,7 @@ pub trait EnvelopeFactory {
     fn warm_metadata<'a>(
         &'a self,
         _token_id: &'a str,
+        _condition_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
     }
@@ -1065,7 +1066,7 @@ where
                 let _span = super::timing::span(super::timing::Stage::MetadataWarm);
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_millis(500),
-                    envelopes.warm_metadata(&claimed.token_id),
+                    envelopes.warm_metadata(&claimed.token_id, &claimed.condition_id),
                 ).await;
             }
         },
@@ -3040,8 +3041,9 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
     fn warm_metadata<'a>(
         &'a self,
         token_id: &'a str,
+        condition_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-        Box::pin(async move { self.warm_token_metadata(token_id).await })
+        Box::pin(async move { self.warm_token_metadata(token_id, Some(condition_id)).await })
     }
 
     fn prepare(
