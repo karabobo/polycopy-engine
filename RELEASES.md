@@ -19,6 +19,11 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 清理退役 systemd 单元；自动安全更新重启引擎 — 2026-11-27 12:52 CST
+
+- 按用户要求清理 OPS-07 退役程序在服务器上残留的单元：`polycopy-engine-copy.service`、`polycopy-engine-ghost.service`（均 static、inactive）与 `polycopy-engine-ghost.timer`（disabled、inactive），均不在任何 `.wants` 目录。先备份到 `/etc/polycopy-engine/archive/20261127T045205Z-ops07-retired-units/`（含 `SHA256SUMS`，校验通过），逐个确认 inactive 后删除并 `daemon-reload`；三者现为 `not-found`。引擎 PID 89760、重启计数 1 在清理前后不变，引擎及通知 active，`persistent_control status`：`running-allowed`。未改动配置、凭证、账本或发布版本（仍为 `5771fe4`）。
+- 核对时发现部署后引擎重启过一次（只读诊断）：06:18 unattended-upgrades 升级 openssh、bind9、python3 等安全包，needrestart 于 06:19:28 以 `systemctl` 正常停止并重启引擎（`Deactivated successfully`，非崩溃）；同时 systemd-networkd/resolved 也在重启，新进程启动时连不上交易所，按 OPS-04 以退出码 25 退出，30 秒后 06:19:59 自动重启为 PID 89760 并恢复运行。当前版本尚未包含 OPS-05（SIGTERM 优雅排空），此类自动重启会直接终止进程、在途提交靠启动恢复处理。是否将引擎排除出 needrestart 自动重启另待决定。
+
 ## 阿里云菲律宾部署 `5771fe4`（PERF-09 调度扫描不随历史增长；PERF-10 冷代币元数据一次预热）— 2026-11-27 02:11 CST
 
 - 按用户要求部署 main `5771fe4f039b0038b4bb51dae9cc3cef171573f4`，包含 PR #96（PERF-09，提交与 PR 标题误标 PERF-04）与 PR #97（PERF-10）：

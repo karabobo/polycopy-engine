@@ -14,7 +14,7 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `5771fe4`（main，PR #96 PERF-09 + PR #97 PERF-10）／schema 48；`previous=1ad8f4c`。账本 `polycopy-33d0-fresh.sqlite`（2026-11-26 02:14 CST 左右启用，此前未记录）。`leader_config` 中 id 1、2 均启用；交易配置未在本次部署中逐项复核，`persistent-public.env` 与 `trading-config.json` 的 SHA256 部署前后一致。2026-11-27 02:10:46 CST 以暂停状态启动 PID 30231，现金缓存新鲜后 02:11:17 恢复：`running-allowed`，引擎及通知 active、重启 0，未结事项 0。核验于 2026-11-27 02:12 CST |
+| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `5771fe4`（main，PR #96 PERF-09 + PR #97 PERF-10）／schema 48；`previous=1ad8f4c`。账本 `polycopy-33d0-fresh.sqlite`（2026-11-26 02:14 CST 左右启用，此前未记录）。`leader_config` 中 id 1、2 均启用；交易配置未在本次部署中逐项复核，`persistent-public.env` 与 `trading-config.json` 的 SHA256 部署前后一致。2026-11-27 02:10:46 CST 以暂停状态启动 PID 30231，现金缓存新鲜后 02:11:17 恢复。06:19 自动安全更新经 needrestart 重启引擎，首启退出码 25 后自动重启为 PID 89760（重启计数 1）。12:52 按 OPS-07 删除残留的 copy/ghost 单元（备份于 `/etc/polycopy-engine/archive/20261127T045205Z-ops07-retired-units/`）：`running-allowed`，引擎及通知 active。核验于 2026-11-27 12:52 CST |
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 
