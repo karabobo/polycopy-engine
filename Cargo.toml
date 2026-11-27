@@ -43,6 +43,8 @@ execute = [
 copy_run = [
     "execute",
     "ingest",
+    # copy_persistent turns SIGTERM/SIGINT into a graceful runner stop.
+    "tokio/signal",
 ]
 # Read-only terminal dashboard. Needs `execute` (which implies `intl_clob`)
 # solely for the same derive-only-authenticated balance read every other
