@@ -91,7 +91,12 @@ jobs:
           # Default dependencies (sysinit.target, basic.target, ...) must
           # resolve inside the isolated root; copy only the host's target units.
           cp /usr/lib/systemd/system/*.target "$root/usr/lib/systemd/system/"
-          systemd-analyze verify --root="$root" "$unit_dir"/*.service "$unit_dir"/*.timer
+          # nullglob: verify every shipped unit type even when none of a
+          # type (e.g. timers) currently exists.
+          shopt -s nullglob
+          units=("$unit_dir"/*.service "$unit_dir"/*.timer)
+          shopt -u nullglob
+          systemd-analyze verify --root="$root" "${units[@]}"
 
       - name: Enforce unprivileged credential-unit policy
         run: |
