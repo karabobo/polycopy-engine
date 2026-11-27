@@ -19,6 +19,14 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 Address-01ced8 取消首单过滤与单市场一次入场限制 — 2026-11-27 21:15 CST
+
+- 按用户要求修改 leader 2 `address-01ced8` 的策略两项：`min_first_buy_notional_usdc` `1000` → 未设置（不再只跟该 Leader 在代币上的首笔 ≥1000 USDC 买入），`allow_repeated_market_direction` `false` → `true`（同一市场同一方向可连续跟单，不再受一次入场名额限制）。其余限额不变：单笔 10 USDC、20 份、比例 0.1、Leader 滚动预算 50 USDC / 10 分钟、只挂 maker 单（`post_only_gtd_v1`）。leader 1 未改动。
+- 经运维面板配置页修改（面板按数据库当前配置生成待编辑文件，在数据库副本上试运行，改动列表仅上述两项）。面板提示服务器上的旧 `trading-config.json` 不能按统一格式解析，因此以数据库实际配置为起点并重新写入该文件。
+- 备份：配置 `/etc/polycopy-engine/archive/20261127-211508/`（`trading-config.before.json`、旧文件、`persistent-public.env`、`CHANGES.txt`）；数据库 `backups/polycopy-20261127-211508.sqlite`。
+- 21:15:08 面板停止交易服务：OPS-05 首次在生产生效，SIGTERM 后关闭准入、无在途工作，退出码 0。`copy_config_apply` 仅更新 leader 2（`policy_changed=true`），复查数据库、公开配置文件、运行参数三处一致。21:15:30 启动 PID 133683，`running-allowed`，三条 WS 连接正常、重启 0；交易中断约 22 秒。
+- 核对：数据库 `leader_policy` 中 leader 2 `allow_repeated_market_direction=1`、`min_first_buy_notional_usdc` 为空。`persistent-public.env` SHA256 不变（`646a541a…`）；`trading-config.json` 新 SHA256 `afa7fc4e…`。
+
 ## 阿里云菲律宾部署 `04eeb7a`（OPS-05 SIGTERM 优雅排空、EXEC-27、EXEC-28；OPS-08 needrestart 不重启引擎）— 2026-11-27 21:08 CST
 
 - 按用户要求部署 main `04eeb7a2ae955f01a1ee6ebb0edba40295429767`。相对 `5771fe4` 的行为变更：PR #89（OPS-05，`systemctl stop` 先关闭准入、在途工作 30 秒期限内完成后退出 0）、PR #92（EXEC-27，后备 GTD 写入前复核过期时原子取消并释放预留）、PR #90（EXEC-28，终态复查不跨网络持有意图锁）、PR #91（OPS-06，运维面板退出码 25 说明、上传脚本校验 `origin/main`）、PR #105（OPS-07，退役 4 个程序，产物由 13 个减为 10 个）、PR #99（TEST-03，运维面板每次试运行使用独立的数据库副本路径）。其余为拆分大文件与长函数的纯结构重构（PR #101–#104、#107–#111）。
