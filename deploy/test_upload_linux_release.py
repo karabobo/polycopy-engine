@@ -66,11 +66,83 @@ class UploadTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.module.prepare(self.build)
 
+    def _git(self, repo, *args):
+        return subprocess.run(
+            ['git', '-C', str(repo), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    def _make_repo(self):
+        repo = self.root / 'repo'
+        repo.mkdir()
+        self._git(repo, 'init')
+        self._git(repo, 'config', 'user.email', 'test@example.invalid')
+        self._git(repo, 'config', 'user.name', 'Test')
+        (repo / 'f.txt').write_text('base\n')
+        self._git(repo, 'add', 'f.txt')
+        self._git(repo, 'commit', '-m', 'base')
+        base = self._git(repo, 'rev-parse', 'HEAD')
+        (repo / 'f.txt').write_text('main\n')
+        self._git(repo, 'add', 'f.txt')
+        self._git(repo, 'commit', '-m', 'main tip')
+        main_tip = self._git(repo, 'rev-parse', 'HEAD')
+        self._git(repo, 'update-ref', 'refs/remotes/origin/main', main_tip)
+        self._git(repo, 'checkout', '-b', 'side', base)
+        (repo / 'f.txt').write_text('side\n')
+        self._git(repo, 'add', 'f.txt')
+        self._git(repo, 'commit', '-m', 'side commit')
+        side = self._git(repo, 'rev-parse', 'HEAD')
+        return repo, base, main_tip, side
+
     def test_check_only_has_no_remote_side_effects(self):
-        result = subprocess.run(['python3', str(SCRIPT), str(self.build), '--check-only'], capture_output=True)
+        repo, _, main_tip, _ = self._make_repo()
+        (self.build / 'COMMIT').write_text(main_tip + '\n')
+        result = subprocess.run(
+            ['python3', str(SCRIPT), str(self.build), '--check-only', '--repo', str(repo)],
+            capture_output=True,
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(b'Linux execution not tested', result.stdout)
         self.assertFalse((self.root / 'releases').exists())
+
+    def test_verify_on_main_accepts_origin_main_and_ancestors(self):
+        repo, base, main_tip, _ = self._make_repo()
+        self.module.verify_on_main(main_tip, repo_dir=repo)
+        self.module.verify_on_main(base, repo_dir=repo)
+
+    def test_verify_on_main_rejects_unmerged_side_branch_and_unknown_commit(self):
+        repo, _, _, side = self._make_repo()
+        with self.assertRaises(ValueError):
+            self.module.verify_on_main(side, repo_dir=repo)
+        with self.assertRaises(ValueError):
+            self.module.verify_on_main('b' * 40, repo_dir=repo)
+
+    def test_verify_on_main_rejects_missing_main_ref(self):
+        repo, _, main_tip, _ = self._make_repo()
+        self._git(repo, 'update-ref', '-d', 'refs/remotes/origin/main')
+        with self.assertRaises(ValueError):
+            self.module.verify_on_main(main_tip, repo_dir=repo)
+
+    def test_check_only_rejects_commit_not_on_origin_main(self):
+        repo, _, _, side = self._make_repo()
+        (self.build / 'COMMIT').write_text(side + '\n')
+        result = subprocess.run(
+            ['python3', str(SCRIPT), str(self.build), '--check-only', '--repo', str(repo)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('origin/main', result.stderr)
+        self.assertFalse((self.root / 'releases').exists())
+
+    def test_host_allowlist_preserves_default_and_rejects_unapproved_host(self):
+        self.assertEqual(self.module.resolve_host(None), 'aliyun-8-220-180-39')
+        self.assertEqual(self.module.resolve_host(''), 'aliyun-8-220-180-39')
+        self.assertEqual(self.module.resolve_host('aliyun-8-220-180-39'), 'aliyun-8-220-180-39')
+        with self.assertRaises(ValueError):
+            self.module.resolve_host('unapproved-host')
 
     def test_failed_probe_never_reports_ready(self):
         p = self.rel / 'lock_probe'

@@ -73,7 +73,9 @@ pub fn parse_systemctl_show(text: &str) -> ServiceStatus {
 }
 
 /// Meaning of `copy_persistent`'s own exit codes (`persistent::EXIT_*`), in
-/// the owner's terms. systemd does not restart the service after these.
+/// the owner's terms. Codes 20–24 are listed in `RestartPreventExitStatus`
+/// and stay stopped until an operator intervenes; code 25 is a transient
+/// startup failure that systemd retries automatically (OPS-04).
 pub fn exit_code_meaning(code: i32) -> Option<&'static str> {
     match code {
         20 => Some("已有另一个交易进程在用数据库"),
@@ -81,6 +83,7 @@ pub fn exit_code_meaning(code: i32) -> Option<&'static str> {
         22 => Some("配置不一致或无效,见配置页的检查结果"),
         23 => Some("有未处理完的异常单,需要先对账"),
         24 => Some("触发了预算限制"),
+        25 => Some("启动时连不上交易所,稍后自动重试"),
         _ => None,
     }
 }
@@ -92,10 +95,13 @@ pub fn describe(status: &ServiceStatus) -> (Level, String) {
     }
     match status.active_state.as_str() {
         "active" => (Level::Ok, "运行中".to_owned()),
-        "activating" if status.sub_state == "auto-restart" => (
-            Level::Error,
-            "反复重启中(启动后很快退出)".to_owned(),
-        ),
+        "activating" if status.sub_state == "auto-restart" => {
+            let reason = status
+                .exit_status
+                .and_then(|code| exit_code_meaning(code).map(|meaning| format!("反复重启中(退出码 {code}:{meaning})")))
+                .unwrap_or_else(|| "反复重启中(启动后很快退出)".to_owned());
+            (Level::Error, reason)
+        }
         "activating" => (Level::Warn, "正在启动".to_owned()),
         "deactivating" => (Level::Warn, "正在停止".to_owned()),
         "failed" => {
@@ -381,6 +387,29 @@ mod tests {
 
         let missing = parse_systemctl_show("ActiveState=inactive\nLoadState=not-found\n");
         assert_eq!(describe(&missing).1, "未安装");
+    }
+
+    #[test]
+    fn transient_startup_exit_code_25_describes_auto_retry() {
+        assert_eq!(
+            exit_code_meaning(25),
+            Some("启动时连不上交易所,稍后自动重试")
+        );
+
+        let retrying = parse_systemctl_show(
+            "ActiveState=activating\nSubState=auto-restart\nExecMainStatus=25\nLoadState=loaded\n",
+        );
+        let (level, text) = describe(&retrying);
+        assert_eq!(level, Level::Error);
+        assert!(text.contains("退出码 25"), "{text}");
+        assert!(text.contains("稍后自动重试"), "{text}");
+
+        let failed = parse_systemctl_show(
+            "ActiveState=failed\nSubState=failed\nExecMainStatus=25\nLoadState=loaded\n",
+        );
+        let (level, text) = describe(&failed);
+        assert_eq!(level, Level::Error);
+        assert!(text.contains("退出码 25:启动时连不上交易所,稍后自动重试"), "{text}");
     }
 
     #[test]
