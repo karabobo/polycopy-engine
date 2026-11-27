@@ -2603,6 +2603,100 @@ async fn fifth_lifecycle_a_parked_in_flight_submit_does_not_pin_the_runner_past_
     park.notify_waiters();
 }
 
+/// An external stop request (SIGTERM from `systemctl stop`) is bounded by the
+/// same finalization deadline as a fuse: a parked submit cannot pin the
+/// process, and the attempt stays recoverable for the next start.
+#[tokio::test]
+async fn external_stop_request_with_a_parked_submit_is_bounded_by_the_finalization_deadline() {
+    let pool = common::open_temp_db("runner-stop-deadline").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let intent = seed_intent(&pool, "900020", Side::Buy, "10", "0.50", "stop-deadline-a").await;
+
+    let mut script = VenueScript::new("100");
+    let park = Arc::new(tokio::sync::Notify::new());
+    script.submit_park = std::sync::Mutex::new(Some(park.clone()));
+    let (venue, log) = FakeVenue::new(script);
+
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings()
+            .with_lane_count(1)
+            .with_finalization_deadline(Duration::from_millis(300)),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    let gate = runner.gate();
+    let log_for_stop = log.clone();
+    let _stop = tokio::spawn(async move {
+        while log_for_stop.live_submits() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        gate.request_stop();
+    });
+
+    let start = std::time::Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(5), runner.run_with_observer(|_| {}))
+        .await
+        .expect("an external stop must not wait forever for a parked submit");
+    let elapsed = start.elapsed();
+    assert!(
+        matches!(
+            result,
+            Err(polycopy_engine::copytrading::runner::RunnerError::FinalizationDeadline)
+        ),
+        "expected FinalizationDeadline, got {result:?}"
+    );
+    assert!(elapsed < Duration::from_secs(2), "elapsed {elapsed:?}");
+    assert!(log.live_submits() >= 1 || log.submit_count() > 0, "no submit was in flight");
+
+    let attempt_status: String =
+        sqlx::query_scalar("SELECT status FROM order_attempts WHERE intent_id = ?")
+            .bind(intent)
+            .fetch_one(&pool)
+            .await
+            .expect("attempt row");
+    assert_eq!(attempt_status, "submitting", "the attempt must stay recoverable");
+    let reserved: String = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id = ?")
+        .bind(intent)
+        .fetch_one(&pool)
+        .await
+        .expect("intent row");
+    assert!(dec(&reserved) > rust_decimal::Decimal::ZERO, "reserved={reserved}");
+    park.notify_waiters();
+}
+
+/// A stop request wakes an idle runner immediately rather than after the
+/// next tick, once the caller nudges the registry as the binary does.
+#[tokio::test]
+async fn external_stop_request_wakes_an_idle_runner_without_waiting_for_the_tick() {
+    let pool = common::open_temp_db("runner-stop-idle").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let (venue, log) = FakeVenue::new(VenueScript::new("100"));
+    let runner = Runner::new_standard(
+        pool.clone(),
+        RunnerSettings {
+            tick: Duration::from_secs(3600),
+            ..settings().with_lane_count(1)
+        },
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    let stop = runner.stop_handle();
+    let _stop = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stop.request_stop();
+    });
+    tokio::time::timeout(Duration::from_secs(5), runner.run())
+        .await
+        .expect("an idle runner must notice a stop request without waiting an hour")
+        .expect("clean shutdown");
+    assert_eq!(log.submit_count(), 0);
+}
+
 #[tokio::test]
 async fn funding_regression_runner_recovers_existing_orders_while_new_orders_stay_blocked() {
     for gtd in [false, true] {
