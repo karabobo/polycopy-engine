@@ -3,16 +3,57 @@
 import argparse
 import hashlib
 import io
+import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 import tarfile
 
 BINS = ('copy_persistent copy_config_apply persistent_control funding_control ops_panel '
         'canary_probe lock_probe ingest_observe '
         'ingest_latency_report book_sampler').split()
-HOST = 'aliyun-8-220-180-39'
+APPROVED_HOST = 'aliyun-8-220-180-39'
+HOST = APPROVED_HOST
+DEFAULT_MAIN_REF = 'origin/main'
+
+
+def resolve_host(env_host=None):
+    host = (env_host or '').strip() or APPROVED_HOST
+    if host != APPROVED_HOST:
+        raise ValueError(f'POLYCOPY_DEPLOY_HOST must remain {APPROVED_HOST}')
+    return host
+
+
+def verify_on_main(commit, repo_dir=None, main_ref=DEFAULT_MAIN_REF):
+    if not re.fullmatch(r'[0-9a-f]{40}', commit):
+        raise ValueError('COMMIT must contain a full Git commit hash')
+    repo = Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parent.parent
+    ref_check = subprocess.run(
+        ['git', '-C', str(repo), 'rev-parse', '--verify', '--quiet', f'{main_ref}^{{commit}}'],
+        capture_output=True,
+        text=True,
+    )
+    if ref_check.returncode != 0:
+        raise ValueError(
+            f'cannot resolve {main_ref} in {repo}; fetch origin/main before releasing'
+        )
+    ancestry = subprocess.run(
+        ['git', '-C', str(repo), 'merge-base', '--is-ancestor', commit, main_ref],
+        capture_output=True,
+        text=True,
+    )
+    if ancestry.returncode == 0:
+        return
+    if ancestry.returncode == 1:
+        raise ValueError(
+            f'commit {commit} is not reachable from {main_ref}; merge to main before releasing'
+        )
+    detail = ancestry.stderr.strip() or f'git exited with status {ancestry.returncode}'
+    raise ValueError(
+        f'failed to verify commit {commit} against {main_ref}: {detail}'
+    )
 
 
 def prepare(build):
@@ -82,13 +123,29 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('build_dir')
     parser.add_argument('--check-only', action='store_true', help='validate/package locally; no SSH')
+    parser.add_argument(
+        '--repo',
+        default=None,
+        help='Git repository path for main reachability verification (defaults to this repository)',
+    )
+    parser.add_argument(
+        '--main-ref',
+        default=DEFAULT_MAIN_REF,
+        help=f'Git ref that must contain the release commit (default: {DEFAULT_MAIN_REF})',
+    )
     args = parser.parse_args()
-    archive, commit = prepare(args.build_dir)
+    try:
+        archive, commit = prepare(args.build_dir)
+        verify_on_main(commit, repo_dir=args.repo, main_ref=args.main_ref)
+        host = resolve_host(os.environ.get('POLYCOPY_DEPLOY_HOST'))
+    except ValueError as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        raise SystemExit(2) from exc
     if args.check_only:
         print(f'local package verified: {commit}; Linux execution not tested')
         return
     subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-                    '-o', 'ConnectTimeout=15', HOST, remote_command(commit)],
+                    '-o', 'ConnectTimeout=15', host, remote_command(commit)],
                    input=archive, check=True)
 
 

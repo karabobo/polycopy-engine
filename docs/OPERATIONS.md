@@ -473,9 +473,7 @@ python3 deploy/upload-linux-release.py "$BUILD_DIR" --check-only
 构建脚本使用该提交的 `git archive`，编译全部功能，并检查 Linux x86-64 ELF、
 glibc 版本要求、提交标记及 13 个程序的 SHA256。产物目录在仓库外。
 
-上传时显式指定目标，例如 47.238.228.42 使用 `ali-47`。现有上传脚本的直接
-执行入口仍固定指向 `aliyun-8-220-180-39`；多服务器发布使用同一模块的打包与
-远端校验函数，明确传入 SSH 目标：
+上传脚本会核验 `COMMIT` 中的提交在 `origin/main` 上可达（禁止直接上传未合入 `main` 的分支提交），并沿用 `POLYCOPY_DEPLOY_HOST` 白名单（默认且仅允许 `aliyun-8-220-180-39`）。多服务器发布（例如 47.238.228.42 使用 `ali-47`）复用同一模块的打包、主分支校验与远端校验函数，明确传入 SSH 目标：
 
 ```sh
 TARGET_HOST=ali-47
@@ -490,6 +488,7 @@ spec = importlib.util.spec_from_file_location(
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 archive, commit = module.prepare(sys.argv[1])
+module.verify_on_main(commit)
 subprocess.run([
     "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
     "-o", "ConnectTimeout=15", sys.argv[2], module.remote_command(commit),
