@@ -14,8 +14,6 @@ Phase labels organize the design; they are not a current task backlog.
 
 - `src/bin/copy_persistent.rs` / `polycopy-engine-persistent.service`: production
   execution entry point, one engine process with persisted execution lanes.
-- `src/bin/copy_run.rs`: bounded execution entry point; not a second production
-  worker to run alongside the persistent service against the same database.
 - `src/copytrading/ingest/`: Activity WS and REST normalize into the shared
   canonical event ledger. `plan.rs`, `runner.rs`, and `orchestrate/` turn durable
   work into prepared attempts, submissions, polling and reconciliation.
@@ -59,9 +57,9 @@ services distinct: sharing this source tree does not make them one process.
 | Logical container | Source / runtime evidence |
 |---|---|
 | PersistentExecutionService | `src/bin/copy_persistent.rs`; persistent systemd unit |
-| CopyExecutionService | `src/bin/copy_run.rs`; bounded copy execution |
+| CopyExecutionService | Retired in OPS-07 (former bounded `copy_run`); history in Git |
 | CanaryExecutionService | `src/bin/canary_probe.rs`, `src/canary_run.rs`, `src/canary.rs` |
-| GhostVerificationService | `src/bin/ghost_verify.rs`, `src/ghost_run.rs`, `src/ghost.rs`; separate log reporting tool |
+| GhostVerificationService | Retired in OPS-07 (former `ghost_verify` / `ghost_drift_report`); history in Git |
 | BookSamplerService | `src/bin/book_sampler.rs`, `src/copytrading/book_sampler.rs`; separate observation database |
 | NotificationWorker | `tools/notify/notify.py`; notification systemd unit |
 | OperationsCli | `src/bin/ops_panel.rs`, `src/bin/persistent_control/` and other operator entry points |

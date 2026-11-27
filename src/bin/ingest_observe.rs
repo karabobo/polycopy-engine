@@ -13,7 +13,7 @@
 //! misconfigure.
 //!
 //! It is **not** a read-only tool, and does not claim to be one: exactly
-//! like `copy_run`'s own ingestion path, it durably writes to
+//! like `copy_persistent`'s own ingestion path, it durably writes to
 //! `leader_events` and `leader_event_observations` -- that write is the
 //! whole point, since those rows are what `ingest_latency_report` later
 //! reads. "No order" and "read-only" are different properties; this binary

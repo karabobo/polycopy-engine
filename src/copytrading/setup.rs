@@ -43,9 +43,9 @@
 //! ([`ConfigApplyOptions::max_notional_ceiling`], default 1 USDC): raising
 //! it is an explicit choice the operator makes when invoking this tool, not
 //! a number that can silently grow just by editing the JSON. This governs
-//! only what may be *configured* -- `copy_run`'s own independent,
-//! hardcoded runtime ceiling on what may actually be *submitted* is a
-//! separate gate this module has no part in and does not affect.
+//! only what may be *configured* -- the persistent runtime per-order cap
+//! (`POLYCOPY_PERSISTENT_MAX_ORDER_NOTIONAL`) on what may actually be
+//! *submitted* is a separate gate this module has no part in and does not affect.
 //!
 //! This module writes configuration rows only. It has no venue client and
 //! no order-submission surface.

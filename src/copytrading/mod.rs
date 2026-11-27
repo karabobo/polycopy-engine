@@ -1,6 +1,6 @@
 //! Durable ingestion, planning, execution, reconciliation and operations.
 //!
-//! `copy_persistent` runs the production scheduler; `copy_run` is bounded.
+//! `copy_persistent` runs the production scheduler.
 //! Venue writes use the dedicated `CopyExecution` contract, with persisted
 //! decisions, account binding and runtime safety gates. SQLite is the durable
 //! ledger; channels are wakeups. See `docs/COPY_ENGINE_BLUEPRINT.md`.
@@ -83,9 +83,6 @@ pub mod funding_history;
 #[cfg(feature = "ingest")]
 pub mod ingest;
 
-#[cfg(feature = "dashboard")]
-pub mod dashboard;
-
 #[cfg(feature = "ops_panel")]
 pub mod ops;
 
@@ -103,12 +100,6 @@ pub use setup::{
     apply_trading_config, AccountConfigInput, ChangeKind, ConfigApplyOptions, ConfigApplySummary,
     ConfigError, LeaderApplySummary, LeaderConfigInput, LeaderPolicyInput, TradingConfig,
     VenueCashCacheConfig, CONFIG_APPLIED_PREFIX,
-};
-
-#[cfg(feature = "dashboard")]
-pub use dashboard::{
-    classify_log_line, collect_dashboard, draw_ui, AppState, LeaderDashboardSummary, LogLineKind,
-    LogTailer,
 };
 
 #[cfg(feature = "execute")]

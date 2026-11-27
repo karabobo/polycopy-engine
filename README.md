@@ -9,8 +9,9 @@ Start with [`@AGENTS.md` · polycopy-engine：代理工作指南](AGENTS.md#poly
 [`@RELEASES.md` · Production releases](RELEASES.md#production-releases).
 
 Persistent execution uses `copy_persistent` and the SQLite ledger, with explicit
-runtime configuration and risk limits. `copy_run` provides bounded execution;
-Phase 0.5 canary and GHOST are optional diagnostics. Module ownership is described
+runtime configuration and risk limits. The Phase 0.5 canary is an optional
+diagnostic; the bounded `copy_run` runner and the GHOST verification tools were
+retired in OPS-07 (their history stays in Git and the Phase reports). Module ownership is described
 in `@docs/COPY_ENGINE_BLUEPRINT.md` — “Runtime and dependency map”.
 
 ## Implementation history
@@ -50,21 +51,17 @@ and authenticated account-trade-history reads. The execution feature adds one
 narrow, default-disabled order-writing adapter; see
 [`@docs/INTL_CLOB_SDK_BOUNDARY.md` · Phase 0 adapter surface](docs/INTL_CLOB_SDK_BOUNDARY.md#phase-0-adapter-surface).
 
-## Authenticated GHOST verification
+## CLOB credentials
 
-`ghost_verify` performs only authenticated balance reads; it has no order,
-cancel, approval, deposit, or credential-creation path. By default it uses the
-signing key to derive an **existing** CLOB L2 credential; a failed derivation
-does not create one. It needs a timestamped manual snapshot and these local
-process-environment variables, never a committed file:
+Operator tools that authenticate to the CLOB (`canary_probe`,
+`persistent_control`, `funding_control`) use the signing key to derive an
+**existing** CLOB L2 credential; a failed derivation does not create one. They
+read these local process-environment variables, never a committed file:
 
 ```text
 POLYCOPY_CLOB_PRIVATE_KEY=[signing key]
 POLYCOPY_CLOB_SIGNATURE_TYPE=eoa|proxy|gnosis_safe|poly1271
 POLYCOPY_CLOB_FUNDER=[optional for proxy/gnosis_safe; required for poly1271]
-POLYCOPY_GHOST_SNAPSHOT_AT_UTC=2026-08-30T00:00:00Z
-POLYCOPY_GHOST_EXPECTED_COLLATERAL=[decimal]
-POLYCOPY_GHOST_EXPECTED_TOKEN_BALANCES=123456789=1.5,987654321=0
 ```
 
 If the existing API credential was created with a non-default nonce, set
@@ -79,16 +76,11 @@ The derive-only request uses the signing EOA and optional nonce. `funder` and
 not cause a different L2 credential to be created or selected.
 
 For Proxy or Gnosis Safe wallets, explicitly set `POLYCOPY_CLOB_FUNDER` to the
-funded address shown in Polymarket before GHOST verification. The current SDK
-can derive a proxy/Safe address from the signing EOA, but the real balance check
-must prove it selects the intended funded account. `poly1271` requires an
-explicit funder; use GHOST and canary diagnostics to validate venue behavior
-for a configured wallet mode before relying on it.
-
-Then run `cargo run --locked --features intl_clob --bin ghost_verify`. The
-command prints only redacted per-row status, returns exit code `3` for a
-mismatch or query failure, and never treats a clean result as trading approval.
-Record the result using
+funded address shown in Polymarket. The current SDK can derive a proxy/Safe
+address from the signing EOA, but a real balance check must prove it selects the
+intended funded account. `poly1271` requires an explicit funder; use the canary
+diagnostic to validate venue behavior for a configured wallet mode before
+relying on it. The earlier GHOST verification run is recorded in
 [`@docs/PHASE_0_GHOST_REPORT.md` · Phase 0 GHOST verification report](docs/PHASE_0_GHOST_REPORT.md#phase-0-ghost-verification-report).
 
 ## Phase 0.5 canary probe (dry run by default)
@@ -102,8 +94,8 @@ is enough to confirm the whole pipeline works and that two independent
 signatures over the same built order are byte-identical (they are: EIP-712
 signing is deterministic for a fixed key and message).
 
-It reuses the same `POLYCOPY_CLOB_*` credential variables as `ghost_verify`,
-plus:
+It reads the `POLYCOPY_CLOB_*` credential variables described under
+“CLOB credentials”, plus:
 
 ```text
 POLYCOPY_CANARY_LABEL=[short stable label, used under canary-artifacts/<label>/]
@@ -354,7 +346,7 @@ The `execute` feature includes `polycopy_engine::copytrading::reconcile`
 venue. It defines a generic `CopyExecution` trait —
 `position_for_token_strict`, `order_for_receipt`,
 `query_prepared_envelope`, and `submit_exact_envelope`. The `execute` feature
-provides this adapter to both `copy_persistent` and bounded `copy_run`. It accepts
+provides this adapter to `copy_persistent`. It accepts
 one persisted envelope and never rebuilds it after a transport error. See
 [`@docs/LIVE_PROGRESSION_RUNBOOK.md` · Persistent execution and optional live-progression runbook](docs/LIVE_PROGRESSION_RUNBOOK.md#persistent-execution-and-optional-live-progression-runbook).
 
@@ -446,6 +438,6 @@ carries the old value, a historical-replay harness fed with 305 real
 PolyHermes production rows, and 12-hour GHOST-run tooling: `ghost_verify`
 now emits a structured `GHOST_RECORD:` line per run,
 and the new `ghost_drift_report` binary summarizes a log of them for
-mismatches and gaps). A bounded one-leader progression remains a recommended
+mismatches and gaps; both GHOST tools were retired in OPS-07). A bounded one-leader progression remains a recommended
 operational validation, not a prerequisite for persistent execution; see
 [`@docs/LIVE_PROGRESSION_RUNBOOK.md` · Persistent execution and optional live-progression runbook](docs/LIVE_PROGRESSION_RUNBOOK.md#persistent-execution-and-optional-live-progression-runbook).

@@ -17,7 +17,7 @@
 //! address; it never creates an API key and never prepares, signs,
 //! submits, cancels, or changes a venue order.
 //!
-//! Acquires the same `EngineLock` `copy_run`/`copy_persistent` hold while
+//! Acquires the same `EngineLock` `copy_persistent` holds while
 //! live, so this refuses to run (rather than write concurrently) if the
 //! engine was not actually stopped first.
 //!
@@ -30,9 +30,10 @@
 //!                                            raise this explicitly, never silently, to
 //!                                            configure a larger per-order risk cap. This
 //!                                            governs only what may be configured --
-//!                                            copy_run's own independent, hardcoded runtime
-//!                                            ceiling on what may actually be submitted is a
-//!                                            separate gate this does not touch.
+//!                                            the persistent runtime per-order cap
+//!                                            (POLYCOPY_PERSISTENT_MAX_ORDER_NOTIONAL) on what
+//!                                            may actually be submitted is a separate gate
+//!                                            this does not touch.
 //! ```
 
 #[cfg(feature = "execute")]
@@ -70,7 +71,7 @@ async fn main() {
 
         let _lock = EngineLock::acquire_for_database(&db_path).map_err(|error| {
             format!(
-                "unable to lock database -- is copy_run or copy_persistent still running? stop \
+                "unable to lock database -- is copy_persistent still running? stop \
                  it first: {error}"
             )
         })?;

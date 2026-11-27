@@ -18,8 +18,8 @@ canary and GHOST evidence are optional diagnostics.
 
 ## Persistent production-test mode
 
-`copy_persistent` is the always-on runner; `copy_run` is a bounded diagnostic
-runner, not a substitute daemon.
+`copy_persistent` is the always-on runner. The bounded `copy_run` diagnostic
+runner was retired in OPS-07.
 
 The unified `/etc/polycopy-engine/trading-config.json` defines the Leader set,
 policies and `runtime` settings. For normal changes, use `@docs/OPS_PANEL.md` — “修改配置”. The panel regenerates
@@ -113,22 +113,8 @@ approved configuration when initializing an account.
 
 ## Read-only terminal dashboard
 
-Build with `--features dashboard` (or `--all-features`) and run through a
-credential-protected systemd scope. It reads the SQLite ledger and makes only
-strict collateral/allowance reads; it cannot prepare, submit, cancel, or alter
-an order. The log-file tail is optional because the persistent service normally
-writes to journald:
-
-```sh
-systemd-run --wait --collect --pipe --pty \
-  --unit=polycopy-engine-dashboard \
-  --property='EnvironmentFile=/etc/polycopy-engine/persistent-public.env' \
-  --property='LoadCredential=polycopy-copy-secrets:/etc/polycopy-engine/credentials/copy-secrets.env' \
-  /opt/polycopy-engine/current/target/release/copy_dashboard
-```
-
-To include an append-only operator log file, additionally set
-`POLYCOPY_DASHBOARD_LOG_PATH=/path/to/log`. Press `q` or `Esc` to exit; use
+The separate `copy_dashboard` binary was retired in OPS-07. Use `ops_panel`
+(`@docs/OPS_PANEL.md` — “跟单操作面板使用说明”) for status and logs, and
 `journalctl -u polycopy-engine-persistent.service -f` for the service journal.
 
 ## Persistent runtime configuration

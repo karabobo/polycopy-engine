@@ -2,8 +2,8 @@
 //! `docs/COPY_ENGINE_BLUEPRINT.md` section 10.
 //!
 //! `CopyExecution` has one concrete implementation in
-//! `venue::intl_clob_exec`, used only by the default-disabled, bounded
-//! `copy_run` process. `submit_exact_envelope` is a real live order-writing
+//! `venue::intl_clob_exec`, used by the `copy_persistent` runner.
+//! `submit_exact_envelope` is a real live order-writing
 //! call, so all other callers must remain test fakes or explicit future
 //! integrations. The envelope-persistence critical section, submission
 //! recovery matrix, and retry-budget check are independently tested against

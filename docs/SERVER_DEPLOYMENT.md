@@ -55,64 +55,16 @@ needs read access to the source secrets.
 `deploy/bootstrap-rust-toolchain.sh` 与 `deploy/remote-release.sh` 保留为
 固定指向 `8.220.180.39` 的旧远程构建工具，不用于当前发布流程。
 
-## Read-only GHOST unit
-
-After a verified release has been uploaded, install the intentionally
-disabled unit:
-
-```sh
-deploy/install-ghost-unit.sh
-```
-
-This only installs `polycopy-engine-ghost.service`, reloads systemd metadata,
-and creates root-only empty configuration/state directories. It refuses to
-overwrite a pre-existing unit. It never creates a configuration or credential
-file and never starts or enables the unit.
-
-Before a manual GHOST run, create the following two files on the server,
-each with root-only mode `0600`. Do not paste any private key, L2
-secret, passphrase, signed order, or full wallet address into chat, Git, shell
-history, or deployment logs.
-
-`/etc/polycopy-engine/ghost-public.env` contains only non-secret runtime
-settings: signature type, optional funder address, timestamp, collateral, and
-expected token balances. It is loaded with `EnvironmentFile`.
-
-`/etc/polycopy-engine/credentials/ghost-secrets.env` contains only the signing
-key plus an optional complete set of existing L2 fields. It is supplied via
-systemd `LoadCredential`, so the process reads the service-private credential
-file through `CREDENTIALS_DIRECTORY`; none of its values become systemd
-environment variables. The GHOST process rejects snapshot or other runtime
-values in this credential file. Leaving the three L2 values out keeps the
-derive-only existing-credential path.
-
-Run GHOST manually only after the snapshot is ready:
-
-```sh
-systemctl start polycopy-engine-ghost.service
-systemctl status --no-pager polycopy-engine-ghost.service
-journalctl -u polycopy-engine-ghost.service --since '-10 min' --no-pager
-```
-
-The unit has no `[Install]` section; its systemd state is `static`.
-
-## Disabled execution and GHOST operations
+## Disabled persistent units
 
 After a release, `deploy/install-production-units.sh` may install the static
-copy unit and the disabled GHOST timer. It refuses to replace an existing unit,
-never creates either configuration file, never creates credentials, and never
-starts or enables anything. See
+persistent and persistent-reconcile units. It refuses to replace an existing
+unit, never creates configuration or credential files, and never starts or
+enables anything. See
 [`@docs/LIVE_PROGRESSION_RUNBOOK.md` · Persistent execution and optional live-progression runbook](LIVE_PROGRESSION_RUNBOOK.md#persistent-execution-and-optional-live-progression-runbook) for runtime configuration and diagnostics.
-
-The copy unit reads public, non-secret bounds from
-`/etc/polycopy-engine/copy-public.env` and signing/L2 material only through
-`LoadCredential=polycopy-copy-secrets`. In its bounded-progression mode it
-requires exactly one enabled leader, exactly one attempted order per process,
-and a per-order maximum no greater than 5 USDC. Schedule mismatches and open
-reconciliation cases block execution. A connected WS or a recently successful
-REST supervisor can admit ledger work; one failed source does not stop its
-healthy sibling. If neither source is healthy, admission pauses. See
-`@docs/DUAL_ACTIVITY_EXECUTION.md` — “Availability and rollout”.
+The bounded `copy_run` unit and the GHOST verification unit/timer were retired
+in OPS-07; servers that still carry their static unit files keep them inert
+(`ConditionPathExists` on a binary that is no longer shipped).
 
 The persistent runner is a separate static unit,
 `polycopy-engine-persistent.service`, using
@@ -140,8 +92,9 @@ Create `/etc/polycopy-engine/canary-public.env` as root with mode `0600`. It
 contains only the wallet mode, funder, one currently tradable outcome token,
 FAK fields, an artifact directory, and a unique label. Do not set either
 `POLYCOPY_CANARY_CONFIRM_SUBMIT` or
-`POLYCOPY_CANARY_CONFIRM_DUPLICATE` for a dry run. The existing root-only
-`ghost-secrets.env` is loaded as a service-private systemd credential; the
+`POLYCOPY_CANARY_CONFIRM_DUPLICATE` for a dry run. The root-only
+`/etc/polycopy-engine/credentials/ghost-secrets.env` (its name predates the
+retired GHOST unit) is loaded as a service-private systemd credential; the
 canary process accepts only signing/L2 fields from it.
 
 Run and inspect the dry run:
@@ -167,8 +120,8 @@ make a timestamped, SQLite-consistent backup using SQLite's `.backup` command; v
 the copied database opens and run an integrity check before relying on it.
 Do not copy a live WAL database with a plain file copy.
 
-Canary artifacts, GHOST records, verified SQLite backups, and historical replay
-results are retained as operational evidence.
+Canary artifacts, earlier GHOST records, verified SQLite backups, and historical
+replay results are retained as operational evidence.
 
 Any query failure, uncertain submission, balance mismatch, or unresolved
 reconciliation case freezes the affected account/token. It is never repaired

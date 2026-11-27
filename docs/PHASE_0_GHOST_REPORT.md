@@ -10,7 +10,7 @@ responses, or database files in this repository.
 The command is `cargo run --locked --features intl_clob --bin ghost_verify`.
 It derives an existing L2 credential from the supplied signing key when one is
 not supplied, but never calls API-key creation. Provide its configuration only
-through the local process environment; see `@README.md` — “Authenticated GHOST verification” for variable names.
+through the local process environment; see `@README.md` — “CLOB credentials” for the credential variable names (the GHOST snapshot variables were retired with the tool in OPS-07).
 
 ## Scope
 

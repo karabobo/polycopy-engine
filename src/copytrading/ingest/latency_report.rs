@@ -213,7 +213,7 @@ pub struct ConnectionHealthReport {
 
 /// Parses `WS_EVENT:` lines (see `activity_ws::WsConnectionEvent`) from a
 /// captured log -- the operator's own stdout/journal redirect from an
-/// `ingest_observe` (or `copy_run`) run -- into connection-health stats.
+/// `ingest_observe` (or `copy_persistent`) run -- into connection-health stats.
 /// `as_of` should be the observation window's end (`ObserveWindow`'s
 /// `stopped_at`, parsed), so a connection still open when the window ended
 /// is credited with its final open span instead of silently losing it.

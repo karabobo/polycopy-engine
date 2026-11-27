@@ -1,7 +1,6 @@
 //! Persistent live copy-execution runner.
 //!
-//! This is intentionally separate from bounded `copy_run`. It enforces an
-//! account-level fuse and a durable rolling budget before each submit.
+//! It enforces an account-level fuse and a durable rolling budget before each submit.
 //!
 //! The scheduling loop itself lives in
 //! [`polycopy_engine::copytrading::runner`], not here. What stays in this
