@@ -1486,3 +1486,249 @@ async fn operator_closes_an_isolated_filled_fak_only_when_history_equals_ws_memb
             .unwrap();
     assert_eq!(open, 0);
 }
+
+struct GatedEnvelopeVenue {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    receipt: std::sync::Mutex<Option<OrderReceipt>>,
+}
+
+impl GatedEnvelopeVenue {
+    fn new(receipt: Option<OrderReceipt>) -> Self {
+        Self {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            receipt: std::sync::Mutex::new(receipt),
+        }
+    }
+}
+
+impl CopyExecution for GatedEnvelopeVenue {
+    async fn position_for_token_strict(&self, _: &str) -> Result<Decimal, String> {
+        panic!("no position query")
+    }
+    async fn order_for_receipt(&self, _: &OrderId) -> Result<VenueOrderState, String> {
+        panic!("no order query")
+    }
+    async fn query_prepared_envelope(
+        &self,
+        _: &PreparedOrderEnvelope,
+    ) -> Result<Option<OrderReceipt>, String> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(self.receipt.lock().unwrap().clone())
+    }
+    async fn submit_exact_envelope(
+        &self,
+        _: &PreparedOrderEnvelope,
+    ) -> Result<OrderReceipt, SubmitError> {
+        panic!("no submission")
+    }
+    async fn query_delayed_fak(
+        &self,
+        _: &PreparedOrderEnvelope,
+    ) -> Result<Option<OrderReceipt>, String> {
+        panic!("no delayed fak query")
+    }
+}
+
+async fn superseded_fak_with_live_gtd_fixture() -> (TestDb, i64, i64, i64) {
+    use crate::copytrading::user_feedback as feed;
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    let id = seed_pending_buy(&db).await;
+    let venue = FakeVenue::succeeding(Decimal::ZERO);
+    execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::from(100)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let fak = load_latest_attempt(&db, id).await.unwrap().unwrap();
+    let mut gtd: serde_json::Value = serde_json::to_value(&fak.envelope).unwrap();
+    gtd["order_type"] = "GTD".into();
+    gtd["post_only"] = true.into();
+    gtd["expected_taker_order_id"] = "synthetic-gtd-live".into();
+    gtd["expires_at"] = (Utc::now() + chrono::Duration::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        .into();
+    let gtd_attempt: i64 = sqlx::query_scalar(
+        "INSERT INTO order_attempts(intent_id,attempt_number,envelope_json,status,requested_qty,submission_started_at,venue_order_id) \
+         VALUES(?,2,?,'accepted','5',strftime('%Y-%m-%dT%H:%M:%fZ','now'),'synthetic-gtd-live') RETURNING id",
+    )
+    .bind(id)
+    .bind(gtd.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE copy_intents SET status='in_progress' WHERE id=?")
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    feed::schedule_repair(&db, 1).await.unwrap();
+    sqlx::query("UPDATE user_feedback_rechecks SET next_check_ms=? WHERE attempt_id=?")
+        .bind(i64::MAX)
+        .bind(gtd_attempt)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    (db, id, fak.id, gtd_attempt)
+}
+
+#[tokio::test]
+async fn terminal_recheck_does_not_hold_intent_ownership_across_rest_query() {
+    use crate::copytrading::user_feedback as feed;
+    let (db, id, fak_attempt, _) = superseded_fak_with_live_gtd_fixture().await;
+    let registry = std::sync::Arc::new(crate::copytrading::registry::ExecutionRegistry::new());
+    let venue = GatedEnvelopeVenue::new(None);
+    let repair = feed::repair_one(&db, 1, &registry, &venue);
+    tokio::pin!(repair);
+    tokio::select! {
+        result = &mut repair => panic!("repair finished before REST released: {result:?}"),
+        _ = venue.entered.notified() => {}
+    }
+    // Live GTD poll/reprice on the same intent must be able to claim ownership
+    // while the superseded FAK's REST recheck is in flight.
+    let live_owner = registry
+        .try_claim_intent(id)
+        .expect("superseded terminal recheck must not hold IntentOwner during REST lookup");
+    venue.release.notify_one();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut repair)
+            .await
+            .expect("clean terminal recheck must finish without waiting for IntentOwner")
+            .unwrap()
+    );
+    drop(live_owner);
+    let pending: bool = sqlx::query_scalar(
+        "SELECT generation>checked_generation FROM user_feedback_rechecks WHERE attempt_id=?",
+    )
+    .bind(fak_attempt)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(!pending, "clean recheck must advance checked_generation");
+    let cases: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(cases, 0);
+}
+
+#[tokio::test]
+async fn terminal_recheck_conflict_waits_for_intent_ownership_and_retries_without_dropping() {
+    use crate::copytrading::user_feedback as feed;
+    let (db, id, fak_attempt, _) = superseded_fak_with_live_gtd_fixture().await;
+    let registry = std::sync::Arc::new(crate::copytrading::registry::ExecutionRegistry::new());
+    let conflict = OrderReceipt::from_fak_buy_shares(
+        Decimal::from(5),
+        Decimal::from(5),
+        Decimal::from(2),
+    )
+    .unwrap();
+    let venue = GatedEnvelopeVenue::new(Some(conflict));
+    let repair = feed::repair_one(&db, 1, &registry, &venue);
+    tokio::pin!(repair);
+    tokio::select! {
+        result = &mut repair => panic!("repair finished before REST released: {result:?}"),
+        _ = venue.entered.notified() => {}
+    }
+    let live_owner = registry
+        .try_claim_intent(id)
+        .expect("live attempt must be able to claim ownership during REST lookup");
+    venue.release.notify_one();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut repair)
+            .await
+            .expect("conflict deferral must not block waiting for live owner")
+            .unwrap()
+    );
+    // Deferred because live_owner held the intent: contradiction must remain pending.
+    let pending: bool = sqlx::query_scalar(
+        "SELECT generation>checked_generation FROM user_feedback_rechecks WHERE attempt_id=?",
+    )
+    .bind(fak_attempt)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(pending, "deferred conflict must keep recheck generation pending");
+    let cases: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(cases, 0, "must not write reconciliation case without IntentOwner");
+
+    // Once the live owner finishes, the retry records the superseded-attempt case.
+    drop(live_owner);
+    sqlx::query("UPDATE user_feedback_rechecks SET next_check_ms=0 WHERE attempt_id=?")
+        .bind(fak_attempt)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let retry = feed::repair_one(&db, 1, &registry, &venue);
+    tokio::pin!(retry);
+    tokio::select! {
+        result = &mut retry => panic!("retry finished before REST released: {result:?}"),
+        _ = venue.entered.notified() => {}
+    }
+    venue.release.notify_one();
+    assert!(retry.await.unwrap());
+    let case_attempt: i64 = sqlx::query_scalar(
+        "SELECT order_attempt_id FROM reconciliation_cases WHERE intent_id=? AND resolved_at IS NULL",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(case_attempt, fak_attempt);
+    let intent_status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id=?")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(intent_status, "in_progress");
+    let pending_after: bool = sqlx::query_scalar(
+        "SELECT generation>checked_generation FROM user_feedback_rechecks WHERE attempt_id=?",
+    )
+    .bind(fak_attempt)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(!pending_after);
+}
+
+#[tokio::test]
+async fn repair_one_acknowledges_generation_when_fak_ws_terminal_closes_locally() {
+    use crate::copytrading::user_feedback as feed;
+    let (db, _id, attempt, venue) = pending_match_fixture().await;
+    ws_events(&db, attempt, "2", true).await;
+    feed::apply_pending(&db, 1).await.unwrap();
+    let registry = std::sync::Arc::new(crate::copytrading::registry::ExecutionRegistry::new());
+    assert!(feed::repair_one(&db, 1, &registry, &venue).await.unwrap());
+    let status: String = sqlx::query_scalar("SELECT status FROM order_attempts WHERE id=?")
+        .bind(attempt)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "finalized");
+    let pending: bool = sqlx::query_scalar(
+        "SELECT generation>checked_generation FROM user_feedback_rechecks WHERE attempt_id=?",
+    )
+    .bind(attempt)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(
+        !pending,
+        "local WS-terminal close in repair_one must acknowledge the recheck generation"
+    );
+}
