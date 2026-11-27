@@ -10,7 +10,7 @@ pub(crate) mod post_only_repricing;
 
 use crate::copytrading::book_observation::{observe_book, BookObservation};
 use chrono::{DateTime, Utc};
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{collections::HashSet, future::Future, pin::Pin, sync::Arc};
 
 use crate::copytrading::gate::SupervisorGate;
 
@@ -205,6 +205,7 @@ pub trait EnvelopeFactory {
     fn warm_metadata<'a>(
         &'a self,
         _token_id: &'a str,
+        _condition_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
     }
@@ -436,8 +437,10 @@ pub async fn list_runnable_intents_by_phase(
     let all_polls: Vec<i64> = candidates.iter().map(|row| row.0).collect();
     let blocked = super::execution_dependencies::blocked_for_account(pool, account_id)
         .await.map_err(ExecuteError::Database)?;
+    let poll_ids: HashSet<i64> = all_polls.iter().copied().collect();
+    let blocked_ids: HashSet<i64> = blocked.into_iter().collect();
     let work = list_runnable_intents(pool, account_id).await?.into_iter()
-        .filter(|id| !all_polls.contains(id) && !blocked.contains(id)).collect();
+        .filter(|id| !poll_ids.contains(id) && !blocked_ids.contains(id)).collect();
     let now = Utc::now();
     let polls = candidates
         .into_iter()
@@ -449,16 +452,11 @@ pub async fn list_runnable_intents_by_phase(
     Ok((polls, work))
 }
 
-pub async fn list_runnable_intents(
-    pool: &SqlitePool,
-    account_id: i64,
-) -> Result<Vec<i64>, OrchestrateError> {
-    super::market_slots::refresh_waiters(pool, account_id)
-        .await
-        .map_err(ExecuteError::Database)?;
-    sqlx::query_scalar(
-        "SELECT ci.id FROM copy_intents ci \
-         WHERE ci.account_id = ? AND ci.status IN ('pending', 'in_progress') AND NOT EXISTS(SELECT 1 FROM market_entry_waits w WHERE w.intent_id=ci.id) \
+/// `+ci.account_id` keeps SQLite on copy_intents_status (live rows only)
+/// instead of the account-prefixed index, which walks the full history on
+/// every scheduler round.
+pub(crate) const RUNNABLE_INTENTS_SQL: &str = "SELECT ci.id FROM copy_intents ci \
+         WHERE +ci.account_id = ? AND ci.status IN ('pending', 'in_progress') AND NOT EXISTS(SELECT 1 FROM market_entry_waits w WHERE w.intent_id=ci.id) \
            AND NOT EXISTS ( \
                SELECT 1 FROM copy_intents blocked \
                WHERE blocked.account_id = ci.account_id \
@@ -477,12 +475,20 @@ pub async fn list_runnable_intents(
          -- during a burst. Null is last for legacy/corrupt rows; normal
          -- planned intents always carry a durable deadline.
          ORDER BY CASE WHEN ci.decision_deadline_at IS NULL THEN 1 ELSE 0 END, \
-                  ci.decision_deadline_at ASC, ci.id ASC",
-    )
-    .bind(account_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))
+                  ci.decision_deadline_at ASC, ci.id ASC";
+
+pub async fn list_runnable_intents(
+    pool: &SqlitePool,
+    account_id: i64,
+) -> Result<Vec<i64>, OrchestrateError> {
+    super::market_slots::refresh_waiters(pool, account_id)
+        .await
+        .map_err(ExecuteError::Database)?;
+    sqlx::query_scalar(RUNNABLE_INTENTS_SQL)
+        .bind(account_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))
 }
 
 /// Poll only an existing accepted GTD: a stale selection cannot enter the
@@ -1061,7 +1067,7 @@ where
                 let _span = super::timing::span(super::timing::Stage::MetadataWarm);
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_millis(500),
-                    envelopes.warm_metadata(&claimed.token_id),
+                    envelopes.warm_metadata(&claimed.token_id, &claimed.condition_id),
                 ).await;
             }
         },
@@ -1807,6 +1813,9 @@ where
     submit_prepared(pool, execution, marker, claimed.intent_id, attempt, now).await
 }
 
+/// Rejection reason when a FAK-to-GTD fallback has no fresh best ask.
+pub(crate) const FALLBACK_NEEDS_FRESH_ASK: &str = "post-only GTD fallback needs a fresh best ask";
+
 async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>(
     pool: &SqlitePool, balance_reader: &B, envelopes: &F, claimed: &ClaimedIntent,
     now: DateTime<Utc>, book: Option<Result<BookObservation, String>>,
@@ -1890,15 +1899,26 @@ async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>
     let original_limit = original_limit.parse::<Decimal>()
         .map_err(|_| ExecuteError::InvalidDecimal("original FAK price"))?;
     let price_cap = floor_to_valid_maker_price(original_limit, market.tick_size, target_qty)?;
+    // EXEC-26 (owner, 2026-11-25): the fallback is priced from a fresh best
+    // ask, never from the original FAK limit alone. A prefetched book older
+    // than the post-only freshness bound is read again; no fresh ask means
+    // no GTD rather than resting at a stale price.
+    let fresh = |book: &BookObservation| {
+        let age = Utc::now() - book.fetched_at;
+        age >= chrono::Duration::zero() && age <= chrono::Duration::seconds(2)
+    };
     let book = match book {
-        Some(book) => book,
-        None => {
+        Some(Ok(book)) if fresh(&book) => Ok(book),
+        _ => {
             let _span = super::timing::span(super::timing::Stage::FallbackBookWait);
             envelopes.fetch_best_ask_for_maker_only(&claimed.token_id, claimed.leader_price).await
         },
     };
-    let maker_price = book.ok().and_then(|book| book.best_ask)
-        .map_or(price_cap, |ask| price_cap.min(ask - market.tick_size));
+    let Some(ask) = book.ok().filter(|book| fresh(book)).and_then(|book| book.best_ask) else {
+        reject_pre_submit_intent(pool, claimed.intent_id, FALLBACK_NEEDS_FRESH_ASK).await?;
+        return Ok(OrchestrateOutcome::Rejected);
+    };
+    let maker_price = price_cap.min(ask - market.tick_size);
     let maker_price = (maker_price / market.tick_size).floor() * market.tick_size;
     if maker_price <= Decimal::ZERO {
         reject_pre_submit_intent(pool, claimed.intent_id, "no positive tick-aligned maker price below the best ask").await?;
@@ -3034,8 +3054,9 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
     fn warm_metadata<'a>(
         &'a self,
         token_id: &'a str,
+        condition_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-        Box::pin(async move { self.warm_token_metadata(token_id).await })
+        Box::pin(async move { self.warm_token_metadata(token_id, Some(condition_id)).await })
     }
 
     fn prepare(

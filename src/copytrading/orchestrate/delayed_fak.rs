@@ -73,10 +73,15 @@ pub(crate) async fn fetch<E: CopyExecution>(
             observation: Ok(Some(receipt)),
         }));
     }
+    // EXEC-26: an authenticated CANCELLATION with no trade lets the complete
+    // history decide a zero seconds after it, not 30 minutes after submit.
+    let zero_from = super::super::user_feedback::fak_cancellation_zero_from(pool, attempt.id)
+        .await
+        .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?;
     let observation = match submitted {
         Some(started) if started <= now => tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            execution.recover_delayed_fak(&attempt.envelope, started, now),
+            execution.recover_delayed_fak(&attempt.envelope, started, now, zero_from),
         )
         .await
         .unwrap_or_else(|_| Err("delayed FAK query timed out".into())),
