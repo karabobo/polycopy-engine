@@ -8,8 +8,8 @@
 //! explicitly opts in via environment variables — see that file's doc
 //! comment for the exact gate.
 //!
-//! Credential handling mirrors `ghost_run.rs` (same environment variable
-//! names, same derive-only-by-default policy, same "never `Debug`, never
+//! Credential handling mirrors the retired GHOST verifier (same environment
+//! variable names, same derive-only-by-default policy, same "never `Debug`, never
 //! logged" discipline for secrets) but is kept as a separate copy rather than
 //! a shared refactor, so this new, higher-risk code path cannot regress the
 //! already-verified Phase 0 GHOST tool.

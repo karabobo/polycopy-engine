@@ -212,8 +212,7 @@ pub async fn process_message(
 }
 
 /// One entry in the WS connection's lifecycle, for a caller to log in a
-/// greppable, parseable form -- the same `PREFIX: {json}` convention
-/// `ghost_verify`'s `GHOST_RECORD:` already uses. This project keeps no
+/// greppable, parseable form (`PREFIX: {json}`). This project keeps no
 /// durable table for these: they are operational telemetry about the
 /// transport, not a business record like `leader_events`, so a caller that
 /// wants them retained redirects stdout to a log file and parses

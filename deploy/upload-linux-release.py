@@ -10,7 +10,7 @@ import subprocess
 import tarfile
 
 BINS = ('copy_persistent copy_config_apply persistent_control funding_control ops_panel '
-        'copy_run ghost_verify ghost_drift_report canary_probe lock_probe ingest_observe '
+        'canary_probe lock_probe ingest_observe '
         'ingest_latency_report book_sampler').split()
 HOST = 'aliyun-8-220-180-39'
 

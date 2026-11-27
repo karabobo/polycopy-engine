@@ -46,16 +46,6 @@ copy_run = [
     # copy_persistent turns SIGTERM/SIGINT into a graceful runner stop.
     "tokio/signal",
 ]
-# Read-only terminal dashboard. Needs `execute` (which implies `intl_clob`)
-# solely for the same derive-only-authenticated balance read every other
-# operator tool already does (see persistent_control/ghost_verify) -- the
-# binary itself never imports orchestrate/reconcile/execute_intent, but
-# unlike ingest this cannot be architecturally proven at the
-# feature-gate level, since `execute` is on regardless.
-dashboard = [
-    "execute",
-    "dep:ratatui",
-]
 # Chinese operator panel (`ops_panel`): service status/start/stop, journald
 # logs, and the full live configuration with consistency checks. Needs
 # `execute` only to reuse `persistent`'s runtime-config parser so its checks
@@ -72,8 +62,7 @@ ops_panel = [
 # function", and a bin importing a module its features don't enable fails
 # with E0432 — so `cargo check --features dashboard` (or any combo not
 # including that bin's needs) could not build at all. Each entry mirrors
-# the cfg gate on that binary's main (copy_run's main is gated `execute`
-# but it also imports copytrading::ingest, hence the full copy_run set).
+# the cfg gate on that binary's main.
 [[bin]]
 name = "book_sampler"
 path = "src/bin/book_sampler.rs"
@@ -90,29 +79,9 @@ path = "src/bin/copy_config_apply.rs"
 required-features = ["execute"]
 
 [[bin]]
-name = "copy_dashboard"
-path = "src/bin/copy_dashboard.rs"
-required-features = ["dashboard"]
-
-[[bin]]
 name = "copy_persistent"
 path = "src/bin/copy_persistent.rs"
 required-features = ["copy_run"]
-
-[[bin]]
-name = "copy_run"
-path = "src/bin/copy_run.rs"
-required-features = ["copy_run"]
-
-[[bin]]
-name = "ghost_drift_report"
-path = "src/bin/ghost_drift_report.rs"
-required-features = ["intl_clob"]
-
-[[bin]]
-name = "ghost_verify"
-path = "src/bin/ghost_verify.rs"
-required-features = ["intl_clob"]
 
 [[bin]]
 name = "ingest_latency_report"
