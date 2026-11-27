@@ -1918,12 +1918,10 @@ pub async fn open_reconciliation_case(
         .map_err(|error| ExecuteError::Database(error.to_string()))
 }
 
-pub async fn cancel_expired_intent(pool: &SqlitePool, intent_id: i64) -> Result<(), ExecuteError> {
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|error| ExecuteError::Database(error.to_string()))?;
-
+pub(crate) async fn cancel_expired_intent_with_conn(
+    conn: &mut sqlx::SqliteConnection,
+    intent_id: i64,
+) -> Result<(), ExecuteError> {
     // A prepared attempt without the durable submit marker has not crossed
     // the order-submission boundary, so expiry may close it safely. Attempts
     // marked submitting or later remain for reconciliation.
@@ -1934,29 +1932,38 @@ pub async fn cancel_expired_intent(pool: &SqlitePool, intent_id: i64) -> Result<
          WHERE intent_id = ? AND status = 'prepared' AND submission_started_at IS NULL",
     )
     .bind(intent_id)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
 
     sqlx::query(
         "UPDATE copy_intents SET status = 'cancelled', rejection_reason = 'decision deadline expired', \
-         reserved_qty = '0', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+         reserved_qty = '0', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+         WHERE id = ? AND status IN ('pending', 'in_progress')",
     )
     .bind(intent_id)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
 
     // Only prepared-and-never-submitted attempts were rejected above. The
     // funding helper retains any responsibility that could have crossed the
     // boundary. Release and cancellation must roll back together.
-    super::shared_funding::release_unsent_with_conn(&mut tx, intent_id)
+    super::shared_funding::release_unsent_with_conn(conn, intent_id)
         .await
         .map_err(ExecuteError::Database)?;
-    super::market_slots::release_if_unused(&mut tx, intent_id)
+    super::market_slots::release_if_unused(conn, intent_id)
         .await
         .map_err(ExecuteError::Database)?;
+    Ok(())
+}
 
+pub async fn cancel_expired_intent(pool: &SqlitePool, intent_id: i64) -> Result<(), ExecuteError> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    cancel_expired_intent_with_conn(&mut tx, intent_id).await?;
     tx.commit()
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))

@@ -308,6 +308,22 @@ reservation released on the strength of a local failure. A stop request ends
 the loop without losing queued work. A panicked worker is surfaced as a
 latch, never as a clean round.
 
+### Process signals (OPS-05)
+
+`copy_persistent` turns SIGTERM (`systemctl stop`/`restart`) and SIGINT into
+`RunnerStopHandle::request_stop`: the gate closes, an idle loop wakes at once,
+and in-flight work finishes within `finalization_deadline` (30 s). A clean
+drain exits 0. A submit still parked at the deadline exits with
+`FinalizationDeadline` and stays `submitting`, so the next start queries the
+venue instead of resending. An external stop starts that same bounded clock as
+a fuse; before OPS-05 it did not, and a parked submit could hold a stop until
+systemd killed the process. A signal before the runner starts (for example
+during the paused warmup) abandons startup and exits 0: no order work has been
+admitted, and dropping the startup future rolls back any open transaction.
+Repeated signals are only logged. The unit sets `TimeoutStopSec=60s`, above
+the deadline, so systemd's SIGKILL is a last resort rather than the normal
+stop path.
+
 ## Testing
 
 `tests/concurrent_execution.rs` drives production code through an in-process
@@ -354,7 +370,10 @@ guards the ledger invariant rather than a driver bug.
 
 * **A real process kill and restart.** The crash-left tests build the state a
   kill would leave and assert the recovery contract, but they do not kill a
-  real process. That remains open.
+  real process. That remains open. `tests/paused_startup_process.rs` sends a
+  real SIGTERM only during the paused warmup; SIGTERM with live in-flight work
+  is covered in-process by
+  `external_stop_request_with_a_parked_submit_is_bounded_by_the_finalization_deadline`.
 * **Production latency.** Nothing here can claim a production P95. The load
   numbers are a deterministic scheduling comparison under a simulated venue,
   and real improvement has to be observed after release.
