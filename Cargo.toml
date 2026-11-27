@@ -69,11 +69,6 @@ path = "src/bin/book_sampler.rs"
 required-features = ["execute"]
 
 [[bin]]
-name = "canary_probe"
-path = "src/bin/canary_probe.rs"
-required-features = ["intl_clob"]
-
-[[bin]]
 name = "copy_config_apply"
 path = "src/bin/copy_config_apply.rs"
 required-features = ["execute"]
@@ -123,9 +118,8 @@ required-features = ["execute"]
 alloy = { version = "1.6.3", default-features = false, features = ["dyn-abi", "sol-types"], optional = true }
 arc-swap = { version = "1", optional = true }
 async-trait = { version = "0.1", optional = true }
-# Needed by both intl_clob (canary_probe's timestamps) and ingest
-# (normalize.rs's occurred_at formatting), so not optional -- see the same
-# reasoning already applied to serde below.
+# Needed by both intl_clob (timestamps) and ingest (normalize.rs's
+# occurred_at formatting), so not optional.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 fs2 = "0.4.3"
 futures-util = { version = "0.3", default-features = false, optional = true }
@@ -145,8 +139,8 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 # Version and backend (aws-lc-rs) pinned to match what tokio-tungstenite
 # already resolves transitively, so this doesn't pull in a second backend.
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "logging", "std", "tls12"], optional = true }
-# canary.rs (unconditionally compiled) needs these regardless of which
-# venue/storage feature is enabled, so they are not optional.
+# Used across venue, storage and configuration code regardless of which
+# feature is enabled, so they are not optional.
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sqlx = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio", "macros", "migrate"], optional = true }

@@ -64,7 +64,7 @@ use crate::{
 };
 
 /// Operator-facing live-run guard. Only the exact value `yes` enables venue
-/// writes, matching the canary probe.
+/// writes.
 pub fn live_execute_enabled(value: Option<&str>) -> bool {
     value == Some("yes")
 }

@@ -132,6 +132,7 @@ mod live {
     }
 
     async fn run(stop_slot: StopSlot) -> Result<(), RunnerError> {
+        eprintln!("copy_persistent build commit {}", polycopy_engine::BUILD_GIT_COMMIT);
         let db_path = env::var(DB_PATH_ENV).map_err(|_| {
             RunnerError::Persistent(PersistentError::Config(
                 "missing POLYCOPY_DB_PATH".to_owned(),

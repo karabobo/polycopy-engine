@@ -1,10 +1,10 @@
 # Phase 0.5 CLOB submission-safety canary
 
-Status: **optional CLOB submission diagnostic.** Historical records document
-the then-built envelope, duplicate, lookup, and receipt behavior; current
-construction provenance is retained with each server-side canary artifact.
-Neither historical nor current canary evidence is a prerequisite for starting
-persistent execution.
+Status: **historical record; the `canary_probe` tool was retired in EXEC-02
+(2026-11-27).** The records document the then-built envelope, duplicate,
+lookup, and receipt behavior and remain evidence for that construction version.
+They are not a prerequisite for starting persistent execution. The probe's
+source is in Git history before the EXEC-02 removal.
 
 This report documents the CLOB behavior relevant to recovery design. A
 `submitting` or `uncertain` attempt still follows the query-first,
@@ -15,9 +15,9 @@ bodies, or unredacted wallet addresses here. Put any raw operational material
 under the ignored `canary-artifacts/` directory and retain it only according to
 the operational security policy.
 
-The command is `cargo run --locked --features intl_clob --bin canary_probe`;
-see `@README.md` — “Phase 0.5 canary probe (dry run by default)” for its full environment
-variable list. It is a dry run — it builds and signs but never submits —
+The command was `cargo run --locked --features intl_clob --bin canary_probe`;
+its full environment variable list was in the README before EXEC-02 removed
+the tool. It was a dry run — it builds and signs but never submits —
 unless `POLYCOPY_CANARY_CONFIRM_SUBMIT=yes` is set by the operator in their
 own shell. Nothing else can set that variable. Set
 `POLYCOPY_CANARY_CONFIRM_DUPLICATE=yes` in the same run to also submit a

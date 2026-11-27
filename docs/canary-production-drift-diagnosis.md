@@ -1,8 +1,8 @@
 # Canary/production BUY-path drift diagnosis
 
-Status: **B and C mitigations implemented.** Canary provenance remains useful
-optional diagnostic evidence for the current BUY construction path; it is not
-a persistent-execution startup requirement. This document preserves the
+Status: **historical; the canary tool was retired in EXEC-02 (2026-11-27).**
+The B and C mitigations were implemented while it existed; it was never a
+persistent-execution startup requirement. This document preserves the
 diagnosis that motivated the change. Full construction-path unification remains
 a separate design decision.
 
@@ -91,8 +91,8 @@ the BUY-construction rewrite has settled.
 
 Building a friendlier wrapper around `canary_probe` (streamlining the
 env-var setup / dry-run / confirm-submit / confirm-duplicate sequence,
-see `@src/bin/canary_probe.rs` and `@src/canary_run.rs` for the
-current environment-variable interface) is good,
+see the retired `src/bin/canary_probe.rs` and `src/canary_run.rs` in Git
+history for that environment-variable interface) would have been good,
 worthwhile tooling work and doesn't touch signing/submission logic at all. It
 must continue to preserve the independent construction contract, provenance
 record, and explicit human submission gate described in `@docs/canary-production-drift-diagnosis.md` — “Resolution and remaining option”.

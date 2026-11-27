@@ -51,8 +51,7 @@ pub enum Side {
 /// models the venue contract rather than a policy decision: an ordinary
 /// marketable BUY is maker-side USDC, while a fixed-share BUY pins the taker
 /// outcome-share amount. SELLs are maker-side outcome-token shares.
-/// Canary and production keep independent SDK construction code, but must
-/// agree on this value before either signs an order.
+/// Production construction must agree on this value before it signs an order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClobOrderAmount {
     BuyMakerUsdc(Decimal),
