@@ -148,6 +148,7 @@ impl EnvelopeFactory for Venue {
     fn warm_metadata<'a>(
         &'a self,
         token: &'a str,
+        _condition: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             self.warm(token).await;

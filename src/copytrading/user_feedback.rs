@@ -382,40 +382,32 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
     // entry cannot remain the oldest due entry after an error.
     acknowledge(pool, attempt, generation, false).await?;
     super::timing::instrument(pool, intent, async {
-        let Some(mut owner) = registry.try_claim_intent(intent) else {
-            acknowledge(pool, attempt, generation, false).await?;
-            return Ok(true);
-        };
         let envelope: PreparedOrderEnvelope =
             serde_json::from_str(&raw).map_err(|_| "invalid repair envelope")?;
-        if status != "accepted" || intent_status != "in_progress" {
+        if matches!(status.as_str(), "finalized" | "rejected" | "error") {
             // Existing recovery owns uncertain submissions. Compare late feedback
             // against terminal accounting so a contradiction remains actionable.
-            if matches!(status.as_str(), "finalized" | "rejected" | "error") {
-                // Also compare REST when the socket missed every message. None
-                // and query errors are not zero-fill evidence; periodic repair
-                // revisits these terminal attempts within the lookback window.
-                crate::venue::telemetry::checkpoint("user_feedback_query_start");
-                let lookup = async {
-                    if envelope.order_type == "GTD" {
-                        venue
-                            .order_for_receipt(&crate::venue::types::OrderId(
-                                envelope.expected_taker_order_id.clone(),
-                            ))
-                            .await
-                            .map(|state| (Some(state.size_matched), Some(state)))
-                    } else {
-                        venue.query_prepared_envelope(&envelope).await.map(|receipt| {
-                            (receipt.map(|receipt| receipt.filled_qty()), None)
-                        })
-                    }
-                };
-                let remote = tokio::time::timeout(Duration::from_secs(5), lookup).await;
-                crate::venue::telemetry::checkpoint("user_feedback_query_return");
-                let token_guard = registry.token_guard(account, &token);
-                let _token = token_guard.lock().await;
-                let market_guard = registry.market_guard(account, leader, &condition);
-                let _market = market_guard.lock().await;
+            // Do not hold IntentOwner across the network lookup: a superseded
+            // terminal FAK recheck must not block polling or repricing of a
+            // newer live attempt on the same intent.
+            crate::venue::telemetry::checkpoint("user_feedback_query_start");
+            let lookup = async {
+                if envelope.order_type == "GTD" {
+                    venue
+                        .order_for_receipt(&crate::venue::types::OrderId(
+                            envelope.expected_taker_order_id.clone(),
+                        ))
+                        .await
+                        .map(|state| (Some(state.size_matched), Some(state)))
+                } else {
+                    venue.query_prepared_envelope(&envelope).await.map(|receipt| {
+                        (receipt.map(|receipt| receipt.filled_qty()), None)
+                    })
+                }
+            };
+            let remote = tokio::time::timeout(Duration::from_secs(5), lookup).await;
+            crate::venue::telemetry::checkpoint("user_feedback_query_return");
+            let check_terminal_conflict = || async {
                 let mut tx = pool.begin().await.map_err(db_err)?;
                 let accounted: String = sqlx::query_scalar(
                     "SELECT accounted_filled_qty FROM order_attempts WHERE id=?",
@@ -429,24 +421,37 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
                     .map_err(|_| "invalid accounted quantity")?;
                 let mut remote_conflict = false;
                 let mut exact_gtd = None;
-                if let Ok(Ok((matched, order))) = remote {
+                if let Ok(Ok((matched, order))) = &remote {
                     remote_conflict = matched.is_some_and(|qty| qty > accounted);
                     if let Some(state) = order {
                         use crate::venue::types::GtdSettlement;
                         remote_conflict |= state.order_id.0 != envelope.expected_taker_order_id
                             || state.gtd_settlement == GtdSettlement::Failed;
                         if state.gtd_settlement.is_confirmed() {
-                            exact_gtd = Some(state.gtd_settlement);
+                            exact_gtd = Some(&state.gtd_settlement);
                         }
                     }
                 }
                 let check = if let Some(settlement) = exact_gtd {
-                    verify_gtd_members(&mut tx, attempt, accounted, &settlement).await
+                    verify_gtd_members(&mut tx, attempt, accounted, settlement).await
                 } else {
                     verify_settled_quantity(&mut tx, attempt, accounted, true).await
                 };
                 tx.rollback().await.map_err(db_err)?;
-                if remote_conflict || !matches!(check, Ok(true)) {
+                Ok::<bool, String>(remote_conflict || !matches!(check, Ok(true)))
+            };
+            if check_terminal_conflict().await? {
+                // Acquire locks in total order (IntentOwner -> Token -> Market)
+                // only when a contradiction actually needs to be persisted.
+                let Some(mut owner) = registry.try_claim_intent(intent) else {
+                    acknowledge(pool, attempt, generation, false).await?;
+                    return Ok(true);
+                };
+                let token_guard = registry.token_guard(account, &token);
+                let _token = token_guard.lock().await;
+                let market_guard = registry.market_guard(account, leader, &condition);
+                let _market = market_guard.lock().await;
+                if check_terminal_conflict().await? {
                     // A late contradiction on a superseded attempt must not
                     // strand the intent's newer live attempt (for example a
                     // GTD continuation after a zero-fill FAK): record the
@@ -490,6 +495,16 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
             acknowledge(pool, attempt, generation, true).await?;
             return Ok(true);
         }
+        let Some(mut owner) = registry.try_claim_intent(intent) else {
+            acknowledge(pool, attempt, generation, false).await?;
+            return Ok(true);
+        };
+        if status != "accepted" || intent_status != "in_progress" {
+            // Existing recovery owns uncertain/submitting attempts; nothing to
+            // repair here once the attempt is not active.
+            acknowledge(pool, attempt, generation, true).await?;
+            return Ok(true);
+        }
         let latest: i64 = sqlx::query_scalar(
             "SELECT id FROM order_attempts WHERE intent_id=? ORDER BY attempt_number DESC LIMIT 1",
         )
@@ -502,8 +517,10 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
             return Ok(true);
         }
         account_confirmed_owned(pool, intent, registry).await?;
-        if confirmed::account_fak_terminal_owned(pool,intent,registry).await? {
-            owner.committed(); return Ok(true);
+        if confirmed::account_fak_terminal_owned(pool, intent, registry).await? {
+            acknowledge(pool, attempt, generation, true).await?;
+            owner.committed();
+            return Ok(true);
         }
         enum Observation {
             Fak(Option<crate::venue::OrderReceipt>),
@@ -638,8 +655,14 @@ pub fn start(
         let mut repairs = tokio::task::JoinSet::new();
         loop {
             while let Some(result) = repairs.try_join_next() {
-                if !matches!(result, Ok(Ok(_))) {
-                    eprintln!("user_feedback: repair deferred");
+                match result {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        eprintln!("user_feedback: repair deferred: {error}");
+                    }
+                    Err(error) => {
+                        eprintln!("user_feedback: repair task failed: {error}");
+                    }
                 }
             }
             let run = async {
@@ -671,8 +694,8 @@ pub fn start(
                 }
                 Ok::<(), String>(())
             };
-            if run.await.is_err() {
-                eprintln!("user_feedback: durable repair deferred");
+            if let Err(error) = run.await {
+                eprintln!("user_feedback: durable repair deferred: {error}");
             }
             tokio::select! {_=notify.notified()=>{},_=tokio::time::sleep(Duration::from_millis(250))=>{}}
         }
@@ -682,7 +705,8 @@ pub fn start(
 
 mod confirmed;
 pub(crate) use confirmed::{
-    account_confirmed_owned, apply_confirmed, fak_history_terminal, fak_ws_terminal, gtd_ws_terminal,
+    account_confirmed_owned, apply_confirmed, fak_cancellation_zero_from, fak_history_terminal,
+    fak_ws_terminal, gtd_ws_terminal,
 };
 
 #[cfg(test)]

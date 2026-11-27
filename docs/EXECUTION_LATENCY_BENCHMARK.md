@@ -30,6 +30,27 @@
 
 每个 token 内原有元数据请求仍可并行，因此“4”是预热任务上限，不是全局 HTTP 连接上限。窗口发现仍沿用独立的有界扫描。SDK 克隆共享同一客户端；新增回环测试证实连续的未缓存读取可复用一条 keep-alive 连接，原有测试继续证明预热后的真实 SDK 签名不再发元数据请求。回环结果不证明生产连接一定复用。
 
+执行路径的预热（定量期间并行、最多等 500 ms）带上 Leader 事件中的 `condition_id`（PERF-10）。代币冷时先发一次 `/clob-markets/{condition}`：SDK 用它同时填充该市场所有代币的 tick、neg-risk 和 fee 缓存，随后的逐项查询全部命中缓存。没有这一提示时，SDK 取 fee 要先查 `/markets-by-token` 再查 `/clob-markets`，两次串行。`condition_id` 只是提示：读取失败或该市场不含此代币时，仍按原逐项查询补齐；代币已有 tick 缓存时不发任何请求。摄取预热通道目前仍只传代币。
+
+## 生产自然样本（2026-11-26）
+
+8.220.180.39 只读汇总 journal 中 13 笔 BUY 的 `timing`、`stage_timing` 和 `venue_timing` 行（账本 2026-11-25 起，journal 自 11-26 02:20 起），样本很小，分位数只作方向判断：
+
+| 字段 | p50 | p95 | 最大 |
+| --- | ---: | ---: | ---: |
+| `submit_rtt_first`（ms） | 508 | 1135 | 2497 |
+| `sdk_submit`（含后备 GTD，18 次，ms） | 432 | 1940 | 2498 |
+| 定量阶段 `sizing`（ms） | 2 | 435 | 446 |
+| 冷代币 `metadata_fee_exponent`（ms） | 0 | 438 | 450 |
+| `ready_wait`（ms） | 0 | 529 | 1350 |
+| `balance`、`book`、`build`、`sign`、`negrisk`（ms） | 0 | 0 | 0 |
+
+- 提交耗时几乎全在等待响应头（`http_headers_us`）。从服务器请求 `https://clob.polymarket.com/time`：TCP 约 2 ms、TLS 约 26 ms，复用连接时首字节仍约 200 ms，即每次 CLOB 请求的固定往返约 200 ms，其余为交易所处理时间。
+- 现金缓存已生效，`balance` 为 0。
+- `ready_wait` 高的两笔与前一笔是同一 `(account_id, token_id)`，是按代币串行的结果；有界并发（`max_inflight_orders`）不会缩短这类等待。
+- FAK 零成交转 GTD 时另有 `gtd_market_fetch` 约 200 ms 与 `cold_tick` 约 210 ms。
+- 样本中没有意图使用 `market_close` 到期模式，Gamma 收盘时间查询未出现。
+
 ## 复现
 
 需要已有 Rust 工具链和锁定依赖。回环测试使用 `NO_PROXY` 排除本机代理，避免把本地测试请求转发给代理；不修改系统代理设置。
