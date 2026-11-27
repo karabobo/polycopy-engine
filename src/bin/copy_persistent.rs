@@ -1,7 +1,6 @@
 //! Persistent live copy-execution runner.
 //!
-//! This is intentionally separate from bounded `copy_run`. It enforces an
-//! account-level fuse and a durable rolling budget before each submit.
+//! It enforces an account-level fuse and a durable rolling budget before each submit.
 //!
 //! The scheduling loop itself lives in
 //! [`polycopy_engine::copytrading::runner`], not here. What stays in this
@@ -21,7 +20,10 @@ mod live {
                 spawn_supervised_ingest_with_prefetch, AddressResolver, IngestSupervisor,
             },
             gate::SupervisorGate,
-            runner::{RoundReport, Runner, RunnerError, RunnerEvent, RunnerSettings, RunnerWakeup},
+            runner::{
+                RoundReport, Runner, RunnerError, RunnerEvent, RunnerSettings, RunnerStopHandle,
+                RunnerWakeup,
+            },
             verify_schedule_compatible_with_pending_work, PersistentError, PersistentRuntimeConfig,
             OwnedPersistentSubmitMarker,
         },
@@ -77,7 +79,59 @@ mod live {
         }
     }
 
-    pub async fn run() -> Result<(), RunnerError> {
+    /// Set once the runner is about to take over. Before that no order work
+    /// has been admitted, so a signal simply abandons startup.
+    #[derive(Clone, Default)]
+    struct StopSlot(Arc<std::sync::OnceLock<RunnerStopHandle>>);
+
+    /// Process entry point: [`run`] raced against SIGTERM/SIGINT.
+    ///
+    /// `systemctl stop` sends SIGTERM. Without a handler the process died at
+    /// once, so every deploy left in-flight submissions for crash recovery.
+    /// Now the first signal closes admission and the runner drains in-flight
+    /// work within its finalization deadline (a parked submit stays
+    /// `submitting` and is recovered by querying the venue on the next
+    /// start); later signals are only logged. `TimeoutStopSec` in the unit
+    /// stays above that deadline.
+    pub async fn run_until_signal() -> Result<(), RunnerError> {
+        use tokio::signal::unix::{signal, SignalKind};
+        let listen = |kind| {
+            signal(kind).map_err(|error| {
+                RunnerError::Other(format!("cannot install signal handler: {error}"))
+            })
+        };
+        let mut terminate = listen(SignalKind::terminate())?;
+        let mut interrupt = listen(SignalKind::interrupt())?;
+        let slot = StopSlot::default();
+        let run = run(slot.clone());
+        tokio::pin!(run);
+        let name = tokio::select! {
+            result = &mut run => return result,
+            _ = terminate.recv() => "SIGTERM",
+            _ = interrupt.recv() => "SIGINT",
+        };
+        let Some(handle) = slot.0.get() else {
+            // Dropping the startup future rolls back any open transaction
+            // and releases the engine lock; nothing was submitted.
+            eprintln!("received {name} during startup; no order work was admitted, exiting");
+            return Ok(());
+        };
+        eprintln!(
+            "received {name}: admission closed; finishing in-flight work within the \
+             finalization deadline before exit"
+        );
+        handle.request_stop();
+        loop {
+            let name = tokio::select! {
+                result = &mut run => return result,
+                _ = terminate.recv() => "SIGTERM",
+                _ = interrupt.recv() => "SIGINT",
+            };
+            eprintln!("received {name} again; graceful stop already in progress");
+        }
+    }
+
+    async fn run(stop_slot: StopSlot) -> Result<(), RunnerError> {
         let db_path = env::var(DB_PATH_ENV).map_err(|_| {
             RunnerError::Persistent(PersistentError::Config(
                 "missing POLYCOPY_DB_PATH".to_owned(),
@@ -398,6 +452,7 @@ mod live {
             adapter.clone(),
             runner.settings().max_gtd_queries,
         );
+        let _ = stop_slot.0.set(runner.stop_handle());
         runner.run_with_observer(render).await
     }
 
@@ -528,7 +583,7 @@ mod live {
 #[cfg(feature = "copy_run")]
 #[tokio::main]
 async fn main() {
-    if let Err(error) = live::run().await {
+    if let Err(error) = live::run_until_signal().await {
         eprintln!("{error}");
         std::process::exit(error.exit_code());
     }

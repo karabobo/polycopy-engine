@@ -31,10 +31,41 @@ impl Drop for Server {
     }
 }
 
-#[tokio::test]
-async fn real_paused_process_refreshes_without_orders_and_releases_lock_on_stop() {
+struct Fixture {
+    dir: std::path::PathBuf,
+    db: std::path::PathBuf,
+    pool: sqlx::SqlitePool,
+    key: String,
+    host: String,
+    requests: Arc<Mutex<Vec<String>>>,
+    _server: Server,
+    command: Box<dyn Fn(&str) -> Command>,
+}
+
+impl Fixture {
+    fn spawn(&self, log: std::fs::File) -> Process {
+        Process(
+            (self.command)(&self.host)
+                .env("POLYCOPY_CLOB_PRIVATE_KEY", &self.key)
+                .env(
+                    "POLYCOPY_CLOB_L2_API_KEY",
+                    "00000000-0000-0000-0000-000000000001",
+                )
+                .env("POLYCOPY_CLOB_L2_API_SECRET", "c3ludGhldGlj")
+                .env("POLYCOPY_CLOB_L2_API_PASSPHRASE", "synthetic")
+                .stdout(Stdio::null())
+                .stderr(log)
+                .spawn()
+                .unwrap(),
+        )
+    }
+}
+
+/// Synthetic paused account, isolated ledger and loopback CLOB stub.
+async fn paused_fixture(name: &str) -> Fixture {
     let dir = std::env::temp_dir().join(format!(
-        "polycopy-process-warmup-{}-{}",
+        "polycopy-process-{}-{}-{}",
+        name,
         std::process::id(),
         chrono::Utc::now().timestamp_nanos_opt().unwrap()
     ));
@@ -59,11 +90,13 @@ async fn real_paused_process_refreshes_without_orders_and_releases_lock_on_stop(
     sqlx::query("INSERT INTO execution_schedule(id,shard_scheme_version,shard_algorithm,lane_count) VALUES(1,1,'fnv1a64',1)").execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO leader_events(id,leader_id,canonical_event_key,condition_id,token_id,outcome_index,side,size,price,occurred_at,observed_at) VALUES(1,1,'synthetic-process','synthetic-market','900001',0,'BUY','10','0.5','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')").execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO copy_intents(event_id,account_id,leader_id,token_id,side,config_snapshot_json,config_snapshot_hash,shard_scheme_version,lane_count,shard_id,status,decision_deadline_at) VALUES(1,1,1,'900001','BUY','{}','synthetic',1,1,0,'pending','2099-01-01T00:00:00Z')").execute(&pool).await.unwrap();
-    let command = |host: &str| {
+    let command_dir = dir.clone();
+    let command_db = db.clone();
+    let command = move |host: &str| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_copy_persistent"));
         cmd.env_clear()
-            .current_dir(&dir)
-            .env("POLYCOPY_DB_PATH", &db)
+            .current_dir(&command_dir)
+            .env("POLYCOPY_DB_PATH", &command_db)
             .env("POLYCOPY_ENGINE_EXECUTE", "yes")
             .env("POLYCOPY_PERSISTENT_EXECUTE", "yes")
             .env("POLYCOPY_PERSISTENT_ACCOUNT_ID", "1")
@@ -123,22 +156,30 @@ async fn real_paused_process_refreshes_without_orders_and_releases_lock_on_stop(
             stream.write_all(reply.as_bytes()).await.unwrap();
         }
     }));
+    Fixture {
+        dir,
+        db,
+        pool,
+        key,
+        host,
+        requests,
+        _server,
+        command: Box::new(command),
+    }
+}
+
+#[tokio::test]
+async fn real_paused_process_refreshes_without_orders_and_releases_lock_on_stop() {
+    let fixture = paused_fixture("warmup").await;
+    let (dir, db, pool, requests) = (
+        fixture.dir.clone(),
+        fixture.db.clone(),
+        fixture.pool.clone(),
+        fixture.requests.clone(),
+    );
     let log_path = dir.join("engine.log");
     let log = std::fs::File::create(&log_path).unwrap();
-    let mut child = Process(
-        command(&host)
-            .env("POLYCOPY_CLOB_PRIVATE_KEY", key)
-            .env(
-                "POLYCOPY_CLOB_L2_API_KEY",
-                "00000000-0000-0000-0000-000000000001",
-            )
-            .env("POLYCOPY_CLOB_L2_API_SECRET", "c3ludGhldGlj")
-            .env("POLYCOPY_CLOB_L2_API_PASSPHRASE", "synthetic")
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
-            .unwrap(),
-    );
+    let mut child = fixture.spawn(log);
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             assert!(
@@ -210,4 +251,53 @@ async fn real_paused_process_refreshes_without_orders_and_releases_lock_on_stop(
     drop(lock);
     pool.close().await;
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `systemctl stop` sends SIGTERM. The engine must exit cleanly (status 0,
+/// lock released, nothing submitted) rather than die from the signal.
+#[tokio::test]
+async fn real_process_exits_cleanly_on_sigterm() {
+    let fixture = paused_fixture("sigterm").await;
+    let log_path = fixture.dir.join("engine.log");
+    let mut child = fixture.spawn(std::fs::File::create(&log_path).unwrap());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !std::fs::read_to_string(&log_path)
+            .unwrap()
+            .contains("wait for explicit resume")
+        {
+            assert!(child.0.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("engine must reach the paused warmup");
+
+    let sent = Command::new("kill")
+        .args(["-TERM", &child.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let status = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("engine must exit promptly after SIGTERM");
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(status.success(), "exit status {status:?}; log: {log}");
+    assert!(log.contains("received SIGTERM during startup"), "{log}");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM order_attempts")
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    drop(EngineLock::acquire_for_database(&fixture.db).expect("lock released on exit"));
+    fixture.pool.close().await;
+    std::fs::remove_dir_all(&fixture.dir).unwrap();
 }

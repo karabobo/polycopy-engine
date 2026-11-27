@@ -91,10 +91,7 @@ git archive --format=tar "$commit" | "${ssh_args[@]}" "tar -x -C '$release_dir'"
     # the source commit in the binary so each canary artifact is attributable.
     export POLYCOPY_RELEASE_COMMIT='$commit'
     \"\$cargo_bin\" build --release --all-features --locked
-    test -x target/release/ghost_verify
-    test -x target/release/ghost_drift_report
     test -x target/release/canary_probe
-    test -x target/release/copy_run
     test -x target/release/copy_persistent
     test -x target/release/copy_config_apply
     test -x target/release/persistent_control

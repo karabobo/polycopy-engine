@@ -20,7 +20,7 @@
 
 | 路径 | 职责与修改入口 |
 | --- | --- |
-| `src/bin/` | 程序入口；`copy_persistent` 管生命周期，`copy_run` 为有界执行，`persistent_control` 为状态/恢复工具 |
+| `src/bin/` | 程序入口；`copy_persistent` 管生命周期，`persistent_control` 为状态/恢复工具 |
 | `src/copytrading/ingest/` | WS、REST 回填、规范化、来源观测及持久化入队 |
 | `src/copytrading/setup.rs`、`plan.rs` | 声明式配置、跟随对象激活、策略快照与交易意图规划 |
 | `src/copytrading/execute.rs`、`prepare.rs`、`orchestrate/`、`reconcile.rs` | 定量、信封准备、执行状态机、回执结算及不确定提交恢复 |

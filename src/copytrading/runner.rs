@@ -474,6 +474,15 @@ where
         Arc::clone(&self.deps.registry)
     }
 
+    /// A cloneable handle that can request a graceful stop from another task
+    /// (the process signal listener) and wake the loop at once.
+    pub fn stop_handle(&self) -> RunnerStopHandle {
+        RunnerStopHandle {
+            gate: self.gate(),
+            registry: self.registry(),
+        }
+    }
+
     pub fn settings(&self) -> &RunnerSettings {
         &self.deps.settings
     }
@@ -725,6 +734,10 @@ where
         }
         if self.deps.gate.stop_is_requested() {
             self.deps.gate.close_admission();
+            // Record the stop so the bounded finalization clock starts even
+            // while work is in flight; otherwise an external stop (SIGTERM)
+            // with a parked submit would wait for it forever.
+            state.stop.get_or_insert(StopReason::StopRequested);
             if !state.has_in_flight() {
                 return Ok(Some(StopReason::StopRequested));
             }
@@ -2035,6 +2048,24 @@ impl RunnerWakeup for ImmediateWakeup {
 
     fn wait_for_work(&self, tick: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(tokio::time::sleep(tick))
+    }
+}
+
+/// Requests a graceful stop of a running [`Runner`] from outside its loop.
+///
+/// Closing the gate stops new admission; in-flight work still finishes,
+/// bounded by [`RunnerSettings::finalization_deadline`]. The registry nudge
+/// wakes an idle loop that would otherwise sleep until its next tick.
+#[derive(Clone)]
+pub struct RunnerStopHandle {
+    gate: Arc<SupervisorGate>,
+    registry: Arc<ExecutionRegistry>,
+}
+
+impl RunnerStopHandle {
+    pub fn request_stop(&self) {
+        self.gate.request_stop();
+        self.registry.notify_committed();
     }
 }
 
