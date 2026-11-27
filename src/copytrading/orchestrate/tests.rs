@@ -137,7 +137,7 @@ struct DelayedMetadataFactory {
 }
 
 impl EnvelopeFactory for DelayedMetadataFactory {
-    fn warm_metadata<'a>(&'a self, _: &'a str) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+    fn warm_metadata<'a>(&'a self, _: &'a str, _: &'a str) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             self.started.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -224,7 +224,7 @@ struct UnavailablePrefetch {
 }
 
 impl EnvelopeFactory for UnavailablePrefetch {
-    fn warm_metadata<'a>(&'a self, _: &'a str) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+    fn warm_metadata<'a>(&'a self, _: &'a str, _: &'a str) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             if self.timeout {
                 std::future::pending::<()>().await;
@@ -4940,24 +4940,40 @@ async fn fak_fallback_crossing_retry_never_prepares_second_fak() {
 }
 
 #[tokio::test]
-async fn fak_fallback_book_error_uses_original_cap_and_zero_price_rejects() {
-    for ask in [Err("book unavailable".to_owned()), Ok(Decimal::new(1, 2))] {
+async fn fak_fallback_prices_from_fresh_best_ask_and_rejects_without_one() {
+    // EXEC-26 (owner, 2026-11-25): the fallback GTD is priced from a fresh
+    // best ask (one tick under it, capped by the original FAK limit 0.52);
+    // an unreadable book no longer falls back to resting at the old limit.
+    for (ask, expected) in [
+        (Err("book unavailable".to_owned()), None),
+        (Ok(Decimal::new(1, 2)), None),
+        (Ok(Decimal::new(51, 2)), Some("0.5")),
+        (Ok(Decimal::new(60, 2)), Some("0.52")),
+    ] {
         let (db, id, cfg) = ratio_fak_fixture_with_price("47.98", "0.5290").await;
         let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
-        let zero = ask.is_ok();
+        let unreadable = ask.is_err();
         *venue.best_ask_override.lock().unwrap() = Some(ask);
         let result = execute_one_intent_with_marker(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
             &EmptyHistory, &PersistentSubmitMarker {
                 config: &cfg,
                 gate: None,
             }, id, Utc::now()).await.unwrap();
-        assert_eq!(result, if zero { OrchestrateOutcome::Rejected } else { OrchestrateOutcome::Resting });
-        assert_eq!(venue.submit_count.load(Ordering::SeqCst), if zero { 1 } else { 2 });
-        if !zero {
-            let price: String = sqlx::query_scalar("SELECT json_extract(envelope_json, '$.price') FROM order_attempts WHERE intent_id = ? AND attempt_number = 2")
-                .bind(id).fetch_one(&db.pool).await.unwrap();
-            assert_eq!(price, "0.52");
-        }
+        let Some(expected) = expected else {
+            assert_eq!(result, OrchestrateOutcome::Rejected);
+            assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1, "no GTD without a usable ask");
+            if unreadable {
+                let reason: String = sqlx::query_scalar("SELECT rejection_reason FROM copy_intents WHERE id = ?")
+                    .bind(id).fetch_one(&db.pool).await.unwrap();
+                assert_eq!(reason, FALLBACK_NEEDS_FRESH_ASK);
+            }
+            continue;
+        };
+        assert_eq!(result, OrchestrateOutcome::Resting);
+        assert_eq!(venue.submit_count.load(Ordering::SeqCst), 2);
+        let price: String = sqlx::query_scalar("SELECT json_extract(envelope_json, '$.price') FROM order_attempts WHERE intent_id = ? AND attempt_number = 2")
+            .bind(id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(price.parse::<Decimal>().unwrap(), expected.parse::<Decimal>().unwrap());
     }
 }
 
@@ -5041,7 +5057,7 @@ impl CopyExecution for DelayedFakExecution {
 }
 
 #[tokio::test]
-async fn fak_fallback_book_overlaps_submit_and_empty_book_keeps_cap() {
+async fn fak_fallback_book_overlaps_submit_and_empty_book_rejects() {
     for empty in [false, true] {
         let (db, id, _) = ratio_fak_fixture_with_price("47.98", "0.5290").await;
         let started = std::sync::Arc::new(AtomicU64::new(0));
@@ -5059,7 +5075,8 @@ async fn fak_fallback_book_overlaps_submit_and_empty_book_keeps_cap() {
             assert!(watchdog.elapsed() < std::time::Duration::from_secs(10), "FAK and book must overlap");
             tokio::select! {
                 biased;
-                result = &mut work => { assert_eq!(result.unwrap(), OrchestrateOutcome::Resting); break; }
+                // EXEC-26: an empty ask side is no best ask, so no GTD rests.
+                result = &mut work => { assert_eq!(result.unwrap(), if empty { OrchestrateOutcome::Rejected } else { OrchestrateOutcome::Resting }); break; }
                 _ = tokio::task::yield_now() => {
                     if !advanced && started.load(Ordering::SeqCst) == 2 {
                         tokio::time::advance(std::time::Duration::from_millis(201)).await;
@@ -5071,9 +5088,9 @@ async fn fak_fallback_book_overlaps_submit_and_empty_book_keeps_cap() {
         assert!(advanced);
         assert_eq!(start.elapsed(), std::time::Duration::from_millis(201));
         tokio::time::resume();
-        let price: String = sqlx::query_scalar("SELECT json_extract(envelope_json, '$.price') FROM order_attempts WHERE intent_id = ? AND attempt_number = 2")
-            .bind(id).fetch_one(&db.pool).await.unwrap();
-        assert_eq!(price, if empty { "0.52" } else { "0.51" });
+        let price: Option<String> = sqlx::query_scalar("SELECT json_extract(envelope_json, '$.price') FROM order_attempts WHERE intent_id = ? AND attempt_number = 2")
+            .bind(id).fetch_optional(&db.pool).await.unwrap();
+        assert_eq!(price.as_deref(), if empty { None } else { Some("0.51") });
     }
 }
 

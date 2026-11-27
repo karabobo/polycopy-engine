@@ -22,17 +22,22 @@ pub(crate) async fn waiting_at_submit(
     conn: &mut SqliteConnection,
     intent: i64,
 ) -> Result<bool, String> {
-    let query = format!(
-        "SELECT EXISTS(SELECT 1 FROM copy_intents i JOIN copy_intents p \
-         ON p.account_id=i.account_id AND p.token_id=i.token_id AND p.id<i.id \
-         JOIN order_attempts a ON a.intent_id=p.id WHERE i.id=? \
-         AND a.status IN ('submitting','uncertain','accepted') AND ({WS_BLOCKER}))"
-    );
-    sqlx::query_scalar(&query)
+    sqlx::query_scalar(&submit_wait_query())
         .bind(intent)
         .fetch_one(conn)
         .await
         .map_err(|e| e.to_string())
+}
+
+/// Join order is pinned (CROSS JOIN): start from the few in-flight attempts
+/// instead of walking the account's whole intent history on the submit path.
+fn submit_wait_query() -> String {
+    format!(
+        "SELECT EXISTS(SELECT 1 FROM copy_intents i CROSS JOIN order_attempts a \
+         CROSS JOIN copy_intents p ON p.id=a.intent_id \
+         AND p.account_id=i.account_id AND p.token_id=i.token_id AND p.id<i.id WHERE i.id=? \
+         AND a.status IN ('submitting','uncertain','accepted') AND ({WS_BLOCKER}))"
+    )
 }
 
 const WS_BLOCKER: &str =
@@ -43,30 +48,13 @@ const WS_BLOCKER: &str =
 pub(crate) const WAIT: &str = "earlier order execution evidence requires a wait";
 
 pub async fn blocked_for_account(pool: &SqlitePool, account: i64) -> Result<HashSet<i64>, String> {
-    blocked(pool, "i.account_id=?", account).await
+    // Unary `+` keeps the account term off the account-prefixed index so the
+    // outer scan uses copy_intents_status: only live intents, not history.
+    blocked(pool, "+i.account_id=?", account).await
 }
 
 async fn blocked(pool: &SqlitePool, filter: &str, value: i64) -> Result<HashSet<i64>, String> {
-    // filter is one of the two fixed expressions above, never caller data.
-    let query = format!(
-"SELECT i.id, EXISTS(SELECT 1 FROM copy_intents p JOIN order_attempts a ON a.intent_id=p.id \
-         LEFT JOIN order_execution_state x ON x.attempt_id=a.id \
-         WHERE p.account_id=i.account_id AND p.token_id=i.token_id AND p.id<i.id \
-         AND a.status IN ('submitting','uncertain','accepted') \
-         AND ({WS_BLOCKER} \
-         OR a.status IN ('submitting','uncertain') OR COALESCE(x.execution_state,'legacy') IN ('submitting','unknown','delayed') \
-         OR (COALESCE(json_extract(a.envelope_json,'$.order_type'),'')!='GTD' AND COALESCE(x.execution_state,'legacy') NOT IN ('matched','closed')))) AS unknown, \
-         EXISTS(SELECT 1 FROM copy_intents p JOIN leader_events pe ON pe.id=p.event_id \
-         JOIN order_attempts a ON a.intent_id=p.id \
-         WHERE p.account_id=i.account_id AND p.leader_id=i.leader_id AND p.id<i.id AND p.side='BUY' \
-         AND a.status IN ('submitting','uncertain','accepted') \
-         AND ((i.side='SELL' AND p.token_id=i.token_id) OR \
-         (i.side='BUY' AND json_extract(i.config_snapshot_json,'$.balance_within_market')=1 AND pe.condition_id=e.condition_id))) AS position_dependency, \
-         i.side, COALESCE((SELECT qty FROM position_lots WHERE account_id=i.account_id AND leader_id=i.leader_id AND token_id=i.token_id),'0') AS confirmed_qty FROM copy_intents i JOIN leader_events e ON e.id=i.event_id \
-         WHERE {filter} AND i.status IN ('pending','in_progress') AND julianday(i.decision_deadline_at)>julianday('now') AND NOT EXISTS(SELECT 1 FROM order_attempts own WHERE own.intent_id=i.id \
-         AND own.status IN ('submitting','uncertain','accepted','finalized'))"
-    );
-    let rows: Vec<Dependency> = sqlx::query_as(&query)
+    let rows: Vec<Dependency> = sqlx::query_as(&blocked_query(filter))
         .bind(value)
         .fetch_all(pool)
         .await
@@ -85,6 +73,33 @@ async fn blocked(pool: &SqlitePool, filter: &str, value: i64) -> Result<HashSet<
         }
     }
     Ok(ids)
+}
+
+fn blocked_query(filter: &str) -> String {
+    // filter is one of the two fixed expressions above, never caller data.
+    // Both EXISTS probes pin their join order with CROSS JOIN so SQLite starts
+    // from the small in-flight attempt set (order_attempts_status) rather than
+    // scanning every earlier intent of the account, leader or token. Without
+    // statistics the planner otherwise prefers the account-prefixed index and
+    // each scheduler round grows with the ledger's history.
+    format!(
+"SELECT i.id, EXISTS(SELECT 1 FROM order_attempts a CROSS JOIN copy_intents p ON a.intent_id=p.id \
+         LEFT JOIN order_execution_state x ON x.attempt_id=a.id \
+         WHERE p.account_id=i.account_id AND p.token_id=i.token_id AND p.id<i.id \
+         AND a.status IN ('submitting','uncertain','accepted') \
+         AND ({WS_BLOCKER} \
+         OR a.status IN ('submitting','uncertain') OR COALESCE(x.execution_state,'legacy') IN ('submitting','unknown','delayed') \
+         OR (COALESCE(json_extract(a.envelope_json,'$.order_type'),'')!='GTD' AND COALESCE(x.execution_state,'legacy') NOT IN ('matched','closed')))) AS unknown, \
+         EXISTS(SELECT 1 FROM order_attempts a CROSS JOIN copy_intents p ON a.intent_id=p.id \
+         JOIN leader_events pe ON pe.id=p.event_id \
+         WHERE p.account_id=i.account_id AND p.leader_id=i.leader_id AND p.id<i.id AND p.side='BUY' \
+         AND a.status IN ('submitting','uncertain','accepted') \
+         AND ((i.side='SELL' AND p.token_id=i.token_id) OR \
+         (i.side='BUY' AND json_extract(i.config_snapshot_json,'$.balance_within_market')=1 AND pe.condition_id=e.condition_id))) AS position_dependency, \
+         i.side, COALESCE((SELECT qty FROM position_lots WHERE account_id=i.account_id AND leader_id=i.leader_id AND token_id=i.token_id),'0') AS confirmed_qty FROM copy_intents i JOIN leader_events e ON e.id=i.event_id \
+         WHERE {filter} AND i.status IN ('pending','in_progress') AND julianday(i.decision_deadline_at)>julianday('now') AND NOT EXISTS(SELECT 1 FROM order_attempts own WHERE own.intent_id=i.id \
+         AND own.status IN ('submitting','uncertain','accepted','finalized'))"
+    )
 }
 
 /// A capacity rejection can be temporary while an earlier submitted BUY still
@@ -106,4 +121,62 @@ pub async fn cash_may_be_released(pool: &SqlitePool, intent: i64) -> Result<bool
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn plan(pool: &SqlitePool, sql: &str, binds: usize) -> Vec<String> {
+        let explain = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut query = sqlx::query_as::<_, (i64, i64, i64, String)>(&explain);
+        for _ in 0..binds {
+            query = query.bind(1_i64);
+        }
+        query
+            .fetch_all(pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.3)
+            .collect()
+    }
+
+    /// Scheduler and submit-path probes must not walk the ledger's history.
+    /// Without ANALYZE statistics SQLite prefers the account-prefixed index,
+    /// which made each scheduler round linear in all past intents.
+    #[tokio::test]
+    async fn scheduler_probes_start_from_live_rows_not_history() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let history_index = "copy_intents_account_leader_token";
+
+        for (name, sql, binds) in [
+            ("blocked_for_account", blocked_query("+i.account_id=?"), 1),
+            ("waiting", blocked_query("i.id=?"), 1),
+            ("waiting_at_submit", submit_wait_query(), 1),
+            (
+                "list_runnable_intents",
+                crate::copytrading::orchestrate::RUNNABLE_INTENTS_SQL.to_owned(),
+                1,
+            ),
+        ] {
+            let steps = plan(&pool, &sql, binds).await;
+            assert!(
+                steps.iter().all(|step| !step.contains(history_index)),
+                "{name} walks account history: {steps:#?}"
+            );
+            if name != "list_runnable_intents" {
+                assert!(
+                    steps.iter().any(|step| step.contains("order_attempts_status")),
+                    "{name} must start its probes from in-flight attempts: {steps:#?}"
+                );
+            }
+        }
+    }
 }
