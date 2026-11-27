@@ -682,7 +682,8 @@ pub fn start(
 
 mod confirmed;
 pub(crate) use confirmed::{
-    account_confirmed_owned, apply_confirmed, fak_history_terminal, fak_ws_terminal, gtd_ws_terminal,
+    account_confirmed_owned, apply_confirmed, fak_cancellation_zero_from, fak_history_terminal,
+    fak_ws_terminal, gtd_ws_terminal,
 };
 
 #[cfg(test)]

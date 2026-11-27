@@ -198,11 +198,15 @@ pub trait CopyExecution {
     }
 
     /// Recover against the original durable submission window; never submit.
+    /// `zero_from` is the earliest instant a history-only zero may settle,
+    /// set by the caller from an authenticated CANCELLATION with no trade
+    /// (EXEC-26); `None` keeps the 30-minute settlement point.
     fn recover_delayed_fak(
         &self,
         envelope: &PreparedOrderEnvelope,
         _submitted: chrono::DateTime<chrono::Utc>,
         _now: chrono::DateTime<chrono::Utc>,
+        _zero_from: Option<chrono::DateTime<chrono::Utc>>,
     ) -> impl std::future::Future<Output = Result<Option<OrderReceipt>, String>> + Send {
         self.query_delayed_fak(envelope)
     }

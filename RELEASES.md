@@ -19,6 +19,33 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 阿里云菲律宾部署 `5771fe4`（PERF-09 调度扫描不随历史增长；PERF-10 冷代币元数据一次预热）— 2026-11-27 02:11 CST
+
+- 按用户要求部署 main `5771fe4f039b0038b4bb51dae9cc3cef171573f4`，包含 PR #96（PERF-09，提交与 PR 标题误标 PERF-04）与 PR #97（PERF-10）：
+  - PERF-09：调度候选分批读取；可执行意图与依赖探测从未完成意图和在途尝试出发，不再扫描账户历史。合成 20 万历史意图时两条查询由约 0.12 s / 1.6 s 降至约 1 ms / 2 ms。
+  - PERF-10：执行路径的元数据预热带上 Leader 事件的 `condition_id`，冷代币用一次 `/clob-markets` 代替原先含两次串行往返的逐项查询。
+- 无迁移、依赖或 SDK 改动（相对 `1ad8f4c`：`migrations/`、`Cargo.lock`、`vendor/` 无差异），下单关键路径无新增网络调用。
+- 验证：两个 PR 的 CI 三项均通过；`5771fe4` 与 PR #97 头 `1d4a313` 代码树相同。本地全功能测试 1195 项通过、严格 Clippy 通过。从干净 worktree 本地构建 Linux 13 个程序（glibc 下限 2.35），SHA256、上传复核与 `lock_probe` 通过。
+- 部署前核对：`current=1ad8f4c`，账本 `polycopy-33d0-fresh.sqlite`、schema 48；无未完成意图、无在途尝试、未结事项 0。2026-11-26 18:09:58 UTC 行政暂停，引擎按熔断退出（21）。
+- 备份：`deploy/backup-db.sh pre-5771fe4` → `backups/polycopy-33d0-fresh-20261126T181010Z-pre-5771fe4.sqlite`（完整性 ok、schema 48、0600）；配置归档 `backups/perf10-config-20261126T181010Z/`（含 SHA256）。
+- 核对产物校验和后持引擎锁切换 `current=5771fe4`、`previous=1ad8f4c`。02:10:46 以暂停状态启动 PID 30231，可执行文件路径核对为新版本；现金缓存由新进程刷新（约 1.6 秒内，无失败记录），schema 48，未结事项 0，`persistent-public.env` 与 `trading-config.json` 的 SHA256 与部署前一致。02:11:17 显式恢复：`running-allowed`，三条 WS 连接正常，引擎及通知 active、重启 0。通知程序未变更，未重启通知服务。
+- 本地标签 `prod-20261127-5771fe4`。冷代币首单的 `metadata_market_info` 耗时与 `sizing` p95（部署前 435 ms）待自然样本验证。
+- 另记：生产账本已在 2026-11-26 02:14 CST 左右切换为 `polycopy-33d0-fresh.sqlite`（按文件时间），此前未记录在本仓库；`1ad8f4c` 记录中的 `exec26-20261125T132000Z/` 备份目录在服务器上已不存在。
+
+## 阿里云菲律宾部署 `1ad8f4c`（EXEC-26 撤单后 5 秒判零、后备 GTD 按新鲜卖一价；NOTIFY-01 通知修正）— 2026-11-25 21:21 CST
+
+- 按用户要求合并 PR #94（main `1ad8f4c`，已包含 PR #93 的全部提交）：
+  - EXEC-26：DELAYED FAK 收到不带累计量的认证撤单、且没有任何成交迹象时，撤单入库 5 秒后即按完整认证历史判零，不再等提交满 30 分钟。
+  - 后备 BUY GTD 改为按 2 秒内的卖一价减一个 tick 定价，不高于原 FAK 限价；读不到盘口或卖方一侧为空时不挂单。
+  - NOTIFY-01：提交即成交的 FAK 不再发“等待确认”卡；卖出成交卡显示实际收入；FAK 转 GTD 的卡片单独标明。
+- 无迁移、依赖或 SDK 改动，下单关键路径无新增网络调用。
+- 验证：PR #94 头 `e355a1b`（与 `1ad8f4c` 代码树相同）CI 三项通过。PR #93 头 `f154269` 的 CI 首次运行中，`rest_ws_execution` 的一项定时测试在 15 秒上限内超时；该测试与本次改动无关，本地 3 次分别 4–6 秒通过，已重新运行。本地 Linux 构建 13 个程序、SHA256 校验、上传复核与 `lock_probe` 通过。
+- 部署前核对：`current=d2c0718`；无未完成意图、无在途尝试、未结事项 0。21:19:53 行政暂停，引擎按熔断退出（21）。
+- 备份 `/var/lib/polycopy-engine/exec26-20261125T132000Z/`：`before-switch.sqlite` 完整性 ok、schema 48、409 个尝试；另有配置、旧通知脚本及通知游标，均附 SHA256。
+- 持引擎锁切换 `current=1ad8f4c`、`previous=d2c0718`。21:20:25 以暂停状态启动 PID 3519286，可执行文件路径核对为新版本，schema 48；现金缓存 `$868.73` 由新进程刷新且时效 2 秒内（最近一次失败记录为部署前约 6 小时）。配置指纹与部署前一致。21:21 显式恢复：`running-allowed`，重启 0，各 WS 连接正常；暂停前提交的 leader-new GTD（intent 1080）由新进程正常结算。
+- 21:22 通知服务改用 main 的 `tools/notify/notify.py`（SHA256 `af51ab891c6a6f49bb564a4f0d51d19053ba1d8e4d9c44e6110ec54909748929`，0644），只重启通知服务：active、重启 0，游标 1081。
+- 9807 仍停用，33d0 尚无 DELAYED 样本；撤单后 5 秒判零与新鲜卖一价后备 GTD 的实盘表现待自然样本验证。
+
 ## 8.220.180.39 停用 9807 — 2026-11-21 03:24 CST
 
 - 用户看过收益分析后要求停用：11-12 以来 9807 跟单 49 个市场、买入 486 USDC、亏 34.9（−7.2%），成交价与 Leader 几乎一致（中位差 0），只成交 97/348 条 BUY 和 49/337 条 SELL 信号。
