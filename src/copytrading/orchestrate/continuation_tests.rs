@@ -1,3 +1,4 @@
+use crate::copytrading::attempt_eligibility;
 use super::*;
 
 async fn delayed_zero_fixture() -> (TestDb, i64, FakeVenue) {
@@ -1053,7 +1054,7 @@ async fn prepare_fallback_gtd_expiry_cancel_rolls_back_on_late_fak_conflict_with
     .await
     .expect_err("late FAK conflict must abort atomic expiry cancellation");
     assert!(
-        err.to_string().contains(continuation::CONFLICT),
+        err.to_string().contains(attempt_eligibility::CONTINUATION_CONFLICT),
         "unexpected error: {err}"
     );
 

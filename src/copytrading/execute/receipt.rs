@@ -142,7 +142,7 @@ pub(crate) async fn finalize_receipt_with_conn(
     attempt_id: i64,
     receipt: &OrderReceipt,
 ) -> Result<(), ExecuteError> {
-    if !crate::copytrading::user_feedback::verify_settled_quantity(
+    if !crate::copytrading::feedback::verify_settled_quantity(
         conn,
         attempt_id,
         receipt.filled_qty(),
@@ -163,7 +163,7 @@ pub(crate) async fn finalize_gtd_receipt_with_conn(
     receipt: &OrderReceipt,
     settlement: &crate::venue::types::GtdSettlement,
 ) -> Result<(), ExecuteError> {
-    if !crate::copytrading::user_feedback::verify_gtd_members(conn, attempt_id, receipt.filled_qty(), settlement)
+    if !crate::copytrading::feedback::verify_gtd_members(conn, attempt_id, receipt.filled_qty(), settlement)
         .await
         .map_err(ExecuteError::Database)?
     {

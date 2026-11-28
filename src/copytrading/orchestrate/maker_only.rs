@@ -1,3 +1,4 @@
+use crate::copytrading::attempt_eligibility;
 use super::*;
 
 /// Builds a post-only GTD envelope for a maker-only `decision`. Reads the
@@ -167,7 +168,7 @@ where
     // retry price at or below the previous attempt, so a book that moved up
     // could never be re-priced toward up to the signed ceiling.
     let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(|e|MakerOnlyError::Prepare(e.to_string()))?;
-    if !continuation::deadline_open(&mut tx,claimed.intent_id,Utc::now()).await.map_err(MakerOnlyError::Prepare)? {return Err(MakerOnlyError::Expired);}
+    if !attempt_eligibility::deadline_open(&mut tx,claimed.intent_id,Utc::now()).await.map_err(MakerOnlyError::Prepare)? {return Err(MakerOnlyError::Expired);}
     let changed=sqlx::query("UPDATE copy_intents SET execution_price_usdc=?,execution_notional_usdc=?,planned_fee_usdc='0',tick_size=?,execution_tif='GTD',gtd_expires_at=?
         WHERE id=? AND status='in_progress'")
         .bind(maker_price.to_string()).bind(exact_cost.to_string()).bind(market.tick_size.to_string())

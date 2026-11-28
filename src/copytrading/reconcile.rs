@@ -263,7 +263,7 @@ pub async fn mark_attempt_rejected(
     if !valid {
         return Err(ReconcileError::InvalidAttemptTransition);
     }
-    if super::user_feedback::has_execution_evidence(&mut tx, attempt_id)
+    if super::feedback::has_execution_evidence(&mut tx, attempt_id)
         .await
         .map_err(ReconcileError::Database)?
     {

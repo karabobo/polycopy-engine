@@ -29,6 +29,9 @@ pub mod feedback;
 pub(crate) mod execution_dependencies;
 
 #[cfg(feature = "execute")]
+pub(crate) mod attempt_eligibility;
+
+#[cfg(feature = "execute")]
 pub mod timing;
 
 #[cfg(feature = "copy_run")]

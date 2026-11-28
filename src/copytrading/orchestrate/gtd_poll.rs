@@ -381,7 +381,7 @@ pub(super) async fn poll_resting_gtd_inner(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
-    if !crate::copytrading::user_feedback::verify_gtd_members(&mut tx, attempt.id, Decimal::ZERO, &state.gtd_settlement)
+    if !crate::copytrading::feedback::verify_gtd_members(&mut tx, attempt.id, Decimal::ZERO, &state.gtd_settlement)
         .await
         .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?
     {

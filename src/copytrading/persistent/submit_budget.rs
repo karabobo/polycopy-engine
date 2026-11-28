@@ -1,3 +1,4 @@
+use crate::copytrading::attempt_eligibility;
 use super::*;
 use crate::copytrading::gate::submission_admitted;
 
@@ -116,7 +117,7 @@ pub async fn reserve_budget_and_mark_submitting(
     if fuse_open != 0 {
         return Err(PersistentError::FuseOpen);
     }
-    if !crate::copytrading::orchestrate::continuation::deadline_open(&mut tx, intent_id, now)
+    if !attempt_eligibility::deadline_open(&mut tx, intent_id, now)
         .await.map_err(PersistentError::Database)? {
         if row.1.as_deref().and_then(|v|DateTime::parse_from_rfc3339(v).ok()).is_some_and(|d|now>d) {
             sqlx::query("UPDATE copy_intents SET status='cancelled',rejection_reason='decision deadline expired',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?")

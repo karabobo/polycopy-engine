@@ -1,3 +1,4 @@
+use crate::copytrading::attempt_eligibility;
 use super::*;
 
 pub async fn open_reconciliation_case(
@@ -197,8 +198,8 @@ pub async fn cancel_expired_never_submitted_intent(
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
     if eligible == 0
-        || crate::copytrading::orchestrate::continuation::deadline_open(&mut tx, intent_id, chrono::Utc::now()).await.map_err(ExecuteError::Database)?
-        || !crate::copytrading::orchestrate::continuation::zero_still_valid(&mut tx, intent_id)
+        || attempt_eligibility::deadline_open(&mut tx, intent_id, chrono::Utc::now()).await.map_err(ExecuteError::Database)?
+        || !attempt_eligibility::zero_still_valid(&mut tx, intent_id)
             .await
             .map_err(ExecuteError::Database)?
     {

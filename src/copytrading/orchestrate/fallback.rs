@@ -1,3 +1,4 @@
+use crate::copytrading::attempt_eligibility;
 use super::*;
 
 pub(super) enum RetryPreparation {
@@ -146,7 +147,7 @@ pub(super) async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: Envel
     let Some(retry_claimed) = claim_or_resume_intent(pool, claimed.intent_id).await? else {
         return Ok(Some(OrchestrateOutcome::NotClaimed));
     };
-    if !continuation::deadline_open(&mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?, claimed.intent_id, Utc::now()).await.map_err(ExecuteError::Database)? {
+    if !attempt_eligibility::deadline_open(&mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?, claimed.intent_id, Utc::now()).await.map_err(ExecuteError::Database)? {
         cancel_expired_intent(pool, claimed.intent_id).await?;
         return Ok(Some(OrchestrateOutcome::Expired));
     }
@@ -300,7 +301,7 @@ pub(super) async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: Envel
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| ExecuteError::Database(e.to_string()))?;
-    if !continuation::deadline_open(&mut tx, claimed.intent_id, Utc::now())
+    if !attempt_eligibility::deadline_open(&mut tx, claimed.intent_id, Utc::now())
         .await
         .map_err(ExecuteError::Database)?
     {

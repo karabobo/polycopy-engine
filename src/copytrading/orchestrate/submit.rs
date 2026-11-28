@@ -1,3 +1,4 @@
+use crate::copytrading::attempt_eligibility;
 use super::*;
 
 pub(super) async fn prepare_new_attempt<B, F>(
@@ -205,7 +206,7 @@ where
     // Preparation may have consumed the entire decision window. All marker
     // types share this last pre-boundary check with a freshly sampled clock.
     let now = Utc::now();
-    if !continuation::deadline_open(&mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?, intent_id, now).await.map_err(ExecuteError::Database)? {
+    if !attempt_eligibility::deadline_open(&mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?, intent_id, now).await.map_err(ExecuteError::Database)? {
         cancel_expired_intent(pool, intent_id).await?;
         release_pre_boundary_failure(pool, attempt.id, "decision deadline expired before submission").await?;
         return Ok(OrchestrateOutcome::Expired);
@@ -222,14 +223,14 @@ where
         if reason == crate::copytrading::execution_dependencies::WAIT {
             return Ok(OrchestrateOutcome::NotAdmitted);
         }
-        if matches!(reason, continuation::CONFLICT | post_only_repricing::REPLACEMENT_CONFLICT) {
-            let (conflicting_attempt, detail) = if reason == post_only_repricing::REPLACEMENT_CONFLICT {
+        if matches!(reason, attempt_eligibility::CONTINUATION_CONFLICT | attempt_eligibility::REPLACEMENT_CONFLICT) {
+            let (conflicting_attempt, detail) = if reason == attempt_eligibility::REPLACEMENT_CONFLICT {
                 let mut conn = pool.acquire().await.map_err(|e| ExecuteError::Database(e.to_string()))?;
-                let old_attempt = post_only_repricing::conflicting_canceled_attempt(&mut conn, intent_id)
+                let old_attempt = attempt_eligibility::conflicting_canceled_attempt(&mut conn, intent_id)
                     .await.map_err(ExecuteError::Database)?;
-                (old_attempt, post_only_repricing::REPLACEMENT_CONFLICT)
+                (old_attempt, attempt_eligibility::REPLACEMENT_CONFLICT)
             } else {
-                (Some(attempt.id), continuation::CONFLICT)
+                (Some(attempt.id), attempt_eligibility::CONTINUATION_CONFLICT)
             };
             open_reconciliation_case(
                 pool,

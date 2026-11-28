@@ -1,3 +1,4 @@
+use crate::copytrading::attempt_eligibility;
 use super::*;
 
 /// One sizing phase's result: the value sizing continues with, or the
@@ -896,7 +897,7 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
     claimed: &ClaimedIntent,
     sweep_limit_price: Decimal,
 ) -> Result<SizingOutcome, ExecuteError> {
-    if !crate::copytrading::orchestrate::continuation::deadline_open(&mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?, claimed.intent_id, chrono::Utc::now()).await.map_err(ExecuteError::Database)? {
+    if !attempt_eligibility::deadline_open(&mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?, claimed.intent_id, chrono::Utc::now()).await.map_err(ExecuteError::Database)? {
         return Ok(SizingOutcome::Expired);
     }
     if claimed.side != Side::Buy {

@@ -1,6 +1,7 @@
 //! Account-wide funding authority, shared by execution strategies and lanes.
 //! All `_with_conn` operations belong to their caller's write transaction.
 
+use crate::copytrading::attempt_eligibility;
 use crate::venue::funding_evidence::{
     FundingBinding, ReconciliationRequest, VerifiedReconciliation,
 };
@@ -287,7 +288,7 @@ pub async fn reserve_decision_with_conn(
     }
     let now = chrono::DateTime::from_timestamp_millis(now_ms).ok_or("invalid funding time")?;
     if row.get::<String, _>("status") != "in_progress"
-        || !super::orchestrate::continuation::deadline_open(conn, intent_id, now).await?
+        || !attempt_eligibility::deadline_open(conn, intent_id, now).await?
     {
         return Err("funding decision is not active or has expired".into());
     }
@@ -334,12 +335,11 @@ pub async fn mark_submitting_with_conn(
     if super::execution_dependencies::waiting_at_submit(conn, intent_id).await? {
         return Err(super::execution_dependencies::WAIT.into());
     }
-    use super::orchestrate::post_only_repricing;
-    if post_only_repricing::conflicting_canceled_attempt(conn, intent_id).await?.is_some() {
-        return Err(post_only_repricing::REPLACEMENT_CONFLICT.into());
+    if attempt_eligibility::conflicting_canceled_attempt(conn, intent_id).await?.is_some() {
+        return Err(attempt_eligibility::REPLACEMENT_CONFLICT.into());
     }
-    if !super::orchestrate::continuation::zero_still_valid(conn, intent_id).await? {
-        return Err(super::orchestrate::continuation::CONFLICT.into());
+    if !attempt_eligibility::zero_still_valid(conn, intent_id).await? {
+        return Err(attempt_eligibility::CONTINUATION_CONFLICT.into());
     }
     let account_id: i64 = sqlx::query_scalar("SELECT account_id FROM copy_intents WHERE id=?")
         .bind(intent_id)
@@ -537,8 +537,8 @@ pub async fn release_unsent_with_conn(
     conn: &mut SqliteConnection,
     intent_id: i64,
 ) -> Result<(), String> {
-    if !super::orchestrate::continuation::zero_still_valid(conn, intent_id).await? {
-        return Err(super::orchestrate::continuation::CONFLICT.into());
+    if !attempt_eligibility::zero_still_valid(conn, intent_id).await? {
+        return Err(attempt_eligibility::CONTINUATION_CONFLICT.into());
     }
     let account: Option<i64> = sqlx::query_scalar(
         "SELECT account_id FROM shared_funding_holds WHERE intent_id=? AND phase='reserved'

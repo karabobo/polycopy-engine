@@ -184,7 +184,7 @@ pub async fn restore_reservation_and_finalize_recovered_fill_with_members(
     }
     let feedback = match rest_members {
         Some(members) => {
-            crate::copytrading::user_feedback::verify_gtd_members(
+            crate::copytrading::feedback::verify_gtd_members(
                 &mut tx,
                 attempt_id,
                 filled_qty,
@@ -193,7 +193,7 @@ pub async fn restore_reservation_and_finalize_recovered_fill_with_members(
             .await
         }
         None => {
-            crate::copytrading::user_feedback::verify_settled_quantity(&mut tx, attempt_id, filled_qty, true)
+            crate::copytrading::feedback::verify_settled_quantity(&mut tx, attempt_id, filled_qty, true)
                 .await
         }
     };
