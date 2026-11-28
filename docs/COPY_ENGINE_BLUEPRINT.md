@@ -26,8 +26,9 @@ Phase labels organize the design; they are not a current task backlog.
 - `src/copytrading/ops/`, `control_tower.rs`, and `tools/notify/`: operational
   interfaces and reporting. Operator-authorized configuration/recovery actions
   are distinct from read-only reporting.
-- Canary, ghost verification and book sampling are separate diagnostic tools;
-  their presence in a C4 diagram does not establish that they are live services.
+- Book sampling is a separate diagnostic tool; its presence in a C4 diagram
+  does not establish that it is a live service. The canary and GHOST
+  verification tools are retired (EXEC-02, OPS-07).
 
 Configuration validation in `setup` is available with `db`, including through
 standalone `ingest`; it must not import execution-gated modules. Shared budget
@@ -58,7 +59,7 @@ services distinct: sharing this source tree does not make them one process.
 |---|---|
 | PersistentExecutionService | `src/bin/copy_persistent.rs`; persistent systemd unit |
 | CopyExecutionService | Retired in OPS-07 (former bounded `copy_run`); history in Git |
-| CanaryExecutionService | `src/bin/canary_probe.rs`, `src/canary_run.rs`, `src/canary.rs` |
+| CanaryExecutionService | Retired in EXEC-02 (former `canary_probe`); history in Git and the Phase 0.5 report |
 | GhostVerificationService | Retired in OPS-07 (former `ghost_verify` / `ghost_drift_report`); history in Git |
 | BookSamplerService | `src/bin/book_sampler.rs`, `src/copytrading/book_sampler.rs`; separate observation database |
 | NotificationWorker | `tools/notify/notify.py`; notification systemd unit |
@@ -92,7 +93,7 @@ revision and source revision checked, and remaining matcher limitations.
 ## 1. Release Position and Non-Negotiable Invariants
 
 The engine uses explicit runtime configuration, account admission checks and
-query-first recovery. Phase 0.5 canary and Phase 7 GHOST are optional diagnostics.
+query-first recovery. Phase 0.5 canary and Phase 7 GHOST records are historical evidence.
 
 1. **Leader events are durable facts.** A WebSocket, `broadcast`, or `mpsc`
    message is only a notification. The durable event ledger is the only input to

@@ -27,7 +27,7 @@ glibc_floor="2.35"
 target="x86_64-unknown-linux-gnu"
 objdump="${LLVM_OBJDUMP:-$(command -v llvm-objdump || echo /opt/homebrew/opt/llvm@22/bin/llvm-objdump)}"
 bins=(copy_persistent copy_config_apply persistent_control funding_control
-      ops_panel canary_probe lock_probe
+      ops_panel lock_probe
       ingest_observe ingest_latency_report book_sampler)
 
 src="$(mktemp -d)"
@@ -59,11 +59,11 @@ for bin in "${bins[@]}"; do
         echo "$bin needs glibc $newest, above the floor $glibc_floor" >&2
         exit 5
     fi
-    # Only canary_probe carries the build provenance string (src/canary.rs);
-    # the other binaries are tied to the commit by the archive build and by
-    # the checksum manifest. Require the exact commit in that carrier.
-    if [[ "$bin" == "canary_probe" ]] && ! LC_ALL=C grep -aqF "$commit" "$path"; then
-        echo "canary_probe does not embed commit $commit" >&2
+    # copy_persistent carries the build commit (polycopy_engine::BUILD_GIT_COMMIT,
+    # logged at startup); the other binaries are tied to the commit by the
+    # archive build and by the checksum manifest. Require the exact commit there.
+    if [[ "$bin" == "copy_persistent" ]] && ! LC_ALL=C grep -aqF "$commit" "$path"; then
+        echo "copy_persistent does not embed commit $commit" >&2
         exit 6
     fi
     (cd "$rel" && shasum -a 256 "$bin") >> "$manifest"

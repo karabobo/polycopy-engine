@@ -88,10 +88,9 @@ git archive --format=tar "$commit" | "${ssh_args[@]}" "tar -x -C '$release_dir'"
     export RUSTC=\"\$rustc_bin\"
     export PATH=\"\$(dirname \"\$cargo_bin\"):\$PATH\"
     # The release archive intentionally contains no .git directory. Preserve
-    # the source commit in the binary so each canary artifact is attributable.
+    # the source commit in copy_persistent so each release is attributable.
     export POLYCOPY_RELEASE_COMMIT='$commit'
     \"\$cargo_bin\" build --release --all-features --locked
-    test -x target/release/canary_probe
     test -x target/release/copy_persistent
     test -x target/release/copy_config_apply
     test -x target/release/persistent_control

@@ -13,8 +13,8 @@
 //! needs:
 //!
 //! 1. Build a `SignableOrder` via the SDK's `limit_order()` builder
-//!    (`canary_run.rs:177`'s `build_signable_order` already proves the exact
-//!    builder DSL for FAK orders).
+//!    (the retired Phase 0.5 canary proved the exact builder DSL for FAK
+//!    orders; see `docs/PHASE_0_5_CANARY_REPORT.md`).
 //! 2. Sign it **exactly once** via `client.sign(signer, signable)`.
 //! 3. Compute `expected_taker_order_id` via `venue::order_hash::expected_order_id`
 //!    (offline once the exchange address is resolved).
@@ -49,8 +49,8 @@ use crate::{
     },
 };
 
-/// Production's order-side amount contract, exposed for the canary drift
-/// regression test. It contains no SDK client, signer, or network state.
+/// Production's order-side amount contract, exposed for regression tests.
+/// It contains no SDK client, signer, or network state.
 pub fn construction_amount(decision: &SizedDecision) -> Result<ClobOrderAmount, PrepareError> {
     if decision.side == crate::copytrading::execute::Side::Buy && decision.buy_shares_exact {
         let maker_amount = (decision.qty * decision.limit_price).normalize();
@@ -131,8 +131,8 @@ impl<'a> NegRiskResolver for SdkNegRiskResolver<'a> {
 /// The signer + authenticated client pair needed to prepare one envelope.
 ///
 /// `S` is any [`Signer`] implementation (typically `LocalSigner`). This
-/// mirrors `canary_run`'s `signer()` return (`impl Signer + Clone`), but
-/// accepts it explicitly here so the preparer does not own the key.
+/// accepts an `impl Signer + Clone` explicitly so the preparer does not own
+/// the key.
 ///
 /// The `R` resolver abstracts neg-risk resolution so the preparer is
 /// testable without a live SDK client.

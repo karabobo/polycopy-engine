@@ -9,15 +9,15 @@ Start with [`@AGENTS.md` · polycopy-engine：代理工作指南](AGENTS.md#poly
 [`@RELEASES.md` · Production releases](RELEASES.md#production-releases).
 
 Persistent execution uses `copy_persistent` and the SQLite ledger, with explicit
-runtime configuration and risk limits. The Phase 0.5 canary is an optional
-diagnostic; the bounded `copy_run` runner and the GHOST verification tools were
-retired in OPS-07 (their history stays in Git and the Phase reports). Module ownership is described
+runtime configuration and risk limits. The bounded `copy_run` runner and the
+GHOST verification tools were retired in OPS-07, and the Phase 0.5
+`canary_probe` in EXEC-02 (their history stays in Git and the Phase reports). Module ownership is described
 in `@docs/COPY_ENGINE_BLUEPRINT.md` — “Runtime and dependency map”.
 
 ## Implementation history
 
 Phase 0 is closed (2026-08-30). Phase 0.5 canary and GHOST records are retained
-as optional diagnostics; they do not block persistent execution. The
+as historical evidence; they do not block persistent execution. The
 first implemented primitive is a cross-process database ownership lock: a
 second engine instance fails instead of sharing a database and sending
 concurrently for the same account/token.
@@ -34,11 +34,9 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo build --release --all-features --locked
 ```
 
-The `canary_probe` command is an optional, explicitly operator-confirmed
-diagnostic for CLOB submission behavior. See
-[`@docs/PHASE_0_STATUS.md` · Phase 0 close-out](docs/PHASE_0_STATUS.md#phase-0-close-out) for Phase 0's closed
+See [`@docs/PHASE_0_STATUS.md` · Phase 0 close-out](docs/PHASE_0_STATUS.md#phase-0-close-out) for Phase 0's closed
 status and [`@docs/PHASE_0_5_CANARY_REPORT.md` · Phase 0.5 CLOB submission-safety canary](docs/PHASE_0_5_CANARY_REPORT.md#phase-05-clob-submission-safety-canary)
-for the real-order diagnostic evidence template.
+for the recorded real-order evidence from the retired `canary_probe`.
 
 The execution host's release, default-disabled systemd units, secret boundary,
 and operational guidance are documented in
@@ -53,8 +51,8 @@ narrow, default-disabled order-writing adapter; see
 
 ## CLOB credentials
 
-Operator tools that authenticate to the CLOB (`canary_probe`,
-`persistent_control`, `funding_control`) use the signing key to derive an
+Operator tools that authenticate to the CLOB (`persistent_control`,
+`funding_control`) use the signing key to derive an
 **existing** CLOB L2 credential; a failed derivation does not create one. They
 read these local process-environment variables, never a committed file:
 
@@ -78,51 +76,10 @@ not cause a different L2 credential to be created or selected.
 For Proxy or Gnosis Safe wallets, explicitly set `POLYCOPY_CLOB_FUNDER` to the
 funded address shown in Polymarket. The current SDK can derive a proxy/Safe
 address from the signing EOA, but a real balance check must prove it selects the
-intended funded account. `poly1271` requires an explicit funder; use the canary
-diagnostic to validate venue behavior for a configured wallet mode before
-relying on it. The earlier GHOST verification run is recorded in
+intended funded account. `poly1271` requires an explicit funder; validate venue
+behavior for a configured wallet mode with a small, operator-approved live order
+before relying on it. The earlier GHOST verification run is recorded in
 [`@docs/PHASE_0_GHOST_REPORT.md` · Phase 0 GHOST verification report](docs/PHASE_0_GHOST_REPORT.md#phase-0-ghost-verification-report).
-
-## Phase 0.5 canary probe (dry run by default)
-
-`canary_probe` builds and signs one FAK order and, by default, stops there —
-it never calls the venue's order-writing endpoint unless the operator
-explicitly sets `POLYCOPY_CANARY_CONFIRM_SUBMIT=yes` in their own shell. No
-other mechanism, and no automated tool, can set that variable. A dry run still
-authenticates, builds, and signs the order twice against the live venue, which
-is enough to confirm the whole pipeline works and that two independent
-signatures over the same built order are byte-identical (they are: EIP-712
-signing is deterministic for a fixed key and message).
-
-It reads the `POLYCOPY_CLOB_*` credential variables described under
-“CLOB credentials”, plus:
-
-```text
-POLYCOPY_CANARY_LABEL=[short stable label, used under canary-artifacts/<label>/]
-POLYCOPY_CANARY_TOKEN_ID=[decimal outcome token ID]
-POLYCOPY_CANARY_SIDE=BUY|SELL
-POLYCOPY_CANARY_PRICE=[decimal, strictly between 0 and 1]
-POLYCOPY_CANARY_SIZE=[decimal, positive]
-POLYCOPY_CANARY_CONFIRM_SUBMIT=yes      # only this exact value submits the first order
-POLYCOPY_CANARY_CONFIRM_DUPLICATE=yes   # only this exact value also submits a second, independently-signed copy
-```
-
-For a BUY, `POLYCOPY_CANARY_SIZE` is the maximum maker-side USDC budget and
-must have at most two decimal places; the probe constructs a marketable FAK
-at `POLYCOPY_CANARY_PRICE`. For a SELL, it remains the outcome-token share
-quantity. Choose `POLYCOPY_CANARY_PRICE` away from the current market and
-the smallest permitted `POLYCOPY_CANARY_SIZE`: the order is always
-Fill-And-Kill (this project has no cancel-order client, so a resting GTC
-canary could be filled later with nothing able to close it), and a price far
-from the market keeps an accidental match astronomically unlikely.
-
-Run `cargo run --locked --features intl_clob --bin canary_probe`. Every
-persisted record lands under the gitignored `canary-artifacts/<label>/`
-directory (spec, submission, and lookup records only — never a private key,
-full envelope, or raw response body). Each new `spec.json` records the build
-Git commit and a construction-contract fingerprint; a canary result is valid
-only for that recorded construction version. Record the redacted result using
-[`@docs/PHASE_0_5_CANARY_REPORT.md` · Phase 0.5 CLOB submission-safety canary](docs/PHASE_0_5_CANARY_REPORT.md#phase-05-clob-submission-safety-canary).
 
 ## Database (Phase 1)
 

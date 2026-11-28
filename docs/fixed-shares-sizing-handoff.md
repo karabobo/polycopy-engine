@@ -162,5 +162,5 @@ same `Amount::usdc(buy_budget)` construction path.
     of this rule would have had.
   - A first-ever trade in a market with no held sibling falls through to
     the existing sizing untouched.
-- `tests/canary_production_construction_contract.rs` still passes
-  unmodified.
+- `tests/canary_production_construction_contract.rs` (retired with the
+  canary in EXEC-02) still passed unmodified.

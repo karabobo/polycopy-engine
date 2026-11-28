@@ -3,12 +3,13 @@
 This runbook describes persistent execution configuration and optional
 diagnostics. Operation permissions follow [`@AGENTS.md` · 安全与操作权限](../AGENTS.md#安全与操作权限), and
 current day-to-day commands are in [`@docs/OPERATIONS.md` · Operations](OPERATIONS.md#operations). Phase 0.5
-canary and GHOST evidence are optional diagnostics.
+canary and GHOST evidence are historical records; both tools are retired.
 
 ## Optional diagnostics and operational hygiene
 
-1. A Phase 0.5 real matched canary can prove whether
-   `GET /data/trades.taker_order_id` equals the persisted precomputed ID.
+1. A small, operator-approved real matched order can prove whether
+   `GET /data/trades.taker_order_id` equals the persisted precomputed ID
+   (the Phase 0.5 `canary_probe` that did this is retired).
 2. A current commit review, remote build, and verified SQLite `.backup` are
    recommended before a release change.
 3. A 12-hour GHOST timer window can identify mismatches and run gaps.

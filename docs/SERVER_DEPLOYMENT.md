@@ -77,43 +77,16 @@ configuration, fuse, recovery, or rolling-budget safe-stop exit codes.
 设置其他 `POLYCOPY_DEPLOY_HOST` 会被拒绝。本地构建产物的多服务器上传使用
 `@docs/OPERATIONS.md` — “Local Linux artifact upload (FUND-10)”中的显式目标命令。
 
-## Phase 0.5 signing dry run
+## Phase 0.5 signing dry run (retired)
 
-The server also supports one manually started, static canary unit. Its default
-path authenticates, constructs an FAK order, signs it twice, and records the
-locally precomputed order ID. It makes no `POST /order` call. Install it after
-a release with:
-
-```sh
-deploy/install-canary-unit.sh
-```
-
-Create `/etc/polycopy-engine/canary-public.env` as root with mode `0600`. It
-contains only the wallet mode, funder, one currently tradable outcome token,
-FAK fields, an artifact directory, and a unique label. Do not set either
-`POLYCOPY_CANARY_CONFIRM_SUBMIT` or
-`POLYCOPY_CANARY_CONFIRM_DUPLICATE` for a dry run. The root-only
-`/etc/polycopy-engine/credentials/ghost-secrets.env` (its name predates the
-retired GHOST unit) is loaded as a service-private systemd credential; the
-canary process accepts only signing/L2 fields from it.
-
-Run and inspect the dry run:
-
-```sh
-systemctl start polycopy-engine-canary.service
-systemctl status --no-pager polycopy-engine-canary.service
-journalctl -u polycopy-engine-canary.service --since '-10 min' --no-pager
-```
-
-Success must explicitly include `DRY RUN: no order was submitted to
-Polymarket.` plus a byte-identical-signature result and an expected order ID.
-The unit has no `[Install]` section, so it cannot be enabled as a timer. A
-successful signing dry run is optional diagnostic evidence; it does not alter
-persistent-service configuration.
+The `canary_probe` binary, its static `polycopy-engine-canary.service` unit and
+`deploy/install-canary-unit.sh` were retired in EXEC-02 (2026-11-27). The
+production host never had the unit installed. Recorded results stay in
+`@docs/PHASE_0_5_CANARY_REPORT.md` — “Phase 0.5 CLOB submission-safety canary”.
 
 ## Evidence, backups, and operation
 
-Keep production canary artifacts and the SQLite database in protected runtime
+Keep historical canary artifacts and the SQLite database in protected runtime
 storage with access restricted to the required operator and service accounts.
 Retain backups separately as needed. Before each migration or release promotion,
 make a timestamped, SQLite-consistent backup using SQLite's `.backup` command; verify
