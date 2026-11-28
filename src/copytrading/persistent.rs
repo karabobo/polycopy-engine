@@ -47,6 +47,7 @@ pub const BACKFILL_SECONDS_ENV: &str = "POLYCOPY_PERSISTENT_BACKFILL_EVERY_SECON
 // configuration code that also builds without the execution feature.
 pub use super::setup::{MAX_BUDGET_WINDOW_SECONDS, MIN_BUDGET_WINDOW_SECONDS};
 
+pub mod cash_startup;
 mod submit_budget;
 mod fuse;
 mod operator_cases;

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use polycopy_engine::copytrading::venue_cash_cache::{
     self, Adoption, CacheAdmission, CacheNotReady,
 };
-use polycopy_engine::copytrading::open_and_migrate;
+use polycopy_engine::copytrading::{open_and_migrate, persistent::cash_startup};
 use polycopy_engine::venue::intl_clob::{
     AccountTrade, AccountTradeMakerFill, AccountTradeRole, AccountTradeSide, AccountTradeStatus,
     OutcomeTokenId, StrictAccountBalanceReader, StrictCollateralError, StrictPositionError,
@@ -1375,7 +1375,7 @@ async fn paused_startup_warms_cache_but_never_reaches_execution_before_resume() 
     polycopy_engine::copytrading::pause_persistent_fuse(&pool,1,"operator pause","test").await.unwrap();
     venue_cash_cache::startup::check(&pool,1).await.expect("paused cache startup must be allowed");
     let venue = Arc::new(FixedVenue::new("100","100"));
-    let mut startup = Box::pin(venue_cash_cache::startup::start(&pool,1,venue.clone()));
+    let mut startup = Box::pin(cash_startup::start(&pool,1,venue.clone()));
     let deadline = tokio::time::sleep(std::time::Duration::from_secs(5));
     tokio::pin!(deadline);
     loop {
@@ -1401,7 +1401,7 @@ async fn paused_startup_without_cache_keeps_original_rejection() {
     seed(&pool,false).await;
     polycopy_engine::copytrading::pause_persistent_fuse(&pool,1,"pause","test").await.unwrap();
     let venue = Arc::new(FixedVenue::new("100","100"));
-    let result = venue_cash_cache::startup::start(&pool,1,venue.clone()).await;
+    let result = cash_startup::start(&pool,1,venue.clone()).await;
     assert!(result.is_err());
     assert_eq!(venue.calls.load(Ordering::SeqCst),0);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM venue_cash_cache_state").fetch_one(&pool).await.unwrap(),0);
@@ -1416,7 +1416,7 @@ async fn paused_startup_preserves_uncertain_and_submitting_recovery_gates() {
         sqlx::query("UPDATE order_attempts SET status=? WHERE id=?").bind(state).bind(attempt).execute(&pool).await.unwrap();
         polycopy_engine::copytrading::pause_persistent_fuse(&pool,1,"pause","test").await.unwrap();
         let venue = Arc::new(FixedVenue::new("100","100"));
-        let error = venue_cash_cache::startup::start(&pool,1,venue.clone()).await.err().expect("must reject");
+        let error = cash_startup::start(&pool,1,venue.clone()).await.err().expect("must reject");
         assert!(error.contains("unresolved"));
         assert_eq!(venue.calls.load(Ordering::SeqCst),0);
         assert!(polycopy_engine::copytrading::ensure_fuse_clear(&pool,1).await.is_err());
@@ -1431,7 +1431,7 @@ async fn paused_startup_preserves_open_case_gate() {
         .execute(&pool).await.unwrap();
     polycopy_engine::copytrading::pause_persistent_fuse(&pool,1,"pause","test").await.unwrap();
     let venue = Arc::new(FixedVenue::new("100","100"));
-    assert!(venue_cash_cache::startup::start(&pool,1,venue.clone()).await.is_err());
+    assert!(cash_startup::start(&pool,1,venue.clone()).await.is_err());
     assert_eq!(venue.calls.load(Ordering::SeqCst),0);
 }
 
@@ -1447,7 +1447,7 @@ async fn cancelling_paused_startup_stops_worker_and_retains_obligations() {
     polycopy_engine::copytrading::pause_persistent_fuse(&pool,1,"pause","test").await.unwrap();
     let venue = Arc::new(FixedVenue::new("100","100"));
     let task_pool=pool.clone();let task_venue=venue.clone();
-    let task=tokio::spawn(async move {venue_cash_cache::startup::start(&task_pool,1,task_venue).await});
+    let task=tokio::spawn(async move {cash_startup::start(&task_pool,1,task_venue).await});
     tokio::time::timeout(std::time::Duration::from_secs(5),async {
         loop {
             if matches!(admission(&pool,1,None,chrono::Utc::now().timestamp_millis()).await,Some(CacheAdmission::Ready(_))) {break;}

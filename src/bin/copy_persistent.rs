@@ -159,7 +159,7 @@ mod live {
         verify_single_allowed_leader_scope(&pool, &config.allowed_leader_ids)
             .await
             .map_err(RunnerError::Persistent)?;
-        polycopy_engine::copytrading::venue_cash_cache::startup::check(&pool, config.account_id)
+        polycopy_engine::copytrading::persistent::cash_startup::check(&pool, config.account_id)
             .await
             .map_err(RunnerError::Persistent)?;
 
@@ -340,7 +340,7 @@ mod live {
         // watermark survives -- and the background worker takes a fresh
         // snapshot off the hot path before anything may be admitted.
         let _venue_cash_worker =
-            polycopy_engine::copytrading::venue_cash_cache::startup::start(
+            polycopy_engine::copytrading::persistent::cash_startup::start(
                 &pool, config.account_id, Arc::new(adapter.read_adapter().clone()),
             )
             .await

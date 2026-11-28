@@ -1,9 +1,10 @@
 //! Process startup checks and cache lifecycle, before ingestion or execution.
-use super::{
+use crate::copytrading::venue_cash_cache::{
+    self,
     load_settings,
     worker::{spawn_venue_cash_worker, VenueCashWorker},
 };
-use crate::copytrading::persistent::{assert_startup_clear, ensure_fuse_clear, PersistentError};
+use super::{assert_startup_clear, ensure_fuse_clear, PersistentError};
 use crate::venue::intl_clob::{StrictAccountBalanceReader, StrictTradeHistoryReader};
 use sqlx::SqlitePool;
 use std::sync::Arc;
@@ -42,14 +43,14 @@ where
     let Some(settings) = load_settings(pool, account).await? else {
         return Ok(None);
     };
-    super::invalidate_after_restart(pool, account).await?;
-    super::bootstrap(pool, account, chrono::Utc::now().timestamp_millis()).await?;
+    venue_cash_cache::invalidate_after_restart(pool, account).await?;
+    venue_cash_cache::bootstrap(pool, account, chrono::Utc::now().timestamp_millis()).await?;
     eprintln!(
         "venue cash cache enabled for account {}: refresh {} ms, maximum age {} ms",
         account, settings.refresh_interval_ms, settings.max_age_ms
     );
     let worker = spawn_venue_cash_worker(pool.clone(), account, reader, settings);
-    super::worker::request_refresh();
+    venue_cash_cache::request_refresh();
     let mut announced = false;
     loop {
         if worker.is_finished() {
