@@ -56,13 +56,8 @@ ops_panel = [
     "dep:ratatui",
 ]
 
-# NEW-1 (post-P0-1 architecture review): cargo auto-builds every
-# src/bin/*.rs for every feature set. Without explicit [[bin]]
-# required-features, a bin whose main() is cfg'd out fails with "no main
-# function", and a bin importing a module its features don't enable fails
-# with E0432 — so `cargo check --features dashboard` (or any combo not
-# including that bin's needs) could not build at all. Each entry mirrors
-# the cfg gate on that binary's main.
+# Cargo selects each binary through required-features. Library modules retain
+# their own feature gates because they can be built independently.
 [[bin]]
 name = "book_sampler"
 path = "src/bin/book_sampler.rs"

@@ -29,11 +29,11 @@ pub struct PlanSummary {
 
 pub(crate) struct PlanSlice {
     pub summary: PlanSummary,
-    #[cfg(any(test, all(feature = "execute", feature = "intl_clob")))]
+    #[cfg(any(test, feature = "execute"))]
     pub has_more: bool,
 }
 
-#[cfg(any(test, all(feature = "execute", feature = "intl_clob")))]
+#[cfg(any(test, feature = "execute"))]
 pub(crate) async fn plan_next_slice(
     pool: &SqlitePool,
     account_id: i64,
@@ -260,7 +260,7 @@ async fn plan_batch(
     }
 
     Ok(PlanSlice {
-        #[cfg(any(test, all(feature = "execute", feature = "intl_clob")))]
+        #[cfg(any(test, feature = "execute"))]
         has_more: summary.processed < events.len(),
         summary,
     })

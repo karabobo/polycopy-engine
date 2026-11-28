@@ -1,5 +1,4 @@
 //! Credential-free, independent observation process. No EngineLock or ledger writes.
-#[cfg(feature = "execute")]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::{collections::HashSet, time::Duration};
@@ -56,10 +55,4 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-}
-
-#[cfg(not(feature = "execute"))]
-fn main() {
-    eprintln!("book_sampler requires --features execute");
-    std::process::exit(2);
 }

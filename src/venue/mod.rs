@@ -41,7 +41,6 @@ pub mod order_hash;
 pub mod signed_order;
 
 #[cfg(feature = "execute")]
-#[cfg(feature = "intl_clob")]
 pub mod intl_clob_exec;
 
 #[cfg(feature = "execute")]

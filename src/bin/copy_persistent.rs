@@ -10,7 +10,6 @@
 //! runner and render what it reports. Keeping the loop in the library is what
 //! makes it testable; `tests/concurrent_execution.rs` drives this same code.
 
-#[cfg(feature = "copy_run")]
 mod live {
     use std::{collections::BTreeSet, env, future::Future, pin::Pin, sync::Arc, time::Duration};
 
@@ -581,17 +580,10 @@ mod live {
 
 }
 
-#[cfg(feature = "copy_run")]
 #[tokio::main]
 async fn main() {
     if let Err(error) = live::run_until_signal().await {
         eprintln!("{error}");
         std::process::exit(error.exit_code());
     }
-}
-
-#[cfg(not(feature = "copy_run"))]
-fn main() {
-    eprintln!("copy_persistent requires --features copy_run");
-    std::process::exit(2);
 }

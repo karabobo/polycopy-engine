@@ -30,7 +30,6 @@
 //! `copytrading::ops` and is unit-tested there; this file is the thin loop
 //! bound to a terminal, systemd and the filesystem.
 
-#[cfg(feature = "ops_panel")]
 mod panel {
     use std::{
         collections::BTreeMap,
@@ -985,7 +984,6 @@ mod panel {
     }
 }
 
-#[cfg(feature = "ops_panel")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     match panel::run().await {
@@ -996,10 +994,4 @@ async fn main() {
             std::process::exit(3);
         }
     }
-}
-
-#[cfg(not(feature = "ops_panel"))]
-fn main() {
-    eprintln!("ops_panel requires the ops_panel feature");
-    std::process::exit(2);
 }

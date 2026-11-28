@@ -1,5 +1,5 @@
 //! Synthetic dual-source ingestion through the production planner and runner.
-#![cfg(all(feature = "copy_run", feature = "execute", feature = "ingest"))]
+#![cfg(feature = "copy_run")]
 mod common;
 use common::{allowed_leaders, dec, seed_account_and_schedule, FakeVenue, VenueScript};
 use polycopy_engine::copytrading::{

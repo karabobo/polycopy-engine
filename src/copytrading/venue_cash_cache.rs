@@ -52,17 +52,17 @@ use rust_decimal::Decimal;
 use sqlx::{SqliteConnection, SqlitePool};
 
 /// Process startup and paused-fuse cache warmup.
-#[cfg(all(feature = "execute", feature = "intl_clob"))]
+#[cfg(feature = "execute")]
 #[path = "venue_cash_cache/startup.rs"]
 pub mod startup;
 
 /// The bounded background worker and the authenticated exact-trade
 /// confirmation.
-#[cfg(all(feature = "execute", feature = "intl_clob"))]
+#[cfg(feature = "execute")]
 #[path = "venue_cash_cache/worker.rs"]
 pub mod worker;
 
-#[cfg(all(feature = "execute", feature = "intl_clob"))]
+#[cfg(feature = "execute")]
 pub use worker::request_refresh;
 
 /// Default background refresh cadence when the mode is enabled without an

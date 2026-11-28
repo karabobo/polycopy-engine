@@ -23,7 +23,6 @@
 //! running without a usable window, which this binary still does (for
 //! debugging) but always flags as untrustworthy.
 
-#[cfg(feature = "ingest")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     use std::{fs, process};
@@ -202,10 +201,4 @@ async fn main() {
             process::exit(3);
         }
     }
-}
-
-#[cfg(not(feature = "ingest"))]
-fn main() {
-    eprintln!("ingest_latency_report requires the ingest feature");
-    std::process::exit(2);
 }

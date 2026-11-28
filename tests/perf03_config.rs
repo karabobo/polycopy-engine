@@ -11,7 +11,7 @@
 //! the owner edits, the apply function, the exporter -- so it fails on
 //! behaviour, not on a compiler error, while the field does not exist yet.
 
-#![cfg(all(feature = "execute", feature = "ops_panel"))]
+#![cfg(feature = "ops_panel")]
 
 use std::collections::BTreeMap;
 

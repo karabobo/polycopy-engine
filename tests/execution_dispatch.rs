@@ -1,4 +1,4 @@
-#![cfg(all(feature = "copy_run", feature = "execute"))]
+#![cfg(feature = "copy_run")]
 mod common;
 use common::{seed_account_and_schedule, seed_intent_in_condition};
 use polycopy_engine::{

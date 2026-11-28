@@ -7,43 +7,33 @@
 //! `reconcile-uncertain` and `reconcile-gtd-chain-no-fill` perform strict
 //! read-only evidence lookups; neither has an order-submission path.
 
-#[cfg(feature = "execute")]
 #[path = "persistent_control/gtd_chain_no_fill.rs"]
 mod gtd_chain_no_fill;
 
-#[cfg(feature = "execute")]
 #[path = "persistent_control/gtd_chain_historical_fill.rs"]
 mod gtd_chain_historical_fill;
 
-#[cfg(feature = "execute")]
 #[path = "persistent_control/dump_trades.rs"]
 mod dump_trades;
 
-#[cfg(feature = "execute")]
 #[path = "persistent_control/restore_stranded_gtd.rs"]
 mod restore_stranded_gtd;
 
-#[cfg(feature = "execute")]
 #[path = "persistent_control/reconcile_uncertain.rs"]
 mod reconcile_uncertain;
 
-#[cfg(feature = "execute")]
 #[path = "persistent_control/reconcile_fill.rs"]
 mod reconcile_fill;
 
-#[cfg(feature = "execute")]
 #[path = "persistent_control/reconcile_preflight.rs"]
 mod reconcile_preflight;
 
-#[cfg(feature = "execute")]
 #[path = "persistent_control/mark_attempt_gtd_uncertain.rs"]
 mod mark_attempt_gtd_uncertain;
 
 
-#[cfg(feature = "execute")]
 const USAGE: &str = "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|resolve-reserved-sell <intent-id>|resolve-expired-sizing-race <intent-id>|requeue-gtd-ws-terminal <attempt-id>|resolve-isolated-fak <attempt-id> [--apply]|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]";
 
-#[cfg(feature = "execute")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     use std::process;
@@ -380,7 +370,6 @@ async fn main() {
     }
 }
 
-#[cfg(feature = "execute")]
 fn account_id_from_env() -> Result<i64, polycopy_engine::copytrading::PersistentError> {
     std::env::var("POLYCOPY_PERSISTENT_ACCOUNT_ID")
         .map_err(|_| {
@@ -396,7 +385,6 @@ fn account_id_from_env() -> Result<i64, polycopy_engine::copytrading::Persistent
         })
 }
 
-#[cfg(feature = "execute")]
 fn required_reason() -> Result<String, polycopy_engine::copytrading::PersistentError> {
     let reason = std::env::args().skip(2).collect::<Vec<_>>().join(" ");
     if reason.trim().is_empty() {
@@ -408,7 +396,6 @@ fn required_reason() -> Result<String, polycopy_engine::copytrading::PersistentE
     }
 }
 
-#[cfg(feature = "execute")]
 fn reconcile_uncertain_arguments(
 ) -> Result<(i64, Option<String>), polycopy_engine::copytrading::PersistentError> {
     let args = std::env::args().skip(2).collect::<Vec<_>>();
@@ -489,10 +476,4 @@ fn historical_fill_arguments(
         ));
     }
     Ok((attempt_id, reason, apply))
-}
-
-#[cfg(not(feature = "execute"))]
-fn main() {
-    eprintln!("persistent_control requires the execute feature");
-    std::process::exit(2);
 }

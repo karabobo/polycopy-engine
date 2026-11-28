@@ -34,9 +34,8 @@ Configuration validation in `setup` is available with `db`, including through
 standalone `ingest`; it must not import execution-gated modules. Shared budget
 window validation bounds live there, while `persistent` re-exports the same
 public names for compatibility. The allowed range and configured risk limits
-are unchanged. CI checks the independent feature boundary with
-`cargo check --no-default-features --features ingest --all-targets --locked`,
-separately from the all-features test and Clippy gates.
+are unchanged. CI checks all targets with each standalone feature and the empty default set.
+Cargo selects binary entry points through their manifest `required-features`.
 
 The venue dependency boundary is checked by `tests/architecture_boundaries.rs`
 using parsed Rust production modules, including feature-gated modules. Test-only

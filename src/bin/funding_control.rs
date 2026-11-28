@@ -395,7 +395,6 @@ async fn health_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(feature = "intl_clob")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -417,10 +416,4 @@ async fn main() {
         eprintln!("funding_control: {error}");
         process::exit(1);
     }
-}
-
-#[cfg(not(feature = "intl_clob"))]
-fn main() {
-    eprintln!("funding_control requires the intl_clob feature");
-    process::exit(1);
 }

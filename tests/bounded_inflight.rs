@@ -33,7 +33,7 @@
 //! a13_  queueing and round-trip time are reported separately
 //! ```
 
-#![cfg(all(feature = "copy_run", feature = "execute"))]
+#![cfg(feature = "copy_run")]
 
 mod common;
 #[path = "bounded_inflight/funding_exhaustion.rs"]

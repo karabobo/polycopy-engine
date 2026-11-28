@@ -9,7 +9,7 @@
 //! against the base fails on behaviour (the panic reader fires) instead of
 //! on a missing symbol.
 
-#![cfg(all(feature = "execute", feature = "intl_clob"))]
+#![cfg(feature = "execute")]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

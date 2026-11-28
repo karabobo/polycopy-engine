@@ -1,6 +1,5 @@
 use super::*;
-use std::{io::{Read, Write}, net::TcpListener, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
-use crate::copytrading::orchestrate::EnvelopeFactory;
+use std::{io::{Read, Write}, net::TcpListener, sync::{Arc, atomic::Ordering}};
 
 fn read_request_headers(reader: &mut impl Read) -> std::io::Result<Vec<u8>> {
     let mut headers = Vec::new();
@@ -81,8 +80,11 @@ async fn fee_metadata_missing_fd_is_free_but_lookup_failure_is_an_error() {
     }
 }
 
+#[cfg(feature = "copy_run")]
 #[tokio::test]
 async fn warmed_signing_client_builds_and_signs_without_network_calls() {
+    use crate::copytrading::orchestrate::EnvelopeFactory;
+    use std::sync::atomic::AtomicUsize;
     // Local counting HTTP venue; never contacts Polymarket or submits orders.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
