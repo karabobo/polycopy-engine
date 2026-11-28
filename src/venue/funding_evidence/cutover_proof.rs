@@ -7,26 +7,7 @@ impl Rpc {
         if self.endpoints.len() != 2 || binding.chain_id != 137 {
             return Err("cash cutover requires two Polygon providers".into());
         }
-        let mut height = u64::MAX;
-        for url in &self.endpoints {
-            if hex(&self.call(url, "eth_chainId", json!([])).await?)? != binding.chain_id {
-                return Err("cash cutover chain mismatch".into());
-            }
-            let impossible = Anchor {
-                number: 0,
-                hash: format!("0x{}", "0".repeat(64)),
-                timestamp_ms: 0,
-            };
-            if self
-                .funding_balance(url, binding, &impossible)
-                .await
-                .is_ok()
-            {
-                return Err("RPC ignores hash-pinned state requests".into());
-            }
-            height = height.min(self.funding_anchor(url, json!("finalized")).await?.number);
-        }
-        self.agreed_funding_anchor(height).await
+        self.verified_finalized_anchor(binding, "cash cutover chain mismatch").await
     }
     pub async fn prove_cash_cutover<V: FundingVenueAudit + CashOrderReader>(
         &self,

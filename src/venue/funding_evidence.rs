@@ -35,6 +35,19 @@ pub struct FundingBinding {
     /// Initial complete audit lower bound; never inferred from empty history.
     pub history_start_block: u64,
 }
+
+impl FundingBinding {
+    fn validate_history_boundary(&self) -> Result<(), String> {
+        if self.chain_id != 137 || self.history_start_block == 0 {
+            return Err("unsupported chain or missing audit boundary".into());
+        }
+        for address in [&self.signer, &self.holder, &self.collateral] {
+            address_topic(address)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Anchor {
     pub number: u64,

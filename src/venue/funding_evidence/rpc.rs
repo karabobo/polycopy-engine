@@ -2,6 +2,36 @@ use super::*;
 pub(super) type CashSnapshot = (Anchor, Decimal, Vec<CashSettlement>, Vec<Value>, Decimal);
 
 impl Rpc {
+    /// Reject a provider that serves a balance for an impossible block hash.
+    /// Without this negative control a latest-state response could pass as pinned.
+    async fn require_hash_pinned_balance(&self, url: &str, binding: &FundingBinding) -> Result<(), String> {
+        let impossible = Anchor {
+            number: 0,
+            hash: format!("0x{}", "0".repeat(64)),
+            timestamp_ms: 0,
+        };
+        if self.funding_balance(url, binding, &impossible).await.is_ok() {
+            return Err("RPC ignores hash-pinned state requests".into());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn verified_finalized_anchor(
+        &self,
+        binding: &FundingBinding,
+        chain_mismatch: &'static str,
+    ) -> Result<Anchor, String> {
+        let mut height = u64::MAX;
+        for url in &self.endpoints {
+            if hex(&self.call(url, "eth_chainId", json!([])).await?)? != binding.chain_id {
+                return Err(chain_mismatch.into());
+            }
+            self.require_hash_pinned_balance(url, binding).await?;
+            height = height.min(self.funding_anchor(url, json!("finalized")).await?.number);
+        }
+        self.agreed_funding_anchor(height).await
+    }
+
     /// Health is a veto/freshness observation, never a new funding baseline.
     pub async fn prove_funding_health<B: crate::venue::intl_clob::StrictAccountBalanceReader>(
         &self,
@@ -14,22 +44,7 @@ impl Rpc {
             if hex(&self.call(url, "eth_chainId", json!([])).await?)? != request.binding.chain_id {
                 return Err("funding health chain changed".into());
             }
-            // Negative control: a provider that ignores blockHash would
-            // otherwise satisfy the health proof from latest state while the
-            // proof claims the adopted finalized anchor. Same barrier as
-            // prove_funding.
-            let impossible = Anchor {
-                number: 0,
-                hash: format!("0x{}", "0".repeat(64)),
-                timestamp_ms: 0,
-            };
-            if self
-                .funding_balance(url, &request.binding, &impossible)
-                .await
-                .is_ok()
-            {
-                return Err("RPC ignores hash-pinned state requests".into());
-            }
+            self.require_hash_pinned_balance(url, &request.binding).await?;
             if self
                 .funding_anchor(url, json!(format!("0x{:x}", request.anchor.number)))
                 .await?
@@ -157,39 +172,9 @@ impl Rpc {
     pub async fn prove_funding_with_progress<V: FundingVenueAudit, P: FundingProgress>(
         &self, request: ReconciliationRequest, venue: &V, progress: &P,
     ) -> Result<VerifiedReconciliation,String> {
-        if request.binding.chain_id != 137 || request.binding.history_start_block == 0 {
-            return Err("unsupported chain or missing audit boundary".into());
-        }
-        for value in [
-            &request.binding.signer,
-            &request.binding.holder,
-            &request.binding.collateral,
-        ] {
-            address_topic(value)?;
-        }
+        request.binding.validate_history_boundary()?;
         let _ = venue.audit_quiescent(&request).await?;
-        let mut height = u64::MAX;
-        for url in &self.endpoints {
-            if hex(&self.call(url, "eth_chainId", json!([])).await?)? != request.binding.chain_id {
-                return Err("funding chain mismatch".into());
-            }
-            // Negative control: a provider ignoring blockHash would otherwise
-            // make two latest-state reads appear to prove an anchored balance.
-            let impossible = Anchor {
-                number: 0,
-                hash: format!("0x{}", "0".repeat(64)),
-                timestamp_ms: 0,
-            };
-            if self
-                .funding_balance(url, &request.binding, &impossible)
-                .await
-                .is_ok()
-            {
-                return Err("RPC ignores hash-pinned state requests".into());
-            }
-            height = height.min(self.funding_anchor(url, json!("finalized")).await?.number);
-        }
-        let target = self.agreed_funding_anchor(height).await?;
+        let target = self.verified_finalized_anchor(&request.binding, "funding chain mismatch").await?;
         let mut history = self.start_cash_history(&request, &target).await?;
         let cached = match progress.load(&request).await {
             Ok(cached) => cached,
