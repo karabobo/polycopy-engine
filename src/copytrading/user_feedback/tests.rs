@@ -711,15 +711,21 @@ fn budget_fak_trade(trade_id: &str, price: &str, quantity: &str) -> UserEvent {
 }
 
 async fn budget_fak_fixture(limit: &str) -> Fixture {
+    budget_fak_fixture_with(limit, "5").await
+}
+
+async fn budget_fak_fixture_with(limit: &str, budget: &str) -> Fixture {
     let f = fixture().await;
+    sqlx::query("UPDATE order_attempts SET envelope_json=json_set(envelope_json,'$.buy_budget_usdc',?)")
+        .bind(budget).execute(&f.pool).await.unwrap();
     sqlx::query("UPDATE order_attempts SET envelope_json=json_set(envelope_json,'$.buy_shares_exact',json('false'),'$.price',?)")
         .bind(limit).execute(&f.pool).await.unwrap();
     sqlx::query("UPDATE accounts SET venue_cash_cache_enabled=1")
         .execute(&f.pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE copy_intents SET planned_price=?,planned_notional_usdc='5',planned_fee_usdc='0',taker_fee_rate='0',taker_fee_exponent=1")
-        .bind(limit).execute(&f.pool).await.unwrap();
+    sqlx::query("UPDATE copy_intents SET planned_price=?,planned_notional_usdc=?,planned_fee_usdc='0',taker_fee_rate='0',taker_fee_exponent=1")
+        .bind(limit).bind(budget).execute(&f.pool).await.unwrap();
     f
 }
 
@@ -769,11 +775,15 @@ async fn confirmed_budget_fak_principal_residue_within_one_micro_usdc_per_member
 async fn confirmed_budget_fak_principal_beyond_the_member_residue_still_fails() {
     let f = budget_fak_fixture("0.734").await;
     let registry = Arc::new(ExecutionRegistry::new());
-    // 0.73 x 6.849318 = 5.00000214: two micro-USDC over with one member.
+    // 0.73 x 6.95 = 5.0735 against a 5 USDC budget. Spending at most 5 USDC
+    // on 6.95 shares means an effective price of at most 0.7194, which the
+    // venue would report as 0.72, never 0.73: this is a real conflict, outside
+    // both the member micro-unit residue and the cent rounding of the
+    // reported taker price (EXEC-29).
     enqueue(
         &f.pool,
         1,
-        &[budget_fak_trade("excess", "0.73", "6.849318")],
+        &[budget_fak_trade("excess", "0.73", "6.95")],
     )
     .await
     .unwrap();
@@ -785,6 +795,72 @@ async fn confirmed_budget_fak_principal_beyond_the_member_residue_still_fails() 
             .await
             .unwrap();
     assert_eq!(filled, "0");
+}
+
+// Production intent 87 (2026-11-28 02:12 UTC): a 5.25 USDC budget FAK BUY at
+// limit 0.56 filled 13.846154 shares. The venue spent exactly 5.25 USDC (the
+// public tape shows an effective price of 0.3791666625), but the user channel
+// and /data/trades report the taker trade price rounded to the cent, 0.38, so
+// price x size rebuilt 5.261538 and the fuse latched (EXEC-29). Within half a
+// cent per share of rounding, the venue's signed-maker-amount cap means the
+// spend is the budget.
+#[tokio::test]
+async fn confirmed_budget_fak_principal_within_taker_price_cent_rounding_is_the_budget() {
+    let f = budget_fak_fixture_with("0.56", "5.25").await;
+    let registry = Arc::new(ExecutionRegistry::new());
+    enqueue(
+        &f.pool,
+        1,
+        &[budget_fak_trade("rounded", "0.38", "13.846154")],
+    )
+    .await
+    .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 1);
+    let (filled, principal): (String, String) = sqlx::query_as(
+        "SELECT a.accounted_filled_qty,w.principal FROM order_attempts a JOIN venue_cash_receipt_watermarks w ON w.attempt_id=a.id WHERE a.id=1",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(filled, "13.846154");
+    assert_eq!(principal.parse::<Decimal>().unwrap(), "5.25".parse::<Decimal>().unwrap());
+    let spend: Vec<String> = sqlx::query_scalar(
+        "SELECT principal_usdc FROM venue_cash_pending_spends WHERE attempt_id=1",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        spend.iter().map(|x| x.parse::<Decimal>().unwrap()).sum::<Decimal>(),
+        "5.25".parse::<Decimal>().unwrap(),
+        "cash spend never exceeds the signed maker budget"
+    );
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn fak_terminal_receipts_book_taker_price_cent_rounding_as_the_signed_budget() {
+    let f = budget_fak_fixture_with("0.56", "5.25").await;
+    enqueue(
+        &f.pool,
+        1,
+        &[budget_fak_trade("rounded", "0.38", "13.846154")],
+    )
+    .await
+    .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    let history = [(
+        "rounded".to_owned(),
+        "0.38".parse::<Decimal>().unwrap(),
+        "13.846154".parse::<Decimal>().unwrap(),
+    )];
+    let receipt = fak_history_terminal(&f.pool, 1, &history)
+        .await
+        .unwrap()
+        .expect("history equals the confirmed member");
+    assert_eq!(receipt.filled_qty(), "13.846154".parse().unwrap());
+    assert_eq!(receipt.executed_principal(), Some("5.25".parse().unwrap()));
 }
 
 fn order_event(state: &str, matched: &str) -> UserEvent {
@@ -991,7 +1067,7 @@ async fn fak_terminal_receipt_beyond_the_member_residue_still_fails() {
     enqueue(
         &f.pool,
         1,
-        &[budget_fak_trade("excess", "0.73", "6.849318")],
+        &[budget_fak_trade("excess", "0.73", "6.95")],
     )
     .await
     .unwrap();
@@ -999,7 +1075,7 @@ async fn fak_terminal_receipt_beyond_the_member_residue_still_fails() {
     let history = [(
         "excess".to_owned(),
         "0.73".parse::<Decimal>().unwrap(),
-        "6.849318".parse::<Decimal>().unwrap(),
+        "6.95".parse::<Decimal>().unwrap(),
     )];
     assert!(fak_history_terminal(&f.pool, 1, &history).await.is_err());
 }

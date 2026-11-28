@@ -225,7 +225,7 @@ pub(crate) async fn account_confirmed_owned(
         if (envelope.side == "SELL" || envelope.order_type == "GTD") && quantity > size {
             return Err("confirmed quantity exceeds signed order".into());
         }
-        let principal = bounded_buy_principal(&envelope, principal, confirmed_members)?;
+        let principal = bounded_buy_principal(&envelope, principal, quantity, confirmed_members)?;
         // Remaining quantity is not inferred from a FAK member. The explicit
         // nonterminal accounting mode retains all unproven order obligations.
         let receipt = if envelope.order_type == "FAK" {
@@ -253,21 +253,33 @@ pub(crate) async fn account_confirmed_owned(
     Ok(changed)
 }
 
+/// Half of the cent to which the venue rounds a reported taker trade price.
+const TAKER_PRICE_HALF_CENT: Decimal = Decimal::from_parts(5, 0, 0, false, 3);
+
 fn decimal(raw: &str) -> Result<Decimal, String> {
     raw.parse::<Decimal>()
         .map_err(|_| "invalid confirmed-member decimal".into())
 }
 
 /// BUY principal rebuilt from confirmed members, bounded by the signed budget.
-/// The venue rounds each member's amount to one USDC micro-unit and never
-/// debits more than the signed maker amount, so price x size may exceed the
-/// budget by at most one micro-USDC per member: that is booked as the budget
-/// (EXEC-19). Anything larger is a real conflict and stays an error. Every
-/// receipt rebuilt from members (direct confirmed accounting and the WS and
-/// operator-history FAK terminals) uses this one rule (EXEC-20).
+/// The venue never debits more than the signed maker amount, but the members
+/// it reports do not carry the exact spend:
+///
+/// - each member's amount is rounded to one USDC micro-unit (EXEC-19);
+/// - a taker trade's `price` is its effective price rounded to the cent. A
+///   5.25 USDC FAK that filled 13.846154 shares at an effective 0.3791666625
+///   was reported at 0.38, rebuilding 5.261538 (EXEC-29).
+///
+/// Price x size may therefore exceed the budget by at most half a cent per
+/// confirmed share plus one micro-USDC per member; within that band the spend
+/// is booked as the budget. Anything larger cannot be explained by rounding
+/// and stays a conflict. Every receipt rebuilt from members (direct confirmed
+/// accounting and the WS and operator-history FAK terminals) uses this one
+/// rule (EXEC-20).
 fn bounded_buy_principal(
     envelope: &PreparedOrderEnvelope,
     principal: Decimal,
+    quantity: Decimal,
     members: usize,
 ) -> Result<Decimal, String> {
     if envelope.side != "BUY" {
@@ -284,10 +296,16 @@ fn bounded_buy_principal(
     if principal <= budget {
         return Ok(principal);
     }
-    let residue = Decimal::new(
+    let member_residue = Decimal::new(
         i64::try_from(members).map_err(|_| "member count overflow")?,
         6,
     );
+    let price_rounding = quantity
+        .checked_mul(TAKER_PRICE_HALF_CENT)
+        .ok_or("signed budget overflow")?;
+    let residue = member_residue
+        .checked_add(price_rounding)
+        .ok_or("signed budget overflow")?;
     if principal - budget > residue {
         return Err("confirmed principal exceeds signed budget".into());
     }
@@ -519,7 +537,17 @@ fn fak_receipt(terminal: WsTerminal) -> Result<crate::venue::OrderReceipt, Strin
             )
             .ok_or("terminal principal overflow")?;
     }
-    let principal = bounded_buy_principal(&terminal.envelope, principal, terminal.members.len())?;
+    let member_quantity = terminal
+        .members
+        .iter()
+        .try_fold(Decimal::ZERO, |total, (_, _, size)| total.checked_add(*size))
+        .ok_or("terminal quantity overflow")?;
+    let principal = bounded_buy_principal(
+        &terminal.envelope,
+        principal,
+        member_quantity,
+        terminal.members.len(),
+    )?;
     let quantity = terminal.matched;
     let (maker, taker) = if terminal.envelope.side == "BUY" {
         (principal, quantity)
