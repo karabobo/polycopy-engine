@@ -26,7 +26,7 @@ When a new month's first entry is added, move the previous month's entries to
 - 备份：`deploy/backup-db.sh pre-8c6d727` → `backups/polycopy-33d0-fresh-20261128T062613Z-pre-8c6d727.sqlite`（完整性 ok、schema 48、0600）；配置归档 `backups/deploy-8c6d727-config-20261128T062618Z/`（含 `SHA256SUMS`）。`persistent-public.env`、`trading-config.json` 的 SHA256 与上次一致（`646a541a…`、`afa7fc4e…`）。
 - 引擎已停止且熔断，持引擎锁切换 `current=8c6d727`、`previous=04eeb7a`。14:26:18 以暂停状态启动 PID 153471，启动日志打印 `copy_persistent build commit 8c6d727…`，现金缓存预热等待恢复。14:26:58 前后显式恢复：`running-allowed`，重启 0。
 - 核对：intent 87 由用户频道成员入账 13.846154 份、本金 5.25（手续费 0.0326），未再熔断；其尝试保持 `accepted` 等待 FAK 终态。intent 88（尝试 67）已提交、无成交，等待终态。
-- 遗留：intent 86 的后备 GTD（尝试 67 之前的尝试 65）过期后无交易所终态，引擎按设计开 `unknown_submission` 事项（case 1）并只隔离该代币。只读 `dump-trades 65` 显示 02:12:12 UTC 有 3 笔已确认挂单成交（4.65 + 15 + 7.35294 = 27.00294 份，价 0.32，约 8.64 USDC），账本尚未入账；结案需按恢复流程另行授权。
+- 遗留：intent 86 的后备 GTD（尝试 65）过期后无交易所终态，引擎按设计开 `unknown_submission` 事项（case 1）并只隔离该代币。只读 `dump-trades 65` 显示 02:12:12 UTC 有 3 笔已确认挂单成交（4.65 + 15 + 7.35294 = 27.00294 份，价 0.32，约 8.64 USDC），账本尚未入账；结案需按恢复流程另行授权。
 - 本地标签 `prod-20261128-8c6d727`。
 
 ## 8.220.180.39 Address-01ced8 取消首单过滤与单市场一次入场限制 — 2026-11-27 21:15 CST
