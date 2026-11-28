@@ -732,8 +732,7 @@ async fn a_maker_only_buy_fails_closed_when_the_best_ask_fetch_errors() {
 #[tokio::test]
 async fn best_ask_price_pure_function_returns_the_lowest_displayed_level() {
     // The maker-only branch's price selection depends on
-    // `best_ask_price(asks)`, which is a pure helper living next to
-    // `no_fak_sweep_quote` in orchestrate/mod.rs. This test pins the
+    // `best_ask_price(asks)`. This test pins the
     // helper's contract independently of the rest of the orchestrator
     // -- four cases: multi-level (sorted ascending), empty book,
     // invalid level (zero price), invalid level (zero size).

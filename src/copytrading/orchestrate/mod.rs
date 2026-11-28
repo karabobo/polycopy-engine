@@ -17,6 +17,7 @@ mod fallback;
 mod submit;
 mod settle;
 mod venue_factory;
+pub use crate::copytrading::book_observation::best_ask_price;
 pub use market_spec::*;
 pub use scheduling::*;
 pub use gtd_poll::*;
