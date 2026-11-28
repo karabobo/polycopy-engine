@@ -14,7 +14,7 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `8c6d727`（main，含 EXEC-29、EXEC-02）／schema 48；`previous=04eeb7a`。账本 `polycopy-33d0-fresh.sqlite`，`leader_config` 中 id 1、2 均启用（Address-01ced8 已取消首单过滤并允许同方向连续跟单）。2026-11-28 10:12 CST EXEC-29 误熔断停机，14:26:18 部署后以暂停状态启动 PID 153471，随后恢复：`running-allowed`，引擎及通知 active、重启 0。未结事项 1：case 1（intent 86 尝试 65 GTD 无终态，隔离该代币；交易历史显示已成交 27.00294 份待入账）。needrestart 不自动重启引擎（OPS-08）。核验于 2026-11-28 14:28 CST |
+| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `8c6d727`（main，含 EXEC-29、EXEC-02）／schema 48；`previous=04eeb7a`。账本 `polycopy-33d0-fresh.sqlite`，`leader_config` 中 id 1、2 均启用（Address-01ced8 已取消首单过滤并允许同方向连续跟单）。2026-11-28 10:12 CST EXEC-29 误熔断停机，14:26:18 部署后以暂停状态启动并恢复。14:54 停机补记 case 1（intent 86 尝试 65 GTD 成交 27.00294 份、8.640941 USDC，`reconcile-fill` 入账），未结事项 0；重启为 PID 154410：`running-allowed`，引擎及通知 active、重启 0。needrestart 不自动重启引擎（OPS-08）。核验于 2026-11-28 14:55 CST |
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 
