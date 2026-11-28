@@ -2,12 +2,13 @@
 //! historical wrong no-fill. It mirrors `reconcile-gtd-chain-no-fill` in
 //! reverse: that command proves absence, this one proves presence. Neither
 //! signs, submits or cancels an order, and neither touches `position_lots`.
+use super::gtd_chain_scan::ChainScan;
 use std::str::FromStr;
 use chrono::{Utc, Duration};
 use polycopy_engine::{
     copytrading::{PersistentError, PreparedOrderEnvelope, require_gtd_expiry_settled,
         resolve_chain_proven_gtd_historical_fill, GTD_SETTLEMENT_MARGIN_MINUTES},
-    venue::{gtd_chain_evidence::{FillScanRequest, Rpc}, gtd_signed_identity::verify_v2_identity,
+    venue::{gtd_chain_evidence::FillScanRequest,
         intl_clob_exec::IntlClobCopyAdapter},
 };
 use rust_decimal::Decimal;
@@ -62,23 +63,10 @@ pub async fn run(
     let adapter=IntlClobCopyAdapter::from_env().await
         .map_err(|_|refuse("authenticated CLOB setup failed"))?;
     adapter.verify_account_identity(pool, account_id).await?;
-    let neg_risk=adapter.client().neg_risk(polymarket_client_sdk_v2::types::U256::from_str(&token)
-        .map_err(|_|refuse("invalid token for neg-risk query"))?).await
-        .map_err(|_|refuse("neg-risk lookup failed"))?.neg_risk;
-    // The signed exchange must be one of the contracts the scan covers; verify
-    // this BEFORE treating the collected logs as this order's fills.
-    let signed_exchange=verify_v2_identity(&envelope,&funder,neg_risk).map_err(refuse)?;
-    let endpoints=std::env::var("POLYCOPY_GTD_CHAIN_RPCS")
-        .map_err(|_|refuse("set POLYCOPY_GTD_CHAIN_RPCS to two independent HTTPS endpoints"))?
-        .split(',').map(str::trim).map(str::to_owned).collect();
-    let rpc=Rpc::new(endpoints).map_err(refuse)?;
-    let start_time=submitted.checked_sub_signed(Duration::seconds(1))
-        .ok_or_else(||refuse("invalid submission window"))?;
-    if start_time.timestamp()<0 {return Err(refuse("submission window precedes chain genesis"));}
-    let first=rpc.first_block_at(start_time.timestamp() as u64).await.map_err(refuse)?;
-    let end=rpc.first_block_at(settled.timestamp() as u64).await.map_err(refuse)?;
-    let proof=rpc.prove_fills(FillScanRequest {
-        order_hash:&order_id, maker:&funder, token:&token, start:first, end,
+    let scan = ChainScan::prepare(&adapter, &envelope, &funder, submitted, settled).await?;
+    let signed_exchange = &scan.signed_exchange;
+    let proof=scan.rpc.prove_fills(FillScanRequest {
+        order_hash:&order_id, maker:&funder, token:&token, start:scan.first, end:scan.end,
         submitted, settled, limit_price,
     }).await.map_err(refuse)?;
 

@@ -1,10 +1,11 @@
 //! One locked, evidence-backed operator action. Never accepts a caller-supplied zero verdict.
+use super::gtd_chain_scan::ChainScan;
 use std::str::FromStr;
 use chrono::{Utc, Duration};
 use polycopy_engine::{
     copytrading::{PersistentError, PreparedOrderEnvelope, resolve_chain_proven_gtd_no_fill,
         require_gtd_expiry_settled, GTD_SETTLEMENT_MARGIN_MINUTES},
-    venue::{gtd_chain_evidence::{Rpc, ScanRequest}, gtd_signed_identity::verify_v2_identity,
+    venue::{gtd_chain_evidence::ScanRequest,
         intl_clob::OutcomeTokenId, intl_clob_exec::IntlClobCopyAdapter,
         trade_history_recovery::TradeHistoryWindow},
 };
@@ -40,27 +41,13 @@ pub async fn run(pool: &SqlitePool, account_id: i64, attempt_id: i64) -> Result<
     let adapter=IntlClobCopyAdapter::from_env().await.map_err(|_|refuse("authenticated CLOB setup failed"))?;
     adapter.verify_account_identity(pool, account_id).await?;
     let token_id=OutcomeTokenId::from_str(&token).map_err(|_|refuse("invalid persisted token"))?;
-    let neg_risk=adapter.client().neg_risk(polymarket_client_sdk_v2::types::U256::from_str(&token)
-        .map_err(|_|refuse("invalid token for neg-risk query"))?).await
-        .map_err(|_|refuse("neg-risk lookup failed"))?.neg_risk;
-    let signed_exchange=verify_v2_identity(&envelope,&funder,neg_risk).map_err(refuse)?;
-    // The signed exchange must be one of the contracts scanned below; verify
-    // this BEFORE using the absence of logs as a no-fill result.
-    let endpoints=std::env::var("POLYCOPY_GTD_CHAIN_RPCS")
-        .map_err(|_|refuse("set POLYCOPY_GTD_CHAIN_RPCS to two independent HTTPS endpoints"))?
-        .split(',').map(str::trim).map(str::to_owned).collect();
-    let rpc=Rpc::new(endpoints).map_err(refuse)?;
-    let start_time=submitted.checked_sub_signed(Duration::seconds(1))
-        .ok_or_else(||refuse("invalid submission window"))?;
-    if start_time.timestamp()<0 {return Err(refuse("submission window precedes chain genesis"));}
-    let first=rpc.first_block_at(start_time.timestamp() as u64).await.map_err(refuse)?;
-    let end=rpc.first_block_at(settled.timestamp() as u64).await.map_err(refuse)?;
-    // A full interval is bounded to limit RPC load and ambiguous pagination.
-    let proof=rpc.prove_zero(ScanRequest {
-        order_hash:&order_id, maker:&funder,token:&token,start:first,end,
+    let scan = ChainScan::prepare(&adapter, &envelope, &funder, submitted, settled).await?;
+    let signed_exchange = &scan.signed_exchange;
+    let proof=scan.rpc.prove_zero(ScanRequest {
+        order_hash:&order_id, maker:&funder,token:&token,start:scan.first,end:scan.end,
         submitted,settled,
     }).await.map_err(refuse)?;
-    let window=TradeHistoryWindow::new(start_time,settled+Duration::seconds(1))
+    let window=TradeHistoryWindow::new(scan.start_time,settled+Duration::seconds(1))
         .map_err(|_|refuse("invalid authenticated CLOB window"))?;
     // Do not use a matcher that skips unknown roles/statuses or incompatible
     // prices to establish absence. Any exact hash in the complete unfiltered

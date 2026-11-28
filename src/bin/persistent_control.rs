@@ -7,6 +7,9 @@
 //! `reconcile-uncertain` and `reconcile-gtd-chain-no-fill` perform strict
 //! read-only evidence lookups; neither has an order-submission path.
 
+#[path = "persistent_control/gtd_chain_scan.rs"]
+mod gtd_chain_scan;
+
 #[path = "persistent_control/gtd_chain_no_fill.rs"]
 mod gtd_chain_no_fill;
 
