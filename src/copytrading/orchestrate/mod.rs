@@ -60,7 +60,6 @@ use crate::{
     },
     venue::{
         intl_clob::{StrictAccountBalanceReader, StrictTradeHistoryReader},
-        intl_clob_exec::receipt_from_submitted_envelope,
         OrderReceipt,
     },
 };

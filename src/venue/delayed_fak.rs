@@ -2,7 +2,6 @@
 use super::{
     execution_contract::PreparedOrderEnvelope,
     intl_clob::{AccountTrade, AccountTradeRole, AccountTradeSide, AccountTradeStatus},
-    intl_clob_exec::receipt_from_submitted_envelope,
     OrderReceipt,
 };
 use polymarket_client_sdk_v2::clob::types::{response::OpenOrderResponse, OrderType};
@@ -52,7 +51,7 @@ pub(super) fn settled_receipt(
         {
             return Ok(None);
         }
-        return receipt_from_submitted_envelope(envelope, Decimal::ZERO, Decimal::ZERO).map(Some);
+        return envelope.matched_receipt(Decimal::ZERO, Decimal::ZERO).map(Some);
     }
     if expected.is_empty() {
         return Ok(None);
@@ -100,12 +99,7 @@ pub(super) fn settled_receipt(
     if seen.keys().copied().collect::<HashSet<_>>() != expected || qty != order.size_matched {
         return Ok(None);
     }
-    let (maker, taker) = if envelope.side == "BUY" {
-        (principal, qty)
-    } else {
-        (qty, principal)
-    };
-    receipt_from_submitted_envelope(envelope, maker, taker).map(Some)
+    envelope.matched_receipt(qty, principal).map(Some)
 }
 
 /// Complete authenticated history is necessary but insufficient without a terminal order.
@@ -180,7 +174,7 @@ pub(super) fn history_only_zero(
     confirmed: Option<(Decimal, Decimal)>,
 ) -> Result<OrderReceipt, String> {
     match confirmed {
-        None => receipt_from_submitted_envelope(envelope, Decimal::ZERO, Decimal::ZERO),
+        None => envelope.matched_receipt(Decimal::ZERO, Decimal::ZERO),
         Some(_) => Err("delayed FAK has confirmed fills but no exact order terminal".into()),
     }
 }
@@ -289,9 +283,9 @@ mod tests {
                     let receipt = if mode == "proof-error" {
                         Err("RPC evidence unavailable".into())
                     } else if let Some((q, p)) = totals {
-                        receipt_from_submitted_envelope(&e, p, q)
+                        e.matched_receipt(q, p)
                     } else {
-                        receipt_from_submitted_envelope(&e, Decimal::ZERO, Decimal::ZERO)
+                        e.matched_receipt(Decimal::ZERO, Decimal::ZERO)
                     };
                     std::future::ready(receipt)
                 },

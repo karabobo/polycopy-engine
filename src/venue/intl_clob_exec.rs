@@ -314,53 +314,16 @@ impl IntlClobCopyAdapter {
     }
 }
 
-/// Builds a FAK receipt from the persisted request size and the venue's
-/// maker/taker amounts. `requested_qty` is always `envelope.size`.
-///
-/// Shares filled:
-/// - BUY: `taking_amount` (Phase 0.5 Result 3)
-/// - SELL: `making_amount` (SDK `order_builder` swaps maker/taker by side)
-///
-/// P2-7: the single strict parse of `envelope.size`. Both the submit-path
-/// receipt builder and the query-first recovery path use this; a malformed
-/// persisted size is always an error, never a silent zero.
-fn parsed_envelope_size(envelope: &PreparedOrderEnvelope) -> Result<Decimal, String> {
-    Decimal::from_str(&envelope.size)
-        .map_err(|_| format!("invalid envelope size: {}", envelope.size))
-}
-
-/// New BUY envelopes carry the maker-side USDC budget separately from the
-/// signed taker/share size. Fall back only for historical envelopes so an
-/// already-submitted attempt remains queryable without rebuilding it.
-fn parsed_buy_budget(envelope: &PreparedOrderEnvelope) -> Result<Decimal, String> {
-    let raw = envelope.buy_budget_usdc.as_deref().unwrap_or(&envelope.size);
-    Decimal::from_str(raw).map_err(|_| format!("invalid BUY budget: {raw}"))
-}
-
+/// Convert the CLOB response's maker/taker units to shares and principal.
 pub fn receipt_from_submitted_envelope(
     envelope: &PreparedOrderEnvelope,
     making_amount: Decimal,
     taking_amount: Decimal,
 ) -> Result<OrderReceipt, String> {
-    match envelope.side.as_str() {
-        "BUY" => {
-            if envelope.buy_shares_exact {
-                let shares = parsed_envelope_size(envelope)?;
-                return OrderReceipt::from_fak_buy_shares(shares, shares, taking_amount)
-                    .and_then(|receipt| receipt.with_executed_principal(making_amount))
-                    .map_err(|error| error.to_string());
-            }
-            let budget = parsed_buy_budget(envelope)?;
-            OrderReceipt::from_fak_buy_budget(budget, budget, taking_amount)
-                .and_then(|receipt| receipt.with_executed_principal(making_amount))
-                .map_err(|error| error.to_string())
-        }
-        "SELL" => {
-            let requested = parsed_envelope_size(envelope)?;
-            OrderReceipt::from_fak_sell_shares(requested, requested, making_amount)
-                .map_err(|error| error.to_string())
-        }
-        other => Err(format!("unsupported envelope side: {other}")),
+    if envelope.side == "BUY" {
+        envelope.matched_receipt(taking_amount, making_amount)
+    } else {
+        envelope.matched_receipt(making_amount, taking_amount)
     }
 }
 
@@ -518,36 +481,7 @@ impl CopyExecution for IntlClobCopyAdapter {
                 .map_err(|error| error.to_string())?;
             match lookup_prepared_fak_in_trade_history(&read, &envelope, window).await {
                 Ok(TradeHistoryLookup::Recovered { filled_qty, maker_notional_usdc, .. }) => {
-                    // P2-7: fail closed on an unparseable envelope.size.
-                    // This used to `unwrap_or(Decimal::ZERO)`, which on the
-                    // query-first recovery path (AGENTS.md-mandatory after
-                    // an uncertain submission) turned a corrupted persisted
-                    // size into a receipt whose requested budget was zero
-                    // while filled_qty came from real venue history -- a
-                    // phantom lot straight into finalize_receipt. The
-                    // strict parse mirrors receipt_from_submitted_envelope,
-                    // and OrderReceipt's FillOnZeroRequest guard now backs
-                    // this up as defense in depth.
-                    let receipt = match envelope.side.as_str() {
-                        "BUY" => {
-                            if envelope.buy_shares_exact {
-                                let shares = parsed_envelope_size(&envelope)?;
-                                OrderReceipt::from_fak_buy_shares(shares, shares, filled_qty)
-                            } else {
-                                let budget = parsed_buy_budget(&envelope)?;
-                                OrderReceipt::from_fak_buy_budget(budget, budget, filled_qty)
-                            }
-                        }
-                        "SELL" => {
-                            let size = parsed_envelope_size(&envelope)?;
-                            OrderReceipt::from_fak_sell_shares(size, size, filled_qty)
-                        }
-                        other => return Err(format!("unsupported envelope side: {other}")),
-                    }
-                    .map_err(|error| error.to_string())?;
-                    let receipt = if envelope.side == "BUY" {
-                        receipt.with_executed_principal(maker_notional_usdc).map_err(|error| error.to_string())?
-                    } else { receipt };
+                    let receipt = envelope.matched_receipt(filled_qty, maker_notional_usdc)?;
                     Ok(Some(receipt))
                 }
                 Ok(TradeHistoryLookup::NotFound) => Ok(None),
@@ -1199,11 +1133,11 @@ mod tests {
         // P2-7 pin: the shared parse must fail closed. The query-first
         // recovery path used to unwrap_or(ZERO) here, which combined with
         // real venue history would have minted a phantom lot.
-        let error = parsed_envelope_size(&envelope("BUY", "not-a-number"))
+        let error = envelope("SELL", "not-a-number").matched_receipt(RustDecimal::ONE, RustDecimal::ONE)
             .expect_err("a malformed size must fail closed");
         assert_eq!(error, "invalid envelope size: not-a-number");
         assert_eq!(
-            parsed_envelope_size(&envelope("SELL", "5")).expect("valid size"),
+            envelope("SELL", "5").matched_receipt(RustDecimal::ONE, RustDecimal::ONE).expect("valid size").requested_qty(),
             RustDecimal::new(5, 0)
         );
     }

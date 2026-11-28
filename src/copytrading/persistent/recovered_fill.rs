@@ -163,11 +163,7 @@ pub async fn restore_reservation_and_finalize_recovered_fill_with_members(
         crate::venue::OrderReceipt::from_expired_gtd_shares(requested, filled_qty)
             .map_err(|_| PersistentError::UnresolvedRecovery)?
     } else {
-        crate::venue::intl_clob_exec::receipt_from_submitted_envelope(
-            &envelope,
-            if envelope.side == "BUY" { maker_notional_usdc } else { filled_qty },
-            filled_qty,
-        ).map_err(|error| {
+        envelope.matched_receipt(filled_qty, maker_notional_usdc).map_err(|error| {
             eprintln!("recovered-fill recovery failed: recovered receipt is invalid: {error}");
             PersistentError::UnresolvedRecovery
         })?

@@ -204,7 +204,7 @@ pub(super) fn receipt_from_terminal_order_state(
     if envelope.order_type == "FAK" && envelope.side == "BUY" {
         return Err("strict BUY order lookup lacks actual USDC principal".to_owned());
     }
-    receipt_from_submitted_envelope(envelope, state.size_matched, state.size_matched)
+    envelope.matched_receipt(state.size_matched, state.size_matched)
 }
 
 pub(super) fn is_terminal_filled_order_status(status: &str) -> bool {
