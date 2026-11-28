@@ -27,36 +27,10 @@ impl Rpc {
         &self,
         request: ReconciliationRequest,
     ) -> Result<CashHistoryAudit, String> {
-        if request.binding.chain_id != 137 || request.binding.history_start_block == 0 {
-            return Err("unsupported chain or missing audit boundary".into());
-        }
-        for value in [
-            &request.binding.signer,
-            &request.binding.holder,
-            &request.binding.collateral,
-        ] {
-            address_topic(value)?;
-        }
-        let mut height = u64::MAX;
-        for url in &self.endpoints {
-            if hex(&self.call(url, "eth_chainId", json!([])).await?)? != request.binding.chain_id {
-                return Err("funding chain mismatch".into());
-            }
-            let impossible = Anchor {
-                number: 0,
-                hash: format!("0x{}", "0".repeat(64)),
-                timestamp_ms: 0,
-            };
-            if self
-                .funding_balance(url, &request.binding, &impossible)
-                .await
-                .is_ok()
-            {
-                return Err("RPC ignores hash-pinned state requests".into());
-            }
-            height = height.min(self.funding_anchor(url, json!("finalized")).await?.number);
-        }
-        let target = self.agreed_funding_anchor(height).await?;
+        request.binding.validate_history_boundary()?;
+        let target = self
+            .verified_finalized_anchor(&request.binding, "funding chain mismatch")
+            .await?;
         let mut history = self.start_cash_history(&request, &target).await?;
         self.collect_cash_through(&request, &mut history, &target, &[], &history::NoProgress)
             .await?;

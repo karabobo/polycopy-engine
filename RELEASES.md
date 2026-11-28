@@ -19,6 +19,24 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 结案 case 1：补记 intent 86 后备 GTD 的已确认成交 — 2026-11-28 14:54 CST
+
+- 按用户要求补记。attempt 65（intent 86 的后备 GTD，限价 0.32，27.01 份，2026-11-28 02:15:26 UTC 到期）在 02:12:12 UTC 以挂单方成交 3 笔（4.65 + 15 + 7.35294 份），成交后 3 秒引擎因 EXEC-29 熔断停机，用户频道只收到成员的 matched/mined 状态、没有 confirmed；到期后无交易所终态，部署 `8c6d727` 后引擎开 `unknown_submission`（case 1）并隔离该代币。认证成交历史中三笔均为 Confirmed。
+- 备份：`deploy/backup-db.sh case1-attempt65` → `backups/polycopy-33d0-fresh-20261128T065344Z-case1-attempt65.sqlite`（完整性 ok、schema 48）。
+- 14:53:49 停止引擎（OPS-05 优雅排空，退出码 0）。`persistent_control mark-attempt-gtd-uncertain 65`（尝试转 `uncertain`，同事务开 case 2 `strict_query_failure`），随后 `persistent_control reconcile-fill 65`：按精确订单哈希从认证成交历史恢复 27.00294 份、maker 本金 8.640941 USDC，原子入账并以操作员结论关闭 case 1、case 2。
+- 核对：attempt 65 `finalized`，`filled_qty`／`accounted_filled_qty` 均为 27.00294；intent 86 `partially_filled`；该代币 leader 1 持仓批次 40.849094 份（27.00294 + intent 87 的 13.846154）；attempt 65 的滚动预算占用改为实际 8.640941。未结事项 0。
+- 14:54 启动 PID 154410：`running-allowed`，三条 WS 连接正常，引擎及通知 active、重启 0。intent 87、88 仍为 `accepted`，等待 FAK 终态。
+
+## 阿里云菲律宾部署 `8c6d727`（EXEC-29 吃单价按分舍入不再误熔断；EXEC-02 删除 canary）— 2026-11-28 14:27 CST
+
+- 熔断：2026-11-28 10:12:15 CST 引擎按熔断退出（21），`paused` 原因 `confirmed principal exceeds signed budget`。intent 87（leader 1，FAK BUY，预算 5.25 USDC，限价 0.56）确认成交 13.846154 份，用户频道与 `/data/trades` 上报价 0.38，逐成员还原 5.261538 超出 EXEC-19 容差；公开成交记录有效价 0.3791666625，实付正好 5.25。交易中断约 4 小时 15 分。
+- 按用户要求合并 PR #112（记录）、#113（EXEC-02 删除 canary，产物 9 个程序，发布构建改为核对 `copy_persistent` 内嵌提交号）与 #114（EXEC-29），部署 main `8c6d727e7c7f311259f24dad8c4a7654f8061cba`。无迁移、依赖或 SDK 改动，下单关键路径无新增网络调用。本地全功能测试 1143 项通过；CI 三项均通过；本地构建 9 个程序，SHA256、提交号、上传复核与 `lock_probe` 通过。
+- 备份：`deploy/backup-db.sh pre-8c6d727` → `backups/polycopy-33d0-fresh-20261128T062613Z-pre-8c6d727.sqlite`（完整性 ok、schema 48、0600）；配置归档 `backups/deploy-8c6d727-config-20261128T062618Z/`（含 `SHA256SUMS`）。`persistent-public.env`、`trading-config.json` 的 SHA256 与上次一致（`646a541a…`、`afa7fc4e…`）。
+- 引擎已停止且熔断，持引擎锁切换 `current=8c6d727`、`previous=04eeb7a`。14:26:18 以暂停状态启动 PID 153471，启动日志打印 `copy_persistent build commit 8c6d727…`，现金缓存预热等待恢复。14:26:58 前后显式恢复：`running-allowed`，重启 0。
+- 核对：intent 87 由用户频道成员入账 13.846154 份、本金 5.25（手续费 0.0326），未再熔断；其尝试保持 `accepted` 等待 FAK 终态。intent 88（尝试 67）已提交、无成交，等待终态。
+- 遗留（已于 14:54 结案，见上条）：intent 86 的后备 GTD（尝试 65）过期后无交易所终态，引擎按设计开 `unknown_submission` 事项（case 1）并只隔离该代币。只读 `dump-trades 65` 显示 02:12:12 UTC 有 3 笔已确认挂单成交（4.65 + 15 + 7.35294 = 27.00294 份，价 0.32，约 8.64 USDC），账本尚未入账；结案需按恢复流程另行授权。
+- 本地标签 `prod-20261128-8c6d727`。
+
 ## 8.220.180.39 Address-01ced8 取消首单过滤与单市场一次入场限制 — 2026-11-27 21:15 CST
 
 - 按用户要求修改 leader 2 `address-01ced8` 的策略两项：`min_first_buy_notional_usdc` `1000` → 未设置（不再只跟该 Leader 在代币上的首笔 ≥1000 USDC 买入），`allow_repeated_market_direction` `false` → `true`（同一市场同一方向可连续跟单，不再受一次入场名额限制）。其余限额不变：单笔 10 USDC、20 份、比例 0.1、Leader 滚动预算 50 USDC / 10 分钟、只挂 maker 单（`post_only_gtd_v1`）。leader 1 未改动。

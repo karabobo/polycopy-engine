@@ -209,7 +209,9 @@ pub(super) async fn poll_resting_gtd_inner(
     now: DateTime<Utc>,
 ) -> Result<OrchestrateOutcome, OrchestrateError> {
     let GtdStatusFetch {
-        intent_id, observation, ..
+        intent_id,
+        observation,
+        ..
     } = fetched;
     // A failed order lookup during the signed GTD lifetime proves neither
     // a fill nor a zero fill. Keep the accepted attempt and its reservation;
@@ -217,9 +219,13 @@ pub(super) async fn poll_resting_gtd_inner(
     // Only after expiry plus settlement margin may a persistent lookup error
     // escalate to operator reconciliation.
     let ws = if observation.is_err() {
-        crate::copytrading::user_feedback::gtd_ws_terminal(pool, attempt.id, &["accepted"])
-            .await
-            .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?
+        crate::copytrading::feedback::confirmed_members::gtd_ws_terminal(
+            pool,
+            attempt.id,
+            &["accepted"],
+        )
+        .await
+        .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?
     } else {
         None
     };
@@ -229,10 +235,15 @@ pub(super) async fn poll_resting_gtd_inner(
         // the authenticated user channel already holds the exact terminal.
         (Err(_), Some(state)) => state,
         (Err(detail), None) => {
-            let expiry = attempt.envelope.expires_at.as_deref()
+            let expiry = attempt
+                .envelope
+                .expires_at
+                .as_deref()
                 .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
                 .map(|value| value.with_timezone(&Utc));
-            if let Some(deadline) = expiry.and_then(|end| end.checked_add_signed(chrono::Duration::minutes(5))) {
+            if let Some(deadline) =
+                expiry.and_then(|end| end.checked_add_signed(chrono::Duration::minutes(5)))
+            {
                 if now < deadline {
                     return Ok(OrchestrateOutcome::GtdLookupRetry {
                         detail,
@@ -251,14 +262,10 @@ pub(super) async fn poll_resting_gtd_inner(
             let failure_detail = format!(
                 "GTD live-order lookup failed after expiry margin or without a valid expires_at: {detail}"
             );
-            let transitioned = mark_attempt_gtd_lookup_failed(
-                pool,
-                intent_id,
-                attempt.id,
-                &failure_detail,
-            )
-            .await
-            .map_err(OrchestrateError::Reconcile)?;
+            let transitioned =
+                mark_attempt_gtd_lookup_failed(pool, intent_id, attempt.id, &failure_detail)
+                    .await
+                    .map_err(OrchestrateError::Reconcile)?;
             if !transitioned {
                 return Ok(OrchestrateOutcome::NeedsReconcile(
                     "GTD lookup failed; attempt already transitioned",
@@ -350,28 +357,43 @@ pub(super) async fn poll_resting_gtd_inner(
             .map_err(|_| OrchestrateError::Receipt("invalid GTD envelope size".to_owned()))?;
         let receipt = OrderReceipt::new(requested, requested, state.size_matched, Decimal::ZERO)
             .map_err(|error| OrchestrateError::Receipt(error.to_string()))?;
-        match finalize_gtd_receipt(pool, intent_id, attempt.id, &receipt, &state.gtd_settlement).await {
-            Err(ExecuteError::SettlementPending) => return gtd_settlement_wait(pool, intent_id, &attempt, now, false).await,
+        match finalize_gtd_receipt(pool, intent_id, attempt.id, &receipt, &state.gtd_settlement)
+            .await
+        {
+            Err(ExecuteError::SettlementPending) => {
+                return gtd_settlement_wait(pool, intent_id, &attempt, now, false).await
+            }
             result => result?,
         }
         return Ok(OrchestrateOutcome::Filled {
             filled_qty: state.size_matched,
         });
     }
-    if state.size_matched < Decimal::ZERO || !matches!(
-        state.status.trim().to_ascii_lowercase().as_str(), "cancelled" | "canceled" | "expired") {
-        let mut tx = pool.begin().await
-            .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+    if state.size_matched < Decimal::ZERO
+        || !matches!(
+            state.status.trim().to_ascii_lowercase().as_str(),
+            "cancelled" | "canceled" | "expired"
+        )
+    {
+        let mut tx = pool.begin().await.map_err(|error| {
+            OrchestrateError::Execute(ExecuteError::Database(error.to_string()))
+        })?;
         sqlx::query("UPDATE order_attempts SET status = 'uncertain', failure_detail = 'GTD terminal status contradicts zero matched', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND status = 'accepted'")
             .bind(attempt.id).execute(&mut *tx).await
             .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
         sqlx::query("UPDATE copy_intents SET status = 'needs_reconcile' WHERE id = ?")
-            .bind(intent_id).execute(&mut *tx).await
-            .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+            .bind(intent_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| {
+                OrchestrateError::Execute(ExecuteError::Database(error.to_string()))
+            })?;
         sqlx::query("INSERT INTO reconciliation_cases (account_id, token_id, intent_id, order_attempt_id, case_type, detail) SELECT account_id, token_id, id, ?, 'unknown_submission', 'GTD terminal status contradicts zero matched' FROM copy_intents WHERE id = ? AND NOT EXISTS (SELECT 1 FROM reconciliation_cases WHERE order_attempt_id = ? AND case_type = 'unknown_submission' AND resolved_at IS NULL)")
             .bind(attempt.id).bind(intent_id).bind(attempt.id).execute(&mut *tx).await
             .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
-        tx.commit().await.map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+        tx.commit().await.map_err(|error| {
+            OrchestrateError::Execute(ExecuteError::Database(error.to_string()))
+        })?;
         return Ok(OrchestrateOutcome::Uncertain);
     }
     // A terminal zero-fill GTD has reached its venue expiry/cancellation.
@@ -381,11 +403,18 @@ pub(super) async fn poll_resting_gtd_inner(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
-    if !crate::copytrading::user_feedback::verify_gtd_members(&mut tx, attempt.id, Decimal::ZERO, &state.gtd_settlement)
-        .await
-        .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?
+    if !crate::copytrading::feedback::verify_gtd_members(
+        &mut tx,
+        attempt.id,
+        Decimal::ZERO,
+        &state.gtd_settlement,
+    )
+    .await
+    .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?
     {
-        tx.rollback().await.map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e.to_string())))?;
+        tx.rollback()
+            .await
+            .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e.to_string())))?;
         return gtd_settlement_wait(pool, intent_id, &attempt, now, false).await;
     }
     crate::copytrading::feedback::record_with_conn(
@@ -423,9 +452,13 @@ pub(super) async fn poll_resting_gtd_inner(
     .await
     .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
     crate::copytrading::persistent::release_pre_boundary_failure_with_conn(
-        &mut tx, attempt.id, "GTD ended with zero fill",
-    ).await?;
-    crate::copytrading::market_slots::release_if_unused(&mut tx,intent_id).await
+        &mut tx,
+        attempt.id,
+        "GTD ended with zero fill",
+    )
+    .await?;
+    crate::copytrading::market_slots::release_if_unused(&mut tx, intent_id)
+        .await
         .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?;
     tx.commit()
         .await

@@ -128,7 +128,10 @@ impl std::fmt::Display for TradeHistoryRecoveryError {
                 formatter,
                 "prepared envelope has no precomputed taker-order identifier"
             ),
-            Self::UnsettledMakerTrade => write!(formatter, "exact maker order has unsettled or failed trades; reconciliation required"),
+            Self::UnsettledMakerTrade => write!(
+                formatter,
+                "exact maker order has unsettled or failed trades; reconciliation required"
+            ),
             Self::MissingMakerOrderId => write!(
                 formatter,
                 "no persisted maker order ID was supplied to match against trade history"
@@ -340,7 +343,8 @@ pub fn recover_gtd_maker_order_from_trades(
     window: TradeHistoryWindow,
     trades: &[AccountTrade],
 ) -> Result<TradeHistoryLookup, TradeHistoryRecoveryError> {
-    recover_gtd_maker_order_members(envelope, maker_order_id, window, trades).map(|(lookup, _)| lookup)
+    recover_gtd_maker_order_members(envelope, maker_order_id, window, trades)
+        .map(|(lookup, _)| lookup)
 }
 
 /// [`recover_gtd_maker_order_from_trades`] plus the per-trade members it
@@ -397,7 +401,10 @@ pub fn recover_gtd_maker_order_members(
         }
         // Do not finalize even the confirmed subset while another exact-order
         // member may settle, retry, or needs independent failure evidence.
-        if trade.maker_orders.iter().any(|fill| fill.order_id == maker_order_id)
+        if trade
+            .maker_orders
+            .iter()
+            .any(|fill| fill.order_id == maker_order_id)
             && trade.status != AccountTradeStatus::Confirmed
         {
             return Err(TradeHistoryRecoveryError::UnsettledMakerTrade);

@@ -10,9 +10,14 @@ pub(in crate::copytrading) async fn load_policy_snapshot(
             .fetch_one(pool)
             .await
             .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    let mut policy:PolicySnapshot=serde_json::from_str(&json)
+    let mut policy: PolicySnapshot = serde_json::from_str(&json)
         .map_err(|_| ExecuteError::InvalidDecimal("copy_intents.config_snapshot_json"))?;
-    policy.maker_only=crate::copytrading::strategy::post_only(policy.execution_strategy.as_deref(),policy.maker_only,Side::Buy).map_err(ExecuteError::Database)?;
+    policy.maker_only = crate::copytrading::strategy::post_only(
+        policy.execution_strategy.as_deref(),
+        policy.maker_only,
+        Side::Buy,
+    )
+    .map_err(ExecuteError::Database)?;
     Ok(policy)
 }
 
@@ -166,8 +171,14 @@ pub(super) async fn reverify_admission(
 ) -> Result<AdmissionReverification, ExecuteError> {
     match claimed.side {
         Side::Buy => {
-            let local = match crate::copytrading::shared_funding::available_with_conn(conn,claimed.account_id,Some(claimed.intent_id),chrono::Utc::now().timestamp_millis())
-                .await {
+            let local = match crate::copytrading::shared_funding::available_with_conn(
+                conn,
+                claimed.account_id,
+                Some(claimed.intent_id),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            {
                 Ok(view) => view,
                 Err(message) if message == crate::copytrading::shared_funding::ADMISSION_CLOSED => {
                     return Ok(AdmissionReverification::AdmissionClosed);
@@ -175,54 +186,65 @@ pub(super) async fn reverify_admission(
                 Err(message) => return Err(ExecuteError::Database(message)),
             };
             let state = if let Some(view) = local {
-                crate::copytrading::funds::CollateralState {snapshot_min:view.baseline-view.debit,reserved_by_others:view.held,available:view.available}
-            } else {
-            // FUND-10: the venue cash cache is re-derived *here*, inside the
-            // very transaction that persists the decision. Its freshness is
-            // re-checked after the write lock was acquired, so a lock wait
-            // that crosses the maximum snapshot age refuses the order
-            // instead of admitting it against an expired observation.
-            match crate::copytrading::venue_cash_cache::admission_with_conn(
-                conn,
-                claimed.account_id,
-                Some(claimed.intent_id),
-                chrono::Utc::now().timestamp_millis(),
-            )
-            .await
-            .map_err(ExecuteError::Database)?
-            {
-                Some(crate::copytrading::venue_cash_cache::CacheAdmission::Ready(view)) => crate::copytrading::funds::CollateralState {
-                    snapshot_min: view.snapshot_min,
+                crate::copytrading::funds::CollateralState {
+                    snapshot_min: view.baseline - view.debit,
                     reserved_by_others: view.held,
                     available: view.available,
-                },
-                Some(crate::copytrading::venue_cash_cache::CacheAdmission::NotReady(reason)) => {
-                    return Ok(AdmissionReverification::CashCacheNotReady(reason.as_str()));
                 }
-                None => {
-            let Some((balance, allowance, read_sequence)) = collateral_read else {
-                return Err(ExecuteError::Database(
-                    "a BUY admission must carry its venue collateral read".to_owned(),
-                ));
-            };
-            crate::copytrading::funds::record_snapshot_and_read_collateral(
-                conn,
-                claimed.account_id,
-                balance,
-                allowance,
-                Some(claimed.intent_id),
-                read_sequence,
-            )
-            .await?
+            } else {
+                // FUND-10: the venue cash cache is re-derived *here*, inside the
+                // very transaction that persists the decision. Its freshness is
+                // re-checked after the write lock was acquired, so a lock wait
+                // that crosses the maximum snapshot age refuses the order
+                // instead of admitting it against an expired observation.
+                match crate::copytrading::venue_cash_cache::admission_with_conn(
+                    conn,
+                    claimed.account_id,
+                    Some(claimed.intent_id),
+                    chrono::Utc::now().timestamp_millis(),
+                )
+                .await
+                .map_err(ExecuteError::Database)?
+                {
+                    Some(crate::copytrading::venue_cash_cache::CacheAdmission::Ready(view)) => {
+                        crate::copytrading::funds::CollateralState {
+                            snapshot_min: view.snapshot_min,
+                            reserved_by_others: view.held,
+                            available: view.available,
+                        }
+                    }
+                    Some(crate::copytrading::venue_cash_cache::CacheAdmission::NotReady(
+                        reason,
+                    )) => {
+                        return Ok(AdmissionReverification::CashCacheNotReady(reason.as_str()));
+                    }
+                    None => {
+                        let Some((balance, allowance, read_sequence)) = collateral_read else {
+                            return Err(ExecuteError::Database(
+                                "a BUY admission must carry its venue collateral read".to_owned(),
+                            ));
+                        };
+                        crate::copytrading::funds::record_snapshot_and_read_collateral(
+                            conn,
+                            claimed.account_id,
+                            balance,
+                            allowance,
+                            Some(claimed.intent_id),
+                            read_sequence,
+                        )
+                        .await?
+                    }
                 }
-            }
             };
             let required = planned_principal + planned_fee;
             if required > state.available {
                 eprintln!(
                     "intent {}: admission refused, {} USDC required but {} USDC is available \
                      (snapshot {}, reserved by others {})",
-                    claimed.intent_id, required, state.available, state.snapshot_min,
+                    claimed.intent_id,
+                    required,
+                    state.available,
+                    state.snapshot_min,
                     state.reserved_by_others,
                 );
                 return Ok(AdmissionReverification::Refused(
@@ -252,12 +274,17 @@ pub(super) async fn reverify_admission(
                 };
                 let applies_now = target_qty > Decimal::ZERO;
                 let target_usdc = round_usdc_down(target_qty * limit_price);
-                if applies_now != balancing_applied || (applies_now && target_usdc != planned_principal)
+                if applies_now != balancing_applied
+                    || (applies_now && target_usdc != planned_principal)
                 {
                     eprintln!(
                         "intent {}: same-market confirmed lots moved while this intent waited \
                          (balancing {}, {} USDC planned, now {}, {} USDC)",
-                        claimed.intent_id, balancing_applied, planned_principal, applies_now, target_usdc,
+                        claimed.intent_id,
+                        balancing_applied,
+                        planned_principal,
+                        applies_now,
+                        target_usdc,
                     );
                     return Ok(AdmissionReverification::Refused(
                         "same-market confirmed lots changed before admission",
@@ -427,7 +454,10 @@ pub(super) async fn sum_other_active_buy_reservation_notional(
 
     let mut total = Decimal::ZERO;
     for (reserved_qty, planned_price, planned_notional, fee) in rows {
-        total += fee.as_deref().unwrap_or("0").parse::<Decimal>()
+        total += fee
+            .as_deref()
+            .unwrap_or("0")
+            .parse::<Decimal>()
             .map_err(|_| ExecuteError::InvalidDecimal("planned_fee_usdc"))?;
         let reserved_qty = reserved_qty
             .parse::<Decimal>()
@@ -483,7 +513,10 @@ pub(crate) async fn sum_other_active_reservations(
     Ok(total)
 }
 
-pub(super) async fn load_event_price(pool: &SqlitePool, intent_id: i64) -> Result<Decimal, ExecuteError> {
+pub(super) async fn load_event_price(
+    pool: &SqlitePool,
+    intent_id: i64,
+) -> Result<Decimal, ExecuteError> {
     let price: String = sqlx::query_scalar(
         "SELECT le.price FROM leader_events le JOIN copy_intents ci ON ci.event_id = le.id WHERE ci.id = ?",
     )
@@ -496,7 +529,10 @@ pub(super) async fn load_event_price(pool: &SqlitePool, intent_id: i64) -> Resul
         .map_err(|_| ExecuteError::InvalidDecimal("leader_events.price"))
 }
 
-pub(super) async fn load_event_size(pool: &SqlitePool, intent_id: i64) -> Result<Decimal, ExecuteError> {
+pub(super) async fn load_event_size(
+    pool: &SqlitePool,
+    intent_id: i64,
+) -> Result<Decimal, ExecuteError> {
     let size: String = sqlx::query_scalar(
         "SELECT le.size FROM leader_events le JOIN copy_intents ci ON ci.event_id = le.id WHERE ci.id = ?",
     )

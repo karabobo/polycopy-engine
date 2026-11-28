@@ -274,11 +274,8 @@ fn market_buy_uses_a_cent_budget_and_allows_venue_taker_precision() {
     assert_eq!(budget, Decimal::new(99, 2));
     assert_eq!(budget.scale(), 2);
 
-    let shares = market_buy_shares_for_budget(
-        Decimal::ONE,
-        Decimal::new(58, 2),
-        Decimal::new(1, 2),
-    );
+    let shares =
+        market_buy_shares_for_budget(Decimal::ONE, Decimal::new(58, 2), Decimal::new(1, 2));
     assert_eq!(shares, Decimal::new(17241, 4));
     assert!(shares <= Decimal::ONE / Decimal::new(58, 2));
 }
@@ -381,10 +378,17 @@ impl StrictAccountBalanceReader for FixedBalanceReader {
         self.market_tick
     }
     async fn fetch_market_tick(&self, _: &str) -> Result<Decimal, String> {
-        if self.fail_tick { Err("tick lookup failed".into()) } else { Ok(Decimal::new(1, 2)) }
+        if self.fail_tick {
+            Err("tick lookup failed".into())
+        } else {
+            Ok(Decimal::new(1, 2))
+        }
     }
     async fn taker_fees(&self, _: &str) -> Result<crate::venue::fees::TakerFees, String> {
-        Ok(crate::venue::fees::TakerFees { rate: self.fee_rate, exponent: 1 })
+        Ok(crate::venue::fees::TakerFees {
+            rate: self.fee_rate,
+            exponent: 1,
+        })
     }
     async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
         Ok(self.collateral)
@@ -512,12 +516,12 @@ async fn seed_pending_intent(
         max_order_shares: None,
         balance_within_market: false,
         min_leader_trade_size: "0".to_owned(),
-    allow_repeated_market_direction: false,
-    size_ratio: None,
-    maker_only: false,
-    maker_floor_below_leader: None,
-    maker_floor_mode: None,
-};
+        allow_repeated_market_direction: false,
+        size_ratio: None,
+        maker_only: false,
+        maker_floor_below_leader: None,
+        maker_floor_mode: None,
+    };
     let snapshot_json = serde_json::to_string(&snapshot).unwrap();
 
     sqlx::query_scalar(
@@ -670,10 +674,21 @@ async fn proportional_sell_sizes_caps_and_accounts_only_the_confirmed_exit() {
         sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.size_ratio', '0.2') WHERE id = ?")
             .bind(intent).execute(&*db).await.unwrap();
         let reader = FixedBalanceReader::new(balance.parse().unwrap(), Decimal::new(100, 0));
-        let outcome = execute_intent(&db, &reader, &FullFillSubmitter, intent).await.unwrap();
+        let outcome = execute_intent(&db, &reader, &FullFillSubmitter, intent)
+            .await
+            .unwrap();
         let expected: Decimal = expected.parse().unwrap();
-        assert_eq!(outcome, Some(ExecutionOutcome::Filled { filled_qty: expected }), "event={event} lot={lot} balance={balance}");
-        assert_eq!(lot_qty(&db, 1, "123456").await, lot.parse::<Decimal>().unwrap() - expected);
+        assert_eq!(
+            outcome,
+            Some(ExecutionOutcome::Filled {
+                filled_qty: expected
+            }),
+            "event={event} lot={lot} balance={balance}"
+        );
+        assert_eq!(
+            lot_qty(&db, 1, "123456").await,
+            lot.parse::<Decimal>().unwrap() - expected
+        );
     }
 }
 
@@ -687,7 +702,10 @@ async fn proportional_sell_respects_other_sells_and_skips_dust_without_reconcili
         .execute(&*db).await.unwrap();
     let other = seed_pending_intent(&db, 2, "123456", "SELL", "5", "0.50").await;
     sqlx::query("UPDATE copy_intents SET status = 'in_progress', reserved_qty = '5' WHERE id = ?")
-        .bind(other).execute(&*db).await.unwrap();
+        .bind(other)
+        .execute(&*db)
+        .await
+        .unwrap();
     let reader = FixedBalanceReader::new(Decimal::new(8, 0), Decimal::new(100, 0));
     for (event, expected) in [("30", Some(Decimal::new(3, 0))), ("0.01", None)] {
         let intent = seed_pending_intent(&db, 1, "123456", "SELL", event, "0.50").await;
@@ -697,10 +715,15 @@ async fn proportional_sell_respects_other_sells_and_skips_dust_without_reconcili
         let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
         match expected {
             Some(qty) => {
-                let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+                let SizingOutcome::Decision(decision) = outcome else {
+                    panic!("{outcome:?}")
+                };
                 assert_eq!(decision.qty, qty);
             }
-            None => assert!(matches!(outcome, SizingOutcome::Rejected("size_ratio produced a non-positive sell target"))),
+            None => assert!(matches!(
+                outcome,
+                SizingOutcome::Rejected("size_ratio produced a non-positive sell target")
+            )),
         }
     }
 }
@@ -715,12 +738,17 @@ async fn resting_buy_reservation_does_not_reduce_sellable_lot() {
         .execute(&*db).await.unwrap();
     let buy = seed_pending_intent(&db, 2, "123456", "BUY", "20", "0.50").await;
     sqlx::query("UPDATE copy_intents SET status = 'in_progress', reserved_qty = '20' WHERE id = ?")
-        .bind(buy).execute(&*db).await.unwrap();
+        .bind(buy)
+        .execute(&*db)
+        .await
+        .unwrap();
     let sell = seed_pending_intent(&db, 1, "123456", "SELL", "1", "0.50").await;
     let claimed = claim_or_resume_intent(&db, sell).await.unwrap().unwrap();
     let reader = FixedBalanceReader::new(Decimal::new(10, 0), Decimal::new(100, 0));
     let result = size_and_reserve(&db, &reader, &claimed).await.unwrap();
-    let SizingOutcome::Decision(decision) = result else { panic!("{result:?}") };
+    let SizingOutcome::Decision(decision) = result else {
+        panic!("{result:?}")
+    };
     assert_eq!(decision.qty, Decimal::new(10, 0));
 }
 
@@ -750,10 +778,9 @@ async fn a_second_leaders_sell_cannot_oversell_while_the_first_is_still_uncertai
         .await
         .unwrap()
         .unwrap();
-    let SizingOutcome::Decision(decision_1) =
-        size_and_reserve(&db, &balance_reader, &claimed_1)
-            .await
-            .unwrap()
+    let SizingOutcome::Decision(decision_1) = size_and_reserve(&db, &balance_reader, &claimed_1)
+        .await
+        .unwrap()
     else {
         panic!("leader 1's sell must size successfully");
     };
@@ -769,10 +796,9 @@ async fn a_second_leaders_sell_cannot_oversell_while_the_first_is_still_uncertai
         .await
         .unwrap()
         .unwrap();
-    let SizingOutcome::Decision(decision_2) =
-        size_and_reserve(&db, &balance_reader, &claimed_2)
-            .await
-            .unwrap()
+    let SizingOutcome::Decision(decision_2) = size_and_reserve(&db, &balance_reader, &claimed_2)
+        .await
+        .unwrap()
     else {
         panic!("leader 2's sell must still size successfully, just smaller");
     };
@@ -917,12 +943,11 @@ async fn a_sell_racing_this_account_s_own_fill_is_rejected_without_opening_a_cas
     );
     // The point of the change: no case, so the next startup is clear and
     // the other leaders keep copying.
-    let open_cases: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM reconciliation_cases WHERE resolved_at IS NULL",
-    )
-    .fetch_one(&*db)
-    .await
-    .unwrap();
+    let open_cases: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE resolved_at IS NULL")
+            .fetch_one(&*db)
+            .await
+            .unwrap();
     assert_eq!(open_cases, 0, "a propagation race must not open a case");
     let status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ?")
         .bind(intent)
@@ -983,11 +1008,8 @@ async fn a_buy_is_capped_by_confirmed_allowance_not_only_collateral_balance() {
     seed_account_and_schedule(&db).await;
     seed_leader(&db, 1).await;
     let intent = seed_pending_intent(&db, 1, "123456", "BUY", "20", "0.50").await;
-    let balance_reader = FixedBalanceReader::with_allowance(
-        Decimal::ZERO,
-        Decimal::new(100, 0),
-        Decimal::new(3, 0),
-    );
+    let balance_reader =
+        FixedBalanceReader::with_allowance(Decimal::ZERO, Decimal::new(100, 0), Decimal::new(3, 0));
 
     let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
     let SizingOutcome::Decision(decision) = size_and_reserve(&db, &balance_reader, &claimed)
@@ -1013,7 +1035,7 @@ async fn fixed_share_buys_keep_the_configured_target_across_prices() {
         let snapshot = PolicySnapshot {
             gtd_expiry_mode: None,
             gtd_duration_seconds: None,
-        buy_notional_tiers_json: None,
+            buy_notional_tiers_json: None,
             selected_buy_tier: None,
             execution_strategy: None,
             max_signal_age_seconds: 3600,
@@ -1042,10 +1064,9 @@ async fn fixed_share_buys_keep_the_configured_target_across_prices() {
 
         let balance_reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0));
         let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
-        let SizingOutcome::Decision(decision) =
-            size_and_reserve(&db, &balance_reader, &claimed)
-                .await
-                .unwrap()
+        let SizingOutcome::Decision(decision) = size_and_reserve(&db, &balance_reader, &claimed)
+            .await
+            .unwrap()
         else {
             panic!("fixed share target must size successfully");
         };
@@ -1103,8 +1124,9 @@ async fn a_size_ratio_buy_targets_leader_event_size_times_the_configured_ratio()
 
     let balance_reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0));
     let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
-    let SizingOutcome::Decision(decision) =
-        size_and_reserve(&db, &balance_reader, &claimed).await.unwrap()
+    let SizingOutcome::Decision(decision) = size_and_reserve(&db, &balance_reader, &claimed)
+        .await
+        .unwrap()
     else {
         panic!("size_ratio sizing must produce a Decision");
     };
@@ -1128,15 +1150,22 @@ async fn size_ratio_buy(
     seed_account_and_schedule(&db).await;
     seed_leader(&db, 1).await;
     let intent = seed_pending_intent(&db, 1, "123456", "BUY", event_size, price).await;
-    let raw: String = sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE id = ?")
-        .bind(intent).fetch_one(&*db).await.unwrap();
+    let raw: String =
+        sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE id = ?")
+            .bind(intent)
+            .fetch_one(&*db)
+            .await
+            .unwrap();
     let mut policy: PolicySnapshot = serde_json::from_str(&raw).unwrap();
     policy.size_ratio = Some("0.2".to_owned());
     policy.max_order_notional = max_notional.to_owned();
     policy.maker_only = maker_only;
     sqlx::query("UPDATE copy_intents SET config_snapshot_json = ? WHERE id = ?")
-        .bind(serde_json::to_string(&policy).unwrap()).bind(intent)
-        .execute(&*db).await.unwrap();
+        .bind(serde_json::to_string(&policy).unwrap())
+        .bind(intent)
+        .execute(&*db)
+        .await
+        .unwrap();
     let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
     let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0));
     let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
@@ -1153,27 +1182,49 @@ struct CountingTickReader {
 
 #[async_trait]
 impl StrictTokenBalanceReader for CountingTickReader {
-    async fn position_for_token_strict(&self, token: &OutcomeTokenId) -> Result<Decimal, StrictPositionError> {
+    async fn position_for_token_strict(
+        &self,
+        token: &OutcomeTokenId,
+    ) -> Result<Decimal, StrictPositionError> {
         self.inner.position_for_token_strict(token).await
     }
 }
 
 #[async_trait]
 impl StrictAccountBalanceReader for CountingTickReader {
-    fn cached_market_tick(&self, _: &str) -> Option<Decimal> { self.cached }
+    fn cached_market_tick(&self, _: &str) -> Option<Decimal> {
+        self.cached
+    }
     async fn fetch_market_tick(&self, _: &str) -> Result<Decimal, String> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if self.slow { tokio::time::sleep(std::time::Duration::from_secs(10)).await; }
-        if self.fail { Err("tick lookup failed".into()) } else { Ok(Decimal::new(1, 3)) }
+        if self.slow {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        }
+        if self.fail {
+            Err("tick lookup failed".into())
+        } else {
+            Ok(Decimal::new(1, 3))
+        }
     }
-    async fn taker_fees(&self, token: &str) -> Result<crate::venue::fees::TakerFees, String> { self.inner.taker_fees(token).await }
-    async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> { self.inner.collateral_balance_strict().await }
-    async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError> { self.inner.collateral_allowance_strict().await }
+    async fn taker_fees(&self, token: &str) -> Result<crate::venue::fees::TakerFees, String> {
+        self.inner.taker_fees(token).await
+    }
+    async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
+        self.inner.collateral_balance_strict().await
+    }
+    async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError> {
+        self.inner.collateral_allowance_strict().await
+    }
 }
 
 #[tokio::test]
 async fn ratio_fak_tick_cache_hit_miss_error_and_timeout_are_bounded() {
-    for (cached, fail, slow) in [(true, false, false), (false, false, false), (false, true, false), (false, false, true)] {
+    for (cached, fail, slow) in [
+        (true, false, false),
+        (false, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
         let db = TestDb::new().await;
         seed_account_and_schedule(&db).await;
         seed_leader(&db, 1).await;
@@ -1181,17 +1232,30 @@ async fn ratio_fak_tick_cache_hit_miss_error_and_timeout_are_bounded() {
         sqlx::query("UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, '$.size_ratio', '0.2', '$.price_tolerance_bps', 1000) WHERE id = ?")
             .bind(intent).execute(&*db).await.unwrap();
         let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
-        let reader = CountingTickReader { cached: cached.then_some(Decimal::new(1, 3)), fail, slow,
-            calls: Default::default(), inner: FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0)) };
+        let reader = CountingTickReader {
+            cached: cached.then_some(Decimal::new(1, 3)),
+            fail,
+            slow,
+            calls: Default::default(),
+            inner: FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0)),
+        };
         // Exercise the production collateral wrapper's forwarding too.
         let wrapper = crate::venue::intl_clob::TickCollateralCache::new(&reader);
         let start = std::time::Instant::now();
         let outcome = size_and_reserve(&db, &wrapper, &claimed).await.unwrap();
-        assert_eq!(reader.calls.load(std::sync::atomic::Ordering::SeqCst), usize::from(!cached));
+        assert_eq!(
+            reader.calls.load(std::sync::atomic::Ordering::SeqCst),
+            usize::from(!cached)
+        );
         if fail || slow {
-            assert!(matches!(outcome, SizingOutcome::Rejected("size_ratio FAK market tick metadata unavailable")));
+            assert!(matches!(
+                outcome,
+                SizingOutcome::Rejected("size_ratio FAK market tick metadata unavailable")
+            ));
         } else {
-            let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+            let SizingOutcome::Decision(decision) = outcome else {
+                panic!("{outcome:?}")
+            };
             assert_eq!(decision.limit_price, Decimal::new(44, 3));
         }
         if slow {
@@ -1224,9 +1288,14 @@ async fn sell_market_tick_uses_warmed_cache_for_on_tick_and_sub_cent_leaders() {
         let mut reader = FixedBalanceReader::new(lot, Decimal::new(100, 0));
         reader.market_tick = Some(market_tick.parse().unwrap());
         let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
-        let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
-        assert_eq!(decision.limit_price, expected_limit.parse::<Decimal>().unwrap(),
-            "leader={leader_price} abs={abs} bps={bps} min={minimum}");
+        let SizingOutcome::Decision(decision) = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(
+            decision.limit_price,
+            expected_limit.parse::<Decimal>().unwrap(),
+            "leader={leader_price} abs={abs} bps={bps} min={minimum}"
+        );
         assert!(!decision.maker_only);
     }
 }
@@ -1250,7 +1319,9 @@ async fn sell_market_tick_cold_cache_resolves_via_bounded_lookup() {
     // a 0.001 fetch to prove the cold path routes through fetch.
     let wrapper = crate::venue::intl_clob::TickCollateralCache::new(&reader);
     let outcome = size_and_reserve(&db, &wrapper, &claimed).await.unwrap();
-    let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+    let SizingOutcome::Decision(decision) = outcome else {
+        panic!("{outcome:?}")
+    };
     // Cold path with fetch returning 0.01 -> 0.36
     assert_eq!(decision.limit_price, Decimal::new(36, 2));
 }
@@ -1273,7 +1344,9 @@ async fn sell_market_tick_band_above_leader_is_clamped_as_today() {
     let mut reader = FixedBalanceReader::new(lot, Decimal::new(100, 0));
     reader.market_tick = Some(Decimal::new(1, 3));
     let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
-    let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+    let SizingOutcome::Decision(decision) = outcome else {
+        panic!("{outcome:?}")
+    };
     assert_eq!(decision.limit_price, Decimal::new(5, 2));
 }
 
@@ -1293,8 +1366,14 @@ async fn sell_market_tick_rejects_cold_cache_failures_without_signing() {
     reader.market_tick = None;
     reader.fail_tick = true;
     let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
-    assert!(matches!(outcome, SizingOutcome::Rejected("sell market tick metadata unavailable")));
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM order_attempts").fetch_one(&*db).await.unwrap();
+    assert!(matches!(
+        outcome,
+        SizingOutcome::Rejected("sell market tick metadata unavailable")
+    ));
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM order_attempts")
+        .fetch_one(&*db)
+        .await
+        .unwrap();
     assert_eq!(count, 0);
 }
 
@@ -1311,22 +1390,34 @@ async fn ratio_fak_intent_1326_market_tick_regression() {
     let mut reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0));
     reader.market_tick = Some(Decimal::new(1, 3));
     let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
-    let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+    let SizingOutcome::Decision(decision) = outcome else {
+        panic!("{outcome:?}")
+    };
     assert_eq!(decision.limit_price, Decimal::new(7, 3));
     assert_eq!(decision.qty, Decimal::new(46747, 2));
     assert_eq!(decision.buy_budget, Some(Decimal::new(327, 2)));
     assert!(!decision.buy_shares_exact);
-    assert_eq!(crate::copytrading::prepare::construction_amount(&decision).unwrap(),
-        crate::venue::execution_contract::ClobOrderAmount::BuyMakerUsdc(Decimal::new(327, 2)));
+    assert_eq!(
+        crate::copytrading::prepare::construction_amount(&decision).unwrap(),
+        crate::venue::execution_contract::ClobOrderAmount::BuyMakerUsdc(Decimal::new(327, 2))
+    );
 }
 
 #[tokio::test]
 async fn ratio_fak_market_tick_prices_band_budget_and_recovery() {
     for (size, price, abs, bps, minimum, limit, reference, qty, budget) in [
-        ("2337.354", "0.0064", "0.01", 0, "0.001", "0.016", "0.007", "467.47", "3.27"),
-        ("375", "0.04", "0", 1000, "0.001", "0.044", "0.04", "75", "3"),
-        ("2337.354", "0.0064", "0", 1000, "0.01", "", "0.007", "467.47", "3.27"),
-        ("2337.354", "0.0064", "0", 1000, "0.001", "0.007", "0.007", "467.47", "3.27"),
+        (
+            "2337.354", "0.0064", "0.01", 0, "0.001", "0.016", "0.007", "467.47", "3.27",
+        ),
+        (
+            "375", "0.04", "0", 1000, "0.001", "0.044", "0.04", "75", "3",
+        ),
+        (
+            "2337.354", "0.0064", "0", 1000, "0.01", "", "0.007", "467.47", "3.27",
+        ),
+        (
+            "2337.354", "0.0064", "0", 1000, "0.001", "0.007", "0.007", "467.47", "3.27",
+        ),
     ] {
         let db = TestDb::new().await;
         seed_account_and_schedule(&db).await;
@@ -1340,27 +1431,52 @@ async fn ratio_fak_market_tick_prices_band_budget_and_recovery() {
         reader.fee_rate = Decimal::new(7, 2);
         let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
         if limit.is_empty() {
-            assert!(matches!(outcome, SizingOutcome::Rejected("buy minimum price exceeds leader tolerance")));
+            assert!(matches!(
+                outcome,
+                SizingOutcome::Rejected("buy minimum price exceeds leader tolerance")
+            ));
             continue;
         }
-        let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+        let SizingOutcome::Decision(decision) = outcome else {
+            panic!("{outcome:?}")
+        };
         let d = |s: &str| s.parse::<Decimal>().unwrap();
         assert_eq!(decision.limit_price, d(limit));
         assert_eq!(decision.qty, d(qty));
         assert_eq!(decision.buy_budget, Some(d(budget)));
         assert_eq!(round_usdc_down(decision.qty * d(reference)), d(budget));
-        let fee: String = sqlx::query_scalar("SELECT planned_fee_usdc FROM copy_intents WHERE id = ?")
-            .bind(intent).fetch_one(&*db).await.unwrap();
-        let fees = crate::venue::fees::TakerFees { rate: reader.fee_rate, exponent: 1 };
-        assert_eq!(d(&fee), fees.maximum_for_budget(d(budget), d("0.001")).unwrap()
-            .round_dp_with_strategy(6, RoundingStrategy::ToPositiveInfinity));
-        assert_ne!(d(&fee), fees.maximum_for_budget(d(budget), d("0.01")).unwrap());
-        assert_eq!(crate::copytrading::prepare::construction_amount(&decision).unwrap(),
-            crate::venue::execution_contract::ClobOrderAmount::BuyMakerUsdc(d(budget)));
+        let fee: String =
+            sqlx::query_scalar("SELECT planned_fee_usdc FROM copy_intents WHERE id = ?")
+                .bind(intent)
+                .fetch_one(&*db)
+                .await
+                .unwrap();
+        let fees = crate::venue::fees::TakerFees {
+            rate: reader.fee_rate,
+            exponent: 1,
+        };
+        assert_eq!(
+            d(&fee),
+            fees.maximum_for_budget(d(budget), d("0.001"))
+                .unwrap()
+                .round_dp_with_strategy(6, RoundingStrategy::ToPositiveInfinity)
+        );
+        assert_ne!(
+            d(&fee),
+            fees.maximum_for_budget(d(budget), d("0.01")).unwrap()
+        );
+        assert_eq!(
+            crate::copytrading::prepare::construction_amount(&decision).unwrap(),
+            crate::venue::execution_contract::ClobOrderAmount::BuyMakerUsdc(d(budget))
+        );
         // Persisted decisions are reused even if metadata disappears.
         reader.market_tick = None;
         let resumed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
-        let SizingOutcome::Decision(recovered) = size_and_reserve(&db, &reader, &resumed).await.unwrap() else { panic!("missing decision") };
+        let SizingOutcome::Decision(recovered) =
+            size_and_reserve(&db, &reader, &resumed).await.unwrap()
+        else {
+            panic!("missing decision")
+        };
         assert_eq!(recovered.limit_price, decision.limit_price);
         assert_eq!(recovered.qty, decision.qty);
         assert_eq!(recovered.buy_budget, decision.buy_budget);
@@ -1379,14 +1495,22 @@ async fn ratio_fak_penny_budget_uses_leader_price_not_tolerance() {
     let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
     let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0));
     let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
-    let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+    let SizingOutcome::Decision(decision) = outcome else {
+        panic!("{outcome:?}")
+    };
     assert_eq!(decision.qty, Decimal::new(300, 0));
     assert_eq!(decision.limit_price, Decimal::new(2, 2));
     assert_eq!(decision.buy_budget, Some(Decimal::new(3, 0)));
-    assert_eq!(crate::copytrading::prepare::construction_amount(&decision).unwrap(),
-        crate::venue::execution_contract::ClobOrderAmount::BuyMakerUsdc(Decimal::new(3, 0)));
+    assert_eq!(
+        crate::copytrading::prepare::construction_amount(&decision).unwrap(),
+        crate::venue::execution_contract::ClobOrderAmount::BuyMakerUsdc(Decimal::new(3, 0))
+    );
     let resumed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
-    let SizingOutcome::Decision(recovered) = size_and_reserve(&db, &reader, &resumed).await.unwrap() else { panic!("missing recovered decision") };
+    let SizingOutcome::Decision(recovered) =
+        size_and_reserve(&db, &reader, &resumed).await.unwrap()
+    else {
+        panic!("missing recovered decision")
+    };
     assert_eq!(recovered.buy_budget, decision.buy_budget);
     assert_eq!(recovered.buy_shares_exact, decision.buy_shares_exact);
 }
@@ -1402,13 +1526,18 @@ async fn ratio_fak_budget_decisions_pass_construction() {
         ("38.46", "0.53", "3", "5.67", "3.00"),
     ] {
         let (_, _, outcome) = size_ratio_buy(size, price, cap, false).await;
-        let SizingOutcome::Decision(decision) = outcome else { panic!("{outcome:?}") };
+        let SizingOutcome::Decision(decision) = outcome else {
+            panic!("{outcome:?}")
+        };
         assert_eq!(decision.qty, qty.parse::<Decimal>().unwrap());
         assert_eq!(decision.buy_budget, Some(budget.parse().unwrap()));
         assert!(!decision.buy_shares_exact);
         assert!(decision.buy_budget.unwrap() <= cap.parse::<Decimal>().unwrap());
         if cap == "3" {
-            assert!(round_usdc_down((decision.qty + Decimal::new(1, 2)) * decision.limit_price) > cap.parse::<Decimal>().unwrap());
+            assert!(
+                round_usdc_down((decision.qty + Decimal::new(1, 2)) * decision.limit_price)
+                    > cap.parse::<Decimal>().unwrap()
+            );
         }
         assert!(crate::copytrading::prepare::construction_amount(&decision).is_ok());
     }
@@ -1422,8 +1551,12 @@ async fn size_ratio_is_capped_at_the_leader_per_order_notional() {
     };
     assert_eq!(decision.qty, Decimal::new(20, 0));
     assert_eq!(decision.buy_budget, Some(Decimal::new(10, 0)));
-    let planned_qty: String = sqlx::query_scalar("SELECT planned_qty FROM copy_intents WHERE id = ?")
-        .bind(intent).fetch_one(&*db).await.unwrap();
+    let planned_qty: String =
+        sqlx::query_scalar("SELECT planned_qty FROM copy_intents WHERE id = ?")
+            .bind(intent)
+            .fetch_one(&*db)
+            .await
+            .unwrap();
     assert_eq!(planned_qty, "20");
 }
 
@@ -1435,7 +1568,14 @@ async fn maker_ratio_cap_uses_the_cent_ceiling_of_exact_cost() {
     };
     assert_eq!(decision.qty, Decimal::new(1886, 2));
     assert_eq!(decision.buy_budget, Some(Decimal::new(10, 0)));
-    assert_eq!(ratio_buy_budget(decision.qty + Decimal::new(1, 2), decision.limit_price, true), Decimal::new(1001, 2));
+    assert_eq!(
+        ratio_buy_budget(
+            decision.qty + Decimal::new(1, 2),
+            decision.limit_price,
+            true
+        ),
+        Decimal::new(1001, 2)
+    );
 }
 
 #[tokio::test]
@@ -1464,7 +1604,10 @@ async fn size_ratio_cap_emits_a_decision_and_lets_prepare_enforce_market_minimum
 
 #[test]
 fn marketable_ratio_cap_uses_the_cent_floor_of_exact_cost() {
-    assert_eq!(max_ratio_qty_for_notional(Decimal::new(10, 0), Decimal::new(53, 2), false), Decimal::new(1888, 2));
+    assert_eq!(
+        max_ratio_qty_for_notional(Decimal::new(10, 0), Decimal::new(53, 2), false),
+        Decimal::new(1888, 2)
+    );
 }
 
 #[tokio::test]
@@ -1473,18 +1616,27 @@ async fn maker_ratio_reserves_ceiling_and_rejects_insufficient_collateral() {
     seed_account_and_schedule(&db).await;
     seed_leader(&db, 1).await;
     let intent = seed_pending_intent(&db, 1, "123456", "BUY", "38.547059", "0.53").await;
-    let raw: String = sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE id = ?")
-        .bind(intent).fetch_one(&*db).await.unwrap();
+    let raw: String =
+        sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE id = ?")
+            .bind(intent)
+            .fetch_one(&*db)
+            .await
+            .unwrap();
     let mut policy: PolicySnapshot = serde_json::from_str(&raw).unwrap();
     policy.size_ratio = Some("0.2".to_owned());
     policy.maker_only = true;
     sqlx::query("UPDATE copy_intents SET config_snapshot_json = ? WHERE id = ?")
-        .bind(serde_json::to_string(&policy).unwrap()).bind(intent)
-        .execute(&*db).await.unwrap();
+        .bind(serde_json::to_string(&policy).unwrap())
+        .bind(intent)
+        .execute(&*db)
+        .await
+        .unwrap();
     let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
     let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::new(408, 2));
-    assert!(matches!(size_and_reserve(&db, &reader, &claimed).await.unwrap(),
-        SizingOutcome::Rejected("size_ratio buy budget exceeds available collateral")));
+    assert!(matches!(
+        size_and_reserve(&db, &reader, &claimed).await.unwrap(),
+        SizingOutcome::Rejected("size_ratio buy budget exceeds available collateral")
+    ));
 }
 
 #[tokio::test]
@@ -1563,10 +1715,10 @@ async fn fixed_share_buy_is_rejected_when_its_budget_exceeds_available_collatera
         maker_floor_mode: None,
         balance_within_market: false,
         min_leader_trade_size: "0".to_owned(),
-    allow_repeated_market_direction: false,
-    size_ratio: None,
-    maker_only: false,
-};
+        allow_repeated_market_direction: false,
+        size_ratio: None,
+        maker_only: false,
+    };
     sqlx::query("UPDATE copy_intents SET config_snapshot_json = ? WHERE id = ?")
         .bind(serde_json::to_string(&snapshot).unwrap())
         .bind(intent)
@@ -1626,10 +1778,10 @@ async fn same_market_balancing_targets_only_the_outstanding_cross_outcome_delta(
         max_order_shares: Some("5".to_owned()),
         balance_within_market: true,
         min_leader_trade_size: "0".to_owned(),
-    allow_repeated_market_direction: false,
-    size_ratio: None,
-    maker_only: false,
-};
+        allow_repeated_market_direction: false,
+        size_ratio: None,
+        maker_only: false,
+    };
 
     // The leader's second leg is only 40 shares, but this account needs
     // all 50 to reach parity. That delta deliberately overrides the
@@ -1641,7 +1793,10 @@ async fn same_market_balancing_targets_only_the_outstanding_cross_outcome_delta(
         .execute(&*db)
         .await
         .unwrap();
-    let claimed = claim_or_resume_intent(&db, down_first).await.unwrap().unwrap();
+    let claimed = claim_or_resume_intent(&db, down_first)
+        .await
+        .unwrap()
+        .unwrap();
     let SizingOutcome::Decision(decision) = size_and_reserve(&db, &balance_reader, &claimed)
         .await
         .unwrap()
@@ -1664,7 +1819,10 @@ async fn same_market_balancing_targets_only_the_outstanding_cross_outcome_delta(
         .execute(&*db)
         .await
         .unwrap();
-    let claimed = claim_or_resume_intent(&db, down_second).await.unwrap().unwrap();
+    let claimed = claim_or_resume_intent(&db, down_second)
+        .await
+        .unwrap()
+        .unwrap();
     let SizingOutcome::Decision(decision) = size_and_reserve(&db, &balance_reader, &claimed)
         .await
         .unwrap()
@@ -1689,10 +1847,9 @@ async fn a_second_token_buy_cannot_overspend_collateral_reserved_by_the_first_bu
         .await
         .unwrap()
         .unwrap();
-    let SizingOutcome::Decision(decision_1) =
-        size_and_reserve(&db, &balance_reader, &claimed_1)
-            .await
-            .unwrap()
+    let SizingOutcome::Decision(decision_1) = size_and_reserve(&db, &balance_reader, &claimed_1)
+        .await
+        .unwrap()
     else {
         panic!("first buy must size successfully");
     };
@@ -1703,10 +1860,9 @@ async fn a_second_token_buy_cannot_overspend_collateral_reserved_by_the_first_bu
         .await
         .unwrap()
         .unwrap();
-    let SizingOutcome::Decision(decision_2) =
-        size_and_reserve(&db, &balance_reader, &claimed_2)
-            .await
-            .unwrap()
+    let SizingOutcome::Decision(decision_2) = size_and_reserve(&db, &balance_reader, &claimed_2)
+        .await
+        .unwrap()
     else {
         panic!("second buy must size down to remaining collateral");
     };
@@ -1754,7 +1910,11 @@ async fn replaying_the_same_receipt_after_a_simulated_crash_leaves_the_lot_uncha
     assert_eq!(lot_qty(&db, 1, "123456").await, Decimal::new(5, 0));
     let first: (String, String, String, Option<String>) = sqlx::query_as(
         "SELECT status, reserved_qty, planned_qty, rejection_reason FROM copy_intents WHERE id = ?",
-    ).bind(intent).fetch_one(&*db).await.unwrap();
+    )
+    .bind(intent)
+    .fetch_one(&*db)
+    .await
+    .unwrap();
     assert_eq!(first.0, "completed");
     assert_eq!(first.1, "0");
     assert_eq!(first.2, decision.qty.to_string());
@@ -1832,8 +1992,7 @@ async fn market_slot_zero_receipt_release_is_atomic_and_replay_keeps_new_owner()
     seed_market_slot(&db, id).await;
     let claimed = claim_or_resume_intent(&db, id).await.unwrap().unwrap();
     let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::from(100));
-    let SizingOutcome::Decision(decision) =
-        size_and_reserve(&db, &reader, &claimed).await.unwrap()
+    let SizingOutcome::Decision(decision) = size_and_reserve(&db, &reader, &claimed).await.unwrap()
     else {
         panic!("sizing")
     };
@@ -1870,8 +2029,7 @@ async fn market_slot_partial_fill_remains_consumed() {
     seed_market_slot(&db, id).await;
     let claimed = claim_or_resume_intent(&db, id).await.unwrap().unwrap();
     let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::from(100));
-    let SizingOutcome::Decision(decision) =
-        size_and_reserve(&db, &reader, &claimed).await.unwrap()
+    let SizingOutcome::Decision(decision) = size_and_reserve(&db, &reader, &claimed).await.unwrap()
     else {
         panic!("sizing")
     };
@@ -1953,10 +2111,9 @@ async fn a_single_pending_intent_can_only_be_claimed_once() {
     let second_claim = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
 
     let balance_reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0));
-    let SizingOutcome::Decision(decision) =
-        size_and_reserve(&db, &balance_reader, &second_claim)
-            .await
-            .unwrap()
+    let SizingOutcome::Decision(decision) = size_and_reserve(&db, &balance_reader, &second_claim)
+        .await
+        .unwrap()
     else {
         panic!("resuming an in_progress intent must size successfully");
     };
@@ -2073,10 +2230,10 @@ async fn a_one_usdc_buy_is_not_lost_to_independent_share_price_rounding() {
         maker_floor_mode: None,
         balance_within_market: false,
         min_leader_trade_size: "0".to_owned(),
-    allow_repeated_market_direction: false,
-    size_ratio: None,
-    maker_only: false,
-};
+        allow_repeated_market_direction: false,
+        size_ratio: None,
+        maker_only: false,
+    };
     sqlx::query("UPDATE copy_intents SET config_snapshot_json = ? WHERE id = ?")
         .bind(serde_json::to_string(&snapshot).unwrap())
         .bind(intent)
@@ -2093,13 +2250,12 @@ async fn a_one_usdc_buy_is_not_lost_to_independent_share_price_rounding() {
     };
     assert_eq!(decision.buy_budget, Some(Decimal::ONE));
     assert_eq!(decision.qty, Decimal::new(17241, 4));
-    let planned: String = sqlx::query_scalar(
-        "SELECT planned_notional_usdc FROM copy_intents WHERE id = ?",
-    )
-    .bind(intent)
-    .fetch_one(&*db)
-    .await
-    .unwrap();
+    let planned: String =
+        sqlx::query_scalar("SELECT planned_notional_usdc FROM copy_intents WHERE id = ?")
+            .bind(intent)
+            .fetch_one(&*db)
+            .await
+            .unwrap();
     assert_eq!(planned, "1");
 }
 
@@ -2217,15 +2373,13 @@ async fn tier_fixed_budget_is_replayed_and_preserved_in_gtd_fallback() {
     let intent = seed_tier_fixed_intent(&db, "123456", "3").await;
     let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::from(100));
     let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
-    let SizingOutcome::Decision(first) =
-        size_and_reserve(&db, &reader, &claimed).await.unwrap()
+    let SizingOutcome::Decision(first) = size_and_reserve(&db, &reader, &claimed).await.unwrap()
     else {
         panic!("tier fixed amount must size")
     };
     assert_eq!(first.buy_budget, Some(Decimal::from(3)));
     let resumed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
-    let SizingOutcome::Decision(replayed) =
-        size_and_reserve(&db, &reader, &resumed).await.unwrap()
+    let SizingOutcome::Decision(replayed) = size_and_reserve(&db, &reader, &resumed).await.unwrap()
     else {
         panic!("persisted tier decision must replay")
     };
@@ -2254,8 +2408,7 @@ async fn tier_fixed_fractional_shares_use_limit_order_precision() {
         .unwrap();
     let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::from(100));
     let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
-    let SizingOutcome::Decision(first) =
-        size_and_reserve(&db, &reader, &claimed).await.unwrap()
+    let SizingOutcome::Decision(first) = size_and_reserve(&db, &reader, &claimed).await.unwrap()
     else {
         panic!("fixed amount must size")
     };
@@ -2286,8 +2439,7 @@ async fn tier_fixed_maker_amount_pins_valid_limit_shares() {
     sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.maker_only',json('true')) WHERE id=?").bind(intent).execute(&*db).await.unwrap();
     let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::from(100));
     let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
-    let SizingOutcome::Decision(first) =
-        size_and_reserve(&db, &reader, &claimed).await.unwrap()
+    let SizingOutcome::Decision(first) = size_and_reserve(&db, &reader, &claimed).await.unwrap()
     else {
         panic!("maker amount must size")
     };
@@ -2295,8 +2447,7 @@ async fn tier_fixed_maker_amount_pins_valid_limit_shares() {
     assert!(first.buy_shares_exact);
     assert!(first.qty * first.limit_price <= Decimal::from(3));
     let resumed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
-    let SizingOutcome::Decision(replayed) =
-        size_and_reserve(&db, &reader, &resumed).await.unwrap()
+    let SizingOutcome::Decision(replayed) = size_and_reserve(&db, &reader, &resumed).await.unwrap()
     else {
         panic!("maker decision must replay")
     };
@@ -2362,9 +2513,7 @@ async fn tier_fixed_budget_still_requires_the_fee_buffer() {
     let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
     assert!(matches!(
         size_and_reserve(&db, &reader, &claimed).await.unwrap(),
-        SizingOutcome::Rejected(
-            "fixed tier buy principal plus fee exceeds available collateral"
-        )
+        SizingOutcome::Rejected("fixed tier buy principal plus fee exceeds available collateral")
     ));
     let planned: Option<String> =
         sqlx::query_scalar("SELECT planned_notional_usdc FROM copy_intents WHERE id=?")
@@ -2377,14 +2526,43 @@ async fn tier_fixed_budget_still_requires_the_fee_buffer() {
 
 #[tokio::test]
 async fn reserved_sell_repeated_signal_does_not_open_balance_drift() {
-    let db=TestDb::new().await;seed_account_and_schedule(&db).await;seed_leader(&db,1).await;
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
     sqlx::query("INSERT INTO position_lots(account_id,leader_id,token_id,qty,updated_at) VALUES(1,1,'123456','10.204041','2020-01-01T00:00:00Z')").execute(&*db).await.unwrap();
-    let prior=seed_pending_intent(&db,1,"123456","SELL","10.20","0.98").await;
-    sqlx::query("UPDATE copy_intents SET status='in_progress',reserved_qty='10.20' WHERE id=?").bind(prior).execute(&*db).await.unwrap();
-    let next=seed_pending_intent(&db,1,"123456","SELL","1082.67","0.98").await;
-    let outcome=execute_intent(&db,&FixedBalanceReader::new("10.204041".parse().unwrap(),Decimal::from(100)),&FullFillSubmitter,next).await.unwrap().unwrap();
-    assert_eq!(outcome,ExecutionOutcome::Rejected("sell position is already reserved by an earlier order"));
-    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM reconciliation_cases").fetch_one(&*db).await.unwrap(),0);
-    assert_eq!(sqlx::query_scalar::<_,String>("SELECT reserved_qty FROM copy_intents WHERE id=?").bind(prior).fetch_one(&*db).await.unwrap(),"10.20");
+    let prior = seed_pending_intent(&db, 1, "123456", "SELL", "10.20", "0.98").await;
+    sqlx::query("UPDATE copy_intents SET status='in_progress',reserved_qty='10.20' WHERE id=?")
+        .bind(prior)
+        .execute(&*db)
+        .await
+        .unwrap();
+    let next = seed_pending_intent(&db, 1, "123456", "SELL", "1082.67", "0.98").await;
+    let outcome = execute_intent(
+        &db,
+        &FixedBalanceReader::new("10.204041".parse().unwrap(), Decimal::from(100)),
+        &FullFillSubmitter,
+        next,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        outcome,
+        ExecutionOutcome::Rejected("sell position is already reserved by an earlier order")
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM reconciliation_cases")
+            .fetch_one(&*db)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT reserved_qty FROM copy_intents WHERE id=?")
+            .bind(prior)
+            .fetch_one(&*db)
+            .await
+            .unwrap(),
+        "10.20"
+    );
 }
-

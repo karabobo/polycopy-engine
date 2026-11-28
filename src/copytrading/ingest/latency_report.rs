@@ -252,7 +252,9 @@ pub fn build_connection_health_report(log: &str, as_of: Option<&str>) -> Connect
                 report.connected_events += 1;
                 let was_offline = active.is_empty();
                 active.insert(event.connection_id, event.generation);
-                if !was_offline { continue; }
+                if !was_offline {
+                    continue;
+                }
                 if let Some(disconnected) = disconnected_at.take() {
                     let downtime = (at - disconnected).num_milliseconds();
                     report.longest_downtime_ms = Some(
@@ -266,10 +268,14 @@ pub fn build_connection_health_report(log: &str, as_of: Option<&str>) -> Connect
             WsConnectionEventKind::Disconnected => {
                 report.disconnected_events += 1;
                 if let Some(generation) = active.get(&event.connection_id) {
-                    if *generation != event.generation { continue; }
+                    if *generation != event.generation {
+                        continue;
+                    }
                     active.remove(&event.connection_id);
                 }
-                if !active.is_empty() { continue; }
+                if !active.is_empty() {
+                    continue;
+                }
                 if let Some(connected) = connected_at.take() {
                     report.total_connected_ms += (at - connected).num_milliseconds();
                 }
@@ -713,20 +719,31 @@ mod multiconnection_regressions {
     #[test]
     fn overlapping_connections_measure_union_availability_not_last_writer() {
         let log = [
-            (0, 0, "connected"), (5, 1, "connected"),
-            (10, 0, "disconnected"), (20, 1, "disconnected"),
-        ].map(|(second, connection, kind)| format!(
-            "WS_EVENT: {}", serde_json::json!({
-                "at_utc": format!("2026-01-01T00:00:{second:02}.000Z"),
-                "session_id":"synthetic-session", "connection_id":connection,
-                "generation":1,"kind":kind,"detail":"","next_reconnect_delay_ms":null
-            })
-        )).join("\n");
+            (0, 0, "connected"),
+            (5, 1, "connected"),
+            (10, 0, "disconnected"),
+            (20, 1, "disconnected"),
+        ]
+        .map(|(second, connection, kind)| {
+            format!(
+                "WS_EVENT: {}",
+                serde_json::json!({
+                    "at_utc": format!("2026-01-01T00:00:{second:02}.000Z"),
+                    "session_id":"synthetic-session", "connection_id":connection,
+                    "generation":1,"kind":kind,"detail":"","next_reconnect_delay_ms":null
+                })
+            )
+        })
+        .join("\n");
         let report = build_connection_health_report(&log, None);
-        assert_eq!(report.total_connected_ms, 20_000,
-            "connection zero closing must not end connection one's healthy interval");
-        assert_eq!(report.longest_downtime_ms, None,
-            "there is no outage between overlapping healthy connections");
+        assert_eq!(
+            report.total_connected_ms, 20_000,
+            "connection zero closing must not end connection one's healthy interval"
+        );
+        assert_eq!(
+            report.longest_downtime_ms, None,
+            "there is no outage between overlapping healthy connections"
+        );
     }
 }
 
@@ -735,8 +752,10 @@ mod pool_observation_regressions {
     use super::*;
     #[test]
     fn connection_report_keeps_duplicate_observations_and_marks_gaps() {
-        let mut log=String::new();
-        for (connection,generation,sequence,mono) in [(0,1,1,100),(1,1,1,200),(0,2,1,300)] {
+        let mut log = String::new();
+        for (connection, generation, sequence, mono) in
+            [(0, 1, 1, 100), (1, 1, 1, 200), (0, 2, 1, 300)]
+        {
             log.push_str(&format!("WS_MESSAGE: {}\n",serde_json::json!({
                 "observation":{"session_id":"synthetic","connection_id":connection,
                     "generation":generation,"sequence":sequence,"received_mono_us":mono},
@@ -744,26 +763,26 @@ mod pool_observation_regressions {
             })));
         }
         log.push_str("WS_GAP: {\"reason\":\"queue_full\"}\n");
-        let report=build_ws_pool_report(&log,None);
-        assert_eq!(report.observed_groups,1);
-        assert_eq!(report.connections.len(),2);
-        assert_eq!(report.connections[0].messages,2);
-        assert_eq!(report.connections[0].observed_groups,1);
-        assert_eq!(report.connections[0].first_groups,1);
-        assert_eq!(report.connections[1].first_groups,0);
-        assert_eq!(report.gaps,1);
+        let report = build_ws_pool_report(&log, None);
+        assert_eq!(report.observed_groups, 1);
+        assert_eq!(report.connections.len(), 2);
+        assert_eq!(report.connections[0].messages, 2);
+        assert_eq!(report.connections[0].observed_groups, 1);
+        assert_eq!(report.connections[0].first_groups, 1);
+        assert_eq!(report.connections[1].first_groups, 0);
+        assert_eq!(report.gaps, 1);
         assert!(!report.complete());
     }
     #[test]
     fn aborted_queue_and_invalid_telemetry_cannot_report_complete_coverage() {
         let log="WS_STATS: {\"session_id\":\"synthetic\",\"connection_id\":0,\"generation\":1,\"counters\":{\"enqueued\":2}}\nWS_MESSAGE: broken";
-        let report=build_ws_pool_report(log,None);
-        assert_eq!(report.unprocessed,2);
-        assert_eq!(report.unparseable_lines,1);
+        let report = build_ws_pool_report(log, None);
+        assert_eq!(report.unprocessed, 2);
+        assert_eq!(report.unparseable_lines, 1);
         assert!(!report.complete());
     }
 }
 
 #[path = "ws_report.rs"]
 mod ws_report;
-pub use ws_report::{build_ws_pool_report, WsPoolReport, WsConnectionReport};
+pub use ws_report::{build_ws_pool_report, WsConnectionReport, WsPoolReport};

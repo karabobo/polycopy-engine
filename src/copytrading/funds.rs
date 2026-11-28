@@ -169,24 +169,20 @@ pub async fn record_snapshot_and_read_collateral(
     let snapshot_min = if accepted {
         balance.min(allowance)
     } else {
-        let (stored_balance, stored_allowance): (Option<String>, Option<String>) =
-            sqlx::query_as(
-                "SELECT observed_balance, observed_allowance FROM account_funds_state \
+        let (stored_balance, stored_allowance): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT observed_balance, observed_allowance FROM account_funds_state \
                  WHERE account_id = ?",
-            )
-            .bind(account_id)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(db_error)?;
+        )
+        .bind(account_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_error)?;
         match (stored_balance, stored_allowance) {
-            (Some(stored_balance), Some(stored_allowance)) => parse_decimal(
-                &stored_balance,
-                "account_funds_state.observed_balance",
-            )?
-            .min(parse_decimal(
-                &stored_allowance,
-                "account_funds_state.observed_allowance",
-            )?),
+            (Some(stored_balance), Some(stored_allowance)) => {
+                parse_decimal(&stored_balance, "account_funds_state.observed_balance")?.min(
+                    parse_decimal(&stored_allowance, "account_funds_state.observed_allowance")?,
+                )
+            }
             // Nothing newer has ever been stored: refuse to invent one.
             _ => Decimal::ZERO,
         }
@@ -243,7 +239,9 @@ pub async fn sum_active_buy_reservation(
 }
 
 fn parse_decimal(value: &str, field: &'static str) -> Result<Decimal, ExecuteError> {
-    value.parse().map_err(|_| ExecuteError::InvalidDecimal(field))
+    value
+        .parse()
+        .map_err(|_| ExecuteError::InvalidDecimal(field))
 }
 
 fn db_error(error: sqlx::Error) -> ExecuteError {

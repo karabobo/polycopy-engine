@@ -287,13 +287,15 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
         if decision.side != crate::copytrading::execute::Side::Buy || !decision.buy_shares_exact {
             return Err(PrepareError::PostOnlyGtdRequiresFixedShareBuy);
         }
-        self.prepare_post_only_gtd(decision,expires_at).await
+        self.prepare_post_only_gtd(decision, expires_at).await
     }
 
     pub async fn prepare_post_only_gtd(
-        &self,decision:&SizedDecision,expires_at:chrono::DateTime<chrono::Utc>,
-    )->Result<PreparedEnvelope,PrepareError> {
-        if decision.side==crate::copytrading::execute::Side::Buy && !decision.buy_shares_exact {
+        &self,
+        decision: &SizedDecision,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<PreparedEnvelope, PrepareError> {
+        if decision.side == crate::copytrading::execute::Side::Buy && !decision.buy_shares_exact {
             return Err(PrepareError::PostOnlyGtdRequiresFixedShareBuy);
         }
         let token_id = U256::from_str(&decision.token_id)
@@ -303,7 +305,10 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
             .client
             .limit_order()
             .token_id(token_id)
-            .side(match decision.side {crate::copytrading::execute::Side::Buy=>SdkSide::Buy,crate::copytrading::execute::Side::Sell=>SdkSide::Sell})
+            .side(match decision.side {
+                crate::copytrading::execute::Side::Buy => SdkSide::Buy,
+                crate::copytrading::execute::Side::Sell => SdkSide::Sell,
+            })
             .price(decision.limit_price)
             .size(decision.qty)
             .expiration(expires_at)
@@ -339,11 +344,14 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
         drop(negrisk_span);
         let expected_taker_order_id = compute_expected_taker_order_id(
             &signed_order.payload,
-            &ExchangeAddresses { v1: config.exchange, v2: config.exchange_v2 },
+            &ExchangeAddresses {
+                v1: config.exchange,
+                v2: config.exchange_v2,
+            },
             polymarket_client_sdk_v2::POLYGON,
         )?;
-        let signed_order_json = serde_json::to_string(&signed_order)
-            .map_err(|_| PrepareError::OrderSerialization)?;
+        let signed_order_json =
+            serde_json::to_string(&signed_order).map_err(|_| PrepareError::OrderSerialization)?;
         let mut envelope = assemble_envelope(
             decision,
             &signed_order,
@@ -353,7 +361,10 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
         envelope.order_type = "GTD".to_owned();
         envelope.expires_at = Some(expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
         envelope.post_only = true;
-        Ok(PreparedEnvelope { envelope, signed_order })
+        Ok(PreparedEnvelope {
+            envelope,
+            signed_order,
+        })
     }
 }
 
@@ -502,7 +513,7 @@ mod tests {
             limit_price: Decimal::from_str("0.55").unwrap(),
             buy_budget: (side == crate::copytrading::execute::Side::Buy).then(|| Decimal::from(55)),
             buy_shares_exact: false,
-        maker_only: false,
+            maker_only: false,
         }
     }
 

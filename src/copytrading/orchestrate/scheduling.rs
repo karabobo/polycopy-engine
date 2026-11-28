@@ -25,11 +25,15 @@ pub async fn list_runnable_intents_by_phase(
     .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
     let all_polls: Vec<i64> = candidates.iter().map(|row| row.0).collect();
     let blocked = crate::copytrading::execution_dependencies::blocked_for_account(pool, account_id)
-        .await.map_err(ExecuteError::Database)?;
+        .await
+        .map_err(ExecuteError::Database)?;
     let poll_ids: HashSet<i64> = all_polls.iter().copied().collect();
     let blocked_ids: HashSet<i64> = blocked.into_iter().collect();
-    let work = list_runnable_intents(pool, account_id).await?.into_iter()
-        .filter(|id| !poll_ids.contains(id) && !blocked_ids.contains(id)).collect();
+    let work = list_runnable_intents(pool, account_id)
+        .await?
+        .into_iter()
+        .filter(|id| !poll_ids.contains(id) && !blocked_ids.contains(id))
+        .collect();
     let now = Utc::now();
     let polls = candidates
         .into_iter()

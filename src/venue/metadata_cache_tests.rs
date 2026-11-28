@@ -1,6 +1,9 @@
 use super::*;
-use std::{io::{Read, Write}, net::TcpListener, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
-use crate::copytrading::orchestrate::EnvelopeFactory;
+use std::{
+    io::{Read, Write},
+    net::TcpListener,
+    sync::{atomic::Ordering, Arc},
+};
 
 fn read_request_headers(reader: &mut impl Read) -> std::io::Result<Vec<u8>> {
     let mut headers = Vec::new();
@@ -11,11 +14,17 @@ fn read_request_headers(reader: &mut impl Read) -> std::io::Result<Vec<u8>> {
             result => result?,
         };
         if n == 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "incomplete HTTP headers"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "incomplete HTTP headers",
+            ));
         }
         headers.extend_from_slice(&chunk[..n]);
         if headers.len() > 8192 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "HTTP headers exceed test limit"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP headers exceed test limit",
+            ));
         }
         if headers.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
             return Ok(headers);
@@ -50,7 +59,9 @@ async fn fee_metadata_missing_fd_is_free_but_lookup_failure_is_an_error() {
         let server = std::thread::spawn(move || {
             for _ in 0..if fail { 1 } else { 2 } {
                 let (mut stream, _) = listener.accept().unwrap();
-                stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
                 let bytes = read_request_headers(&mut stream).unwrap();
                 let request = String::from_utf8_lossy(&bytes);
                 let condition = format!("0x{}", "11".repeat(32));
@@ -66,23 +77,45 @@ async fn fee_metadata_missing_fd_is_free_but_lookup_failure_is_an_error() {
             }
         });
         let signer = PrivateKeySigner::random().with_chain_id(Some(POLYGON));
-        let credentials = Credentials::new(Default::default(), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(), "test".to_owned());
-        let client = Client::new(&host, Config::default()).unwrap()
-            .authentication_builder(&signer).credentials(credentials).authenticate().await.unwrap();
+        let credentials = Credentials::new(
+            Default::default(),
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
+            "test".to_owned(),
+        );
+        let client = Client::new(&host, Config::default())
+            .unwrap()
+            .authentication_builder(&signer)
+            .credentials(credentials)
+            .authenticate()
+            .await
+            .unwrap();
         let reader = IntlClobReadAdapter::new(client.clone());
         let result = reader.taker_fees("123456").await;
-        if fail { assert!(result.is_err()); }
-        else {
+        if fail {
+            assert!(result.is_err());
+        } else {
             assert_eq!(result.unwrap().rate, Decimal::ZERO);
-            assert_eq!(client.fee_exponent("123456".parse().unwrap()).await.unwrap(), 0);
-            assert_eq!(reader.taker_fees("123456").await.unwrap().rate, Decimal::ZERO);
+            assert_eq!(
+                client
+                    .fee_exponent("123456".parse().unwrap())
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                reader.taker_fees("123456").await.unwrap().rate,
+                Decimal::ZERO
+            );
         }
         server.join().unwrap();
     }
 }
 
+#[cfg(feature = "copy_run")]
 #[tokio::test]
 async fn warmed_signing_client_builds_and_signs_without_network_calls() {
+    use crate::copytrading::orchestrate::EnvelopeFactory;
+    use std::sync::atomic::AtomicUsize;
     // Local counting HTTP venue; never contacts Polymarket or submits orders.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -94,58 +127,109 @@ async fn warmed_signing_client_builds_and_signs_without_network_calls() {
     let server = std::thread::spawn(move || {
         while !finished.load(Ordering::SeqCst) {
             let Ok((mut stream, _)) = listener.accept() else {
-                std::thread::sleep(std::time::Duration::from_millis(1)); continue;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
             };
             // macOS may inherit O_NONBLOCK from the listener. Wait for the
             // request instead of dropping a connection whose data is in flight.
             stream.set_nonblocking(false).unwrap();
-            stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
             let bytes = read_request_headers(&mut stream).expect("complete HTTP request headers");
             let request = String::from_utf8_lossy(&bytes);
             let path = request.split_whitespace().nth(1).unwrap();
             count.fetch_add(1, Ordering::SeqCst);
             let condition = format!("0x{}", "11".repeat(32));
-            let body = if path.starts_with("/tick-size") { serde_json::json!({"minimum_tick_size":"0.01"}) }
-                else if path.starts_with("/neg-risk") { serde_json::json!({"neg_risk":false}) }
-                else if path.starts_with("/version") { serde_json::json!({"version":2}) }
-                else if path.starts_with("/markets-by-token") { serde_json::json!({"condition_id":condition,"primary_token_id":"123456","secondary_token_id":"654321"}) }
-                else if path.starts_with("/clob-markets") { serde_json::json!({"c":condition,"t":[{"t":"123456","o":"Yes"},{"t":"654321","o":"No"}],"mts":"0.01","mos":"5","nr":false,"fd":{"r":0,"e":0,"to":false}}) }
-                else if path.starts_with("/markets/") { serde_json::json!({
+            let body = if path.starts_with("/tick-size") {
+                serde_json::json!({"minimum_tick_size":"0.01"})
+            } else if path.starts_with("/neg-risk") {
+                serde_json::json!({"neg_risk":false})
+            } else if path.starts_with("/version") {
+                serde_json::json!({"version":2})
+            } else if path.starts_with("/markets-by-token") {
+                serde_json::json!({"condition_id":condition,"primary_token_id":"123456","secondary_token_id":"654321"})
+            } else if path.starts_with("/clob-markets") {
+                serde_json::json!({"c":condition,"t":[{"t":"123456","o":"Yes"},{"t":"654321","o":"No"}],"mts":"0.01","mos":"5","nr":false,"fd":{"r":0,"e":0,"to":false}})
+            } else if path.starts_with("/markets/") {
+                serde_json::json!({
                     "enable_order_book":true,"active":true,"closed":false,"archived":false,"accepting_orders":true,
                     "minimum_order_size":"5","minimum_tick_size":"0.01","question":"test","description":"test","market_slug":"test",
                     "end_date_iso":chrono::Utc::now().date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc().to_rfc3339(),"seconds_delay":0,"maker_base_fee":"0","taker_base_fee":"0",
                     "notifications_enabled":false,"neg_risk":false,"icon":"","image":"","rewards":{"rates":null,"min_size":0,"max_spread":0},"is_50_50_outcome":false
-                }) }
-                else { panic!("unexpected venue request: {path}") };
+                })
+            } else {
+                panic!("unexpected venue request: {path}")
+            };
             let body = body.to_string();
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
         }
     });
     // Ephemeral test key only. Explicit credentials avoid authentication I/O.
     let signer = PrivateKeySigner::random().with_chain_id(Some(POLYGON));
-    let credentials = Credentials::new(Default::default(), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(), "test".to_owned());
-    let client = Client::new(&host, Config::default()).unwrap()
-        .authentication_builder(&signer).credentials(credentials).authenticate().await.unwrap();
-    let adapter = IntlClobCopyAdapter { read: IntlClobReadAdapter::new(client.clone()), client, signer, funder: None, signature_type: polymarket_client_sdk_v2::clob::types::SignatureType::Eoa, markets: Default::default() };
+    let credentials = Credentials::new(
+        Default::default(),
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
+        "test".to_owned(),
+    );
+    let client = Client::new(&host, Config::default())
+        .unwrap()
+        .authentication_builder(&signer)
+        .credentials(credentials)
+        .authenticate()
+        .await
+        .unwrap();
+    let adapter = IntlClobCopyAdapter {
+        read: IntlClobReadAdapter::new(client.clone()),
+        client,
+        signer,
+        funder: None,
+        signature_type: polymarket_client_sdk_v2::clob::types::SignatureType::Eoa,
+        markets: Default::default(),
+    };
     let result = async {
         let condition = format!("0x{}", "11".repeat(32));
-        crate::copytrading::metadata_warmer::warm_discovered_market(&adapter, &serde_json::json!({"conditionId":condition})).await;
+        crate::copytrading::metadata_warmer::warm_discovered_market(
+            &adapter,
+            &serde_json::json!({"conditionId":condition}),
+        )
+        .await;
         let warmed_count = calls.load(Ordering::SeqCst);
         let first = adapter.market_spec_for_gtd(&condition).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        let second = adapter.clone().market_spec_for_gtd(&condition).await.unwrap();
-        assert!(second.expires_at > first.expires_at, "derive expiry from current time, not cached spec");
-        assert_eq!(calls.load(Ordering::SeqCst), warmed_count, "warmer and both preparations share the market cache");
+        let second = adapter
+            .clone()
+            .market_spec_for_gtd(&condition)
+            .await
+            .unwrap();
+        assert!(
+            second.expires_at > first.expires_at,
+            "derive expiry from current time, not cached spec"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            warmed_count,
+            "warmer and both preparations share the market cache"
+        );
         let market = adapter.cached_market(&condition).await.unwrap();
         assert!(market.end_date_iso.unwrap() <= chrono::Utc::now());
         assert!(market.accepting_orders && !market.closed);
-        assert_eq!(calls.load(Ordering::SeqCst), warmed_count, "stale midnight end_date_iso must not disable caching");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            warmed_count,
+            "stale midnight end_date_iso must not disable caching"
+        );
         {
             let mut markets = adapter.markets.lock().await;
-            markets.get_mut(&condition).unwrap().0 = tokio::time::Instant::now() - std::time::Duration::from_secs(60);
+            markets.get_mut(&condition).unwrap().0 =
+                tokio::time::Instant::now() - std::time::Duration::from_secs(60);
         }
         adapter.market_spec_for_gtd(&condition).await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), warmed_count + 1, "TTL must expire at 60 seconds");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            warmed_count + 1,
+            "TTL must expire at 60 seconds"
+        );
         for (closed, accepting_orders) in [(true, true), (false, false)] {
             {
                 let mut markets = adapter.markets.lock().await;
@@ -155,30 +239,57 @@ async fn warmed_signing_client_builds_and_signs_without_network_calls() {
             }
             let error = adapter.market_spec_for_gtd(&condition).await.unwrap_err();
             assert!(error.contains("closed or not accepting orders"), "{error}");
-            assert_eq!(calls.load(Ordering::SeqCst), warmed_count + 1, "cached responses must still pass through derive validation");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                warmed_count + 1,
+                "cached responses must still pass through derive validation"
+            );
         }
         adapter.warm_token_metadata("123456", None).await.unwrap();
         let before = calls.load(Ordering::SeqCst);
         assert!(before > 0);
         use crate::venue::intl_clob::StrictAccountBalanceReader;
-        assert_eq!(adapter.read_adapter().cached_market_tick("123456"), Some(Decimal::new(1, 2)));
+        assert_eq!(
+            adapter.read_adapter().cached_market_tick("123456"),
+            Some(Decimal::new(1, 2))
+        );
         assert_eq!(adapter.read_adapter().cached_market_tick("999999"), None);
         assert_eq!(adapter.read_adapter().cached_market_tick("invalid"), None);
-        assert_eq!(calls.load(Ordering::SeqCst), before, "cache miss must never perform HTTP");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            before,
+            "cache miss must never perform HTTP"
+        );
         let decision = crate::copytrading::SizedDecision {
-            intent_id: 1, token_id: "123456".to_owned(), side: crate::copytrading::Side::Buy,
-            qty: Decimal::new(5, 0), limit_price: Decimal::new(50, 2),
-            buy_budget: Some(Decimal::new(250, 2)), buy_shares_exact: true, maker_only: false,
+            intent_id: 1,
+            token_id: "123456".to_owned(),
+            side: crate::copytrading::Side::Buy,
+            qty: Decimal::new(5, 0),
+            limit_price: Decimal::new(50, 2),
+            buy_budget: Some(Decimal::new(250, 2)),
+            buy_shares_exact: true,
+            maker_only: false,
         };
         let fak = adapter.prepare(&decision).await.unwrap();
         assert_eq!(fak.order_type, "FAK");
-        let gtd = adapter.prepare_post_only_gtd_buy(&decision, chrono::Utc::now() + chrono::Duration::minutes(5)).await.unwrap();
+        let gtd = adapter
+            .prepare_post_only_gtd_buy(&decision, chrono::Utc::now() + chrono::Duration::minutes(5))
+            .await
+            .unwrap();
         assert_eq!(gtd.order_type, "GTD");
-        adapter.client.set_tick_size("123456".parse().unwrap(), polymarket_client_sdk_v2::clob::types::TickSize::Thousandth);
-        assert_eq!(adapter.read_adapter().cached_market_tick("123456"), Some(Decimal::new(1, 3)));
+        adapter.client.set_tick_size(
+            "123456".parse().unwrap(),
+            polymarket_client_sdk_v2::clob::types::TickSize::Thousandth,
+        );
+        assert_eq!(
+            adapter.read_adapter().cached_market_tick("123456"),
+            Some(Decimal::new(1, 3))
+        );
         let subcent = crate::copytrading::SizedDecision {
-            qty: Decimal::new(46747, 2), limit_price: Decimal::new(8, 3),
-            buy_budget: Some(Decimal::new(327, 2)), buy_shares_exact: false,
+            qty: Decimal::new(46747, 2),
+            limit_price: Decimal::new(8, 3),
+            buy_budget: Some(Decimal::new(327, 2)),
+            buy_shares_exact: false,
             ..decision
         };
         let envelope = adapter.prepare(&subcent).await.unwrap();
@@ -186,27 +297,68 @@ async fn warmed_signing_client_builds_and_signs_without_network_calls() {
         assert_eq!(envelope.price, "0.008");
         assert_eq!(envelope.buy_budget_usdc.as_deref(), Some("3.27"));
         assert!(!envelope.buy_shares_exact);
-        assert_eq!(calls.load(Ordering::SeqCst), before, "warm builds/signatures must use only cached metadata");
-        assert_eq!(adapter.read_adapter().fetch_market_tick("999999").await.unwrap(), Decimal::new(1, 2));
-        assert_eq!(calls.load(Ordering::SeqCst), before + 1, "cold tick performs one HTTP lookup");
-        assert_eq!(adapter.read_adapter().cached_market_tick("999999"), Some(Decimal::new(1, 2)));
-        assert_eq!(adapter.read_adapter().fetch_market_tick("999999").await.unwrap(), Decimal::new(1, 2));
-        assert_eq!(calls.load(Ordering::SeqCst), before + 1, "SDK reuses fetched tick");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            before,
+            "warm builds/signatures must use only cached metadata"
+        );
+        assert_eq!(
+            adapter
+                .read_adapter()
+                .fetch_market_tick("999999")
+                .await
+                .unwrap(),
+            Decimal::new(1, 2)
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            before + 1,
+            "cold tick performs one HTTP lookup"
+        );
+        assert_eq!(
+            adapter.read_adapter().cached_market_tick("999999"),
+            Some(Decimal::new(1, 2))
+        );
+        assert_eq!(
+            adapter
+                .read_adapter()
+                .fetch_market_tick("999999")
+                .await
+                .unwrap(),
+            Decimal::new(1, 2)
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            before + 1,
+            "SDK reuses fetched tick"
+        );
     };
     // Always stop the server if an assertion panics.
     let result = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(result)).await;
     stop.store(true, Ordering::SeqCst);
     server.join().unwrap();
-    if let Err(panic) = result { std::panic::resume_unwind(panic); }
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 #[tokio::test]
 async fn gtd_settlement_authenticated_poll_consumes_all_unfiltered_pages_and_keeps_errors() {
     use crate::venue::types::GtdSettlement;
-    for (status, expected) in [("CONFIRMED", Some(GtdSettlement::ConfirmedMembers(vec![("a".into(), 3.into()), ("b".into(), 2.into())]))),
-        ("FAILED", Some(GtdSettlement::Failed)), ("MATCHED", Some(GtdSettlement::Pending)),
-        ("MINED", Some(GtdSettlement::Pending)), ("RETRYING", Some(GtdSettlement::Pending)),
-        ("HTTP_ERROR", None)] {
+    for (status, expected) in [
+        (
+            "CONFIRMED",
+            Some(GtdSettlement::ConfirmedMembers(vec![
+                ("a".into(), 3.into()),
+                ("b".into(), 2.into()),
+            ])),
+        ),
+        ("FAILED", Some(GtdSettlement::Failed)),
+        ("MATCHED", Some(GtdSettlement::Pending)),
+        ("MINED", Some(GtdSettlement::Pending)),
+        ("RETRYING", Some(GtdSettlement::Pending)),
+        ("HTTP_ERROR", None),
+    ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let host = format!("http://{}", listener.local_addr().unwrap());
@@ -215,10 +367,13 @@ async fn gtd_settlement_authenticated_poll_consumes_all_unfiltered_pages_and_kee
             let mut requests = Vec::new();
             while requests.len() < 3 && std::time::Instant::now() < deadline {
                 let Ok((mut stream, _)) = listener.accept() else {
-                    std::thread::sleep(std::time::Duration::from_millis(1)); continue;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    continue;
                 };
                 stream.set_nonblocking(false).unwrap();
-                stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
                 let bytes = read_request_headers(&mut stream).unwrap();
                 let request = String::from_utf8_lossy(&bytes).into_owned();
                 let index = requests.len();
@@ -241,24 +396,48 @@ async fn gtd_settlement_authenticated_poll_consumes_all_unfiltered_pages_and_kee
                         "matched_amount":if index==1 {"3"} else {"2"},"price":"0.50","fee_rate_bps":"0",
                         "asset_id":"123456","outcome":"YES","side":"BUY"}]
                 }],"limit":1,"count":1,"next_cursor":if index==1 {"second"} else {"LTE="}}) }.to_string();
-                let http = if index==2 && status=="HTTP_ERROR" {"503 Service Unavailable"} else {"200 OK"};
+                let http = if index == 2 && status == "HTTP_ERROR" {
+                    "503 Service Unavailable"
+                } else {
+                    "200 OK"
+                };
                 write!(stream,"HTTP/1.1 {http}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
             }
             requests
         });
         let signer = PrivateKeySigner::random().with_chain_id(Some(POLYGON));
-        let credentials = Credentials::new(Default::default(),"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),"test".into());
-        let client=Client::new(&host,Config::default()).unwrap().authentication_builder(&signer)
-            .credentials(credentials).authenticate().await.unwrap();
-        let adapter=IntlClobCopyAdapter {read:IntlClobReadAdapter::new(client.clone()),client,signer,
-            funder:None,signature_type:SignatureType::Eoa,markets:Default::default()};
+        let credentials = Credentials::new(
+            Default::default(),
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            "test".into(),
+        );
+        let client = Client::new(&host, Config::default())
+            .unwrap()
+            .authentication_builder(&signer)
+            .credentials(credentials)
+            .authenticate()
+            .await
+            .unwrap();
+        let adapter = IntlClobCopyAdapter {
+            read: IntlClobReadAdapter::new(client.clone()),
+            client,
+            signer,
+            funder: None,
+            signature_type: SignatureType::Eoa,
+            markets: Default::default(),
+        };
         let result = adapter.order_for_receipt(&OrderId("maker-a".into())).await;
-        let requests=server.join().unwrap();
-        assert_eq!(requests.len(),3,"every associated trade must be examined");
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3, "every associated trade must be examined");
         assert!(requests[0].starts_with("GET /data/order/maker-a "));
-        assert!(requests[1..].iter().all(|r| r.starts_with("GET /data/trades?") && !r.contains("asset_id=")));
+        assert!(requests[1..]
+            .iter()
+            .all(|r| r.starts_with("GET /data/trades?") && !r.contains("asset_id=")));
         assert!(requests[2].contains("next_cursor=second"));
-        match expected {Some(evidence)=>assert_eq!(result.unwrap().gtd_settlement,evidence),None=>assert!(result.is_err())}
+        match expected {
+            Some(evidence) => assert_eq!(result.unwrap().gtd_settlement, evidence),
+            None => assert!(result.is_err()),
+        }
     }
 }
 
@@ -319,10 +498,13 @@ async fn cold_warm_with_known_condition_uses_one_market_info_request() {
     let server = std::thread::spawn(move || {
         while !finished.load(Ordering::SeqCst) {
             let Ok((mut stream, _)) = listener.accept() else {
-                std::thread::sleep(std::time::Duration::from_millis(1)); continue;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
             };
             stream.set_nonblocking(false).unwrap();
-            stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
             let bytes = read_request_headers(&mut stream).expect("complete HTTP request headers");
             let request = String::from_utf8_lossy(&bytes);
             let path = request.split_whitespace().nth(1).unwrap().to_owned();
@@ -338,33 +520,81 @@ async fn cold_warm_with_known_condition_uses_one_market_info_request() {
         }
     });
     let signer = PrivateKeySigner::random().with_chain_id(Some(POLYGON));
-    let credentials = Credentials::new(Default::default(), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(), "test".to_owned());
-    let client = Client::new(&host, Config::default()).unwrap()
-        .authentication_builder(&signer).credentials(credentials).authenticate().await.unwrap();
-    let adapter = IntlClobCopyAdapter { read: IntlClobReadAdapter::new(client.clone()), client, signer, funder: None, signature_type: polymarket_client_sdk_v2::clob::types::SignatureType::Eoa, markets: Default::default() };
+    let credentials = Credentials::new(
+        Default::default(),
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
+        "test".to_owned(),
+    );
+    let client = Client::new(&host, Config::default())
+        .unwrap()
+        .authentication_builder(&signer)
+        .credentials(credentials)
+        .authenticate()
+        .await
+        .unwrap();
+    let adapter = IntlClobCopyAdapter {
+        read: IntlClobReadAdapter::new(client.clone()),
+        client,
+        signer,
+        funder: None,
+        signature_type: polymarket_client_sdk_v2::clob::types::SignatureType::Eoa,
+        markets: Default::default(),
+    };
     let result = async {
         let condition = format!("0x{}", "11".repeat(32));
-        adapter.warm_token_metadata("123456", Some(&condition)).await.unwrap();
+        adapter
+            .warm_token_metadata("123456", Some(&condition))
+            .await
+            .unwrap();
         let first: Vec<String> = paths.lock().unwrap().drain(..).collect();
-        assert!(first.iter().any(|p| p.starts_with("/clob-markets/")), "{first:?}");
+        assert!(
+            first.iter().any(|p| p.starts_with("/clob-markets/")),
+            "{first:?}"
+        );
         assert!(
             first.iter().all(|p| p.starts_with("/clob-markets/") || p.starts_with("/version")),
             "known condition must replace per-token tick/neg-risk/markets-by-token reads: {first:?}"
         );
-        assert_eq!(first.iter().filter(|p| p.starts_with("/clob-markets/")).count(), 1, "{first:?}");
-        assert!(first.iter().filter(|p| p.starts_with("/version")).count() <= 1, "{first:?}");
+        assert_eq!(
+            first
+                .iter()
+                .filter(|p| p.starts_with("/clob-markets/"))
+                .count(),
+            1,
+            "{first:?}"
+        );
+        assert!(
+            first.iter().filter(|p| p.starts_with("/version")).count() <= 1,
+            "{first:?}"
+        );
 
         // Warm again: everything is cached, so no request at all.
-        adapter.warm_token_metadata("123456", Some(&condition)).await.unwrap();
-        assert!(paths.lock().unwrap().is_empty(), "warm token must not hit the venue");
+        adapter
+            .warm_token_metadata("123456", Some(&condition))
+            .await
+            .unwrap();
+        assert!(
+            paths.lock().unwrap().is_empty(),
+            "warm token must not hit the venue"
+        );
 
         // A condition that does not list the token is only a hint: the normal
         // per-token lookups still run and the warm still succeeds.
-        adapter.warm_token_metadata("777777", Some(&condition)).await.unwrap();
+        adapter
+            .warm_token_metadata("777777", Some(&condition))
+            .await
+            .unwrap();
         let fallback: Vec<String> = paths.lock().unwrap().drain(..).collect();
-        assert!(fallback.iter().any(|p| p.starts_with("/tick-size")), "{fallback:?}");
-        assert!(fallback.iter().any(|p| p.starts_with("/neg-risk")), "{fallback:?}");
-    }.await;
+        assert!(
+            fallback.iter().any(|p| p.starts_with("/tick-size")),
+            "{fallback:?}"
+        );
+        assert!(
+            fallback.iter().any(|p| p.starts_with("/neg-risk")),
+            "{fallback:?}"
+        );
+    }
+    .await;
     stop.store(true, Ordering::SeqCst);
     server.join().unwrap();
     result

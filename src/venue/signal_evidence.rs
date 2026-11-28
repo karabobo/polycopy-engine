@@ -39,7 +39,7 @@ impl SignalGroupProof {
     pub fn members(&self) -> &[SignalMember] {
         &self.members
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "ingest"))]
     pub(crate) fn fixture(
         tx_hash: String,
         wallet: String,
@@ -57,11 +57,11 @@ impl SignalGroupProof {
             members,
         }
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "ingest"))]
     pub(crate) fn members_mut(&mut self) -> &mut Vec<SignalMember> {
         &mut self.members
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "ingest"))]
     pub(crate) fn set_tx_hash(&mut self, tx: String) {
         self.tx_hash = tx;
     }

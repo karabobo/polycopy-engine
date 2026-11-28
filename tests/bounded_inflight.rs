@@ -33,7 +33,7 @@
 //! a13_  queueing and round-trip time are reported separately
 //! ```
 
-#![cfg(all(feature = "copy_run", feature = "execute"))]
+#![cfg(feature = "copy_run")]
 
 mod common;
 #[path = "bounded_inflight/funding_exhaustion.rs"]
@@ -64,7 +64,13 @@ fn settings() -> RunnerSettings {
 ///
 /// The gate is deterministic: the token's submit is provably still open, and
 /// the test -- not a timer -- decides when it closes.
-fn gated_venue(tokens: &[&str]) -> (Arc<FakeVenue>, Arc<common::VenueLog>, HashMap<String, Arc<tokio::sync::Semaphore>>) {
+fn gated_venue(
+    tokens: &[&str],
+) -> (
+    Arc<FakeVenue>,
+    Arc<common::VenueLog>,
+    HashMap<String, Arc<tokio::sync::Semaphore>>,
+) {
     let mut script = VenueScript::new("1000");
     let mut gates = HashMap::new();
     for token in tokens {
@@ -189,7 +195,12 @@ async fn a01_enhanced_scheduling_starts_independent_work_before_the_held_respons
     // Both intents must be at the venue at the same time. A barrier of two is
     // not used here: the assertion is that the *second* intent reached the
     // venue while the first was still waiting for its response.
-    wait_for_submit_arrivals(&log, 2, "independent work must not queue behind a held response").await;
+    wait_for_submit_arrivals(
+        &log,
+        2,
+        "independent work must not queue behind a held response",
+    )
+    .await;
     assert_eq!(
         log.max_live_submits.load(Ordering::SeqCst),
         2,
@@ -488,7 +499,9 @@ async fn a03_dependent_work_never_overlaps_and_independent_work_still_runs() {
     let (venue, log) = FakeVenue::new(script);
     let runner = Runner::new_standard(
         pool.clone(),
-        settings().with_max_inflight_orders(3).with_allowed_leaders([1, 2].into_iter().collect()),
+        settings()
+            .with_max_inflight_orders(3)
+            .with_allowed_leaders([1, 2].into_iter().collect()),
         venue.clone(),
         venue.clone(),
         venue.clone(),
@@ -564,14 +577,12 @@ async fn a04_the_earliest_eligible_heads_start_first() {
     // the persisted id.
     let now = chrono::Utc::now();
     for (token, offset) in [("900001", 300i64), ("900002", 200), ("900003", 100)] {
-        sqlx::query(
-            "UPDATE copy_intents SET decision_deadline_at = ? WHERE token_id = ?",
-        )
-        .bind((now + chrono::Duration::seconds(offset)).to_rfc3339())
-        .bind(token)
-        .execute(&pool)
-        .await
-        .expect("deadline update");
+        sqlx::query("UPDATE copy_intents SET decision_deadline_at = ? WHERE token_id = ?")
+            .bind((now + chrono::Duration::seconds(offset)).to_rfc3339())
+            .bind(token)
+            .execute(&pool)
+            .await
+            .expect("deadline update");
     }
 
     let (venue, log, _gates) = gated_venue(&[]);
@@ -587,11 +598,7 @@ async fn a04_the_earliest_eligible_heads_start_first() {
 
     let windows = log.submit_windows.lock().expect("log lock").clone();
     let order: Vec<String> = windows.iter().map(|entry| entry.0.clone()).collect();
-    assert_eq!(
-        order.len(),
-        3,
-        "every eligible head runs"
-    );
+    assert_eq!(order.len(), 3, "every eligible head runs");
     assert_eq!(
         &order[0..2],
         &["900003", "900002"],
@@ -650,10 +657,7 @@ async fn a04_an_intent_persisted_outside_the_schedule_is_never_executed() {
         vec!["900001".to_owned()],
         "the out-of-schedule intent must never reach the venue"
     );
-    assert_eq!(
-        common::intent_row(&pool, inside).await.status,
-        "completed"
-    );
+    assert_eq!(common::intent_row(&pool, inside).await.status, "completed");
     assert_ne!(
         common::intent_row(&pool, outside).await.status,
         "completed",
@@ -720,7 +724,11 @@ async fn a05_shared_cash_cannot_be_spent_twice() {
         common::intent_row(&pool, second).await.status,
     ];
     assert!(
-        statuses.iter().filter(|status| *status == "completed").count() == 1,
+        statuses
+            .iter()
+            .filter(|status| *status == "completed")
+            .count()
+            == 1,
         "exactly one intent may be funded: {statuses:?}"
     );
     assert!(
@@ -733,8 +741,15 @@ async fn a05_shared_cash_cannot_be_spent_twice() {
         .fetch_one(&pool)
         .await
         .expect("shared funding row");
-    assert!(dec(&debit) > dec("0") && dec(&debit) <= dec("5"), "only funded cash is spent: {debit}");
-    let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shared_funding_receipts WHERE retired=0").fetch_one(&pool).await.unwrap();
+    assert!(
+        dec(&debit) > dec("0") && dec(&debit) <= dec("5"),
+        "only funded cash is spent: {debit}"
+    );
+    let receipts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM shared_funding_receipts WHERE retired=0")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(receipts, 1, "one funded order, one debit receipt");
     let held: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM shared_funding_holds WHERE account_id = 1 AND phase NOT IN ('released','retired')",
@@ -742,14 +757,17 @@ async fn a05_shared_cash_cannot_be_spent_twice() {
     .fetch_one(&pool)
     .await
     .expect("holds");
-    assert!(held <= 1, "a refused reservation leaves no live hold behind");
+    assert!(
+        held <= 1,
+        "a refused reservation leaves no live hold behind"
+    );
 
     // A refusal is the limit working. It must not latch the runtime fuse.
     assert!(
-        !report
-            .events
-            .iter()
-            .any(|event| matches!(event, polycopy_engine::copytrading::runner::RunnerEvent::FuseLatched { .. })),
+        !report.events.iter().any(|event| matches!(
+            event,
+            polycopy_engine::copytrading::runner::RunnerEvent::FuseLatched { .. }
+        )),
         "a refused reservation must not latch the fuse: {:?}",
         report.events
     );
@@ -817,18 +835,21 @@ async fn a06_out_of_order_responses_are_attributed_exactly_once() {
     );
 
     // The early receipt must not release the other operation's hold.
-    let (phase, amount): (String, String) = sqlx::query_as(
-        "SELECT phase, amount FROM shared_funding_holds WHERE intent_id = ?",
-    )
-    .bind(held)
-    .fetch_one(&pool)
-    .await
-    .expect("the held operation's reservation");
+    let (phase, amount): (String, String) =
+        sqlx::query_as("SELECT phase, amount FROM shared_funding_holds WHERE intent_id = ?")
+            .bind(held)
+            .fetch_one(&pool)
+            .await
+            .expect("the held operation's reservation");
     assert_eq!(
         phase, "submitting",
         "another operation's receipt must not settle this hold"
     );
-    assert_eq!(dec(&amount), dec("5.00"), "the held reservation keeps its amount");
+    assert_eq!(
+        dec(&amount),
+        dec("5.00"),
+        "the held reservation keeps its amount"
+    );
     let debit: String = sqlx::query_scalar("SELECT CAST(COALESCE(SUM(CAST(debit AS NUMERIC)),0) AS TEXT) FROM shared_funding_receipts WHERE account_id = 1 AND retired=0")
         .fetch_one(&pool)
         .await
@@ -843,16 +864,33 @@ async fn a06_out_of_order_responses_are_attributed_exactly_once() {
     handle.await.expect("runner task").expect("runner");
 
     // Replay confirmed receipts through the real atomic finalization API.
-    let receipt = polycopy_engine::venue::OrderReceipt::from_fak_buy_budget(dec("5.0"), dec("5.0"), dec("10"))
-        .and_then(|r| r.with_executed_principal(dec("5.0"))).unwrap();
+    let receipt = polycopy_engine::venue::OrderReceipt::from_fak_buy_budget(
+        dec("5.0"),
+        dec("5.0"),
+        dec("10"),
+    )
+    .and_then(|r| r.with_executed_principal(dec("5.0")))
+    .unwrap();
     for intent in [held, early] {
-        let attempt: i64 = sqlx::query_scalar("SELECT id FROM order_attempts WHERE intent_id=?").bind(intent).fetch_one(&pool).await.unwrap();
+        let attempt: i64 = sqlx::query_scalar("SELECT id FROM order_attempts WHERE intent_id=?")
+            .bind(intent)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         for _ in 0..3 {
-            polycopy_engine::copytrading::finalize_receipt_replay(&pool,intent,attempt,&receipt).await.unwrap();
+            polycopy_engine::copytrading::finalize_receipt_replay(&pool, intent, attempt, &receipt)
+                .await
+                .unwrap();
         }
     }
-    let lots: Vec<String> = sqlx::query_scalar("SELECT qty FROM position_lots").fetch_all(&pool).await.unwrap();
-    assert_eq!(lots.iter().map(|v| dec(v)).sum::<rust_decimal::Decimal>(), dec("20"));
+    let lots: Vec<String> = sqlx::query_scalar("SELECT qty FROM position_lots")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        lots.iter().map(|v| dec(v)).sum::<rust_decimal::Decimal>(),
+        dec("20")
+    );
 
     // Exactly one attempt and one receipt per intent: a late or repeated
     // response must not book a second time.
@@ -919,13 +957,19 @@ async fn a07_a_failure_after_the_submit_marker_keeps_the_obligation() {
     sqlx::query("INSERT INTO persistent_execution_fuse(account_id,paused_at,reason,actor_source) VALUES(1,datetime('now'),'synthetic shutdown','test')")
         .execute(&pool).await.unwrap();
     let outcome = tokio::time::timeout(Duration::from_secs(5), task)
-        .await.expect("bounded shutdown").expect("runner task");
+        .await
+        .expect("bounded shutdown")
+        .expect("runner task");
     assert!(
         outcome.is_err(),
         "a submit that never returns must not pin the runner"
     );
 
-    assert_eq!(log.submit_arrivals.load(Ordering::SeqCst), 1, "no second envelope is sent");
+    assert_eq!(
+        log.submit_arrivals.load(Ordering::SeqCst),
+        1,
+        "no second envelope is sent"
+    );
     let attempt_status: String = sqlx::query_scalar(
         "SELECT status FROM order_attempts WHERE intent_id = ? ORDER BY attempt_number DESC LIMIT 1",
     )
@@ -942,13 +986,12 @@ async fn a07_a_failure_after_the_submit_marker_keeps_the_obligation() {
         intent_status != "completed" && intent_status != "rejected",
         "the obligation stays recoverable, not terminal: {intent_status}"
     );
-    let (phase, _amount): (String, String) = sqlx::query_as(
-        "SELECT phase, amount FROM shared_funding_holds WHERE intent_id = ?",
-    )
-    .bind(parked)
-    .fetch_one(&pool)
-    .await
-    .expect("the reservation of the unfinished attempt");
+    let (phase, _amount): (String, String) =
+        sqlx::query_as("SELECT phase, amount FROM shared_funding_holds WHERE intent_id = ?")
+            .bind(parked)
+            .fetch_one(&pool)
+            .await
+            .expect("the reservation of the unfinished attempt");
     assert_eq!(
         phase, "submitting",
         "an unfinished attempt keeps its reservation"
@@ -1002,10 +1045,17 @@ async fn a08_a_reopened_database_keeps_its_durable_state() {
     wait_for_submit_arrivals(&log, 1, "submit before restart").await;
     sqlx::query("INSERT INTO persistent_execution_fuse(account_id,paused_at,reason,actor_source) VALUES(1,datetime('now'),'synthetic shutdown','test')")
         .execute(&pool).await.unwrap();
-    let outcome = tokio::time::timeout(Duration::from_secs(5), task).await.expect("bounded shutdown").unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("bounded shutdown")
+        .unwrap();
     assert!(outcome.is_err());
 
-    assert_eq!(log.submit_arrivals.load(Ordering::SeqCst), 1, "one envelope was sent");
+    assert_eq!(
+        log.submit_arrivals.load(Ordering::SeqCst),
+        1,
+        "one envelope was sent"
+    );
     let attempt_status: String = sqlx::query_scalar(
         "SELECT status FROM order_attempts WHERE intent_id = ? ORDER BY attempt_number DESC LIMIT 1",
     )
@@ -1032,18 +1082,21 @@ async fn a08_a_reopened_database_keeps_its_durable_state() {
         reopened_attempt, "submitting",
         "the durable marker survives the restart"
     );
-    let (phase, amount): (String, String) = sqlx::query_as(
-        "SELECT phase, amount FROM shared_funding_holds WHERE intent_id = ?",
-    )
-    .bind(intent)
-    .fetch_one(&reopened)
-    .await
-    .expect("reservation row");
+    let (phase, amount): (String, String) =
+        sqlx::query_as("SELECT phase, amount FROM shared_funding_holds WHERE intent_id = ?")
+            .bind(intent)
+            .fetch_one(&reopened)
+            .await
+            .expect("reservation row");
     assert_eq!(
         phase, "submitting",
         "the reservation is not released by a restart"
     );
-    assert_eq!(dec(&amount), dec("5.00"), "the reservation keeps its amount");
+    assert_eq!(
+        dec(&amount),
+        dec("5.00"),
+        "the reservation keeps its amount"
+    );
     let debit: String = sqlx::query_scalar("SELECT CAST(COALESCE(SUM(CAST(debit AS NUMERIC)),0) AS TEXT) FROM shared_funding_receipts WHERE account_id = 1 AND retired=0")
         .fetch_one(&reopened)
         .await
@@ -1058,8 +1111,12 @@ async fn a08_a_reopened_database_keeps_its_durable_state() {
         .await
         .expect("intents");
     assert_eq!(intents, 1, "the restart does not duplicate the intent");
-    assert!(polycopy_engine::copytrading::persistent::assert_startup_clear(&reopened,1).await.is_err(),
-        "uncertain submissions must still block normal startup");
+    assert!(
+        polycopy_engine::copytrading::persistent::assert_startup_clear(&reopened, 1)
+            .await
+            .is_err(),
+        "uncertain submissions must still block normal startup"
+    );
     reopened.close().await;
 }
 
@@ -1239,10 +1296,7 @@ async fn a10_a_stale_deadline_stops_the_work_that_waited_for_capacity() {
     wait_for_submit_arrivals(&log, 1, "the first operation holds the capacity").await;
     // The waiting intent's decision expires while it waits.
     sqlx::query("UPDATE copy_intents SET decision_deadline_at = ? WHERE id = ?")
-        .bind(
-            (chrono::Utc::now() + chrono::Duration::milliseconds(400))
-                .to_rfc3339(),
-        )
+        .bind((chrono::Utc::now() + chrono::Duration::milliseconds(400)).to_rfc3339())
         .bind(waiting)
         .execute(&pool)
         .await

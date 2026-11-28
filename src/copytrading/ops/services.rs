@@ -8,6 +8,7 @@
 use std::process::Command;
 
 use super::checks::Level;
+use crate::copytrading::persistent;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unit {
@@ -78,12 +79,12 @@ pub fn parse_systemctl_show(text: &str) -> ServiceStatus {
 /// startup failure that systemd retries automatically (OPS-04).
 pub fn exit_code_meaning(code: i32) -> Option<&'static str> {
     match code {
-        20 => Some("已有另一个交易进程在用数据库"),
-        21 => Some("保险丝已打开,需要先处理异常再恢复"),
-        22 => Some("配置不一致或无效,见配置页的检查结果"),
-        23 => Some("有未处理完的异常单,需要先对账"),
-        24 => Some("触发了预算限制"),
-        25 => Some("启动时连不上交易所,稍后自动重试"),
+        persistent::EXIT_LOCK_COLLISION => Some("已有另一个交易进程在用数据库"),
+        persistent::EXIT_FUSE_OPEN => Some("保险丝已打开,需要先处理异常再恢复"),
+        persistent::EXIT_CONFIG => Some("配置不一致或无效,见配置页的检查结果"),
+        persistent::EXIT_UNRESOLVED_RECOVERY => Some("有未处理完的异常单,需要先对账"),
+        persistent::EXIT_BUDGET_STATE => Some("触发了预算限制"),
+        persistent::EXIT_TRANSIENT_STARTUP => Some("启动时连不上交易所,稍后自动重试"),
         _ => None,
     }
 }
@@ -98,7 +99,10 @@ pub fn describe(status: &ServiceStatus) -> (Level, String) {
         "activating" if status.sub_state == "auto-restart" => {
             let reason = status
                 .exit_status
-                .and_then(|code| exit_code_meaning(code).map(|meaning| format!("反复重启中(退出码 {code}:{meaning})")))
+                .and_then(|code| {
+                    exit_code_meaning(code)
+                        .map(|meaning| format!("反复重启中(退出码 {code}:{meaning})"))
+                })
                 .unwrap_or_else(|| "反复重启中(启动后很快退出)".to_owned());
             (Level::Error, reason)
         }
@@ -330,7 +334,11 @@ pub fn run_with_env_files(
         .arg(script)
         .arg("ops_panel")
         .arg(public_env)
-        .arg(secrets.map(|p| p.as_os_str().to_owned()).unwrap_or_default())
+        .arg(
+            secrets
+                .map(|p| p.as_os_str().to_owned())
+                .unwrap_or_default(),
+        )
         .arg(program)
         .args(args);
     for (key, value) in extra_env {
@@ -382,7 +390,9 @@ mod tests {
         assert_eq!(level, Level::Error);
         assert!(text.contains("保险丝"));
 
-        let looping = parse_systemctl_show("ActiveState=activating\nSubState=auto-restart\nLoadState=loaded\n");
+        let looping = parse_systemctl_show(
+            "ActiveState=activating\nSubState=auto-restart\nLoadState=loaded\n",
+        );
         assert_eq!(describe(&looping).0, Level::Error);
 
         let missing = parse_systemctl_show("ActiveState=inactive\nLoadState=not-found\n");
@@ -409,7 +419,10 @@ mod tests {
         );
         let (level, text) = describe(&failed);
         assert_eq!(level, Level::Error);
-        assert!(text.contains("退出码 25:启动时连不上交易所,稍后自动重试"), "{text}");
+        assert!(
+            text.contains("退出码 25:启动时连不上交易所,稍后自动重试"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -430,11 +443,19 @@ mod tests {
         assert!(is_important_log("intent 861: filled_qty=17.2"));
         assert!(is_important_log("intent 787: non-submitted outcome"));
         assert!(is_important_log("persistent execution fuse is open"));
-        assert!(is_important_log("intent 5: size_ratio capped from 60 shares to 20 shares"));
-        assert!(!is_important_log("activity ws: subscription delivered no activity message within 60s"));
+        assert!(is_important_log(
+            "intent 5: size_ratio capped from 60 shares to 20 shares"
+        ));
+        assert!(!is_important_log(
+            "activity ws: subscription delivered no activity message within 60s"
+        ));
         assert!(!is_important_log("WS_EVENT: {\"kind\":\"connected\"}"));
-        assert!(!is_important_log("backfill leader 2: fetched=1 ingested=1 rejected=0"));
-        assert!(!is_important_log("intent 861: post-only GTD remains on book"));
+        assert!(!is_important_log(
+            "backfill leader 2: fetched=1 ingested=1 rejected=0"
+        ));
+        assert!(!is_important_log(
+            "intent 861: post-only GTD remains on book"
+        ));
     }
 
     #[test]
@@ -462,7 +483,12 @@ mod tests {
             ),
             "09-26 22:42:20 unexpected error in poll"
         );
-        for untouched in ["-- Boot 5e1f --", "-- No entries --", "", "2026-09-29T13:24:48+08:00 host"] {
+        for untouched in [
+            "-- Boot 5e1f --",
+            "-- No entries --",
+            "",
+            "2026-09-29T13:24:48+08:00 host",
+        ] {
             assert_eq!(compact_journal_line(untouched, today), untouched);
         }
         assert_eq!(
@@ -479,7 +505,8 @@ mod tests {
 
     #[test]
     fn child_sees_sourced_env_files_and_extra_vars_and_failures_are_errors() {
-        let dir = std::env::temp_dir().join(format!("polycopy ops env test {}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("polycopy ops env test {}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let public = dir.join("public env");
         let secrets = dir.join("secrets.env");
@@ -500,14 +527,23 @@ mod tests {
         assert!(output.contains("OPS_TEST_EXTRA=extra"), "{output}");
 
         let without_secrets = run_with_env_files(&public, None, &[], env_bin, &[]).unwrap();
-        assert!(!without_secrets.contains("OPS_TEST_SECRET"), "{without_secrets}");
+        assert!(
+            !without_secrets.contains("OPS_TEST_SECRET"),
+            "{without_secrets}"
+        );
         assert!(
             std::env::var("OPS_TEST_SECRET").is_err(),
             "the secret must never enter the panel process"
         );
 
-        let error = run_with_env_files(&public, None, &[], std::path::Path::new("/bin/sh"), &["-c", "echo boom >&2; exit 3"])
-            .unwrap_err();
+        let error = run_with_env_files(
+            &public,
+            None,
+            &[],
+            std::path::Path::new("/bin/sh"),
+            &["-c", "echo boom >&2; exit 3"],
+        )
+        .unwrap_err();
         assert!(error.contains("boom"), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
     }

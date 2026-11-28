@@ -34,9 +34,8 @@ Configuration validation in `setup` is available with `db`, including through
 standalone `ingest`; it must not import execution-gated modules. Shared budget
 window validation bounds live there, while `persistent` re-exports the same
 public names for compatibility. The allowed range and configured risk limits
-are unchanged. CI checks the independent feature boundary with
-`cargo check --no-default-features --features ingest --all-targets --locked`,
-separately from the all-features test and Clippy gates.
+are unchanged. CI checks all targets with each standalone feature and the empty default set.
+Cargo selects binary entry points through their manifest `required-features`.
 
 The venue dependency boundary is checked by `tests/architecture_boundaries.rs`
 using parsed Rust production modules, including feature-gated modules. Test-only
@@ -48,6 +47,73 @@ above. A scanner's missing-parent-container result requires checking its source
 mapping before treating child components as missing implementation. Model labels
 and scores do not override the implementation specification or release record.
 
+
+### State ownership and review queue
+
+Trace a change from its producer through the durable decision to its consumer.
+Transaction-scoped helpers take the caller's SQLite connection so that receipt
+application, reservations and final state commit or roll back together. See
+[ADR 0004](adr/0004-ledger-transaction-ownership.md#decision) for transaction ownership.
+
+| State or contract | Authority and mutation boundary | Reader / verification |
+|---|---|---|
+| Account and Leader policy | Declarative apply in `setup`, version captured by `plan` | Panel preview and runner use persisted policy (ADR 0001) |
+| Activity identity and executable work | `ingest/` groups WS/REST evidence and queues planning in SQLite | Planner creates intents. Wakeups only trigger another read |
+| Dispatch ownership | Persisted lane schedule plus process-local `registry` intent, token and market guards | Runner, submit and feedback workers share ownership rules |
+| Signed attempt and network uncertainty | `prepare`, `reconcile` and `orchestrate/` persist the identity before submission | Venue lookup and authenticated feedback resolve that same attempt |
+| Confirmed positions and cash | `execute` receipt transaction updates lots and reservations. Config selects the funding authority | `shared_funding` tracks chain-backed obligations; `venue_cash_cache` tracks snapshot coverage (ADRs 0002–0003) |
+| Admission and recovery | Persistent account fuse, startup checks and unresolved ledger cases | Runner gates and explicit operator commands; process exits feed systemd |
+| Identity and permissions | Engine lock, account binding and service credentials at process startup | Venue receives signing capability; read-only reports open separate read-only connections |
+| Operator presentation | `ops/` maps engine state into labels and service actions, `control_tower` builds ledger views | Terminal panel and notification worker have distinct output contracts |
+| Timing evidence | Engine emits process-scoped boundary records; offline tools select comparable scopes | Pair and benchmark reports; sampler writes a separate observation store |
+
+#### Dependency graph and review decisions
+
+The [library graph](module-dependencies.dot) places an edge from the component
+that uses a function item to the component that defines it. It groups children
+under their first application or venue module. The `lib` node includes the
+build revision constant. The all-features macOS snapshot contains 54 nodes and
+137 edges. Function items include constructors and callbacks. SQL relationships,
+type-only imports, re-exports and dynamic dispatch require the runtime and state
+maps above. The graph covers the library; the process entry points are mapped
+below.
+
+The separate CI job checks for cycles on Linux. Its compiler is pinned because
+THIR is a diagnostic format. Regular builds and tests continue to use stable Rust.
+To reproduce with Rust 1.99.1, run the following from the repository root in
+a shell with pipeline failure propagation enabled.
+
+```sh
+set -o pipefail
+RUSTC_BOOTSTRAP=polycopy_engine cargo rustc --locked --all-features --lib -- -Zunpretty=thir-flat |
+  python3 tools/module_dependencies.py --check > module-dependencies.dot
+```
+
+| Change location | Decision and contract |
+|---|---|
+| `feedback/evidence.rs`, `feedback/confirmed_members.rs` | Validate durable execution facts, member identity, quantity floors and rounding here. The WS worker and order orchestrator both consume those reads. Only their accounting transactions can update lots. |
+| `attempt_eligibility.rs` | Sizing, budgeting and submission recheck the same deadline, zero-fill evidence and cancellation watermark through the caller's SQLite connection. Orchestration still owns network and lifecycle actions. |
+| `venue/execution_contract.rs` | The envelope maps shares and principal to a receipt. The CLOB response adapter alone translates its maker/taker units. Historical budget BUY and exact-share BUY retain distinct units. |
+| `book_observation.rs` | Maker and FAK retry callers share the first lowest ask, including ties and invalid size. The sampler owns its independent output database. |
+| `db.rs`, `persistent/cash_startup.rs` | Ledger connections share pool settings. Fuse controls preserve existing journal mode and schema. Process startup owns coordination of the fuse with the opt-in cash worker. |
+| `strategy.rs`, `plan::PolicySnapshot` | The versioned direct-maker predicate is shared by sizing and replacement. Panel labels read the same versions. An absent strategy retains the historical BUY-only rule. |
+| `venue/funding_evidence/` | Audit, cutover and adoptable proof share chain and hash-pinning checks. Each retains its own authority to release obligations or establish a baseline. |
+| `Cargo.toml`, CI | Required features own binary availability. CI builds each supported feature alone, runs offline execution report regressions and checks library component cycles. |
+| `tools/analyze_execution_pair.py` | Pair and benchmark reports share scope arithmetic on parsed records. The journal stage summary retains its numeric conversion and redaction contract. |
+
+#### Optimization queue
+
+* Preserve Rust API re-exports and the cache startup alias while callers can
+  use those paths. Database migrations, signed envelope versions, CLI and
+  report schemas retain their existing compatibility guarantees.
+* A crate split for execution, budgeting or settlement needs a decision about
+  shared transaction ownership and the public Rust surface. Defer it pending
+  a concrete independent build or release requirement. Existing behavioral
+  tests and ADR 0004 establish the contract for evaluating such a proposal.
+* Changes to funding authority, replacement evidence or retry decisions require
+  domain-specific evidence and operator policy. Their existing ADRs govern
+  those decisions. Similar names or SQL shapes alone do not justify merging
+  implementations.
 
 ### Archyl source mapping and interpretation
 

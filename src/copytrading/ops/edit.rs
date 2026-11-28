@@ -163,7 +163,8 @@ pub fn parse_unified(text: &str) -> Result<UnifiedConfig, String> {
             }
         }
     }
-    let config: UnifiedConfig = serde_json::from_value(value).map_err(|error| format!("配置内容不完整或类型不对:{error}"))?;
+    let config: UnifiedConfig = serde_json::from_value(value)
+        .map_err(|error| format!("配置内容不完整或类型不对:{error}"))?;
     // The hot-operation capacity is a positive integer when it is set. A
     // negative, fractional or overflowing number never reaches this point --
     // the JSON parser refused it -- so only zero is left to refuse here.
@@ -172,15 +173,21 @@ pub fn parse_unified(text: &str) -> Result<UnifiedConfig, String> {
     // The venue cash cache's freshness bounds are refused here too, so an
     // invalid block never reaches the database.
     if let Some(cache) = &config.account.venue_cash_cache {
-        cache.resolve().map_err(|error| format!("account:{error}"))?;
+        cache
+            .resolve()
+            .map_err(|error| format!("account:{error}"))?;
     }
     for leader in &config.leaders {
-        crate::copytrading::setup::validate_maker_floor(&leader.policy).map_err(|error| error.to_string())?;
-        crate::copytrading::setup::validate_min_price(&leader.policy.min_price).map_err(|error| error.to_string())?;
+        crate::copytrading::setup::validate_maker_floor(&leader.policy)
+            .map_err(|error| error.to_string())?;
+        crate::copytrading::setup::validate_min_price(&leader.policy.min_price)
+            .map_err(|error| error.to_string())?;
         // The engine treats a floor with no mode as shadow, which still posts
         // every order. The owner chose enforce-only; make the panel say which
         // mode is meant instead of falling into shadow silently.
-        if leader.policy.maker_floor_below_leader.is_some() && leader.policy.maker_floor_mode.is_none() {
+        if leader.policy.maker_floor_below_leader.is_some()
+            && leader.policy.maker_floor_mode.is_none()
+        {
             return Err(format!(
                 "leader {}:设置了 maker_floor_below_leader,请同时写明 \"maker_floor_mode\": \"enforce\"",
                 leader.label
@@ -322,11 +329,10 @@ fn remove_database_files(path: &Path) {
 }
 
 async fn open_lot_counts(pool: &SqlitePool) -> Result<BTreeMap<i64, i64>, String> {
-    let rows: Vec<(i64, String)> =
-        sqlx::query_as("SELECT leader_id, qty FROM position_lots")
-            .fetch_all(pool)
-            .await
-            .map_err(|error| error.to_string())?;
+    let rows: Vec<(i64, String)> = sqlx::query_as("SELECT leader_id, qty FROM position_lots")
+        .fetch_all(pool)
+        .await
+        .map_err(|error| error.to_string())?;
     let mut counts = BTreeMap::new();
     for (leader_id, qty) in rows {
         if qty.parse::<Decimal>().is_ok_and(|qty| qty > Decimal::ZERO) {
@@ -383,7 +389,9 @@ pub async fn dry_run(
             let enabled: BTreeSet<i64> = applied.enabled_leader_ids().into_iter().collect();
             let runtime = unified.runtime_for(account.id, &enabled)?;
             if applied.runtime.is_none() {
-                return Err("数据库还没有运行参数(需要先 persistent_control init-config)".to_owned());
+                return Err(
+                    "数据库还没有运行参数(需要先 persistent_control init-config)".to_owned(),
+                );
             }
             reconfigure_config(&copy_pool, &runtime)
                 .await
@@ -449,24 +457,37 @@ pub fn describe_changes(
 ) -> Vec<Change> {
     let mut changes = Vec::new();
     for account in &after.accounts {
-        let previous = before.accounts.iter().find(|old| old.id == account.id)
+        let previous = before
+            .accounts
+            .iter()
+            .find(|old| old.id == account.id)
             .and_then(|old| old.max_inflight_orders);
         if previous != account.max_inflight_orders {
-            let display = |value: Option<u32>| value.map(|v| v.to_string())
-                .unwrap_or_else(|| "旧车道模式".to_owned());
-            changes.push(change(Level::Warn, format!(
-                "账户 {}：并发在途上限 {} → {}，重启后生效；分片规则不变",
-                account.label, display(previous), display(account.max_inflight_orders)
-            )));
+            let display = |value: Option<u32>| {
+                value
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "旧车道模式".to_owned())
+            };
+            changes.push(change(
+                Level::Warn,
+                format!(
+                    "账户 {}：并发在途上限 {} → {}，重启后生效；分片规则不变",
+                    account.label,
+                    display(previous),
+                    display(account.max_inflight_orders)
+                ),
+            ));
         }
         // The venue cash cache changes where BUY admission money comes
         // from, so the preview says so explicitly.
-        let previous_cache = before.accounts.iter().find(|old| old.id == account.id)
+        let previous_cache = before
+            .accounts
+            .iter()
+            .find(|old| old.id == account.id)
             .and_then(|old| old.venue_cash_cache.as_ref());
         let current_cache = account.venue_cash_cache.as_ref();
-        let enabled_of = |cache: Option<&LiveVenueCashCache>| {
-            cache.map(|value| value.enabled).unwrap_or(false)
-        };
+        let enabled_of =
+            |cache: Option<&LiveVenueCashCache>| cache.map(|value| value.enabled).unwrap_or(false);
         if enabled_of(previous_cache) != enabled_of(current_cache) {
             let display = |value: bool| if value { "启用" } else { "停用" };
             let funding_path = if enabled_of(current_cache) {
@@ -474,25 +495,32 @@ pub fn describe_changes(
             } else {
                 "BUY 恢复同步读取场地余额"
             };
-            changes.push(change(Level::Warn, format!(
-                "账户 {}：场地现金缓存 {} → {}，{funding_path}，重启后生效；\
+            changes.push(change(
+                Level::Warn,
+                format!(
+                    "账户 {}：场地现金缓存 {} → {}，{funding_path}，重启后生效；\
                  单笔上限、滚动预算与熔断不变",
-                account.label,
-                display(enabled_of(previous_cache)),
-                display(enabled_of(current_cache)),
-            )));
-        } else if let (Some(previous_cache), Some(current_cache)) = (previous_cache, current_cache) {
+                    account.label,
+                    display(enabled_of(previous_cache)),
+                    display(enabled_of(current_cache)),
+                ),
+            ));
+        } else if let (Some(previous_cache), Some(current_cache)) = (previous_cache, current_cache)
+        {
             if previous_cache.refresh_interval_seconds != current_cache.refresh_interval_seconds
                 || previous_cache.max_snapshot_age_seconds != current_cache.max_snapshot_age_seconds
             {
-                changes.push(change(Level::Warn, format!(
-                    "账户 {}：场地现金缓存刷新 {}s/{}s → {}s/{}s（刷新间隔/最大快照年龄）",
-                    account.label,
-                    previous_cache.refresh_interval_seconds.unwrap_or(2),
-                    previous_cache.max_snapshot_age_seconds.unwrap_or(10),
-                    current_cache.refresh_interval_seconds.unwrap_or(2),
-                    current_cache.max_snapshot_age_seconds.unwrap_or(10),
-                )));
+                changes.push(change(
+                    Level::Warn,
+                    format!(
+                        "账户 {}：场地现金缓存刷新 {}s/{}s → {}s/{}s（刷新间隔/最大快照年龄）",
+                        account.label,
+                        previous_cache.refresh_interval_seconds.unwrap_or(2),
+                        previous_cache.max_snapshot_age_seconds.unwrap_or(10),
+                        current_cache.refresh_interval_seconds.unwrap_or(2),
+                        current_cache.max_snapshot_age_seconds.unwrap_or(10),
+                    ),
+                ));
             }
         }
     }
@@ -503,7 +531,11 @@ pub fn describe_changes(
                 Level::Warn,
                 format!(
                     "新增 leader {name}({})",
-                    if leader.enabled { "启用,会开始跟单" } else { "停用" }
+                    if leader.enabled {
+                        "启用,会开始跟单"
+                    } else {
+                        "停用"
+                    }
                 ),
             ));
             continue;
@@ -521,7 +553,10 @@ pub fn describe_changes(
             };
             changes.push(change(Level::Error, format!("{name}:启用 → 停用{warning}")));
         } else if !old.enabled && leader.enabled {
-            changes.push(change(Level::Warn, format!("{name}:停用 → 启用(会开始跟单)")));
+            changes.push(change(
+                Level::Warn,
+                format!("{name}:停用 → 启用(会开始跟单)"),
+            ));
         }
         let added: Vec<String> = leader
             .addresses
@@ -536,10 +571,16 @@ pub fn describe_changes(
             .map(|a| short_address(a))
             .collect();
         if !added.is_empty() {
-            changes.push(change(Level::Warn, format!("{name}:新增跟踪钱包 {}", added.join("、"))));
+            changes.push(change(
+                Level::Warn,
+                format!("{name}:新增跟踪钱包 {}", added.join("、")),
+            ));
         }
         if !removed.is_empty() {
-            changes.push(change(Level::Warn, format!("{name}:不再跟踪钱包 {}", removed.join("、"))));
+            changes.push(change(
+                Level::Warn,
+                format!("{name}:不再跟踪钱包 {}", removed.join("、")),
+            ));
         }
         if let (Some(old_policy), Some(new_policy)) = (&old.policy, &leader.policy) {
             let leader_cap_warning = cap_increase_warning(
@@ -568,7 +609,10 @@ pub fn describe_changes(
     for old in &before.leaders {
         if !after.leaders.iter().any(|l| l.label == old.label) {
             // apply never deletes; unreachable in practice, kept for safety.
-            changes.push(change(Level::Error, format!("{}:从数据库消失", shown(old_names, &old.label))));
+            changes.push(change(
+                Level::Error,
+                format!("{}:从数据库消失", shown(old_names, &old.label)),
+            ));
         }
     }
 
@@ -592,13 +636,24 @@ pub fn describe_changes(
         }
         let mut runtime_change = |title: &str, old_value: String, new_value: String| {
             if old_value != new_value {
-                changes.push(change(Level::Warn, format!("{title}:{old_value} → {new_value}")));
+                changes.push(change(
+                    Level::Warn,
+                    format!("{title}:{old_value} → {new_value}"),
+                ));
             }
         };
         runtime_change(
             "账户滚动预算",
-            format!("{} USDC / {}", normalize(&old.rolling_budget_usdc), duration_zh(old.budget_window_seconds)),
-            format!("{} USDC / {}", normalize(&new.rolling_budget_usdc), duration_zh(new.budget_window_seconds)),
+            format!(
+                "{} USDC / {}",
+                normalize(&old.rolling_budget_usdc),
+                duration_zh(old.budget_window_seconds)
+            ),
+            format!(
+                "{} USDC / {}",
+                normalize(&new.rolling_budget_usdc),
+                duration_zh(new.budget_window_seconds)
+            ),
         );
         runtime_change(
             "轮询间隔",
@@ -650,7 +705,10 @@ pub fn generate_env(
             ROLLING_BUDGET_ENV,
             Some(runtime.rolling_budget.normalize().to_string()),
         ),
-        (BUDGET_WINDOW_ENV, Some(runtime.budget_window.as_secs().to_string())),
+        (
+            BUDGET_WINDOW_ENV,
+            Some(runtime.budget_window.as_secs().to_string()),
+        ),
         (TICK_SECONDS_ENV, Some(runtime.tick.as_secs().to_string())),
         (
             BACKFILL_SECONDS_ENV,
@@ -660,7 +718,8 @@ pub fn generate_env(
         (FUNDER_ENV, account.funder_address.clone()),
     ];
     let mut lines = vec![
-        "# 由跟单操作面板(ops_panel)根据 trading-config.json 生成,请在面板里修改,不要手改。".to_owned(),
+        "# 由跟单操作面板(ops_panel)根据 trading-config.json 生成,请在面板里修改,不要手改。"
+            .to_owned(),
         format!("# 生成时间:{stamp}"),
     ];
     let mut written: BTreeSet<&str> = BTreeSet::new();
@@ -738,11 +797,7 @@ pub fn env_values_differ(current: &EnvFile, generated: &str) -> bool {
 mod tests {
     use super::*;
     use crate::copytrading::{
-        ops::{
-            checks::consistency_checks,
-            live_config::export_unified_json,
-            test_db::TestDb,
-        },
+        ops::{checks::consistency_checks, live_config::export_unified_json, test_db::TestDb},
         persistent::init_config,
     };
 
@@ -786,9 +841,12 @@ mod tests {
         let live = load_live_config(&db.pool).await.unwrap();
         let enabled: BTreeSet<i64> = live.enabled_leader_ids().into_iter().collect();
         let account_id = live.account().unwrap().id;
-        init_config(&db.pool, &unified.runtime_for(account_id, &enabled).unwrap())
-            .await
-            .unwrap();
+        init_config(
+            &db.pool,
+            &unified.runtime_for(account_id, &enabled).unwrap(),
+        )
+        .await
+        .unwrap();
         (db, unified)
     }
 
@@ -804,8 +862,16 @@ mod tests {
         let mut value: Value = serde_json::from_str(&seed_json()).unwrap();
         value["leaders"][0]["policy"]["min_price"] = serde_json::json!("0.001");
         let unified = parse_unified(&value.to_string()).unwrap();
-        apply_trading_config(&db.pool, &unified.trading_config(), SIGNER,
-            &ConfigApplyOptions { max_notional_ceiling: Decimal::new(10, 0) }).await.unwrap();
+        apply_trading_config(
+            &db.pool,
+            &unified.trading_config(),
+            SIGNER,
+            &ConfigApplyOptions {
+                max_notional_ceiling: Decimal::new(10, 0),
+            },
+        )
+        .await
+        .unwrap();
         let live = load_live_config(&db.pool).await.unwrap();
         let exported = export_unified_json(&live, &BTreeMap::new()).unwrap();
         let roundtrip = parse_unified(&exported).unwrap();
@@ -814,13 +880,27 @@ mod tests {
         assert!(parse_unified(&value.to_string()).is_err());
         let mut invalid = unified.trading_config();
         invalid.leaders[0].policy.min_price = "0.0009".into();
-        assert!(apply_trading_config(&db.pool, &invalid, SIGNER,
-            &ConfigApplyOptions { max_notional_ceiling: Decimal::new(10, 0) }).await.is_err());
+        assert!(apply_trading_config(
+            &db.pool,
+            &invalid,
+            SIGNER,
+            &ConfigApplyOptions {
+                max_notional_ceiling: Decimal::new(10, 0)
+            }
+        )
+        .await
+        .is_err());
     }
 
     #[test]
     fn maker_floor_unified_parser_rejects_invalid_values() {
-        for value in [serde_json::json!("bad"), serde_json::json!("-0.001"), serde_json::json!("0.101"), serde_json::json!("0.0001"), serde_json::json!(0.015)] {
+        for value in [
+            serde_json::json!("bad"),
+            serde_json::json!("-0.001"),
+            serde_json::json!("0.101"),
+            serde_json::json!("0.0001"),
+            serde_json::json!(0.015),
+        ] {
             let mut config: Value = serde_json::from_str(&seed_json()).unwrap();
             config["leaders"][0]["policy"]["maker_floor_below_leader"] = value;
             assert!(parse_unified(&config.to_string()).is_err());
@@ -845,11 +925,26 @@ mod tests {
         let after = load_live_config(&db.pool).await.unwrap();
         let exported = export_unified_json(&after, &BTreeMap::new()).unwrap();
         let config = parse_unified(&exported).unwrap();
-        assert_eq!(config.leaders[0].policy.maker_floor_below_leader.as_deref(), Some("0.015"));
-        assert_eq!(config.leaders[0].policy.maker_floor_mode.as_deref(), Some("shadow"));
-        let changes = describe_changes(&before, &after, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(
+            config.leaders[0].policy.maker_floor_below_leader.as_deref(),
+            Some("0.015")
+        );
+        assert_eq!(
+            config.leaders[0].policy.maker_floor_mode.as_deref(),
+            Some("shadow")
+        );
+        let changes = describe_changes(
+            &before,
+            &after,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
         let text = format!("{changes:?}");
-        assert!(text.contains("挂单价下限 未设置 → 0.015(影子:只记录,照常挂单)"), "{text}");
+        assert!(
+            text.contains("挂单价下限 未设置 → 0.015(影子:只记录,照常挂单)"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -858,7 +953,10 @@ mod tests {
         config["leaders"][0]["policy"]["maker_only"] = serde_json::json!(true);
         config["leaders"][0]["policy"]["maker_floor_below_leader"] = serde_json::json!("0.015");
         let error = parse_unified(&config.to_string()).unwrap_err();
-        assert!(error.contains("\"maker_floor_mode\": \"enforce\""), "{error}");
+        assert!(
+            error.contains("\"maker_floor_mode\": \"enforce\""),
+            "{error}"
+        );
         config["leaders"][0]["policy"]["maker_floor_mode"] = serde_json::json!("enforce");
         assert!(parse_unified(&config.to_string()).is_ok());
     }
@@ -868,10 +966,14 @@ mod tests {
         let text = seed_json().replace("\"size_ratio\"", "\"size_ratoi\"");
         let error = parse_unified(&text).unwrap_err();
         assert!(error.contains("size_ratoi"), "{error}");
-        let error = parse_unified(r#"{"account":{"label":"a","signature_type":"proxy"},"leaders":[],"extra":1}"#)
-            .unwrap_err();
+        let error = parse_unified(
+            r#"{"account":{"label":"a","signature_type":"proxy"},"leaders":[],"extra":1}"#,
+        )
+        .unwrap_err();
         assert!(error.contains("extra"), "{error}");
-        assert!(parse_unified("{ not json").unwrap_err().contains("JSON 格式错误"));
+        assert!(parse_unified("{ not json")
+            .unwrap_err()
+            .contains("JSON 格式错误"));
     }
 
     #[tokio::test]
@@ -906,11 +1008,24 @@ mod tests {
             .await
             .unwrap();
         let texts: Vec<&str> = dry.changes.iter().map(|c| c.text.as_str()).collect();
-        assert!(texts.contains(&"leader2-fixed-5-shares:显示名改为 leader2-ratio-maker"), "{texts:?}");
-        assert!(texts.contains(&"leader2-ratio-maker:跟单比例 20% → 30%"), "{texts:?}");
-        assert!(texts.contains(&"leader2-ratio-maker:固定下单份数 10 份 → 未设置"), "{texts:?}");
+        assert!(
+            texts.contains(&"leader2-fixed-5-shares:显示名改为 leader2-ratio-maker"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&"leader2-ratio-maker:跟单比例 20% → 30%"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&"leader2-ratio-maker:固定下单份数 10 份 → 未设置"),
+            "{texts:?}"
+        );
         assert!(dry.needs_service_stop);
-        assert_eq!(load_live_config(&db.pool).await.unwrap(), live, "dry run wrote to the live db");
+        assert_eq!(
+            load_live_config(&db.pool).await.unwrap(),
+            live,
+            "dry run wrote to the live db"
+        );
     }
 
     #[tokio::test]
@@ -958,13 +1073,21 @@ mod tests {
         let names = BTreeMap::new();
         let temp = std::env::temp_dir();
 
-        let renamed = edited(&exported, |value| value["account"]["label"] = Value::from("other"));
-        assert!(dry_run(&db.pool, &renamed, &names, &temp).await.unwrap_err().contains("新建一个账户"));
+        let renamed = edited(&exported, |value| {
+            value["account"]["label"] = Value::from("other")
+        });
+        assert!(dry_run(&db.pool, &renamed, &names, &temp)
+            .await
+            .unwrap_err()
+            .contains("新建一个账户"));
 
         let over_cap = edited(&exported, |value| {
             value["leaders"][1]["policy"]["max_order_notional"] = Value::from("20")
         });
-        assert!(dry_run(&db.pool, &over_cap, &names, &temp).await.unwrap_err().contains("配置校验失败"));
+        assert!(dry_run(&db.pool, &over_cap, &names, &temp)
+            .await
+            .unwrap_err()
+            .contains("配置校验失败"));
 
         let runtime_over_rolling_budget = edited(&exported, |value| {
             value["runtime"]["max_order_notional_usdc"] = Value::from("700");
@@ -973,14 +1096,22 @@ mod tests {
         let runtime_error = dry_run(&db.pool, &runtime_over_rolling_budget, &names, &temp)
             .await
             .unwrap_err();
-        assert!(runtime_error.contains("runtime 参数无效"), "{runtime_error}");
+        assert!(
+            runtime_error.contains("runtime 参数无效"),
+            "{runtime_error}"
+        );
         assert!(
             runtime_error.contains("per-order cap 700 exceeds the account rolling budget 600"),
             "{runtime_error}"
         );
 
-        let nobody = edited(&exported, |value| value["leaders"][1]["enabled"] = Value::from(false));
-        assert!(dry_run(&db.pool, &nobody, &names, &temp).await.unwrap_err().contains("至少要启用"));
+        let nobody = edited(&exported, |value| {
+            value["leaders"][1]["enabled"] = Value::from(false)
+        });
+        assert!(dry_run(&db.pool, &nobody, &names, &temp)
+            .await
+            .unwrap_err()
+            .contains("至少要启用"));
 
         assert_eq!(load_live_config(&db.pool).await.unwrap(), live);
     }
@@ -1060,8 +1191,9 @@ mod tests {
                     "{warnings:?}"
                 );
                 assert!(
-                    warnings.iter().any(|text| text
-                        .contains("leader2-fixed-5-shares:单笔上限 10 → 100 USDC(放大 10 倍,请确认)")),
+                    warnings.iter().any(|text| text.contains(
+                        "leader2-fixed-5-shares:单笔上限 10 → 100 USDC(放大 10 倍,请确认)"
+                    )),
                     "{warnings:?}"
                 );
             } else {
@@ -1115,8 +1247,15 @@ mod tests {
         std::fs::write(&path, "old").unwrap();
         write_atomically(&path, "new", 0o640).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "temp file left behind");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "temp file left behind"
+        );
 
         // The group survives the rewrite. Any secondary group of the test
         // user stands in for the service group root would hand over.
@@ -1130,7 +1269,11 @@ mod tests {
         if let Some(gid) = other {
             std::os::unix::fs::chown(&path, None, Some(gid)).unwrap();
             write_atomically(&path, "newer", 0o640).unwrap();
-            assert_eq!(std::fs::metadata(&path).unwrap().gid(), gid, "group was not preserved");
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().gid(),
+                gid,
+                "group was not preserved"
+            );
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1138,10 +1281,11 @@ mod tests {
     #[tokio::test]
     async fn snapshot_works_from_a_read_only_connection() {
         let (db, _) = seeded().await;
-        let path: String = sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
+        let path: String =
+            sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
         let read_only = crate::copytrading::db::open_read_only(&path).await.unwrap();
         let dest = std::env::temp_dir().join(format!(
             "polycopy-ops-snapshot-test-{}-{}.sqlite",
@@ -1150,7 +1294,10 @@ mod tests {
         ));
         snapshot_database(&read_only, &dest).await.unwrap();
         assert!(dest.exists());
-        assert!(snapshot_database(&read_only, &dest).await.unwrap_err().contains("不覆盖"));
+        assert!(snapshot_database(&read_only, &dest)
+            .await
+            .unwrap_err()
+            .contains("不覆盖"));
         remove_database_files(&dest);
     }
     #[tokio::test]
@@ -1173,20 +1320,17 @@ mod tests {
         assert!(preview.needs_service_stop);
         assert_eq!(load_live_config(&db.pool).await.unwrap(), before);
     }
-
 }
 
 #[cfg(test)]
 mod rest_poll_defaults {
     #[test]
     fn omitted_poll_interval_defaults_to_two_seconds_and_explicit_values_survive() {
-        let mut value=serde_json::json!({"max_order_notional_usdc":"5","rolling_budget_usdc":"50","budget_window_seconds":86400,"tick_seconds":1});
-        let default: super::RuntimeInput=serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(default.backfill_every_seconds,2);
-        value["backfill_every_seconds"]=serde_json::json!(600);
-        let explicit: super::RuntimeInput=serde_json::from_value(value).unwrap();
-        assert_eq!(explicit.backfill_every_seconds,600);
+        let mut value = serde_json::json!({"max_order_notional_usdc":"5","rolling_budget_usdc":"50","budget_window_seconds":86400,"tick_seconds":1});
+        let default: super::RuntimeInput = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(default.backfill_every_seconds, 2);
+        value["backfill_every_seconds"] = serde_json::json!(600);
+        let explicit: super::RuntimeInput = serde_json::from_value(value).unwrap();
+        assert_eq!(explicit.backfill_every_seconds, 600);
     }
-
-
 }

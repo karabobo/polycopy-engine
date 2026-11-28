@@ -106,7 +106,10 @@ pub(super) async fn stranded_gtd_shape(
         let Some(attempt_id) = attempt_id else {
             return Ok(None);
         };
-        let terminal = matches!(attempt_status.as_deref(), Some("finalized" | "rejected" | "error"));
+        let terminal = matches!(
+            attempt_status.as_deref(),
+            Some("finalized" | "rejected" | "error")
+        );
         if attempt_id == gtd_attempt_id || !terminal || order_type.as_deref() != Some("FAK") {
             return Ok(None);
         }
@@ -138,57 +141,47 @@ pub async fn restore_stranded_gtd_intent(
     reason: &str,
 ) -> Result<StrandedGtdIntent, PersistentError> {
     if reason.trim().is_empty() {
-        return Err(PersistentError::Config("a non-empty reason is required".into()));
+        return Err(PersistentError::Config(
+            "a non-empty reason is required".into(),
+        ));
     }
-    let mut conn = pool.acquire().await.map_err(db_err)?;
-    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await.map_err(db_err)?;
-    let result: Result<StrandedGtdIntent, PersistentError> = async {
-        let stranded = stranded_gtd_shape(&mut conn, account_id, intent_id)
-            .await?
-            .ok_or(PersistentError::UnresolvedRecovery)?;
-        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-        let updated = sqlx::query(
-            "UPDATE copy_intents SET status = 'in_progress', updated_at = ? \
-             WHERE id = ? AND account_id = ? AND status = 'needs_reconcile'",
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
+
+    let stranded = stranded_gtd_shape(&mut tx, account_id, intent_id)
+        .await?
+        .ok_or(PersistentError::UnresolvedRecovery)?;
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let updated = sqlx::query(
+        "UPDATE copy_intents SET status = 'in_progress', updated_at = ? \
+         WHERE id = ? AND account_id = ? AND status = 'needs_reconcile'",
+    )
+    .bind(&now)
+    .bind(intent_id)
+    .bind(account_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if updated.rows_affected() != 1 {
+        return Err(PersistentError::UnresolvedRecovery);
+    }
+    let note = format!(
+        " | {now} operator restored GTD attempt {} polling; case left open: {}",
+        stranded.gtd_attempt_id,
+        reason.trim()
+    );
+    for case_id in &stranded.case_ids {
+        sqlx::query(
+            "UPDATE reconciliation_cases SET detail = COALESCE(detail, '') || ? \
+             WHERE id = ? AND resolved_at IS NULL",
         )
-        .bind(&now)
-        .bind(intent_id)
-        .bind(account_id)
-        .execute(&mut *conn)
+        .bind(&note)
+        .bind(case_id)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        if updated.rows_affected() != 1 {
-            return Err(PersistentError::UnresolvedRecovery);
-        }
-        let note = format!(
-            " | {now} operator restored GTD attempt {} polling; case left open: {}",
-            stranded.gtd_attempt_id,
-            reason.trim()
-        );
-        for case_id in &stranded.case_ids {
-            sqlx::query(
-                "UPDATE reconciliation_cases SET detail = COALESCE(detail, '') || ? \
-                 WHERE id = ? AND resolved_at IS NULL",
-            )
-            .bind(&note)
-            .bind(case_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(db_err)?;
-        }
-        Ok(stranded)
     }
-    .await;
-    match result {
-        Ok(stranded) => {
-            sqlx::query("COMMIT").execute(&mut *conn).await.map_err(db_err)?;
-            Ok(stranded)
-        }
-        Err(error) => {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-            Err(error)
-        }
-    }
+    tx.commit().await.map_err(db_err)?;
+    Ok(stranded)
 }
 
 /// Resolves a pre-submit SELL case only when the durable virtual ledger proves
@@ -233,7 +226,9 @@ pub async fn resolve_dust_lot_sell_case(
 /// Reject a never-submitted repeat SELL whose rounded leader lot is already
 /// reserved by an older submitted SELL. The earlier order and lot stay intact.
 pub async fn resolve_reserved_sell_case(
-    pool: &SqlitePool, account_id: i64, intent_id: i64,
+    pool: &SqlitePool,
+    account_id: i64,
+    intent_id: i64,
 ) -> Result<i64, PersistentError> {
     resolve_zero_sell_case(pool,account_id,intent_id,
         |lot,reserved| lot >= crate::copytrading::execute::MIN_ORDER_QTY && reserved > Decimal::ZERO
@@ -342,10 +337,14 @@ pub async fn requeue_gtd_ws_terminal(
     account_id: i64,
     attempt_id: i64,
 ) -> Result<i64, PersistentError> {
-    if crate::copytrading::user_feedback::gtd_ws_terminal(pool, attempt_id, &["uncertain"])
-        .await
-        .map_err(PersistentError::Database)?
-        .is_none()
+    if crate::copytrading::feedback::confirmed_members::gtd_ws_terminal(
+        pool,
+        attempt_id,
+        &["uncertain"],
+    )
+    .await
+    .map_err(PersistentError::Database)?
+    .is_none()
     {
         return Err(PersistentError::UnresolvedRecovery);
     }
@@ -468,13 +467,19 @@ pub(super) async fn resolve_zero_sell_case(
     };
     let prior:Vec<String>=sqlx::query_scalar("SELECT i.reserved_qty FROM copy_intents i WHERE i.account_id=? AND i.leader_id=? AND i.token_id=? AND i.id<? AND i.side='SELL' AND i.status='in_progress' AND EXISTS(SELECT 1 FROM order_attempts a WHERE a.intent_id=i.id AND a.status IN ('submitting','accepted','uncertain') AND a.submission_started_at IS NOT NULL)")
         .bind(account_id).bind(leader_id).bind(token_id).bind(intent_id).fetch_all(&mut *tx).await.map_err(db_err)?;
-    let mut reserved=Decimal::ZERO;
+    let mut reserved = Decimal::ZERO;
     for raw in prior {
-        let qty:Decimal=raw.parse().map_err(|_|PersistentError::MalformedBudgetState)?;
-        if qty<Decimal::ZERO {return Err(PersistentError::MalformedBudgetState);}
-        reserved=reserved.checked_add(qty).ok_or(PersistentError::MalformedBudgetState)?;
+        let qty: Decimal = raw
+            .parse()
+            .map_err(|_| PersistentError::MalformedBudgetState)?;
+        if qty < Decimal::ZERO {
+            return Err(PersistentError::MalformedBudgetState);
+        }
+        reserved = reserved
+            .checked_add(qty)
+            .ok_or(PersistentError::MalformedBudgetState)?;
     }
-    if !lot_qualifies(lot,reserved) {
+    if !lot_qualifies(lot, reserved) {
         return Err(PersistentError::UnresolvedRecovery);
     }
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);

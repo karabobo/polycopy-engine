@@ -6,9 +6,9 @@
 //! doc for why this isn't sourced from official Polymarket documentation.
 
 use std::{
+    collections::BTreeSet,
     error::Error as StdError,
     fmt,
-    collections::BTreeSet,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -50,9 +50,14 @@ pub struct WsExecutionGate {
 }
 
 impl WsExecutionGate {
-    pub fn is_connected(&self) -> bool { self.connected_count() > 0 }
+    pub fn is_connected(&self) -> bool {
+        self.connected_count() > 0
+    }
     pub fn connected_count(&self) -> usize {
-        self.connected.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.connected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     #[cfg(test)]
@@ -61,25 +66,42 @@ impl WsExecutionGate {
     }
 
     #[cfg(test)]
-    fn mark_disconnected(&self) { self.set(0, false); }
+    fn mark_disconnected(&self) {
+        self.set(0, false);
+    }
     fn set(&self, connection: u32, connected: bool) {
         let mut states = self.connected.lock().unwrap_or_else(|e| e.into_inner());
-        if connected { states.insert(connection); } else { states.remove(&connection); }
+        if connected {
+            states.insert(connection);
+        } else {
+            states.remove(&connection);
+        }
     }
     fn connection(&self, id: u32) -> ConnectionGuard {
-        ConnectionGuard { gate: self.clone(), id }
+        ConnectionGuard {
+            gate: self.clone(),
+            id,
+        }
     }
-
 }
 
 // Owned by one reader attempt. Cancellation/unwind cannot leave stale health.
-struct ConnectionGuard { gate: WsExecutionGate, id: u32 }
+struct ConnectionGuard {
+    gate: WsExecutionGate,
+    id: u32,
+}
 impl ConnectionGuard {
-    fn mark_connected(&self) { self.gate.set(self.id, true); }
-    fn mark_disconnected(&self) { self.gate.set(self.id, false); }
+    fn mark_connected(&self) {
+        self.gate.set(self.id, true);
+    }
+    fn mark_disconnected(&self) {
+        self.gate.set(self.id, false);
+    }
 }
 impl Drop for ConnectionGuard {
-    fn drop(&mut self) { self.mark_disconnected(); }
+    fn drop(&mut self) {
+        self.mark_disconnected();
+    }
 }
 
 /// Reset the backoff delay to its initial value. Exposed for testing so the
@@ -286,7 +308,15 @@ pub(super) async fn run_with_wakeup(
     wakeup: Option<Arc<tokio::sync::Notify>>,
     prefetch: Option<tokio::sync::mpsc::Sender<String>>,
 ) -> ! {
-    run_with_config(pool, resolver, execution_gate, WsPoolConfig::default(), wakeup, prefetch).await
+    run_with_config(
+        pool,
+        resolver,
+        execution_gate,
+        WsPoolConfig::default(),
+        wakeup,
+        prefetch,
+    )
+    .await
 }
 
 pub async fn run_with_config(
@@ -297,7 +327,16 @@ pub async fn run_with_config(
     wakeup: Option<Arc<tokio::sync::Notify>>,
     prefetch: Option<tokio::sync::mpsc::Sender<String>>,
 ) -> ! {
-    pool::run_at(pool, resolver, execution_gate, config, RTDS_URL, wakeup, prefetch).await
+    pool::run_at(
+        pool,
+        resolver,
+        execution_gate,
+        config,
+        RTDS_URL,
+        wakeup,
+        prefetch,
+    )
+    .await
 }
 
 #[derive(Debug)]
@@ -342,7 +381,12 @@ impl StdError for ActivityWsError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
             Self::Connect(source) | Self::Send(source) | Self::Stream(source) => Some(source),
-            Self::ConnectionClosed | Self::HeartbeatTimedOut | Self::StreamSilent | Self::Timeout | Self::QueueFull | Self::ConsumerStopped => None,
+            Self::ConnectionClosed
+            | Self::HeartbeatTimedOut
+            | Self::StreamSilent
+            | Self::Timeout
+            | Self::QueueFull
+            | Self::ConsumerStopped => None,
         }
     }
 }
@@ -753,7 +797,10 @@ mod pool_health_regressions {
         drop(first);
         assert!(gate.is_connected());
         drop(second);
-        assert!(!gate.is_connected(), "aborting the last reader withdraws availability");
+        assert!(
+            !gate.is_connected(),
+            "aborting the last reader withdraws availability"
+        );
     }
     #[cfg(feature = "execute")]
     #[test]
@@ -763,7 +810,9 @@ mod pool_health_regressions {
         let gate = WsExecutionGate::default();
         let connection = gate.connection(0);
         connection.mark_connected();
-        if gate.is_connected() { financial.open_admission(); }
+        if gate.is_connected() {
+            financial.open_admission();
+        }
         assert!(!financial.admission_is_open());
     }
 }

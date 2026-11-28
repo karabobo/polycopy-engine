@@ -1,6 +1,10 @@
 //! Transactional execution facts, separate from confirmed position accounting.
 //! Callers apply these facts in the same transaction as attempt/funding changes.
 //! No network, no second cash balance, no signed payloads in the event journal.
+pub(crate) mod confirmed_members;
+mod evidence;
+pub(crate) use evidence::{has_execution_evidence, verify_gtd_members, verify_settled_quantity};
+
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};

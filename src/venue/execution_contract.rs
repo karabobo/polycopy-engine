@@ -59,6 +59,7 @@ pub enum ClobOrderAmount {
     SellMakerShares(Decimal),
 }
 
+#[cfg(feature = "execute")]
 impl Side {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
@@ -148,6 +149,45 @@ pub struct PreparedOrderEnvelope {
     pub signed_order_json: String,
 }
 
+#[cfg(feature = "execute")]
+impl PreparedOrderEnvelope {
+    /// Build a matched-amount receipt from shares and USDC principal.
+    /// Its caller decides whether the evidence qualifies for settlement.
+    pub(crate) fn matched_receipt(
+        &self,
+        shares: Decimal,
+        principal: Decimal,
+    ) -> Result<OrderReceipt, String> {
+        let size = || {
+            self.size
+                .parse()
+                .map_err(|_| format!("invalid envelope size: {}", self.size))
+        };
+        let receipt = match self.side.as_str() {
+            "BUY" if self.buy_shares_exact => {
+                let requested = size()?;
+                OrderReceipt::from_fak_buy_shares(requested, requested, shares)
+                    .and_then(|receipt| receipt.with_executed_principal(principal))
+            }
+            "BUY" => {
+                // Historical budget-denominated BUYs stored their budget in size.
+                let raw = self.buy_budget_usdc.as_deref().unwrap_or(&self.size);
+                let budget = raw
+                    .parse()
+                    .map_err(|_| format!("invalid BUY budget: {raw}"))?;
+                OrderReceipt::from_fak_buy_budget(budget, budget, shares)
+                    .and_then(|receipt| receipt.with_executed_principal(principal))
+            }
+            "SELL" => {
+                let requested = size()?;
+                OrderReceipt::from_fak_sell_shares(requested, requested, shares)
+            }
+            other => return Err(format!("unsupported envelope side: {other}")),
+        };
+        receipt.map_err(|error| error.to_string())
+    }
+}
+
 fn default_fak_order_type() -> String {
     "FAK".to_owned()
 }
@@ -167,8 +207,10 @@ pub enum SubmissionFeedback {
 pub trait CopyExecution {
     /// Authenticated exact-order acknowledgement only. This is not evidence
     /// of final matched quantity; callers must subsequently query the order.
-    fn cancel_order(&self, _order_id: &OrderId)
-        -> impl std::future::Future<Output = Result<OrderId, String>> + Send {
+    fn cancel_order(
+        &self,
+        _order_id: &OrderId,
+    ) -> impl std::future::Future<Output = Result<OrderId, String>> + Send {
         async { Err("authenticated cancellation unavailable".into()) }
     }
 

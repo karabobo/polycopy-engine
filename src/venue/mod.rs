@@ -1,7 +1,7 @@
 //! Venue-neutral types and the gated Intl CLOB adapters.
 
-mod receipt;
 pub mod fees;
+mod receipt;
 
 // P0-1: venue-neutral shared types (OrderId, VenueOrderState). Defined
 // here — not in copytrading — so venue implementations never depend
@@ -41,7 +41,6 @@ pub mod order_hash;
 pub mod signed_order;
 
 #[cfg(feature = "execute")]
-#[cfg(feature = "intl_clob")]
 pub mod intl_clob_exec;
 
 #[cfg(feature = "execute")]

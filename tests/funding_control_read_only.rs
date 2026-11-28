@@ -119,13 +119,16 @@ async fn health_dry_run_crosses_process_boundary_without_taking_authority() {
 
 #[tokio::test]
 async fn history_collection_requires_the_engine_lock_and_cannot_also_apply() {
-    let (pool,path) = fixture().await;
+    let (pool, path) = fixture().await;
     let lock = EngineLock::acquire_for_database(&path).unwrap();
-    let output = command(&path,&["rebase","1","--collect"]);
+    let output = command(&path, &["rebase", "1", "--collect"]);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("lock"),
-        "collection writes only progress but must own the engine lock: {}",String::from_utf8_lossy(&output.stderr));
-    let output = command(&path,&["rebase","1","--collect","--apply"]);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("lock"),
+        "collection writes only progress but must own the engine lock: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = command(&path, &["rebase", "1", "--collect", "--apply"]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("mutually exclusive"));
     drop(lock);

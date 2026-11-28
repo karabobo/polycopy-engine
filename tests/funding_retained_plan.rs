@@ -113,7 +113,8 @@ fn cash_audit_cli_rejects_apply_before_opening_any_database() {
         .env_remove("POLYCOPY_DB_PATH")
         .env_remove("POLYCOPY_FUNDING_RPC_URLS")
         .args(["cash-audit", "1", "--apply"])
-        .output().unwrap();
+        .output()
+        .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("cash-audit is read-only"));
 }

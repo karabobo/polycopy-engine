@@ -1,4 +1,5 @@
 use super::*;
+use crate::copytrading::attempt_eligibility;
 
 pub(super) enum RetryPreparation {
     Prepared,
@@ -11,10 +12,24 @@ pub(super) enum RetryPreparation {
 
 /// Only an explicitly rejected post-only crossing can request an early round.
 /// The next round still reclaims the intent and runs every normal execution gate.
-pub async fn immediate_crossing_retry(pool: &SqlitePool, intent_id: i64) -> Result<bool, OrchestrateError> {
-    let Some(attempt) = load_latest_attempt(pool, intent_id).await? else { return Ok(false); };
-    if attempt.envelope.order_type != "GTD" || attempt.status != "rejected" { return Ok(false); }
-    if permitted_recovery_action(&attempt.status, true, attempts_in_window(pool, intent_id).await?) != RecoveryAction::MayPrepareNewAttempt { return Ok(false); }
+pub async fn immediate_crossing_retry(
+    pool: &SqlitePool,
+    intent_id: i64,
+) -> Result<bool, OrchestrateError> {
+    let Some(attempt) = load_latest_attempt(pool, intent_id).await? else {
+        return Ok(false);
+    };
+    if attempt.envelope.order_type != "GTD" || attempt.status != "rejected" {
+        return Ok(false);
+    }
+    if permitted_recovery_action(
+        &attempt.status,
+        true,
+        attempts_in_window(pool, intent_id).await?,
+    ) != RecoveryAction::MayPrepareNewAttempt
+    {
+        return Ok(false);
+    }
     let eligible: i64 = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM order_attempts a JOIN copy_intents i ON i.id = a.intent_id WHERE a.id = ? AND i.status = 'in_progress' AND a.failure_detail LIKE '%post-only%' AND a.failure_detail LIKE '%order crosses book%' AND (i.decision_deadline_at IS NULL OR i.decision_deadline_at > ?))"
     ).bind(attempt.id).bind(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
@@ -125,12 +140,14 @@ where
     F: EnvelopeFactory,
     M: SubmitAttemptMarker,
 {
-    if let Some(outcome) = prepare_fallback_gtd(pool, balance_reader, envelopes, claimed, now, book).await? {
+    if let Some(outcome) =
+        prepare_fallback_gtd(pool, balance_reader, envelopes, claimed, now, book).await?
+    {
         return Ok(outcome);
     }
-    let attempt = load_latest_attempt(pool, claimed.intent_id).await?.ok_or_else(|| {
-        OrchestrateError::Prepare("missing prepared fallback GTD".into())
-    })?;
+    let attempt = load_latest_attempt(pool, claimed.intent_id)
+        .await?
+        .ok_or_else(|| OrchestrateError::Prepare("missing prepared fallback GTD".into()))?;
     persist_expected_venue_order_id(pool, claimed.intent_id, attempt.id, &attempt.envelope).await?;
     submit_prepared(pool, execution, marker, claimed.intent_id, attempt, now).await
 }
@@ -139,19 +156,34 @@ where
 pub(crate) const FALLBACK_NEEDS_FRESH_ASK: &str = "post-only GTD fallback needs a fresh best ask";
 
 pub(super) async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: EnvelopeFactory>(
-    pool: &SqlitePool, balance_reader: &B, envelopes: &F, claimed: &ClaimedIntent,
-    now: DateTime<Utc>, book: Option<Result<BookObservation, String>>,
+    pool: &SqlitePool,
+    balance_reader: &B,
+    envelopes: &F,
+    claimed: &ClaimedIntent,
+    now: DateTime<Utc>,
+    book: Option<Result<BookObservation, String>>,
 ) -> Result<Option<OrchestrateOutcome>, OrchestrateError> {
-    let _prepare_span = crate::copytrading::timing::span(crate::copytrading::timing::Stage::FallbackPrepare);
+    let _prepare_span =
+        crate::copytrading::timing::span(crate::copytrading::timing::Stage::FallbackPrepare);
     let Some(retry_claimed) = claim_or_resume_intent(pool, claimed.intent_id).await? else {
         return Ok(Some(OrchestrateOutcome::NotClaimed));
     };
-    if !continuation::deadline_open(&mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?, claimed.intent_id, Utc::now()).await.map_err(ExecuteError::Database)? {
+    if !attempt_eligibility::deadline_open(
+        &mut *pool
+            .acquire()
+            .await
+            .map_err(|e| ExecuteError::Database(e.to_string()))?,
+        claimed.intent_id,
+        Utc::now(),
+    )
+    .await
+    .map_err(ExecuteError::Database)?
+    {
         cancel_expired_intent(pool, claimed.intent_id).await?;
         return Ok(Some(OrchestrateOutcome::Expired));
     }
     if retry_claimed.side == crate::copytrading::execute::Side::Sell {
-        return prepare_sell_fallback(pool,balance_reader,envelopes,&retry_claimed,now).await;
+        return prepare_sell_fallback(pool, balance_reader, envelopes, &retry_claimed, now).await;
     }
     let outcome = async {
     let Some((target_qty, _, _)) = retry_claimed.existing_decision else {
@@ -300,7 +332,7 @@ pub(super) async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: Envel
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| ExecuteError::Database(e.to_string()))?;
-    if !continuation::deadline_open(&mut tx, claimed.intent_id, Utc::now())
+    if !attempt_eligibility::deadline_open(&mut tx, claimed.intent_id, Utc::now())
         .await
         .map_err(ExecuteError::Database)?
     {
@@ -333,7 +365,11 @@ pub(super) async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: Envel
     load_or_prepare_attempt(pool, claimed.intent_id, attempt_number, &envelope).await?;
     Ok::<_, OrchestrateError>(OrchestrateOutcome::Resting)
     }.await?;
-    Ok(if outcome == OrchestrateOutcome::Resting { None } else { Some(outcome) })
+    Ok(if outcome == OrchestrateOutcome::Resting {
+        None
+    } else {
+        Some(outcome)
+    })
 }
 
 /// Continue the original SELL quantity, bounded by its leader lot and the
@@ -422,7 +458,9 @@ pub(super) fn floor_to_valid_maker_price(
     _qty: Decimal,
 ) -> Result<Decimal, OrchestrateError> {
     if price_cap <= Decimal::ZERO || price_cap >= Decimal::ONE || tick_size <= Decimal::ZERO {
-        return Err(OrchestrateError::Prepare("invalid FAK price limit or market tick for GTD maker order".to_owned()));
+        return Err(OrchestrateError::Prepare(
+            "invalid FAK price limit or market tick for GTD maker order".to_owned(),
+        ));
     }
     // Floor only on the market tick. The CLOB accepts a maker USDC amount
     // with `tick_decimal_places + 2` decimals (e.g. 4 decimals for a 0.01
@@ -435,7 +473,9 @@ pub(super) fn floor_to_valid_maker_price(
     // realistic fill probability.
     let price = (price_cap / tick_size).floor() * tick_size;
     if price <= Decimal::ZERO || price >= Decimal::ONE {
-        return Err(OrchestrateError::Prepare("no positive tick-aligned maker price at or below the original FAK limit".to_owned()));
+        return Err(OrchestrateError::Prepare(
+            "no positive tick-aligned maker price at or below the original FAK limit".to_owned(),
+        ));
     }
     Ok(price.normalize())
 }

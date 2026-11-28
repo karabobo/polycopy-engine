@@ -36,7 +36,6 @@
 //!                                            this does not touch.
 //! ```
 
-#[cfg(feature = "execute")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     use std::process;
@@ -140,16 +139,9 @@ async fn main() {
     }
 }
 
-#[cfg(feature = "execute")]
 fn required(name: &'static str) -> Result<String, String> {
     std::env::var(name)
         .ok()
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| format!("missing {name}"))
-}
-
-#[cfg(not(feature = "execute"))]
-fn main() {
-    eprintln!("copy_config_apply requires the execute feature");
-    std::process::exit(2);
 }

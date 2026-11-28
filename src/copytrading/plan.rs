@@ -29,11 +29,11 @@ pub struct PlanSummary {
 
 pub(crate) struct PlanSlice {
     pub summary: PlanSummary,
-    #[cfg(any(test, all(feature = "execute", feature = "intl_clob")))]
+    #[cfg(any(test, feature = "execute"))]
     pub has_more: bool,
 }
 
-#[cfg(any(test, all(feature = "execute", feature = "intl_clob")))]
+#[cfg(any(test, feature = "execute"))]
 pub(crate) async fn plan_next_slice(
     pool: &SqlitePool,
     account_id: i64,
@@ -158,11 +158,16 @@ async fn plan_batch(
         // released, so old rejected signals cannot become new orders.
         // Claim and intent live in the same transaction, including rejected
         // intents. A restart/replay cannot recycle a consumed group credit.
-        sqlx::query("INSERT OR IGNORE INTO signal_group_claims(account_id,group_id,slot,intent_id) \
+        sqlx::query(
+            "INSERT OR IGNORE INTO signal_group_claims(account_id,group_id,slot,intent_id) \
             SELECT ci.account_id,s.group_id,s.slot,ci.id FROM signal_group_slots s \
-            JOIN copy_intents ci ON ci.event_id=s.event_id WHERE ci.account_id=? AND ci.event_id=?")
-            .bind(account_id).bind(event.id).execute(&mut *tx).await
-            .map_err(|e| PlanError::Database(e.to_string()))?;
+            JOIN copy_intents ci ON ci.event_id=s.event_id WHERE ci.account_id=? AND ci.event_id=?",
+        )
+        .bind(account_id)
+        .bind(event.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| PlanError::Database(e.to_string()))?;
 
         let market_limit_rejected = if decision.rejection_reason.is_none()
             && inserted.rows_affected() == 1
@@ -178,7 +183,11 @@ async fn plan_batch(
             .await
             .map_err(|error| PlanError::Database(error.to_string()))?;
             let claimed = super::market_slots::claim_buy(
-                &mut tx, account_id, &event.condition_id, &event.token_id, intent_id,
+                &mut tx,
+                account_id,
+                &event.condition_id,
+                &event.token_id,
+                intent_id,
             )
             .await
             .map_err(PlanError::Database)?;
@@ -236,12 +245,14 @@ async fn plan_batch(
         .await
         .map_err(|error| PlanError::Database(error.to_string()))?;
 
-        sqlx::query("DELETE FROM leader_event_execution_queue WHERE account_id = ? AND event_id = ?")
-            .bind(account_id)
-            .bind(event.id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| PlanError::Database(error.to_string()))?;
+        sqlx::query(
+            "DELETE FROM leader_event_execution_queue WHERE account_id = ? AND event_id = ?",
+        )
+        .bind(account_id)
+        .bind(event.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| PlanError::Database(error.to_string()))?;
 
         tx.commit()
             .await
@@ -260,7 +271,7 @@ async fn plan_batch(
     }
 
     Ok(PlanSlice {
-        #[cfg(any(test, all(feature = "execute", feature = "intl_clob")))]
+        #[cfg(any(test, feature = "execute"))]
         has_more: summary.processed < events.len(),
         summary,
     })
@@ -552,7 +563,15 @@ async fn evaluate_event(
         config_snapshot_json,
         config_snapshot_hash,
         shard_id,
-        rejection_reason: if policy.selected_buy_tier.as_ref().is_some_and(|tier| matches!(tier.sizing, super::notional_tiers::TierSizing::Skip)) { Some("leader notional tier skips BUY") } else { None },
+        rejection_reason: if policy
+            .selected_buy_tier
+            .as_ref()
+            .is_some_and(|tier| matches!(tier.sizing, super::notional_tiers::TierSizing::Skip))
+        {
+            Some("leader notional tier skips BUY")
+        } else {
+            None
+        },
         decision_deadline_at: Some(
             decision_deadline_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         ),
@@ -584,18 +603,18 @@ fn reject(shard_id: i64, reason: &'static str) -> Decision {
 /// reads that snapshot rather than re-querying live policy.
 #[derive(Debug, Clone, FromRow, serde::Serialize, serde::Deserialize)]
 pub struct PolicySnapshot {
-    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gtd_expiry_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gtd_duration_seconds: Option<i64>,
-    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buy_notional_tiers_json: Option<String>,
     #[sqlx(skip)]
-    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_buy_tier: Option<super::notional_tiers::SelectedBuyTier>,
     /// Effective Leader override or account strategy captured at planning. None
     /// retains the historical per-leader BUY-only maker setting.
-    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_strategy: Option<String>,
     pub max_signal_age_seconds: i64,
     pub decision_window_seconds: i64,
@@ -647,6 +666,16 @@ pub struct PolicySnapshot {
     pub maker_floor_below_leader: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maker_floor_mode: Option<String>,
+}
+
+impl PolicySnapshot {
+    /// Direct, versioned GTD orders have their own pricing and replacement rules.
+    /// An older maker-only BUY snapshot follows its original execution contract.
+    #[cfg(feature = "execute")]
+    pub(crate) fn uses_direct_post_only(&self) -> bool {
+        self.execution_strategy.as_deref()
+            == Some(super::strategy::ExecutionStrategy::PostOnlyGtdV1.as_str())
+    }
 }
 
 fn shard_for(account_id: i64, token_id: &str, lane_count: i64) -> i64 {
@@ -861,7 +890,10 @@ mod tests {
         let db = TestDb::new().await;
         seed_account_and_leader(&db).await;
         seed_two_leaders_with_repeat_policy(&db, true, true).await;
-        sqlx::query("UPDATE accounts SET execution_strategy='post_only_gtd_v1'").execute(&*db).await.unwrap();
+        sqlx::query("UPDATE accounts SET execution_strategy='post_only_gtd_v1'")
+            .execute(&*db)
+            .await
+            .unwrap();
         sqlx::query("UPDATE leader_policy SET execution_strategy='fak_first_v1',maker_only=1 WHERE leader_id=2").execute(&*db).await.unwrap();
         for (generation, expected) in [
             (0, ["post_only_gtd_v1", "fak_first_v1"]),
@@ -869,26 +901,55 @@ mod tests {
             (2, ["fak_first_v1", "fak_first_v1"]),
         ] {
             if generation == 1 {
-                sqlx::query("UPDATE accounts SET execution_strategy='fak_first_v1'").execute(&*db).await.unwrap();
+                sqlx::query("UPDATE accounts SET execution_strategy='fak_first_v1'")
+                    .execute(&*db)
+                    .await
+                    .unwrap();
                 sqlx::query("UPDATE leader_policy SET execution_strategy='post_only_gtd_v1' WHERE leader_id=2").execute(&*db).await.unwrap();
             } else if generation == 2 {
-                sqlx::query("UPDATE leader_policy SET execution_strategy=NULL WHERE leader_id=2").execute(&*db).await.unwrap();
+                sqlx::query("UPDATE leader_policy SET execution_strategy=NULL WHERE leader_id=2")
+                    .execute(&*db)
+                    .await
+                    .unwrap();
             }
             for leader_id in [1i64, 2] {
                 for side in ["BUY", "SELL"] {
                     let id = insert_event(&db, "5", &chrono::Utc::now().to_rfc3339()).await;
                     sqlx::query("UPDATE leader_events SET leader_id=?,side=? WHERE id=?")
-                        .bind(leader_id).bind(side).bind(id).execute(&*db).await.unwrap();
+                        .bind(leader_id)
+                        .bind(side)
+                        .bind(id)
+                        .execute(&*db)
+                        .await
+                        .unwrap();
                     plan_next_batch(&db, 1).await.unwrap();
-                    let raw: String = sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE event_id=?")
-                        .bind(id).fetch_one(&*db).await.unwrap();
+                    let raw: String = sqlx::query_scalar(
+                        "SELECT config_snapshot_json FROM copy_intents WHERE event_id=?",
+                    )
+                    .bind(id)
+                    .fetch_one(&*db)
+                    .await
+                    .unwrap();
                     let policy: PolicySnapshot = serde_json::from_str(&raw).unwrap();
-                    assert_eq!(policy.execution_strategy.as_deref(), Some(expected[(leader_id-1) as usize]));
+                    assert_eq!(
+                        policy.execution_strategy.as_deref(),
+                        Some(expected[(leader_id - 1) as usize])
+                    );
                 }
             }
         }
-        let old: String = sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents ORDER BY id LIMIT 1").fetch_one(&*db).await.unwrap();
-        assert_eq!(serde_json::from_str::<PolicySnapshot>(&old).unwrap().execution_strategy.as_deref(), Some("post_only_gtd_v1"));
+        let old: String =
+            sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents ORDER BY id LIMIT 1")
+                .fetch_one(&*db)
+                .await
+                .unwrap();
+        assert_eq!(
+            serde_json::from_str::<PolicySnapshot>(&old)
+                .unwrap()
+                .execution_strategy
+                .as_deref(),
+            Some("post_only_gtd_v1")
+        );
     }
 
     #[tokio::test]
@@ -1143,16 +1204,29 @@ mod tests {
         insert_event(&db, "5", &now).await;
         let sell = insert_event(&db, "5", &now).await;
         sqlx::query("UPDATE leader_events SET side='SELL' WHERE id=?")
-            .bind(sell).execute(&*db).await.unwrap();
+            .bind(sell)
+            .execute(&*db)
+            .await
+            .unwrap();
         let summary = plan_next_batch(&db, 1).await.unwrap();
-        assert_eq!(summary.pending, 2, "a BUY entry must not reject its SELL exit");
+        assert_eq!(
+            summary.pending, 2,
+            "a BUY entry must not reject its SELL exit"
+        );
         sqlx::query("INSERT INTO leader_event_execution_queue(account_id,event_id) VALUES (1,?)")
-            .bind(sell).execute(&*db).await.unwrap();
+            .bind(sell)
+            .execute(&*db)
+            .await
+            .unwrap();
         plan_next_batch(&db, 1).await.unwrap();
         let intents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM copy_intents")
-            .fetch_one(&*db).await.unwrap();
+            .fetch_one(&*db)
+            .await
+            .unwrap();
         let locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM market_direction_order_locks")
-            .fetch_one(&*db).await.unwrap();
+            .fetch_one(&*db)
+            .await
+            .unwrap();
         assert_eq!((intents, locks), (2, 1));
     }
 
@@ -1164,10 +1238,15 @@ mod tests {
         let now = chrono::Utc::now().to_rfc3339();
         let sell = insert_event(&db, "5", &now).await;
         sqlx::query("UPDATE leader_events SET side='SELL' WHERE id=?")
-            .bind(sell).execute(&*db).await.unwrap();
+            .bind(sell)
+            .execute(&*db)
+            .await
+            .unwrap();
         assert_eq!(plan_next_batch(&db, 1).await.unwrap().pending, 1);
         let locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM market_direction_order_locks")
-            .fetch_one(&*db).await.unwrap();
+            .fetch_one(&*db)
+            .await
+            .unwrap();
         assert_eq!(locks, 0);
         insert_event(&db, "5", &now).await;
         let other_leader = insert_event(&db, "5", &now).await;
@@ -1200,9 +1279,15 @@ mod tests {
         .unwrap();
         let fresh = insert_event(&db, "5", &now).await;
         let summary = plan_next_batch(&db, 1).await.unwrap();
-        assert_eq!(summary.pending, 1, "safe historical no-order lock is reusable by a new signal");
+        assert_eq!(
+            summary.pending, 1,
+            "safe historical no-order lock is reusable by a new signal"
+        );
         sqlx::query("INSERT INTO leader_event_execution_queue(account_id,event_id) VALUES (1,?)")
-            .bind(rejected).execute(&*db).await.unwrap();
+            .bind(rejected)
+            .execute(&*db)
+            .await
+            .unwrap();
         plan_next_batch(&db, 1).await.unwrap();
         let statuses: Vec<(i64, String)> =
             sqlx::query_as("SELECT event_id,status FROM copy_intents ORDER BY id")
@@ -1233,13 +1318,21 @@ mod tests {
             .await
             .expect("opposite outcome must update");
 
-        let summary = plan_next_batch(&db, 1).await.expect("planning must succeed");
-        assert_eq!(summary, PlanSummary { processed: 2, pending: 2, rejected: 0 });
-        let locks: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM market_direction_order_locks")
-                .fetch_one(&*db)
-                .await
-                .expect("market-direction locks must be queryable");
+        let summary = plan_next_batch(&db, 1)
+            .await
+            .expect("planning must succeed");
+        assert_eq!(
+            summary,
+            PlanSummary {
+                processed: 2,
+                pending: 2,
+                rejected: 0
+            }
+        );
+        let locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM market_direction_order_locks")
+            .fetch_one(&*db)
+            .await
+            .expect("market-direction locks must be queryable");
         assert_eq!(locks, 2);
     }
 
@@ -1368,15 +1461,30 @@ mod tests {
 
     #[tokio::test]
     async fn strategy_version_is_pinned_when_account_configuration_changes() {
-        let db=TestDb::new().await;seed_account_and_leader(&db).await;seed_policy(&db,3600,"1").await;
-        sqlx::query("UPDATE accounts SET execution_strategy='post_only_gtd_v1'").execute(&*db).await.unwrap();
-        insert_event(&db,"5",&chrono::Utc::now().to_rfc3339()).await;
-        plan_next_batch(&db,1).await.unwrap();
-        sqlx::query("UPDATE accounts SET execution_strategy='fak_first_v1'").execute(&*db).await.unwrap();
-        plan_next_batch(&db,1).await.unwrap();
-        let raw:String=sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents LIMIT 1").fetch_one(&*db).await.unwrap();
-        let snapshot:PolicySnapshot=serde_json::from_str(&raw).unwrap();
-        assert_eq!(snapshot.execution_strategy.as_deref(),Some("post_only_gtd_v1"));
+        let db = TestDb::new().await;
+        seed_account_and_leader(&db).await;
+        seed_policy(&db, 3600, "1").await;
+        sqlx::query("UPDATE accounts SET execution_strategy='post_only_gtd_v1'")
+            .execute(&*db)
+            .await
+            .unwrap();
+        insert_event(&db, "5", &chrono::Utc::now().to_rfc3339()).await;
+        plan_next_batch(&db, 1).await.unwrap();
+        sqlx::query("UPDATE accounts SET execution_strategy='fak_first_v1'")
+            .execute(&*db)
+            .await
+            .unwrap();
+        plan_next_batch(&db, 1).await.unwrap();
+        let raw: String =
+            sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents LIMIT 1")
+                .fetch_one(&*db)
+                .await
+                .unwrap();
+        let snapshot: PolicySnapshot = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            snapshot.execution_strategy.as_deref(),
+            Some("post_only_gtd_v1")
+        );
     }
 
     #[tokio::test]
@@ -1388,13 +1496,23 @@ mod tests {
             .execute(&*db).await.unwrap();
         insert_event(&db, "5", &chrono::Utc::now().to_rfc3339()).await;
         plan_next_batch(&db, 1).await.unwrap();
-        sqlx::query("UPDATE leader_policy SET maker_floor_mode = 'enforce'").execute(&*db).await.unwrap();
-        let raw: String = sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents LIMIT 1").fetch_one(&*db).await.unwrap();
+        sqlx::query("UPDATE leader_policy SET maker_floor_mode = 'enforce'")
+            .execute(&*db)
+            .await
+            .unwrap();
+        let raw: String =
+            sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents LIMIT 1")
+                .fetch_one(&*db)
+                .await
+                .unwrap();
         let policy: PolicySnapshot = serde_json::from_str(&raw).unwrap();
         assert_eq!(policy.maker_floor_below_leader.as_deref(), Some("0.015"));
         assert_eq!(policy.maker_floor_mode.as_deref(), Some("shadow"));
         let mut legacy: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        legacy.as_object_mut().unwrap().remove("maker_floor_below_leader");
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("maker_floor_below_leader");
         legacy.as_object_mut().unwrap().remove("maker_floor_mode");
         let policy: PolicySnapshot = serde_json::from_value(legacy.clone()).unwrap();
         assert!(policy.maker_floor_below_leader.is_none());

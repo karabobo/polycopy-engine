@@ -612,9 +612,9 @@ async fn a_local_submission_failure_releases_the_persistent_budget_reservation()
         &venue,
         &EmptyHistory,
         &PersistentSubmitMarker {
-                config: &cfg,
-                gate: None,
-            },
+            config: &cfg,
+            gate: None,
+        },
         intent_id,
         Utc::now(),
     )
@@ -947,13 +947,33 @@ async fn live_gtd_lookup_failure_only_retries_without_fuse_or_resubmission() {
     let intent_id = seed_pending_buy(&db).await;
     set_maker_only_policy(&db, intent_id).await;
     let venue = FakeVenue::succeeding(Decimal::new(5, 0));
-    assert_eq!(execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)),
-        &venue, &venue, &EmptyHistory, intent_id, Utc::now()).await.unwrap(),
-        OrchestrateOutcome::Resting);
+    assert_eq!(
+        execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &venue,
+            &venue,
+            &EmptyHistory,
+            intent_id,
+            Utc::now()
+        )
+        .await
+        .unwrap(),
+        OrchestrateOutcome::Resting
+    );
     let failing = FakeVenue::order_lookup_failure("venue returned 404: order not found");
     for _ in 0..2 {
-        let outcome = execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)),
-            &failing, &failing, &EmptyHistory, intent_id, Utc::now()).await.unwrap();
+        let outcome = execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &failing,
+            &failing,
+            &EmptyHistory,
+            intent_id,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
         match outcome {
             OrchestrateOutcome::GtdLookupRetry { detail, remaining } => {
                 assert!(detail.contains("404: order not found"));
@@ -963,11 +983,20 @@ async fn live_gtd_lookup_failure_only_retries_without_fuse_or_resubmission() {
         }
     }
     assert_eq!(failing.submit_count.load(Ordering::SeqCst), 0);
-    let status: String = sqlx::query_scalar("SELECT status FROM order_attempts WHERE intent_id = ?")
-        .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM order_attempts WHERE intent_id = ?")
+            .bind(intent_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(status, "accepted");
-    let cases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NULL")
-        .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+    let cases: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NULL",
+    )
+    .bind(intent_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
     assert_eq!(cases, 0);
 }
 
@@ -979,20 +1008,59 @@ async fn gtd_lookup_failure_then_terminal_fill_books_only_confirmed_shares() {
     let intent_id = seed_pending_buy(&db).await;
     set_maker_only_policy(&db, intent_id).await;
     let venue = FakeVenue::succeeding(Decimal::ZERO);
-    assert_eq!(execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)),
-        &venue, &venue, &EmptyHistory, intent_id, Utc::now()).await.unwrap(),
-        OrchestrateOutcome::Resting);
+    assert_eq!(
+        execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &venue,
+            &venue,
+            &EmptyHistory,
+            intent_id,
+            Utc::now()
+        )
+        .await
+        .unwrap(),
+        OrchestrateOutcome::Resting
+    );
     let failing = FakeVenue::order_lookup_failure("transient 404");
-    assert!(matches!(execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)),
-        &failing, &failing, &EmptyHistory, intent_id, Utc::now()).await.unwrap(),
-        OrchestrateOutcome::GtdLookupRetry { .. }));
+    assert!(matches!(
+        execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &failing,
+            &failing,
+            &EmptyHistory,
+            intent_id,
+            Utc::now()
+        )
+        .await
+        .unwrap(),
+        OrchestrateOutcome::GtdLookupRetry { .. }
+    ));
     let filled = FakeVenue::succeeding(Decimal::ZERO);
     filled.with_size_matched(Decimal::new(237, 2));
-    assert_eq!(execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)),
-        &filled, &filled, &EmptyHistory, intent_id, Utc::now()).await.unwrap(),
-        OrchestrateOutcome::Filled { filled_qty: Decimal::new(237, 2) });
-    let accounted: String = sqlx::query_scalar("SELECT accounted_filled_qty FROM order_attempts WHERE intent_id = ?")
-        .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(
+        execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &filled,
+            &filled,
+            &EmptyHistory,
+            intent_id,
+            Utc::now()
+        )
+        .await
+        .unwrap(),
+        OrchestrateOutcome::Filled {
+            filled_qty: Decimal::new(237, 2)
+        }
+    );
+    let accounted: String =
+        sqlx::query_scalar("SELECT accounted_filled_qty FROM order_attempts WHERE intent_id = ?")
+            .bind(intent_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(accounted.parse::<Decimal>().unwrap(), Decimal::new(237, 2));
     let lot: String = sqlx::query_scalar("SELECT qty FROM position_lots WHERE account_id = 1 AND leader_id = 1 AND token_id = '123456'")
         .fetch_one(&db.pool).await.unwrap();
@@ -1009,18 +1077,36 @@ async fn gtd_lookup_failure_at_exact_expiry_plus_margin_escalates() {
     let intent_id = seed_pending_buy(&db).await;
     set_maker_only_policy(&db, intent_id).await;
     let venue = FakeVenue::succeeding(Decimal::ZERO);
-    assert_eq!(execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)),
-        &venue, &venue, &EmptyHistory, intent_id, Utc::now()).await.unwrap(),
-        OrchestrateOutcome::Resting);
+    assert_eq!(
+        execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &venue,
+            &venue,
+            &EmptyHistory,
+            intent_id,
+            Utc::now()
+        )
+        .await
+        .unwrap(),
+        OrchestrateOutcome::Resting
+    );
     let now = Utc::now();
     let expiry = now - chrono::Duration::minutes(5);
-    let raw: String = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
-        .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+    let raw: String =
+        sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
+            .bind(intent_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     let mut envelope: PreparedOrderEnvelope = serde_json::from_str(&raw).unwrap();
     envelope.expires_at = Some(expiry.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true));
     sqlx::query("UPDATE order_attempts SET envelope_json = ? WHERE intent_id = ?")
-        .bind(serde_json::to_string(&envelope).unwrap()).bind(intent_id)
-        .execute(&db.pool).await.unwrap();
+        .bind(serde_json::to_string(&envelope).unwrap())
+        .bind(intent_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
     let failing = FakeVenue::order_lookup_failure("venue returned 404");
     // EVIDENCE-02: at expiry plus margin without a venue terminal the token is
     // isolated (one visible case); the attempt keeps its obligation.
@@ -1064,22 +1150,55 @@ async fn gtd_lookup_failure_with_missing_or_malformed_expiry_escalates() {
         let intent_id = seed_pending_buy(&db).await;
         set_maker_only_policy(&db, intent_id).await;
         let venue = FakeVenue::succeeding(Decimal::ZERO);
-        assert_eq!(execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)),
-            &venue, &venue, &EmptyHistory, intent_id, Utc::now()).await.unwrap(),
-            OrchestrateOutcome::Resting);
-        let raw: String = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
-            .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(
+            execute_one_intent(
+                &db,
+                &FixedBalance(Decimal::new(100, 0)),
+                &venue,
+                &venue,
+                &EmptyHistory,
+                intent_id,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
+            OrchestrateOutcome::Resting
+        );
+        let raw: String =
+            sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
+                .bind(intent_id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
         let mut envelope: PreparedOrderEnvelope = serde_json::from_str(&raw).unwrap();
         envelope.expires_at = expiry;
         sqlx::query("UPDATE order_attempts SET envelope_json = ? WHERE intent_id = ?")
-            .bind(serde_json::to_string(&envelope).unwrap()).bind(intent_id)
-            .execute(&db.pool).await.unwrap();
+            .bind(serde_json::to_string(&envelope).unwrap())
+            .bind(intent_id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
         let failing = FakeVenue::order_lookup_failure("no expiry; lookup failed");
-        assert_eq!(execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)),
-            &failing, &failing, &EmptyHistory, intent_id, Utc::now()).await.unwrap(),
-            OrchestrateOutcome::Uncertain);
-        let status: String = sqlx::query_scalar("SELECT status FROM order_attempts WHERE intent_id = ?")
-            .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(
+            execute_one_intent(
+                &db,
+                &FixedBalance(Decimal::new(100, 0)),
+                &failing,
+                &failing,
+                &EmptyHistory,
+                intent_id,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
+            OrchestrateOutcome::Uncertain
+        );
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM order_attempts WHERE intent_id = ?")
+                .bind(intent_id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
         assert_eq!(status, "uncertain");
     }
 }
@@ -1154,9 +1273,11 @@ async fn a_gtd_poll_lookup_failure_promotes_the_attempt_to_uncertain_instead_of_
     // have `submission_started_at` set (the recovery matrix strict-
     // lookup window depends on it, and the helper uses COALESCE if
     // NULL -- this fixture shouldn't be the COALESCE arm).
-    let (accepted_precondition_status, accepted_precondition_order_type, accepted_precondition_submission): (
-        String, String, Option<String>,
-    ) = sqlx::query_as(
+    let (
+        accepted_precondition_status,
+        accepted_precondition_order_type,
+        accepted_precondition_submission,
+    ): (String, String, Option<String>) = sqlx::query_as(
         "SELECT status, json_extract(envelope_json, '$.order_type'), \
                 submission_started_at \
          FROM order_attempts WHERE intent_id = ?",
@@ -1182,21 +1303,27 @@ async fn a_gtd_poll_lookup_failure_promotes_the_attempt_to_uncertain_instead_of_
     // which has no safe retry bound and still escalates. Live GTDs retry;
     // an expired GTD with a valid expiry isolates its token (EVIDENCE-02,
     // `expired_gtd_404_isolates_its_token_then_settles_from_ws_cancellation`).
-    let raw: String = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
-        .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+    let raw: String =
+        sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
+            .bind(intent_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     let mut old_envelope: PreparedOrderEnvelope = serde_json::from_str(&raw).unwrap();
     old_envelope.expires_at = None;
     sqlx::query("UPDATE order_attempts SET envelope_json = ? WHERE intent_id = ?")
-        .bind(serde_json::to_string(&old_envelope).unwrap()).bind(intent_id)
-        .execute(&db.pool).await.unwrap();
+        .bind(serde_json::to_string(&old_envelope).unwrap())
+        .bind(intent_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
 
     // Second pass: a fresh venue whose `order_for_receipt` always
     // returns Err -- modelling both a transient 5xx and the canonical
     // 404-on-aged-out-described-order shapes (the SDK collapses them
     // to the same `String` error, which is why `poll_resting_gtd`
     // catches the whole error arm, not a specific status code).
-    let lookup_venue =
-        FakeVenue::order_lookup_failure("venue returned 404: order not found");
+    let lookup_venue = FakeVenue::order_lookup_failure("venue returned 404: order not found");
     let second = execute_one_intent(
         &db,
         &FixedBalance(Decimal::new(100, 0)),
@@ -1225,7 +1352,9 @@ async fn a_gtd_poll_lookup_failure_promotes_the_attempt_to_uncertain_instead_of_
     // `poll_resting_gtd` entirely, taking the `RecoveryAction::
     // QueryFirst` arm against authenticated trade history instead.
     let (post_status, post_failure_detail, post_submission): (
-        String, Option<String>, Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
     ) = sqlx::query_as(
         "SELECT status, failure_detail, submission_started_at \
          FROM order_attempts WHERE intent_id = ?",
@@ -1277,12 +1406,11 @@ async fn a_gtd_poll_lookup_failure_promotes_the_attempt_to_uncertain_instead_of_
     // later intents on the same account/token cannot race while the
     // operator reviews (mirrors what `query_first`'s strict-lookup
     // failure branch already does).
-    let intent_status: String =
-        sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ?")
-            .bind(intent_id)
-            .fetch_one(&db.pool)
-            .await
-            .expect("intent status");
+    let intent_status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ?")
+        .bind(intent_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("intent status");
     assert_eq!(
         intent_status, "needs_reconcile",
         "an unresolved strict-lookup failure must leave the intent blocked in `needs_reconcile`",
@@ -1338,7 +1466,7 @@ fn terminal_gtd_buy_is_not_blocked_by_fak_principal_requirement() {
         signed_order_json: "{}".to_owned(),
     };
     let state = crate::venue::types::VenueOrderState {
-                gtd_settlement: crate::venue::types::GtdSettlement::Confirmed,
+        gtd_settlement: crate::venue::types::GtdSettlement::Confirmed,
         order_id: OrderId("0xdead".to_owned()),
         status: "MATCHED".to_owned(),
         size_matched: Decimal::new(5, 0),
@@ -1349,7 +1477,8 @@ fn terminal_gtd_buy_is_not_blocked_by_fak_principal_requirement() {
     envelope.order_type = "FAK".to_owned();
     envelope.post_only = false;
     assert!(receipt_from_terminal_order_state(&envelope, &state)
-        .unwrap_err().contains("lacks actual USDC principal"));
+        .unwrap_err()
+        .contains("lacks actual USDC principal"));
 }
 
 #[tokio::test]
@@ -1359,25 +1488,48 @@ async fn terminal_buy_without_actual_principal_fails_closed_without_resubmit() {
     seed_leader(&db, 1).await;
     let intent_id = seed_pending_buy(&db).await;
     let venue = FakeVenue::transport_error();
-    assert_eq!(execute_one_intent(
-        &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-        &EmptyHistory, intent_id, Utc::now(),
-    ).await.unwrap(), OrchestrateOutcome::Uncertain);
+    assert_eq!(
+        execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &venue,
+            &venue,
+            &EmptyHistory,
+            intent_id,
+            Utc::now(),
+        )
+        .await
+        .unwrap(),
+        OrchestrateOutcome::Uncertain
+    );
     let recovered = FakeVenue::succeeding(Decimal::new(100, 0));
     recovered.with_size_matched(Decimal::new(100, 0));
     let outcome = execute_one_intent(
-        &db, &FixedBalance(Decimal::new(100, 0)), &recovered, &recovered,
-        &RecoveredHistory, intent_id, Utc::now(),
-    ).await.unwrap();
+        &db,
+        &FixedBalance(Decimal::new(100, 0)),
+        &recovered,
+        &recovered,
+        &RecoveredHistory,
+        intent_id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
     assert!(matches!(outcome, OrchestrateOutcome::NeedsReconcile(_)));
     assert_eq!(recovered.submit_count.load(Ordering::SeqCst), 0);
     assert_eq!(recovered.prepare_count.load(Ordering::SeqCst), 0);
     let detail: String = sqlx::query_scalar(
         "SELECT detail FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NULL",
-    ).bind(intent_id).fetch_one(&db.pool).await.unwrap();
+    )
+    .bind(intent_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
     assert!(detail.contains("lacks actual USDC principal"), "{detail}");
     let lots: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM position_lots")
-        .fetch_one(&db.pool).await.unwrap();
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
     assert_eq!(lots, 0);
 }
 
@@ -1536,18 +1688,44 @@ async fn maker_only_leader_proportional_sell_uses_fak_for_new_and_resumed_decisi
                 .bind(intent).execute(&db.pool).await.unwrap();
         }
         let venue = FakeVenue::succeeding(Decimal::new(6, 0));
-        let outcome = execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-            &EmptyHistory, intent, Utc::now()).await.unwrap();
-        assert_eq!(outcome, OrchestrateOutcome::Filled { filled_qty: Decimal::new(6, 0) }, "resumed={resumed}");
-        let json: String = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
-            .bind(intent).fetch_one(&db.pool).await.unwrap();
+        let outcome = execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &venue,
+            &venue,
+            &EmptyHistory,
+            intent,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            OrchestrateOutcome::Filled {
+                filled_qty: Decimal::new(6, 0)
+            },
+            "resumed={resumed}"
+        );
+        let json: String =
+            sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
+                .bind(intent)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
         let envelope: PreparedOrderEnvelope = serde_json::from_str(&json).unwrap();
         assert_eq!(envelope.side, "SELL");
         assert_eq!(envelope.order_type, "FAK");
-        assert_eq!(envelope.size.parse::<Decimal>().unwrap(), Decimal::new(6, 0));
+        assert_eq!(
+            envelope.size.parse::<Decimal>().unwrap(),
+            Decimal::new(6, 0)
+        );
         assert!(!envelope.post_only);
-        let qty: String = sqlx::query_scalar("SELECT qty FROM position_lots WHERE leader_id = 1 AND token_id = '123456'")
-            .fetch_one(&db.pool).await.unwrap();
+        let qty: String = sqlx::query_scalar(
+            "SELECT qty FROM position_lots WHERE leader_id = 1 AND token_id = '123456'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
         assert_eq!(qty, "4");
         assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
     }

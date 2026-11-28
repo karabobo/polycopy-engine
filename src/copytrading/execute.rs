@@ -36,16 +36,16 @@ const LOT_VISIBILITY_GRACE_SECONDS: f64 = 60.0;
 // keeps compiling unchanged.
 pub use crate::venue::execution_contract::{Side, SizedDecision};
 
-mod sizing;
-mod pricing;
 mod admission;
 mod lifecycle;
+mod pricing;
 mod receipt;
-pub use sizing::*;
-pub(crate) use pricing::*;
+mod sizing;
 pub(crate) use admission::*;
 pub use lifecycle::*;
+pub(crate) use pricing::*;
 pub use receipt::*;
+pub use sizing::*;
 
 /// What Phase 4 needs from Phase 5: submit one already-decided order and
 /// return its receipt, or fail. **No implementation of this trait exists

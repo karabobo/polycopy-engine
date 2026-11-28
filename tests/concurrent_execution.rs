@@ -19,7 +19,7 @@
 //! schedule_  S7  lane-schedule change and rollback gates
 //! ```
 
-#![cfg(all(feature = "copy_run", feature = "execute"))]
+#![cfg(feature = "copy_run")]
 
 mod common;
 
@@ -55,12 +55,19 @@ async fn venue_funding_a_confirmed_buy_is_not_deducted_from_the_next_snapshot_tw
     let first = seed_intent(&pool, "970001", Side::Buy, "20", "0.50", "venue-funding-a").await;
     let (venue, log) = FakeVenue::new(VenueScript::new("30"));
     let runner = Runner::new_standard(
-        pool.clone(), settings(), venue.clone(), venue.clone(), venue.clone(), venue.clone(),
+        pool.clone(),
+        settings(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
     );
     runner.run_round().await.expect("first BUY");
     assert_eq!(common::intent_row(&pool, first).await.status, "completed");
     let shadow_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unproven_collateral_spends")
-        .fetch_one(&pool).await.unwrap();
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(shadow_rows, 0, "new receipts must not create shadow holds");
 
     // An upgrade may inherit historical rows. Leave them intact but do not
@@ -71,18 +78,31 @@ async fn venue_funding_a_confirmed_buy_is_not_deducted_from_the_next_snapshot_tw
          SELECT account_id, id, \
          (SELECT id FROM order_attempts WHERE intent_id = copy_intents.id LIMIT 1), \
          '10.2', 0 FROM copy_intents WHERE id = ?",
-    ).bind(first).execute(&pool).await.unwrap();
+    )
+    .bind(first)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     // The fixture rounds the BUY limit to 0.51: 20 shares cost 10.2 USDC.
     *venue.script().balance.lock().expect("balance") = dec("19.8");
     let second = seed_intent(&pool, "970002", Side::Buy, "20", "0.50", "venue-funding-b").await;
     runner.run_round().await.expect("second BUY");
-    assert_eq!(log.submit_count(), 2, "the next venue balance must remain spendable");
+    assert_eq!(
+        log.submit_count(),
+        2,
+        "the next venue balance must remain spendable"
+    );
     assert_eq!(common::intent_row(&pool, second).await.status, "completed");
-    assert_eq!(dec(&common::intent_row(&pool, second).await.planned_qty), dec("20"));
-    let legacy_rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT amount_usdc, retired_usdc FROM unproven_collateral_spends",
-    ).fetch_all(&pool).await.unwrap();
+    assert_eq!(
+        dec(&common::intent_row(&pool, second).await.planned_qty),
+        dec("20")
+    );
+    let legacy_rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT amount_usdc, retired_usdc FROM unproven_collateral_spends")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
     assert_eq!(legacy_rows, vec![("10.2".to_owned(), "0".to_owned())]);
 }
 
@@ -116,8 +136,14 @@ async fn runner_single_lane_executes_every_queued_intent_in_persisted_order() {
         "runner events: {:?}",
         first_round.events
     );
-    assert_eq!(first_round.remaining_work, 1, "the second intent is still queued");
-    assert!(first_round.skip_wait, "a queued intent must not wait for a tick");
+    assert_eq!(
+        first_round.remaining_work, 1,
+        "the second intent is still queued"
+    );
+    assert!(
+        first_round.skip_wait,
+        "a queued intent must not wait for a tick"
+    );
 
     let second_round = runner.run_round().await.expect("round must succeed");
     assert_eq!(
@@ -162,7 +188,11 @@ async fn runner_rescans_a_lost_notification_and_executes_each_intent_once() {
     // Repeated rounds with nothing new must not resubmit.
     runner.run_round().await.expect("second round");
     runner.run_round().await.expect("third round");
-    assert_eq!(log.submit_count(), 1, "an executed intent is never resubmitted");
+    assert_eq!(
+        log.submit_count(),
+        1,
+        "an executed intent is never resubmitted"
+    );
     assert_eq!(common::intent_row(&pool, intent).await.status, "completed");
 }
 
@@ -231,10 +261,7 @@ async fn runner_waits_on_its_wakeup_source_when_no_work_is_executed() {
     assert_eq!(log.submit_count(), 0);
     // The round itself never sleeps; the loop does. Drive two loop turns to
     // prove the loop consults the wakeup source exactly once per idle round.
-    runner
-        .run_rounds(2)
-        .await
-        .expect("loop turns");
+    runner.run_rounds(2).await.expect("loop turns");
     assert!(
         wakeup.waits.load(std::sync::atomic::Ordering::SeqCst) >= 2,
         "each idle round waits on the wakeup source"
@@ -284,8 +311,7 @@ async fn funds_two_lanes_contending_for_one_order_worth_of_collateral_place_only
     // barrier sits in the strict collateral read, so both lanes provably read
     // the same 10 USDC before either of them admits.
     let mut script = VenueScript::new("10");
-    script.balance_barrier =
-        std::sync::Mutex::new(Some(Arc::new(tokio::sync::Barrier::new(2))));
+    script.balance_barrier = std::sync::Mutex::new(Some(Arc::new(tokio::sync::Barrier::new(2))));
     let (venue, log) = FakeVenue::new(script);
 
     let runner = Runner::new_standard(
@@ -314,13 +340,15 @@ async fn funds_two_lanes_contending_for_one_order_worth_of_collateral_place_only
     .fetch_one(&pool)
     .await
     .expect("count");
-    assert_eq!(filled, 1, "exactly one intent may be admitted against 10 USDC");
-    let refused: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM copy_intents WHERE status = 'rejected'",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("count");
+    assert_eq!(
+        filled, 1,
+        "exactly one intent may be admitted against 10 USDC"
+    );
+    let refused: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM copy_intents WHERE status = 'rejected'")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
     assert_eq!(refused, 1, "the loser is refused, never left in flight");
 }
 
@@ -331,7 +359,14 @@ async fn funds_a_lower_venue_balance_limits_the_next_buy() {
     seed_account_and_schedule(&pool, 1).await;
     let first = seed_intent(&pool, "900011", Side::Buy, "30", "0.50", "venue-low-a").await;
     let (venue, log) = FakeVenue::new(VenueScript::new("20"));
-    let runner = Runner::new_standard(pool.clone(), settings(), venue.clone(), venue.clone(), venue.clone(), venue.clone());
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
     runner.run_round().await.expect("first round");
     assert_eq!(common::intent_row(&pool, first).await.status, "completed");
     *venue.script().balance.lock().expect("balance") = dec("4.7");
@@ -368,13 +403,12 @@ async fn funds_a_fill_above_the_planned_amount_is_booked_at_its_actual_size() {
     let row = common::intent_row(&pool, intent).await;
     assert_eq!(row.status, "completed", "a real fill is always accounted");
 
-    let accounted: String = sqlx::query_scalar(
-        "SELECT accounted_filled_qty FROM order_attempts WHERE intent_id = ?",
-    )
-    .bind(intent)
-    .fetch_one(&pool)
-    .await
-    .expect("attempt");
+    let accounted: String =
+        sqlx::query_scalar("SELECT accounted_filled_qty FROM order_attempts WHERE intent_id = ?")
+            .bind(intent)
+            .fetch_one(&pool)
+            .await
+            .expect("attempt");
     assert_eq!(accounted, "20", "the confirmed fill is booked in full");
 }
 
@@ -400,16 +434,19 @@ async fn funds_a_refused_intent_holds_no_collateral_and_leaves_no_residue() {
     );
     runner.run_round().await.expect("round");
 
-    assert_eq!(log.submit_count(), 0, "a refused intent never reaches submit");
+    assert_eq!(
+        log.submit_count(),
+        0,
+        "a refused intent never reaches submit"
+    );
     let row = common::intent_row(&pool, intent).await;
     assert_eq!(row.status, "rejected");
     assert_eq!(row.reserved_qty, "0", "a refusal holds nothing");
 
-    let spends: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM unproven_collateral_spends")
-            .fetch_one(&pool)
-            .await
-            .expect("count");
+    let spends: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unproven_collateral_spends")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
     assert_eq!(spends, 0, "a refusal is not a spend");
 }
 
@@ -426,8 +463,7 @@ async fn lanes_four_shards_reach_submit_before_any_response_returns() {
     common::tokens_in_distinct_shards(&pool, 4).await;
 
     let mut script = VenueScript::new("1000");
-    script.submit_barrier =
-        std::sync::Mutex::new(Some(Arc::new(tokio::sync::Barrier::new(4))));
+    script.submit_barrier = std::sync::Mutex::new(Some(Arc::new(tokio::sync::Barrier::new(4))));
     let (venue, log) = FakeVenue::new(script);
 
     let runner = Runner::new_standard(
@@ -447,7 +483,8 @@ async fn lanes_four_shards_reach_submit_before_any_response_returns() {
     assert_eq!(report.executed.len(), 4, "one executable intent per shard");
     assert_eq!(log.submit_count(), 4);
     assert_eq!(
-        log.max_live_submits.load(std::sync::atomic::Ordering::SeqCst),
+        log.max_live_submits
+            .load(std::sync::atomic::Ordering::SeqCst),
         4,
         "four submits were open at the same moment"
     );
@@ -514,8 +551,7 @@ async fn lanes_a_repeated_dispatch_of_one_intent_produces_exactly_one_submit() {
     seed_intent(&pool, "900023", Side::Buy, "10", "0.50", "duplicate-a").await;
 
     let mut script = VenueScript::new("1000");
-    script.submit_barrier =
-        std::sync::Mutex::new(Some(Arc::new(tokio::sync::Barrier::new(1))));
+    script.submit_barrier = std::sync::Mutex::new(Some(Arc::new(tokio::sync::Barrier::new(1))));
     let (venue, log) = FakeVenue::new(script);
 
     let runner = Runner::new_standard(
@@ -533,11 +569,10 @@ async fn lanes_a_repeated_dispatch_of_one_intent_produces_exactly_one_submit() {
         1,
         "six scheduling rounds, one intent, one submit"
     );
-    let attempts: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM order_attempts")
-            .fetch_one(&pool)
-            .await
-            .expect("attempts");
+    let attempts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM order_attempts")
+        .fetch_one(&pool)
+        .await
+        .expect("attempts");
     assert_eq!(attempts, 1, "a duplicate dispatch must not prepare again");
 }
 
@@ -569,7 +604,11 @@ async fn lanes_work_is_only_dispatched_to_its_persisted_shard() {
     );
     let report = runner.run_round().await.expect("round");
     assert_eq!(report.executed.len(), 2, "one per shard, never more");
-    assert_eq!(log.submit_count(), 2, "both shards dispatched, nothing else");
+    assert_eq!(
+        log.submit_count(),
+        2,
+        "both shards dispatched, nothing else"
+    );
 }
 
 /// L05: more queued work than lanes is drained over rounds, with nothing
@@ -587,8 +626,15 @@ async fn lanes_a_backlog_is_drained_without_dropping_work_or_extending_deadlines
     for round in 0..3 {
         for token in &tokens {
             ids.push(
-                seed_intent(&pool, token, Side::Buy, "10", "0.50", &format!("backlog-{round}-{token}"))
-                    .await,
+                seed_intent(
+                    &pool,
+                    token,
+                    Side::Buy,
+                    "10",
+                    "0.50",
+                    &format!("backlog-{round}-{token}"),
+                )
+                .await,
             );
         }
     }
@@ -629,9 +675,7 @@ async fn lanes_a_backlog_is_drained_without_dropping_work_or_extending_deadlines
         "SELECT COUNT(*) FROM copy_intents WHERE id IN (SELECT value FROM json_each(?1)) \
          AND status = 'completed'",
     )
-    .bind(
-        serde_json::to_string(&ids).expect("intent ids serialize as json"),
-    )
+    .bind(serde_json::to_string(&ids).expect("intent ids serialize as json"))
     .fetch_one(&pool)
     .await
     .expect("completed backlog intents");
@@ -659,10 +703,10 @@ async fn lanes_a_backlog_is_drained_without_dropping_work_or_extending_deadlines
 /// The pool callback models a pending database operation, not venue latency.
 #[tokio::test]
 async fn lifecycle_gtd_keeps_progressing_while_supervision_waits_for_the_database() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use polycopy_engine::copytrading::{
         gate::SupervisorGate, runner::RunnerEvent, StandardSubmitAttemptMarker,
     };
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     struct DatabaseWakeup {
         held: Arc<AtomicBool>,
@@ -677,17 +721,28 @@ async fn lifecycle_gtd_keeps_progressing_while_supervision_waits_for_the_databas
             }
             true
         }
-        fn ingestion_finished(&self) -> bool { false }
-        fn wait_for_work(&self, tick: Duration)
-            -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>
-        {
+        fn ingestion_finished(&self) -> bool {
+            false
+        }
+        fn wait_for_work(
+            &self,
+            tick: Duration,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
             Box::pin(tokio::time::sleep(tick))
         }
     }
 
     let seed_pool = common::open_temp_db("gtd-supervisor-pool-progress").await;
     seed_account_and_schedule(&seed_pool, 1).await;
-    let intent = seed_intent(&seed_pool, "980001", Side::Buy, "10", "0.50", "pool-progress").await;
+    let intent = seed_intent(
+        &seed_pool,
+        "980001",
+        Side::Buy,
+        "10",
+        "0.50",
+        "pool-progress",
+    )
+    .await;
     common::make_maker_only_and_resting(&seed_pool, intent).await;
     let options = seed_pool.connect_options();
     seed_pool.close().await;
@@ -699,7 +754,9 @@ async fn lifecycle_gtd_keeps_progressing_while_supervision_waits_for_the_databas
     let held = Arc::new(AtomicBool::new(false));
     let release = Arc::new(tokio::sync::Notify::new());
     let wakeup = Arc::new(DatabaseWakeup {
-        held: held.clone(), supervised: AtomicBool::new(false), release: release.clone(),
+        held: held.clone(),
+        supervised: AtomicBool::new(false),
+        release: release.clone(),
     });
     let callback_log = log.clone();
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -720,29 +777,58 @@ async fn lifecycle_gtd_keeps_progressing_while_supervision_waits_for_the_databas
                 Ok(true)
             })
         })
-        .connect_with(options.as_ref().clone()).await.unwrap();
+        .connect_with(options.as_ref().clone())
+        .await
+        .unwrap();
     let gate = Arc::new(SupervisorGate::new());
     let mut config = settings();
     config.tick = Duration::from_millis(20);
     let runner = Runner::with_wakeup_and_gate(
-        pool.clone(), config, venue.clone(), venue.clone(), venue.clone(), venue.clone(),
-        Arc::new(StandardSubmitAttemptMarker { gate: Some(gate.clone()) }),
-        wakeup.clone(), gate.clone(),
+        pool.clone(),
+        config,
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        Arc::new(StandardSubmitAttemptMarker {
+            gate: Some(gate.clone()),
+        }),
+        wakeup.clone(),
+        gate.clone(),
     );
     let mut filled = false;
-    let result = tokio::time::timeout(Duration::from_secs(3), runner.run_with_observer(|report| {
-        if report.events.iter().any(|event| matches!(event,
-            RunnerEvent::Filled { intent_id, .. } if *intent_id == intent))
-        {
-            filled = true;
-            gate.request_stop();
-        }
-    })).await.expect("runner must finish without a connection-pool stall");
-    assert!(result.is_ok(), "GTD apply must release the connection while supervision waits: {result:?}");
-    assert!(wakeup.supervised.load(Ordering::SeqCst), "exercise supervision during the held acquisition");
-    assert!(filled, "the accepted GTD fill must reach the runner observer");
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        runner.run_with_observer(|report| {
+            if report.events.iter().any(|event| {
+                matches!(event,
+            RunnerEvent::Filled { intent_id, .. } if *intent_id == intent)
+            }) {
+                filled = true;
+                gate.request_stop();
+            }
+        }),
+    )
+    .await
+    .expect("runner must finish without a connection-pool stall");
+    assert!(
+        result.is_ok(),
+        "GTD apply must release the connection while supervision waits: {result:?}"
+    );
+    assert!(
+        wakeup.supervised.load(Ordering::SeqCst),
+        "exercise supervision during the held acquisition"
+    );
+    assert!(
+        filled,
+        "the accepted GTD fill must reach the runner observer"
+    );
     assert_eq!(common::intent_row(&pool, intent).await.status, "completed");
-    assert_eq!(log.submit_count(), 0, "an accepted GTD must never be resubmitted");
+    assert_eq!(
+        log.submit_count(),
+        0,
+        "an accepted GTD must never be resubmitted"
+    );
 }
 
 /// Cancelling the runner must cancel its poll workers too; otherwise a
@@ -752,7 +838,9 @@ async fn lifecycle_cancelling_the_runner_releases_its_pending_gtd_database_work(
     use std::sync::atomic::{AtomicBool, Ordering};
     struct PendingAcquisition(Arc<tokio::sync::Notify>);
     impl Drop for PendingAcquisition {
-        fn drop(&mut self) { self.0.notify_one(); }
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
     }
 
     let seed_pool = common::open_temp_db("gtd-pool-cancellation").await;
@@ -775,8 +863,11 @@ async fn lifecycle_cancelling_the_runner_releases_its_pending_gtd_database_work(
         .acquire_timeout(Duration::from_secs(5))
         .before_acquire(move |_, _| {
             let (held, log, entered, dropped, release) = (
-                held.clone(), callback_log.clone(), callback_entered.clone(),
-                callback_dropped.clone(), callback_release.clone(),
+                held.clone(),
+                callback_log.clone(),
+                callback_entered.clone(),
+                callback_dropped.clone(),
+                callback_release.clone(),
             );
             Box::pin(async move {
                 if log.order_lookups.load(Ordering::SeqCst) > 0
@@ -789,12 +880,20 @@ async fn lifecycle_cancelling_the_runner_releases_its_pending_gtd_database_work(
                 Ok(true)
             })
         })
-        .connect_with(options.as_ref().clone()).await.unwrap();
+        .connect_with(options.as_ref().clone())
+        .await
+        .unwrap();
     let runner = Runner::new_standard(
-        pool.clone(), settings(), venue.clone(), venue.clone(), venue.clone(), venue.clone(),
+        pool.clone(),
+        settings(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
     );
     let task = tokio::spawn(async move { runner.run().await });
-    tokio::time::timeout(Duration::from_secs(3), entered.notified()).await
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
         .expect("the GTD apply must reach the held database acquisition");
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
@@ -802,8 +901,14 @@ async fn lifecycle_cancelling_the_runner_releases_its_pending_gtd_database_work(
     // Also release a broken implementation so a red test leaves no worker
     // waiting indefinitely in the test runtime.
     release.notify_one();
-    assert!(cancelled.is_ok(), "dropping the runner left its GTD worker holding the database");
-    assert_eq!(common::intent_row(&pool, intent).await.status, "in_progress");
+    assert!(
+        cancelled.is_ok(),
+        "dropping the runner left its GTD worker holding the database"
+    );
+    assert_eq!(
+        common::intent_row(&pool, intent).await.status,
+        "in_progress"
+    );
     assert_eq!(log.submit_count(), 0);
 }
 
@@ -818,7 +923,15 @@ async fn lifecycle_resting_order_lookups_are_bounded_and_never_block_new_submiss
     let mut resting = Vec::new();
     for index in 0..6 {
         let token = format!("{}", 910_000 + index);
-        let id = seed_intent(&pool, &token, Side::Buy, "10", "0.50", &format!("rest-{index}")).await;
+        let id = seed_intent(
+            &pool,
+            &token,
+            Side::Buy,
+            "10",
+            "0.50",
+            &format!("rest-{index}"),
+        )
+        .await;
         common::make_maker_only_and_resting(&pool, id).await;
         resting.push(id);
     }
@@ -885,7 +998,10 @@ async fn lifecycle_a_closed_circuit_breaker_admits_nothing_new_and_keeps_ledger_
     gate.latch_breaker();
 
     let report = runner.run_round().await.expect("round");
-    assert!(report.executed.is_empty(), "a closed gate admits no new work");
+    assert!(
+        report.executed.is_empty(),
+        "a closed gate admits no new work"
+    );
     assert_eq!(log.submit_count(), 0);
 
     let pending: i64 =
@@ -930,7 +1046,10 @@ async fn lifecycle_a_stop_request_ends_the_loop_without_losing_queued_work() {
             .fetch_one(&pool)
             .await
             .expect("count");
-    assert_eq!(still_queued, 1, "the queued intent survives for the next run");
+    assert_eq!(
+        still_queued, 1,
+        "the queued intent survives for the next run"
+    );
 }
 
 /// C02: a worker that panics is reported, not mistaken for success, and the
@@ -1077,9 +1196,17 @@ async fn timing_every_executed_intent_reports_a_line_with_its_side() {
     runner.run_rounds(3).await.expect("drain");
 
     let buy_row = common::intent_row(&pool, buy).await;
-    assert_eq!(buy_row.status, "completed", "buy rejected: {}", buy_row.rejection_reason);
+    assert_eq!(
+        buy_row.status, "completed",
+        "buy rejected: {}",
+        buy_row.rejection_reason
+    );
     let sell_row = common::intent_row(&pool, sell).await;
-    assert_eq!(sell_row.status, "completed", "sell rejected: {}", sell_row.rejection_reason);
+    assert_eq!(
+        sell_row.status, "completed",
+        "sell rejected: {}",
+        sell_row.rejection_reason
+    );
     // Both intents ran; the line format itself is asserted through the
     // module's public diagnostic path below rather than by pretending to read
     // the operator's stderr from a library test.
@@ -1227,30 +1354,27 @@ async fn recovery_replaying_one_receipt_never_double_counts() {
     );
     runner.run_round().await.expect("round");
 
-    let attempt: i64 =
-        sqlx::query_scalar("SELECT id FROM order_attempts WHERE intent_id = ?")
-            .bind(intent)
+    let attempt: i64 = sqlx::query_scalar("SELECT id FROM order_attempts WHERE intent_id = ?")
+        .bind(intent)
+        .fetch_one(&pool)
+        .await
+        .expect("attempt");
+    let accounted_before: String =
+        sqlx::query_scalar("SELECT accounted_filled_qty FROM order_attempts WHERE id = ?")
+            .bind(attempt)
             .fetch_one(&pool)
             .await
-            .expect("attempt");
-    let accounted_before: String = sqlx::query_scalar(
-        "SELECT accounted_filled_qty FROM order_attempts WHERE id = ?",
-    )
-    .bind(attempt)
-    .fetch_one(&pool)
-    .await
-    .expect("accounted");
+            .expect("accounted");
     let lot_before: String = sqlx::query_scalar(
         "SELECT qty FROM position_lots WHERE account_id = 1 AND leader_id = 1 AND token_id = '900061'",
     )
     .fetch_one(&pool)
     .await
     .expect("lot");
-    let spends_before: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM unproven_collateral_spends")
-            .fetch_one(&pool)
-            .await
-            .expect("spends");
+    let spends_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unproven_collateral_spends")
+        .fetch_one(&pool)
+        .await
+        .expect("spends");
 
     // Replay the very same receipt, three more times.
     let receipt = OrderReceipt::from_fak_buy_budget(dec("5.1"), dec("5.1"), dec("10"))
@@ -1262,27 +1386,31 @@ async fn recovery_replaying_one_receipt_never_double_counts() {
             .expect("replayed receipt must be accepted as a no-op");
     }
 
-    let accounted_after: String = sqlx::query_scalar(
-        "SELECT accounted_filled_qty FROM order_attempts WHERE id = ?",
-    )
-    .bind(attempt)
-    .fetch_one(&pool)
-    .await
-    .expect("accounted");
+    let accounted_after: String =
+        sqlx::query_scalar("SELECT accounted_filled_qty FROM order_attempts WHERE id = ?")
+            .bind(attempt)
+            .fetch_one(&pool)
+            .await
+            .expect("accounted");
     let lot_after: String = sqlx::query_scalar(
         "SELECT qty FROM position_lots WHERE account_id = 1 AND leader_id = 1 AND token_id = '900061'",
     )
     .fetch_one(&pool)
     .await
     .expect("lot");
-    let spends_after: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM unproven_collateral_spends")
-            .fetch_one(&pool)
-            .await
-            .expect("spends");
+    let spends_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unproven_collateral_spends")
+        .fetch_one(&pool)
+        .await
+        .expect("spends");
 
-    assert_eq!(accounted_after, accounted_before, "accounted fill is idempotent");
-    assert_eq!(lot_after, lot_before, "a replayed receipt never moves a lot twice");
+    assert_eq!(
+        accounted_after, accounted_before,
+        "accounted fill is idempotent"
+    );
+    assert_eq!(
+        lot_after, lot_before,
+        "a replayed receipt never moves a lot twice"
+    );
     assert_eq!(
         spends_after, spends_before,
         "a replayed receipt never records a second collateral spend"
@@ -1364,8 +1492,15 @@ async fn load_serial_and_parallel_execute_the_same_events_with_identical_outcome
             common::set_allow_repeated_market_direction(&pool).await;
             for index in 0..20 {
                 events.push(
-                    seed_intent(&pool, "900071", Side::Buy, "4", "0.50", &format!("a-{index}"))
-                        .await,
+                    seed_intent(
+                        &pool,
+                        "900071",
+                        Side::Buy,
+                        "4",
+                        "0.50",
+                        &format!("a-{index}"),
+                    )
+                    .await,
                 );
             }
         } else {
@@ -1462,8 +1597,14 @@ async fn load_serial_and_parallel_execute_the_same_events_with_identical_outcome
     assert_eq!(serial_b.rejected, parallel_b.rejected, "same refusals");
     assert_eq!(serial_a.completed, parallel_a.completed, "same completions");
     assert_eq!(serial_a.rejected, parallel_a.rejected, "same refusals");
-    assert_eq!(serial_b.completed, parallel_b.submits, "one submit per completion");
-    assert_eq!(serial_a.completed, parallel_a.submits, "one submit per completion");
+    assert_eq!(
+        serial_b.completed, parallel_b.submits,
+        "one submit per completion"
+    );
+    assert_eq!(
+        serial_a.completed, parallel_a.submits,
+        "one submit per completion"
+    );
 
     assert_eq!(
         serial_b.max_concurrent_submits, 1,
@@ -1479,7 +1620,8 @@ async fn load_serial_and_parallel_execute_the_same_events_with_identical_outcome
     );
     for outcome in [&serial_a, &parallel_a, &serial_b, &parallel_b] {
         assert_eq!(
-            outcome.planned, outcome.completed + outcome.rejected,
+            outcome.planned,
+            outcome.completed + outcome.rejected,
             "every planned intent ended in exactly one terminal state"
         );
     }
@@ -1582,7 +1724,11 @@ async fn lanes_a_freed_lane_refills_while_another_shard_is_still_in_flight() {
     .expect("the backlog must drain")
     .expect("rounds");
 
-    assert_eq!(log.submit_count(), 4, "every queued intent reached the venue");
+    assert_eq!(
+        log.submit_count(),
+        4,
+        "every queued intent reached the venue"
+    );
     assert!(
         log.replied_before(&fast, &slow),
         "every order on the fast shard finished before the slow shard's only \
@@ -1606,8 +1752,15 @@ async fn lifecycle_a_lookup_that_ran_always_reaches_the_fuse_when_it_needs_one()
     let mut resting = Vec::new();
     for index in 0..2 {
         let token = format!("{}", 930_000 + index);
-        let id = seed_intent(&pool, &token, Side::Buy, "10", "0.50", &format!("poll-rest-{index}"))
-            .await;
+        let id = seed_intent(
+            &pool,
+            &token,
+            Side::Buy,
+            "10",
+            "0.50",
+            &format!("poll-rest-{index}"),
+        )
+        .await;
         common::make_maker_only_and_resting(&pool, id).await;
         common::expire_resting_attempt(&pool, id).await;
         resting.push(id);
@@ -1619,8 +1772,7 @@ async fn lifecycle_a_lookup_that_ran_always_reaches_the_fuse_when_it_needs_one()
     assert_eq!(tokens.len(), 2);
 
     let mut script = VenueScript::new("1000");
-    script.order_lookup_error =
-        std::sync::Mutex::new(Some("venue order lookup failed".to_owned()));
+    script.order_lookup_error = std::sync::Mutex::new(Some("venue order lookup failed".to_owned()));
     let (venue, log) = FakeVenue::new(script);
 
     let mut settings = settings().with_lane_count(2);
@@ -1639,12 +1791,11 @@ async fn lifecycle_a_lookup_that_ran_always_reaches_the_fuse_when_it_needs_one()
     }
 
     let lookups = log.order_lookups.load(std::sync::atomic::Ordering::SeqCst);
-    let fuse: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM persistent_execution_fuse WHERE account_id = 1",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("fuse count");
+    let fuse: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM persistent_execution_fuse WHERE account_id = 1")
+            .fetch_one(&pool)
+            .await
+            .expect("fuse count");
 
     // EVIDENCE-02: the result is never discarded; without venue terminal
     // evidence it isolates the token with a visible case (or, without a valid
@@ -1678,8 +1829,7 @@ async fn lifecycle_a_closed_gate_stops_an_order_that_is_already_past_dispatch() 
     let release = Arc::new(tokio::sync::Notify::new());
     let mut script = VenueScript::new("1000");
     script.balance_release = std::sync::Mutex::new(Some(Arc::clone(&release)));
-    script.balance_barrier =
-        std::sync::Mutex::new(Some(Arc::new(tokio::sync::Barrier::new(2))));
+    script.balance_barrier = std::sync::Mutex::new(Some(Arc::new(tokio::sync::Barrier::new(2))));
     let (venue, log) = FakeVenue::new(script);
     let runner = Runner::new_standard(
         pool.clone(),
@@ -1695,15 +1845,23 @@ async fn lifecycle_a_closed_gate_stops_an_order_that_is_already_past_dispatch() 
 
     // Both orders are now inside the strict collateral read: past dispatch,
     // blocked, and nowhere near the venue boundary yet.
-    let lookups = log.strict_balance_reads.load(std::sync::atomic::Ordering::SeqCst);
+    let lookups = log
+        .strict_balance_reads
+        .load(std::sync::atomic::Ordering::SeqCst);
     for _ in 0..200 {
-        if log.strict_balance_reads.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+        if log
+            .strict_balance_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 2
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(
-        log.strict_balance_reads.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        log.strict_balance_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 2,
         "both orders must be parked in the collateral read first, saw {lookups}"
     );
 
@@ -1778,7 +1936,8 @@ async fn lanes_two_orders_in_one_market_never_run_at_the_same_time() {
         .expect("round");
 
     assert_eq!(
-        log.max_live_submits.load(std::sync::atomic::Ordering::SeqCst),
+        log.max_live_submits
+            .load(std::sync::atomic::Ordering::SeqCst),
         1,
         "two writers of one market's confirmed lots must serialize"
     );
@@ -1889,12 +2048,18 @@ async fn funds_an_admission_error_inside_the_transaction_leaves_nothing_behind()
         ),
         existing_decision: None,
     };
-    tokio::time::timeout(Duration::from_secs(5), size_and_reserve(&pool, venue2.as_ref(), &next))
-        .await
-        .expect("the next admission must not be blocked by the failed one")
-        .expect("the next order is admitted normally");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        size_and_reserve(&pool, venue2.as_ref(), &next),
+    )
+    .await
+    .expect("the next admission must not be blocked by the failed one")
+    .expect("the next order is admitted normally");
     assert!(
-        common::intent_row(&pool, after).await.planned_qty.is_empty(),
+        common::intent_row(&pool, after)
+            .await
+            .planned_qty
+            .is_empty(),
         "a direct `size_and_reserve` sizes without persisting; the runner \
          writes the decision, this only proves admission is usable again"
     );
@@ -2076,7 +2241,10 @@ async fn lifecycle_gtd_polls_rotate_instead_of_starving_later_intents() {
         let _ = runner.run_round().await;
     }
 
-    eprintln!("all lookups: {:?}", log.order_lookups_by_token.lock().unwrap());
+    eprintln!(
+        "all lookups: {:?}",
+        log.order_lookups_by_token.lock().unwrap()
+    );
     let mut not_queried = Vec::new();
     for token in &tokens {
         if log.lookups_for(token) == 0 {
@@ -2134,13 +2302,15 @@ async fn orchestrate_a_cooldown_gtd_intent_is_never_returned_in_the_hot_queue() 
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string();
     for id in &intent_ids {
-        sqlx::query("UPDATE order_attempts SET last_polled_at = ? \
-                     WHERE intent_id = ? AND attempt_number = 1")
-            .bind(&now)
-            .bind(id)
-            .execute(&pool)
-            .await
-            .expect("mark polled");
+        sqlx::query(
+            "UPDATE order_attempts SET last_polled_at = ? \
+                     WHERE intent_id = ? AND attempt_number = 1",
+        )
+        .bind(&now)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("mark polled");
     }
 
     let (polls, work) = list_runnable_intents_by_phase(&pool, 1)
@@ -2330,7 +2500,6 @@ async fn runner_ws_disconnect_closes_the_gate_while_every_lane_is_busy() {
     );
 }
 
-
 /// P1-2: a fused supervisor must not abort the loop while orders are still
 /// in flight. When `handle_outcome` decides a task is `Uncertain` it opens
 /// the runtime fuse, latches the breaker and sets `state.stop = Some(
@@ -2468,9 +2637,7 @@ async fn runner_finalizes_in_flight_orders_after_fuse_open_before_exiting() {
         Err(polycopy_engine::copytrading::runner::RunnerError::Persistent(
             polycopy_engine::copytrading::persistent::PersistentError::FuseOpen,
         )) => {}
-        other => panic!(
-            "the runner must exit cleanly after B is processed; got {other:?}"
-        ),
+        other => panic!("the runner must exit cleanly after B is processed; got {other:?}"),
     }
 
     let events = captured.lock().expect("events lock").clone();
@@ -2480,7 +2647,10 @@ async fn runner_finalizes_in_flight_orders_after_fuse_open_before_exiting() {
         | polycopy_engine::copytrading::runner::RunnerEvent::NonSubmitted { intent_id }
         | polycopy_engine::copytrading::runner::RunnerEvent::Rejected { intent_id, .. }
         | polycopy_engine::copytrading::runner::RunnerEvent::GtdLookupRetry { intent_id, .. }
-        | polycopy_engine::copytrading::runner::RunnerEvent::FuseLatched { intent_id: Some(intent_id), .. }
+        | polycopy_engine::copytrading::runner::RunnerEvent::FuseLatched {
+            intent_id: Some(intent_id),
+            ..
+        }
         | polycopy_engine::copytrading::runner::RunnerEvent::Blocked { intent_id, .. } => {
             *intent_id == b_intent
         }
@@ -2491,7 +2661,6 @@ async fn runner_finalizes_in_flight_orders_after_fuse_open_before_exiting() {
         "the runner must process B (intent {b_intent}) before exiting;          A's Uncertain must not abort the loop while B is in flight.          events: {events:?}"
     );
 }
-
 
 /// A parked submission must not prevent bounded fuse shutdown.
 #[tokio::test]
@@ -2541,13 +2710,10 @@ async fn fifth_lifecycle_a_parked_in_flight_submit_does_not_pin_the_runner_past_
     });
 
     let start = std::time::Instant::now();
-    let result = tokio::time::timeout(
-        Duration::from_secs(5),
-        runner.run_with_observer(|_| {}),
-    )
-    .await
-    .expect("runner must exit within a hard wall-clock bound")
-    .expect_err("a fuse-latched runner must surface a fuse-open error, not Ok");
+    let result = tokio::time::timeout(Duration::from_secs(5), runner.run_with_observer(|_| {}))
+        .await
+        .expect("runner must exit within a hard wall-clock bound")
+        .expect_err("a fuse-latched runner must surface a fuse-open error, not Ok");
     let elapsed = start.elapsed();
 
     // The runner should have respected the finalization deadline and exited,
@@ -2587,12 +2753,11 @@ async fn fifth_lifecycle_a_parked_in_flight_submit_does_not_pin_the_runner_past_
     );
     // The held reservation must remain -- a bounded deadline is not a
     // permission to release money that has not been paid.
-    let reserved: String =
-        sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id = ?")
-            .bind(intent)
-            .fetch_one(&pool)
-            .await
-            .expect("intent row");
+    let reserved: String = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id = ?")
+        .bind(intent)
+        .fetch_one(&pool)
+        .await
+        .expect("intent row");
     assert!(
         dec(&reserved) > rust_decimal::Decimal::ZERO,
         "the runner must not release a reservation it cannot prove was paid; reserved={reserved}"
@@ -2649,7 +2814,10 @@ async fn external_stop_request_with_a_parked_submit_is_bounded_by_the_finalizati
         "expected FinalizationDeadline, got {result:?}"
     );
     assert!(elapsed < Duration::from_secs(2), "elapsed {elapsed:?}");
-    assert!(log.live_submits() >= 1 || log.submit_count() > 0, "no submit was in flight");
+    assert!(
+        log.live_submits() >= 1 || log.submit_count() > 0,
+        "no submit was in flight"
+    );
 
     let attempt_status: String =
         sqlx::query_scalar("SELECT status FROM order_attempts WHERE intent_id = ?")
@@ -2657,13 +2825,19 @@ async fn external_stop_request_with_a_parked_submit_is_bounded_by_the_finalizati
             .fetch_one(&pool)
             .await
             .expect("attempt row");
-    assert_eq!(attempt_status, "submitting", "the attempt must stay recoverable");
+    assert_eq!(
+        attempt_status, "submitting",
+        "the attempt must stay recoverable"
+    );
     let reserved: String = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id = ?")
         .bind(intent)
         .fetch_one(&pool)
         .await
         .expect("intent row");
-    assert!(dec(&reserved) > rust_decimal::Decimal::ZERO, "reserved={reserved}");
+    assert!(
+        dec(&reserved) > rust_decimal::Decimal::ZERO,
+        "reserved={reserved}"
+    );
     park.notify_waiters();
 }
 
@@ -2766,7 +2940,6 @@ async fn funding_regression_runner_recovers_existing_orders_while_new_orders_sta
     }
 }
 
-
 /// A committed event must wake an idle lane while another lane is parked in
 /// submit, without waiting for either the scan timer or the first reply.
 #[tokio::test]
@@ -2782,10 +2955,16 @@ async fn result_commit_dispatches_before_the_in_flight_scan_timer() {
 async fn check_dispatch_wakeup(committed_result: bool) {
     struct NotifiedWakeup(tokio::sync::Notify);
     impl RunnerWakeup for NotifiedWakeup {
-        fn execution_available(&self) -> bool { true }
-        fn ingestion_finished(&self) -> bool { false }
-        fn wait_for_work(&self, tick: Duration)
-            -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        fn execution_available(&self) -> bool {
+            true
+        }
+        fn ingestion_finished(&self) -> bool {
+            false
+        }
+        fn wait_for_work(
+            &self,
+            tick: Duration,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
             Box::pin(async move {
                 tokio::select! {
                     _ = self.0.notified() => {},
@@ -2797,8 +2976,15 @@ async fn check_dispatch_wakeup(committed_result: bool) {
     let pool = common::open_temp_db("notify-in-flight").await;
     seed_account_and_schedule(&pool, 2).await;
     let slow = common::seed_intent_in_condition(
-        &pool, "900010", Side::Buy, "4", "0.50", "notify-slow", "notify-market-a",
-    ).await;
+        &pool,
+        "900010",
+        Side::Buy,
+        "4",
+        "0.50",
+        "notify-slow",
+        "notify-market-a",
+    )
+    .await;
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let mut script = VenueScript::new("1000");
@@ -2808,24 +2994,51 @@ async fn check_dispatch_wakeup(committed_result: bool) {
     let wakeup = Arc::new(NotifiedWakeup(tokio::sync::Notify::new()));
     let gate = Arc::new(polycopy_engine::copytrading::runner::SupervisorGate::new());
     let runner = Runner::with_wakeup_and_gate(
-        pool.clone(), RunnerSettings { tick: Duration::from_secs(60), ..settings().with_lane_count(2) },
-        venue.clone(), venue.clone(), venue.clone(), venue.clone(),
-        Arc::new(polycopy_engine::copytrading::orchestrate::StandardSubmitAttemptMarker { gate: Some(gate.clone()) }),
-        wakeup.clone(), gate.clone(),
+        pool.clone(),
+        RunnerSettings {
+            tick: Duration::from_secs(60),
+            ..settings().with_lane_count(2)
+        },
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        Arc::new(
+            polycopy_engine::copytrading::orchestrate::StandardSubmitAttemptMarker {
+                gate: Some(gate.clone()),
+            },
+        ),
+        wakeup.clone(),
+        gate.clone(),
     );
     let registry = runner.registry();
     let gate = runner.gate();
     let task = tokio::spawn(async move { runner.run_with_observer(|_| {}).await });
-    tokio::time::timeout(Duration::from_secs(3), started.notified()).await.expect("first submit");
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .expect("first submit");
     // The first call retains its park; subsequent submissions can finish.
     *venue.script().submit_park.lock().unwrap() = None;
     let fast = common::seed_intent_in_condition(
-        &pool, "900011", Side::Buy, "4", "0.50", "notify-fast", "notify-market-b",
-    ).await;
+        &pool,
+        "900011",
+        Side::Buy,
+        "4",
+        "0.50",
+        "notify-fast",
+        "notify-market-b",
+    )
+    .await;
     let shards: Vec<i64> = sqlx::query_scalar("SELECT shard_id FROM copy_intents ORDER BY id")
-        .fetch_all(&pool).await.unwrap();
+        .fetch_all(&pool)
+        .await
+        .unwrap();
     assert_ne!(shards[0], shards[1], "the new signal has an idle lane");
-    if committed_result { registry.notify_committed(); } else { wakeup.0.notify_one(); }
+    if committed_result {
+        registry.notify_committed();
+    } else {
+        wakeup.0.notify_one();
+    }
     let immediate = tokio::time::timeout(Duration::from_secs(3), started.notified()).await;
     release.notify_one();
     // Let the receipt/apply phases finish before closing admission; a stop
@@ -2833,25 +3046,46 @@ async fn check_dispatch_wakeup(committed_result: bool) {
     if immediate.is_ok() {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                let done: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM copy_intents WHERE status='completed'")
-                    .fetch_one(&pool).await.unwrap();
-                if done == 2 { break; }
+                let done: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM copy_intents WHERE status='completed'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if done == 2 {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-        }).await.expect("both receipts finalize");
+        })
+        .await
+        .expect("both receipts finalize");
     }
     // Always unblock/stop before reporting a failed regression assertion.
     gate.request_stop();
     wakeup.0.notify_one();
-    tokio::time::timeout(Duration::from_secs(3), task).await.expect("runner drains").unwrap().unwrap();
-    assert!(immediate.is_ok(), "new signal waited for the 60s scan despite a committed-work notification");
+    tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("runner drains")
+        .unwrap()
+        .unwrap();
+    assert!(
+        immediate.is_ok(),
+        "new signal waited for the 60s scan despite a committed-work notification"
+    );
     assert_eq!(log.submit_count(), 2);
     assert_eq!(common::intent_row(&pool, slow).await.status, "completed");
     assert_eq!(common::intent_row(&pool, fast).await.status, "completed");
     // Duplicate hints and a new runner cannot grant another execution right.
     wakeup.0.notify_one();
-    let replay = Runner::new_standard(pool, settings().with_lane_count(2),
-        venue.clone(), venue.clone(), venue.clone(), venue);
+    let replay = Runner::new_standard(
+        pool,
+        settings().with_lane_count(2),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue,
+    );
     replay.run_round().await.unwrap();
     assert_eq!(log.submit_count(), 2);
 }
@@ -2860,20 +3094,39 @@ async fn check_dispatch_wakeup(committed_result: bool) {
 async fn lifecycle_delayed_fak_keeps_runner_open_for_independent_orders() {
     let pool = common::open_temp_db("delayed-fak-lanes").await;
     seed_account_and_schedule(&pool, 1).await;
-    let pending = seed_intent(&pool,"930001",Side::Buy,"5","0.50","delayed-a").await;
-    let script=VenueScript::new("1000");
-    *script.submit_delayed_once.lock().unwrap()=true;
-    let (venue,log)=FakeVenue::new(script);
-    let runner=Runner::new_standard(pool.clone(),settings(),venue.clone(),venue.clone(),venue.clone(),venue.clone());
+    let pending = seed_intent(&pool, "930001", Side::Buy, "5", "0.50", "delayed-a").await;
+    let script = VenueScript::new("1000");
+    *script.submit_delayed_once.lock().unwrap() = true;
+    let (venue, log) = FakeVenue::new(script);
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
     runner.run_round().await.unwrap();
-    assert_eq!(common::intent_row(&pool,pending).await.status,"in_progress");
-    let fresh=seed_intent(&pool,"930002",Side::Buy,"5","0.50","fresh-b").await;
+    assert_eq!(
+        common::intent_row(&pool, pending).await.status,
+        "in_progress"
+    );
+    let fresh = seed_intent(&pool, "930002", Side::Buy, "5", "0.50", "fresh-b").await;
     runner.run_round().await.unwrap();
-    assert_eq!(common::intent_row(&pool,fresh).await.status,"completed");
+    assert_eq!(common::intent_row(&pool, fresh).await.status, "completed");
     runner.run_round().await.unwrap();
-    assert_eq!(log.submit_count(),2,"pending FAK must never be submitted again");
-    let paused:i64=sqlx::query_scalar("SELECT count(*) FROM persistent_execution_fuse WHERE paused_at IS NOT NULL")
-        .fetch_one(&pool).await.unwrap();assert_eq!(paused,0);
+    assert_eq!(
+        log.submit_count(),
+        2,
+        "pending FAK must never be submitted again"
+    );
+    let paused: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM persistent_execution_fuse WHERE paused_at IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(paused, 0);
 }
 
 #[tokio::test]

@@ -13,7 +13,9 @@ use ratatui::{
 
 use super::{
     checks::{worst_level, Check, Level},
-    labels::{duration_zh, leader_field_rows, ledger_time, short_address, strategy_summary, Effect},
+    labels::{
+        duration_zh, leader_field_rows, ledger_time, short_address, strategy_summary, Effect,
+    },
     live_config::LiveConfig,
     services::{
         describe, human_bytes, is_important_log, short_since, Action, ServiceStatus, Unit, UNITS,
@@ -189,7 +191,12 @@ impl AppState {
             if rows.len() >= height {
                 break;
             }
-            rows.extend(wrap_log_line(line, width).into_iter().rev().map(|row| (row, line)));
+            rows.extend(
+                wrap_log_line(line, width)
+                    .into_iter()
+                    .rev()
+                    .map(|row| (row, line)),
+            );
         }
         rows.truncate(height);
         rows.reverse();
@@ -217,7 +224,11 @@ impl AppState {
                     ));
                 }
             }
-            let errors = self.checks.iter().filter(|c| c.level == Level::Error).count();
+            let errors = self
+                .checks
+                .iter()
+                .filter(|c| c.level == Level::Error)
+                .count();
             if errors > 0 {
                 warnings.push(format!(
                     "配置检查有 {errors} 项不一致,启动会失败(详见配置页)。"
@@ -252,7 +263,9 @@ fn level_mark(level: Level) -> &'static str {
 }
 
 fn boxed(title: &str) -> Block<'_> {
-    Block::default().borders(Borders::ALL).title(format!(" {title} "))
+    Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" {title} "))
 }
 
 /// Terminal columns `text` occupies (CJK characters take two).
@@ -351,7 +364,10 @@ fn draw_header(frame: &mut Frame, state: &AppState, area: Rect) {
         }
     };
     let line = Line::from(vec![
-        Span::styled(" 跟单操作面板 ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            " 跟单操作面板 ",
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
         Span::raw("  "),
         tab(Page::Overview, " 1 总览 "),
         Span::raw(" "),
@@ -372,7 +388,9 @@ fn draw_help(frame: &mut Frame, state: &AppState, area: Rect) {
     } else {
         match state.page {
             Page::Overview => "↑↓ 选择服务   s 启动   t 停止   r 重启   1/2/3 切换页面   q 退出",
-            Page::Logs => "←→ 切换服务   i 只看重要   空格 暂停/继续   ↑↓ PgUp PgDn 翻看   End 最新   q 退出",
+            Page::Logs => {
+                "←→ 切换服务   i 只看重要   空格 暂停/继续   ↑↓ PgUp PgDn 翻看   End 最新   q 退出"
+            }
             Page::Config => "↑↓ 选择 leader   e 修改配置   1/2/3 切换页面   q 退出",
         }
     };
@@ -440,7 +458,11 @@ fn draw_overview(frame: &mut Frame, state: &AppState, area: Rect) {
         .zip(states)
         .enumerate()
         .map(|(index, (service, (level, text)))| {
-            let marker = if index == state.selected_service { "›" } else { " " };
+            let marker = if index == state.selected_service {
+                "›"
+            } else {
+                " "
+            };
             let status = service.status.as_ref();
             let mut cells = vec![
                 Line::from(format!("{marker} {}", service.unit.name)),
@@ -529,7 +551,11 @@ fn draw_overview(frame: &mut Frame, state: &AppState, area: Rect) {
             }
             safety_lines.push(Line::from(format!(
                 "最新 leader 信号:{}",
-                safety.last_signal_at.as_deref().map(ledger_time).unwrap_or_else(|| "-".to_owned())
+                safety
+                    .last_signal_at
+                    .as_deref()
+                    .map(ledger_time)
+                    .unwrap_or_else(|| "-".to_owned())
             )));
         }
     }
@@ -613,7 +639,10 @@ fn draw_overview(frame: &mut Frame, state: &AppState, area: Rect) {
         None => vec![Line::from("读取中…")],
         Some(o) => vec![
             Line::from(format!("收到信号  {}", o.signals)),
-            Line::from(Span::styled(format!("已成交    {}", o.filled), level_style(Level::Ok))),
+            Line::from(Span::styled(
+                format!("已成交    {}", o.filled),
+                level_style(Level::Ok),
+            )),
             Line::from(format!("挂单没成交 {}", o.unfilled)),
             Line::from(format!("超时取消  {}", o.deadline_expired)),
             Line::from(format!("被拒      {}", o.rejected)),
@@ -628,7 +657,11 @@ fn draw_overview(frame: &mut Frame, state: &AppState, area: Rect) {
 }
 
 fn draw_logs(frame: &mut Frame, state: &AppState, area: Rect) {
-    let unit = state.services.get(state.log_unit).map(|s| s.unit.name).unwrap_or("-");
+    let unit = state
+        .services
+        .get(state.log_unit)
+        .map(|s| s.unit.name)
+        .unwrap_or("-");
     let mut flags = Vec::new();
     if state.important_only {
         flags.push("只看重要");
@@ -652,7 +685,11 @@ fn draw_logs(frame: &mut Frame, state: &AppState, area: Rect) {
         .map(|(row, line)| {
             let style = if is_important_log(line) {
                 let lower = line.to_ascii_lowercase();
-                if lower.contains("fuse") || lower.contains("error") || lower.contains("failed") || lower.contains("panicked") {
+                if lower.contains("fuse")
+                    || lower.contains("error")
+                    || lower.contains("failed")
+                    || lower.contains("panicked")
+                {
                     level_style(Level::Error)
                 } else if lower.contains("filled_qty") {
                     level_style(Level::Ok)
@@ -690,25 +727,33 @@ fn draw_config(frame: &mut Frame, state: &AppState, area: Rect) {
         .iter()
         .enumerate()
         .map(|(index, leader)| {
-            let marker = if index == state.selected_leader { "›" } else { " " };
+            let marker = if index == state.selected_leader {
+                "›"
+            } else {
+                " "
+            };
             let status = if leader.enabled {
                 Span::styled("启用", level_style(Level::Ok))
             } else {
                 Span::styled("停用", Style::default().fg(Color::DarkGray))
             };
             Line::from(vec![
-                Span::raw(format!("{marker} {} #{} ", state.display_name(&leader.label), leader.id)),
+                Span::raw(format!(
+                    "{marker} {} #{} ",
+                    state.display_name(&leader.label),
+                    leader.id
+                )),
                 status,
             ])
         })
         .collect();
-    frame.render_widget(
-        Paragraph::new(leader_lines).block(boxed("Leader")),
-        top[0],
-    );
+    frame.render_widget(Paragraph::new(leader_lines).block(boxed("Leader")), top[0]);
 
     match live.leaders.get(state.selected_leader) {
-        None => frame.render_widget(Paragraph::new("没有 leader").block(boxed("详细参数")), top[1]),
+        None => frame.render_widget(
+            Paragraph::new("没有 leader").block(boxed("详细参数")),
+            top[1],
+        ),
         Some(leader) => {
             let detail = Layout::default()
                 .direction(Direction::Vertical)
@@ -755,7 +800,9 @@ fn draw_config(frame: &mut Frame, state: &AppState, area: Rect) {
                 )));
             }
             frame.render_widget(
-                Paragraph::new(head).wrap(Wrap { trim: false }).block(boxed(state.display_name(&leader.label))),
+                Paragraph::new(head)
+                    .wrap(Wrap { trim: false })
+                    .block(boxed(state.display_name(&leader.label))),
                 detail[0],
             );
             let field_rows: Vec<Row> = match &leader.policy {
@@ -779,7 +826,11 @@ fn draw_config(frame: &mut Frame, state: &AppState, area: Rect) {
             frame.render_widget(
                 Table::new(
                     field_rows,
-                    [Constraint::Length(20), Constraint::Length(20), Constraint::Min(20)],
+                    [
+                        Constraint::Length(20),
+                        Constraint::Length(20),
+                        Constraint::Min(20),
+                    ],
                 )
                 .header(
                     Row::new(vec!["参数", "当前值", "说明(灰色 = 当前模式下不生效)"])
@@ -799,10 +850,18 @@ fn draw_config(frame: &mut Frame, state: &AppState, area: Rect) {
     let mut account_lines = Vec::new();
     match live.account() {
         Some(account) => {
-            account_lines.push(Line::from(format!("账户:{} (#{})", account.label, account.id)));
+            account_lines.push(Line::from(format!(
+                "账户:{} (#{})",
+                account.label, account.id
+            )));
             account_lines.push(Line::from(format!("签名方式:{}", account.signature_type)));
-            account_lines.push(Line::from(format!("并发在途上限:{}（启动时读取）",
-                account.max_inflight_orders.map(|v| v.to_string()).unwrap_or_else(|| "旧车道模式".to_owned()))));
+            account_lines.push(Line::from(format!(
+                "并发在途上限:{}（启动时读取）",
+                account
+                    .max_inflight_orders
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "旧车道模式".to_owned())
+            )));
             account_lines.push(Line::from(format!(
                 "资金地址:{}",
                 account
@@ -835,7 +894,9 @@ fn draw_config(frame: &mut Frame, state: &AppState, area: Rect) {
         )));
     }
     frame.render_widget(
-        Paragraph::new(account_lines).wrap(Wrap { trim: false }).block(boxed("账户与运行参数")),
+        Paragraph::new(account_lines)
+            .wrap(Wrap { trim: false })
+            .block(boxed("账户与运行参数")),
         bottom[0],
     );
 
@@ -878,7 +939,9 @@ fn draw_flow(frame: &mut Frame, flow: &Flow, area: Rect) {
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         flow.prompt(),
-        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
     )));
     // Keep the newest lines (and the prompt) visible on a short terminal.
     let height = area.height.saturating_sub(2) as usize;
@@ -996,7 +1059,7 @@ mod tests {
                     min_first_buy_notional_usdc: None,
                     gtd_expiry_mode: None,
                     gtd_duration_seconds: None,
-            buy_notional_tiers_json: None,
+                    buy_notional_tiers_json: None,
                     max_signal_age_seconds: 30,
                     decision_window_seconds: 20,
                     price_tolerance_bps: 0,
@@ -1047,15 +1110,27 @@ mod tests {
             ..OutcomeCounts::default()
         });
         state.live = Some(live());
-        state.display_names =
-            BTreeMap::from([("leader2-fixed-5-shares".into(), "leader2-ratio-maker".into())]);
+        state.display_names = BTreeMap::from([(
+            "leader2-fixed-5-shares".into(),
+            "leader2-ratio-maker".into(),
+        )]);
         state
     }
 
     #[test]
     fn overview_shows_services_safety_and_outcomes_in_chinese() {
         let rendered = render(&state());
-        for text in ["跟单操作面板", "交易服务", "运行中", "c0cd23d", "盘口采样", "保险丝已打开", "保险丝:正常", "已用43%,剩余22.0GB", "已成交9"] {
+        for text in [
+            "跟单操作面板",
+            "交易服务",
+            "运行中",
+            "c0cd23d",
+            "盘口采样",
+            "保险丝已打开",
+            "保险丝:正常",
+            "已用43%,剩余22.0GB",
+            "已成交9",
+        ] {
             assert!(has(&rendered, text), "missing {text}: {rendered}");
         }
     }
@@ -1092,15 +1167,28 @@ mod tests {
             wrap_log_line("09-28 13:47:18 abcdefghijklmnopqrst", 30)[1],
             "               pqrst"
         );
-        assert_eq!(wrap_log_line("中文日志", 5), vec!["中文".to_owned(), "  日".to_owned(), "  志".to_owned()]);
+        assert_eq!(
+            wrap_log_line("中文日志", 5),
+            vec!["中文".to_owned(), "  日".to_owned(), "  志".to_owned()]
+        );
 
         let mut state = state();
         for line in ["13:00:00 old", "13:00:01 newest line that wraps"] {
             state.push_log_line(line.to_owned(), 100);
         }
         // The newest line keeps both of its rows; the view fills upwards.
-        let rows: Vec<String> = state.log_view_rows(2, 20).into_iter().map(|(row, _)| row).collect();
-        assert_eq!(rows, vec!["13:00:01 newest line".to_owned(), "         that wraps".to_owned()]);
+        let rows: Vec<String> = state
+            .log_view_rows(2, 20)
+            .into_iter()
+            .map(|(row, _)| row)
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                "13:00:01 newest line".to_owned(),
+                "         that wraps".to_owned()
+            ]
+        );
         assert_eq!(state.log_view_rows(3, 20)[0].0, "13:00:00 old");
     }
 
@@ -1114,13 +1202,20 @@ mod tests {
             first_release_at: Some("2026-09-29T08:38:42.319Z".into()),
         });
         let rendered = render(&state);
-        for text in ["账户额度(滚动24小时):已用555/600USDC(93%)", "最早的占用", "起释放"] {
+        for text in [
+            "账户额度(滚动24小时):已用555/600USDC(93%)",
+            "最早的占用",
+            "起释放",
+        ] {
             assert!(has(&rendered, text), "missing {text}: {rendered}");
         }
         state.account_budget.as_mut().unwrap().used = "216.15".parse().unwrap();
         let rendered = render(&state);
         assert!(has(&rendered, "已用216.15/600USDC(36%)"), "{rendered}");
-        assert!(!has(&rendered, "最早的占用"), "release time only matters when nearly full");
+        assert!(
+            !has(&rendered, "最早的占用"),
+            "release time only matters when nearly full"
+        );
     }
 
     #[test]
@@ -1162,7 +1257,10 @@ mod tests {
         state.log_scroll = 1;
         assert_eq!(
             state.visible_log_lines(10),
-            vec!["intent 1: post-only GTD remains on book", "intent 1: filled_qty=5"]
+            vec![
+                "intent 1: post-only GTD remains on book",
+                "intent 1: filled_qty=5"
+            ]
         );
         let rendered = render(&state);
         assert!(has(&rendered, "日志·交易服务·翻看中"), "{rendered}");
@@ -1178,11 +1276,26 @@ mod tests {
         flow.push(Level::Error, "  • old:启用 → 停用");
         state.flow = Some(flow);
         let rendered = render(&state);
-        for text in ["修改配置·预览", "跟单比例20%→30%", "启用→停用", "y应用这些改动", "e继续编辑"] {
+        for text in [
+            "修改配置·预览",
+            "跟单比例20%→30%",
+            "启用→停用",
+            "y应用这些改动",
+            "e继续编辑",
+        ] {
             assert!(has(&rendered, text), "missing {text}: {rendered}");
         }
-        assert!(!has(&rendered, "详细参数"), "config page should be hidden behind the flow");
-        for stage in [FlowStage::Invalid, FlowStage::Applying, FlowStage::AskStart, FlowStage::Failed, FlowStage::Finished] {
+        assert!(
+            !has(&rendered, "详细参数"),
+            "config page should be hidden behind the flow"
+        );
+        for stage in [
+            FlowStage::Invalid,
+            FlowStage::Applying,
+            FlowStage::AskStart,
+            FlowStage::Failed,
+            FlowStage::Finished,
+        ] {
             assert!(!Flow::new(stage, "x").prompt().is_empty());
         }
     }

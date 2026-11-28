@@ -387,8 +387,19 @@ async fn cash_history_audit_refuses_missing_cash_evidence_and_provider_failures(
         let (rpc, request) = historical_fills("BUY", failure);
         assert!(rpc.audit_cash_history(request).await.is_err(), "{failure}");
     }
-    for failure in ["wrong-chain", "fork", "ignored-hash", "unsupported-hash", "logs-error", "missing-transfer", "allowance"] {
-        assert!(rpc(failure).audit_cash_history(request()).await.is_err(), "{failure}");
+    for failure in [
+        "wrong-chain",
+        "fork",
+        "ignored-hash",
+        "unsupported-hash",
+        "logs-error",
+        "missing-transfer",
+        "allowance",
+    ] {
+        assert!(
+            rpc(failure).audit_cash_history(request()).await.is_err(),
+            "{failure}"
+        );
     }
 }
 

@@ -27,7 +27,7 @@
 | `src/copytrading/runner.rs`、`registry.rs`、`funds.rs`、`persistent.rs` | 并发调度、资源所有权、资金准入、预算与熔断 |
 | `src/venue/` | 交易所中立契约、严格查询、签名/哈希、真实 CLOB 适配与链上证据 |
 | `src/engine_lock.rs`、`src/copytrading/db.rs`、`migrations/` | 单引擎锁、数据库访问和版本化迁移 |
-| `src/copytrading/ops/`、`dashboard.rs`、`control_tower.rs` | 运维面板、只读展示和追溯；操作权限见 `@AGENTS.md` 的“安全与操作权限”章节 |
+| `src/copytrading/ops/`、`control_tower.rs` | 运维面板、只读展示和追溯；操作权限见 `@AGENTS.md` 的“安全与操作权限”章节 |
 | `tests/`、源码内测试模块 | Rust 集成测试和单元测试；`tests/common/` 提供模拟交易所与测试工具 |
 | `tools/notify/`、`tools/verify_gtd_chain_fill.py` | 飞书通知和只读链上成交证据工具 |
 | `deploy/`、`.github/workflows/ci.yml` | 部署/备份/离线操作工具、systemd 单元和 CI |
@@ -45,7 +45,7 @@ cargo build --all-features --locked
 cargo build --release --all-features --locked
 ```
 
-默认不启用可选功能；只跑默认测试不能覆盖业务。`db` 启用存储，`ingest` 启用信号源，`intl_clob` 启用交易所读取，`execute` 启用执行适配，`copy_run` 组合执行和摄取；终端工具另有 `dashboard`、`ops_panel`。完整定义以 `Cargo.toml` 为准。
+默认不启用可选功能；只跑默认测试不能覆盖业务。`db` 启用存储，`ingest` 启用信号源，`intl_clob` 启用交易所读取，`execute` 启用执行适配，`copy_run` 组合执行和摄取；终端面板使用 `ops_panel`。完整定义以 `Cargo.toml` 为准。
 
 生产发布在本地构建 Linux 程序，服务器只接收并校验产物、切换版本及运行服务。具体流程见 `@docs/OPERATIONS.md` — “Local Linux artifact upload (FUND-10)”。`deploy/bootstrap-rust-toolchain.sh` 和 `deploy/remote-release.sh` 保留为旧远程构建工具，不用于当前发布流程。
 
@@ -80,7 +80,7 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
 
 沿用现有模块、错误类型与测试组织，格式由 rustfmt 处理。金额、价格、数量沿用 `rust_decimal::Decimal` 或已有精确表示；不要引入浮点资金计算。依赖变更审查 `Cargo.toml` 与 `Cargo.lock`，常规构建和测试使用 `--locked`。
 
-持续集成目前检查 Rust 构建、测试和 Clippy 静态分析，运行通知及执行通道数量调整的 Python 测试，并检查凭证泄露、systemd 单元语法、服务凭证策略、蓝图文件及文档链接与引用；具体命令见 `@.github/workflows/ci.yml`。
+持续集成目前检查 Rust 格式、独立功能组合、库组件调用环、全功能构建、测试和 Clippy 静态分析，运行通知及执行通道数量调整的 Python 测试，并检查凭证泄露、systemd 单元语法、服务凭证策略、蓝图文件及文档链接与引用；具体命令见 `@.github/workflows/ci.yml`。
 
 ## 资金正确性约束
 

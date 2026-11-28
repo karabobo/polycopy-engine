@@ -18,36 +18,62 @@ async fn ratio_maker_only_keeps_two_decimal_shares_and_never_exceeds_reservation
     seed_leader(&db, 1).await;
     let intent_id = seed_pending_buy(&db).await;
     set_maker_only_policy(&db, intent_id).await;
-    let raw: String = sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE id = ?")
-        .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+    let raw: String =
+        sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE id = ?")
+            .bind(intent_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     let mut policy: PolicySnapshot = serde_json::from_str(&raw).unwrap();
     policy.size_ratio = Some("0.2".to_owned());
     policy.max_order_shares = None;
     sqlx::query("UPDATE copy_intents SET config_snapshot_json = ? WHERE id = ?")
-        .bind(serde_json::to_string(&policy).unwrap()).bind(intent_id)
-        .execute(&db.pool).await.unwrap();
+        .bind(serde_json::to_string(&policy).unwrap())
+        .bind(intent_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE leader_events SET size = '38.547059', price = '0.53' WHERE id = (SELECT event_id FROM copy_intents WHERE id = ?)")
         .bind(intent_id).execute(&db.pool).await.unwrap();
     let venue = FakeVenue::succeeding(Decimal::ZERO);
     *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(60, 2)));
-    let outcome = execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)),
-        &venue, &venue, &EmptyHistory, intent_id, Utc::now()).await.unwrap();
+    let outcome = execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::new(100, 0)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        intent_id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome, OrchestrateOutcome::Resting);
-    let (planned, reserved): (String, String) = sqlx::query_as(
-        "SELECT planned_qty, planned_notional_usdc FROM copy_intents WHERE id = ?")
-        .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+    let (planned, reserved): (String, String) =
+        sqlx::query_as("SELECT planned_qty, planned_notional_usdc FROM copy_intents WHERE id = ?")
+            .bind(intent_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(planned, "7.70");
     assert_eq!(reserved, "4.09"); // ceil(7.70 * 0.53) to cents
-    let envelope: String = sqlx::query_scalar(
-        "SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
-        .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+    let envelope: String =
+        sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
+            .bind(intent_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     let envelope: PreparedOrderEnvelope = serde_json::from_str(&envelope).unwrap();
     let qty: Decimal = envelope.size.parse().unwrap();
     let price: Decimal = envelope.price.parse().unwrap();
     let budget: Decimal = envelope.buy_budget_usdc.unwrap().parse().unwrap();
     assert!(qty.normalize().scale() <= 2);
     assert_eq!(qty, Decimal::new(770, 2));
-    assert_eq!(price, Decimal::new(53, 2), "maker price must not be lowered for cent alignment");
+    assert_eq!(
+        price,
+        Decimal::new(53, 2),
+        "maker price must not be lowered for cent alignment"
+    );
     assert_eq!(budget, qty * price);
     assert!(budget <= reserved.parse().unwrap());
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
@@ -67,34 +93,72 @@ async fn maker_only_fractional_shares_keep_min_limit_or_ask_minus_tick_grid() {
         seed_leader(&db, 1).await;
         let intent_id = seed_pending_buy(&db).await;
         set_maker_only_policy(&db, intent_id).await;
-        let raw: String = sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE id = ?")
-            .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+        let raw: String =
+            sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE id = ?")
+                .bind(intent_id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
         let mut policy: PolicySnapshot = serde_json::from_str(&raw).unwrap();
         policy.max_order_shares = Some(shares.to_owned());
         sqlx::query("UPDATE copy_intents SET config_snapshot_json = ? WHERE id = ?")
-            .bind(serde_json::to_string(&policy).unwrap()).bind(intent_id)
-            .execute(&db.pool).await.unwrap();
+            .bind(serde_json::to_string(&policy).unwrap())
+            .bind(intent_id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
         sqlx::query("UPDATE leader_events SET price = ? WHERE id = (SELECT event_id FROM copy_intents WHERE id = ?)")
             .bind(limit).bind(intent_id).execute(&db.pool).await.unwrap();
         let venue = FakeVenue::succeeding(Decimal::ZERO);
         *venue.best_ask_override.lock().unwrap() = Some(Ok(ask.parse().unwrap()));
-        let outcome = execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)),
-            &venue, &venue, &EmptyHistory, intent_id, Utc::now()).await.unwrap();
+        let outcome = execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &venue,
+            &venue,
+            &EmptyHistory,
+            intent_id,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, OrchestrateOutcome::Resting);
-        let raw: String = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
-            .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+        let raw: String =
+            sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
+                .bind(intent_id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
         let envelope: PreparedOrderEnvelope = serde_json::from_str(&raw).unwrap();
         let expected = std::cmp::min(
             limit.parse::<Decimal>().unwrap(),
             ask.parse::<Decimal>().unwrap() - Decimal::new(1, 2),
         );
-        assert_eq!(envelope.price.parse::<Decimal>().unwrap(), expected, "{shares} @ {limit}, ask {ask}");
-        assert_eq!(envelope.size.parse::<Decimal>().unwrap(), shares.parse::<Decimal>().unwrap());
+        assert_eq!(
+            envelope.price.parse::<Decimal>().unwrap(),
+            expected,
+            "{shares} @ {limit}, ask {ask}"
+        );
+        assert_eq!(
+            envelope.size.parse::<Decimal>().unwrap(),
+            shares.parse::<Decimal>().unwrap()
+        );
         assert!(envelope.post_only);
         assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
-        let reserved: String = sqlx::query_scalar("SELECT planned_notional_usdc FROM copy_intents WHERE id = ?")
-            .bind(intent_id).fetch_one(&db.pool).await.unwrap();
-        assert!(envelope.buy_budget_usdc.unwrap().parse::<Decimal>().unwrap() <= reserved.parse().unwrap());
+        let reserved: String =
+            sqlx::query_scalar("SELECT planned_notional_usdc FROM copy_intents WHERE id = ?")
+                .bind(intent_id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert!(
+            envelope
+                .buy_budget_usdc
+                .unwrap()
+                .parse::<Decimal>()
+                .unwrap()
+                <= reserved.parse().unwrap()
+        );
     }
 }
 
@@ -106,25 +170,53 @@ async fn maker_only_seven_point_seven_shares_at_53_cents_respects_ask_tick() {
         seed_leader(&db, 1).await;
         let intent_id = seed_pending_buy(&db).await;
         set_maker_only_policy(&db, intent_id).await;
-        let raw: String = sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE id = ?")
-            .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+        let raw: String =
+            sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE id = ?")
+                .bind(intent_id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
         let mut policy: PolicySnapshot = serde_json::from_str(&raw).unwrap();
         policy.max_order_shares = Some("7.70".to_owned());
         sqlx::query("UPDATE copy_intents SET config_snapshot_json = ? WHERE id = ?")
-            .bind(serde_json::to_string(&policy).unwrap()).bind(intent_id)
-            .execute(&db.pool).await.unwrap();
+            .bind(serde_json::to_string(&policy).unwrap())
+            .bind(intent_id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
         sqlx::query("UPDATE leader_events SET price = '0.53' WHERE id = (SELECT event_id FROM copy_intents WHERE id = ?)")
             .bind(intent_id).execute(&db.pool).await.unwrap();
         let venue = FakeVenue::succeeding(Decimal::ZERO);
         *venue.best_ask_override.lock().unwrap() = Some(Ok(ask.parse().unwrap()));
-        assert_eq!(execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)),
-            &venue, &venue, &EmptyHistory, intent_id, Utc::now()).await.unwrap(),
-            OrchestrateOutcome::Resting);
-        let raw: String = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
-            .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(
+            execute_one_intent(
+                &db,
+                &FixedBalance(Decimal::new(100, 0)),
+                &venue,
+                &venue,
+                &EmptyHistory,
+                intent_id,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
+            OrchestrateOutcome::Resting
+        );
+        let raw: String =
+            sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
+                .bind(intent_id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
         let envelope: PreparedOrderEnvelope = serde_json::from_str(&raw).unwrap();
-        assert_eq!(envelope.size.parse::<Decimal>().unwrap(), Decimal::new(770, 2));
-        assert_eq!(envelope.price.parse::<Decimal>().unwrap(), expected.parse::<Decimal>().unwrap());
+        assert_eq!(
+            envelope.size.parse::<Decimal>().unwrap(),
+            Decimal::new(770, 2)
+        );
+        assert_eq!(
+            envelope.price.parse::<Decimal>().unwrap(),
+            expected.parse::<Decimal>().unwrap()
+        );
         assert!(envelope.post_only);
         assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
     }
@@ -141,16 +233,41 @@ async fn definitive_gtd_amount_rejection_does_not_retry_or_open_fuse() {
     *venue.submit_result.lock().unwrap() = Err(SubmitError::Rejected(
         "invalid maker amount decimal precision".to_owned(),
     ));
-    assert_eq!(execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)),
-        &venue, &venue, &EmptyHistory, intent_id, Utc::now()).await.unwrap(),
-        OrchestrateOutcome::Rejected);
+    assert_eq!(
+        execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &venue,
+            &venue,
+            &EmptyHistory,
+            intent_id,
+            Utc::now()
+        )
+        .await
+        .unwrap(),
+        OrchestrateOutcome::Rejected
+    );
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
     let status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ?")
-        .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+        .bind(intent_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
     assert_eq!(status, "rejected");
-    assert_eq!(execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)),
-        &venue, &venue, &EmptyHistory, intent_id, Utc::now()).await.unwrap(),
-        OrchestrateOutcome::NotClaimed);
+    assert_eq!(
+        execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &venue,
+            &venue,
+            &EmptyHistory,
+            intent_id,
+            Utc::now()
+        )
+        .await
+        .unwrap(),
+        OrchestrateOutcome::NotClaimed
+    );
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
 }
 
@@ -161,23 +278,47 @@ async fn maker_only_rejects_below_market_minimum_without_attempt() {
     seed_leader(&db, 1).await;
     let intent_id = seed_pending_buy(&db).await;
     set_maker_only_policy(&db, intent_id).await;
-    let raw: String = sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE id = ?")
-        .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+    let raw: String =
+        sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE id = ?")
+            .bind(intent_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     let mut policy: PolicySnapshot = serde_json::from_str(&raw).unwrap();
     policy.max_order_shares = Some("4.99".to_owned());
     sqlx::query("UPDATE copy_intents SET config_snapshot_json = ? WHERE id = ?")
-        .bind(serde_json::to_string(&policy).unwrap()).bind(intent_id)
-        .execute(&db.pool).await.unwrap();
+        .bind(serde_json::to_string(&policy).unwrap())
+        .bind(intent_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
     let venue = FakeVenue::succeeding(Decimal::ZERO);
-    let outcome = execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)),
-        &venue, &venue, &EmptyHistory, intent_id, Utc::now()).await.unwrap();
+    let outcome = execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::new(100, 0)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        intent_id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome, OrchestrateOutcome::Rejected);
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 0);
-    let reason: String = sqlx::query_scalar("SELECT rejection_reason FROM copy_intents WHERE id = ?")
-        .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+    let reason: String =
+        sqlx::query_scalar("SELECT rejection_reason FROM copy_intents WHERE id = ?")
+            .bind(intent_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert!(reason.contains("4.99") && reason.contains("5"), "{reason}");
-    let attempts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM order_attempts WHERE intent_id = ?")
-        .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM order_attempts WHERE intent_id = ?")
+            .bind(intent_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(attempts, 0);
 }
 
@@ -193,12 +334,25 @@ async fn maker_only_rejects_a_legacy_decision_whose_budget_cannot_cover_signed_c
         .bind(intent_id).execute(&db.pool).await.unwrap();
     let venue = FakeVenue::succeeding(Decimal::ZERO);
     *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(60, 2)));
-    let outcome = execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)),
-        &venue, &venue, &EmptyHistory, intent_id, Utc::now()).await.unwrap();
+    let outcome = execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::new(100, 0)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        intent_id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome, OrchestrateOutcome::Rejected);
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 0);
-    let attempts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM order_attempts WHERE intent_id = ?")
-        .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM order_attempts WHERE intent_id = ?")
+            .bind(intent_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(attempts, 0);
 }
 
@@ -215,23 +369,51 @@ async fn maker_snapshot_records_decision_fields_and_failure_is_nonblocking() {
                 .execute(&db.pool).await.unwrap();
         }
         let venue = FakeVenue::succeeding(Decimal::new(5, 0));
-        let outcome = execute_one_intent(&db, &FixedBalance(Decimal::new(100, 0)),
-            &venue, &venue, &EmptyHistory, intent_id, Utc::now()).await.unwrap();
+        let outcome = execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &venue,
+            &venue,
+            &EmptyHistory,
+            intent_id,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, OrchestrateOutcome::Resting);
         let (intent_status, attempt_status, price): (String, String, String) = sqlx::query_as(
             "SELECT ci.status, oa.status, json_extract(oa.envelope_json, '$.price') \
-             FROM copy_intents ci JOIN order_attempts oa ON oa.intent_id = ci.id WHERE ci.id = ?")
-            .bind(intent_id).fetch_one(&db.pool).await.unwrap();
-        assert_eq!((intent_status.as_str(), attempt_status.as_str(), price.as_str()), ("in_progress", "accepted", "0.39"));
+             FROM copy_intents ci JOIN order_attempts oa ON oa.intent_id = ci.id WHERE ci.id = ?",
+        )
+        .bind(intent_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                intent_status.as_str(),
+                attempt_status.as_str(),
+                price.as_str()
+            ),
+            ("in_progress", "accepted", "0.39")
+        );
         assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
-        let cases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ?")
-            .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+        let cases: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ?")
+                .bind(intent_id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
         assert_eq!(cases, 0);
         let rows: Vec<(String, String, String, String, String, String, String)> = sqlx::query_as(
             "SELECT best_ask, ask_size_at_best, ask_size_leader_0, \
              leader_price, limit_price, maker_price, fetched_at \
-             FROM intent_book_snapshots WHERE intent_id = ?")
-            .bind(intent_id).fetch_all(&db.pool).await.unwrap();
+             FROM intent_book_snapshots WHERE intent_id = ?",
+        )
+        .bind(intent_id)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
         assert_eq!(rows.len(), usize::from(!fail_write));
         if let Some((ask, size, depth_0, leader, limit, maker, time)) = rows.first() {
             assert_eq!(ask, "0.40");
@@ -241,7 +423,12 @@ async fn maker_snapshot_records_decision_fields_and_failure_is_nonblocking() {
                 "SELECT ask_size_leader_2, ask_size_leader_4, ask_size_leader_6, ask_size_leader_10 \
                  FROM intent_book_snapshots WHERE intent_id = ?")
                 .bind(intent_id).fetch_one(&db.pool).await.unwrap();
-            for depth in [remaining_depths.0, remaining_depths.1, remaining_depths.2, remaining_depths.3] {
+            for depth in [
+                remaining_depths.0,
+                remaining_depths.1,
+                remaining_depths.2,
+                remaining_depths.3,
+            ] {
                 assert_eq!(depth, "1");
             }
             assert_eq!(leader, "0.55");
@@ -260,20 +447,36 @@ async fn maker_floor_enforce_rejects_before_signing() {
         .bind(id).execute(&db.pool).await.unwrap();
     let venue = FakeVenue::succeeding(Decimal::new(5, 0));
     let outcome = execute_one_intent_with_marker(
-        &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-        &EmptyHistory, &PersistentSubmitMarker {
-                config: &cfg,
-                gate: None,
-            }, id, Utc::now(),
-    ).await.unwrap();
+        &db,
+        &FixedBalance(Decimal::new(100, 0)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        &PersistentSubmitMarker {
+            config: &cfg,
+            gate: None,
+        },
+        id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome, OrchestrateOutcome::Rejected);
     assert_eq!(venue.prepare_count.load(Ordering::SeqCst), 0);
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 0);
-    let state: (String, String) = sqlx::query_as("SELECT status, reserved_qty FROM copy_intents WHERE id = ?")
-        .bind(id).fetch_one(&db.pool).await.unwrap();
+    let state: (String, String) =
+        sqlx::query_as("SELECT status, reserved_qty FROM copy_intents WHERE id = ?")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(state, ("rejected".to_owned(), "0".to_owned()));
-    let verdict: String = sqlx::query_scalar("SELECT floor_verdict FROM intent_book_snapshots WHERE intent_id = ?")
-        .bind(id).fetch_one(&db.pool).await.unwrap();
+    let verdict: String =
+        sqlx::query_scalar("SELECT floor_verdict FROM intent_book_snapshots WHERE intent_id = ?")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(verdict, "skipped");
 }
 
@@ -289,7 +492,13 @@ async fn maker_floor_exact_boundaries_and_shadow_preserve_envelope() {
         ("0.5472", "0.55", Some("0.015"), "enforce", Some("pass")),
         ("0.5472", "0.54", Some("0.015"), "enforce", Some("skipped")),
         ("0.545", "0.54", Some("0.015"), "enforce", Some("pass")),
-        ("0.5472", "0.54", Some("0.015"), "shadow", Some("would_skip")),
+        (
+            "0.5472",
+            "0.54",
+            Some("0.015"),
+            "shadow",
+            Some("would_skip"),
+        ),
         ("0.5472", "0.54", None, "enforce", None),
     ] {
         let (db, id, cfg) = ratio_fak_fixture("38.46").await;
@@ -300,30 +509,65 @@ async fn maker_floor_exact_boundaries_and_shadow_preserve_envelope() {
         let venue = FakeVenue::succeeding(Decimal::new(5, 0));
         *venue.best_ask_override.lock().unwrap() = Some(Ok(ask.parse().unwrap()));
         let outcome = execute_one_intent_with_marker(
-            &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-            &EmptyHistory, &PersistentSubmitMarker {
+            &db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &venue,
+            &venue,
+            &EmptyHistory,
+            &PersistentSubmitMarker {
                 config: &cfg,
                 gate: None,
-            }, id, Utc::now(),
-        ).await.unwrap();
+            },
+            id,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
         let skipped = verdict == Some("skipped");
-        assert_eq!(outcome, if skipped { OrchestrateOutcome::Rejected } else { OrchestrateOutcome::Resting });
-        assert_eq!(venue.prepare_count.load(Ordering::SeqCst), u64::from(!skipped));
-        assert_eq!(venue.submit_count.load(Ordering::SeqCst), u64::from(!skipped));
+        assert_eq!(
+            outcome,
+            if skipped {
+                OrchestrateOutcome::Rejected
+            } else {
+                OrchestrateOutcome::Resting
+            }
+        );
+        assert_eq!(
+            venue.prepare_count.load(Ordering::SeqCst),
+            u64::from(!skipped)
+        );
+        assert_eq!(
+            venue.submit_count.load(Ordering::SeqCst),
+            u64::from(!skipped)
+        );
         let row: (Option<String>, Option<String>, String) = sqlx::query_as("SELECT floor_max, floor_verdict, maker_price FROM intent_book_snapshots WHERE intent_id = ?")
             .bind(id).fetch_one(&db.pool).await.unwrap();
         assert_eq!(row.0.as_deref(), max);
         assert_eq!(row.1.as_deref(), verdict);
-        assert_eq!(row.2.parse::<Decimal>().unwrap(), ask.parse::<Decimal>().unwrap() - Decimal::new(1, 2));
+        assert_eq!(
+            row.2.parse::<Decimal>().unwrap(),
+            ask.parse::<Decimal>().unwrap() - Decimal::new(1, 2)
+        );
         if skipped {
-            let reason: String = sqlx::query_scalar("SELECT rejection_reason FROM copy_intents WHERE id = ?")
-                .bind(id).fetch_one(&db.pool).await.unwrap();
+            let reason: String =
+                sqlx::query_scalar("SELECT rejection_reason FROM copy_intents WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
             assert!(reason.starts_with("maker-only price floor:"));
         } else {
-            let envelope: String = sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
-                .bind(id).fetch_one(&db.pool).await.unwrap();
+            let envelope: String =
+                sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
+                    .bind(id)
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
             let envelope: PreparedOrderEnvelope = serde_json::from_str(&envelope).unwrap();
-            assert_eq!(envelope.price.parse::<Decimal>().unwrap(), row.2.parse::<Decimal>().unwrap());
+            assert_eq!(
+                envelope.price.parse::<Decimal>().unwrap(),
+                row.2.parse::<Decimal>().unwrap()
+            );
             assert_eq!(envelope.size, "5");
             assert_eq!(envelope.order_type, "GTD");
             assert!(envelope.post_only);
@@ -333,7 +577,11 @@ async fn maker_floor_exact_boundaries_and_shadow_preserve_envelope() {
             if mode == "shadow" {
                 shadow_envelope = Some(comparable);
             } else if max.is_none() {
-                assert_eq!(Some(comparable), shadow_envelope, "shadow changes no envelope field");
+                assert_eq!(
+                    Some(comparable),
+                    shadow_envelope,
+                    "shadow changes no envelope field"
+                );
             }
         }
     }
@@ -348,12 +596,20 @@ async fn maker_floor_diagnostic_failure_cannot_change_rejection() {
         .execute(&db.pool).await.unwrap();
     let venue = FakeVenue::succeeding(Decimal::new(5, 0));
     let result = execute_one_intent_with_marker(
-        &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-        &EmptyHistory, &PersistentSubmitMarker {
-                config: &cfg,
-                gate: None,
-            }, id, Utc::now(),
-    ).await.unwrap();
+        &db,
+        &FixedBalance(Decimal::new(100, 0)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        &PersistentSubmitMarker {
+            config: &cfg,
+            gate: None,
+        },
+        id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
     assert_eq!(result, OrchestrateOutcome::Rejected);
     assert_eq!(venue.prepare_count.load(Ordering::SeqCst), 0);
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 0);
@@ -367,46 +623,98 @@ async fn maker_floor_crossing_retry_rereads_book_and_terminates_if_fallen() {
         set_floor(&db, id, Some("0.015"), "enforce").await;
         let venue = FakeVenue::succeeding(Decimal::new(5, 0));
         *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(56, 2)));
-        *venue.submit_result.lock().unwrap() = Err(SubmitError::Rejected("invalid post-only order: order crosses book".to_owned()));
+        *venue.submit_result.lock().unwrap() = Err(SubmitError::Rejected(
+            "invalid post-only order: order crosses book".to_owned(),
+        ));
         let first = execute_one_intent_with_marker(
-            &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-            &EmptyHistory, &PersistentSubmitMarker {
+            &db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &venue,
+            &venue,
+            &EmptyHistory,
+            &PersistentSubmitMarker {
                 config: &cfg,
                 gate: None,
-            }, id, Utc::now(),
-        ).await.unwrap();
+            },
+            id,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(first, OrchestrateOutcome::Rejected);
         assert!(immediate_crossing_retry(&db, id).await.unwrap());
         assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
         *venue.best_ask_override.lock().unwrap() = Some(Ok(retry_ask.parse().unwrap()));
-        *venue.submit_result.lock().unwrap() = Ok(OrderReceipt::from_fak_buy_shares(Decimal::new(5, 0), Decimal::new(5, 0), Decimal::new(5, 0)).unwrap());
+        *venue.submit_result.lock().unwrap() = Ok(OrderReceipt::from_fak_buy_shares(
+            Decimal::new(5, 0),
+            Decimal::new(5, 0),
+            Decimal::new(5, 0),
+        )
+        .unwrap());
         let result = execute_one_intent_with_marker(
-            &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-            &EmptyHistory, &PersistentSubmitMarker {
+            &db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &venue,
+            &venue,
+            &EmptyHistory,
+            &PersistentSubmitMarker {
                 config: &cfg,
                 gate: None,
-            }, id, Utc::now(),
-        ).await.unwrap();
+            },
+            id,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
         let skipped = retry_ask == "0.54";
-        assert_eq!(result, if skipped { OrchestrateOutcome::Rejected } else { OrchestrateOutcome::Resting });
-        assert_eq!(venue.prepare_count.load(Ordering::SeqCst), if skipped { 1 } else { 2 });
-        assert_eq!(venue.submit_count.load(Ordering::SeqCst), if skipped { 1 } else { 2 });
+        assert_eq!(
+            result,
+            if skipped {
+                OrchestrateOutcome::Rejected
+            } else {
+                OrchestrateOutcome::Resting
+            }
+        );
+        assert_eq!(
+            venue.prepare_count.load(Ordering::SeqCst),
+            if skipped { 1 } else { 2 }
+        );
+        assert_eq!(
+            venue.submit_count.load(Ordering::SeqCst),
+            if skipped { 1 } else { 2 }
+        );
         let verdicts: Vec<String> = sqlx::query_scalar("SELECT floor_verdict FROM intent_book_snapshots WHERE intent_id = ? ORDER BY fetched_at")
             .bind(id).fetch_all(&db.pool).await.unwrap();
-        assert_eq!(verdicts, vec!["pass", if skipped { "skipped" } else { "pass" }]);
+        assert_eq!(
+            verdicts,
+            vec!["pass", if skipped { "skipped" } else { "pass" }]
+        );
         if skipped {
-            let state: (String, String) = sqlx::query_as("SELECT reserved_qty, rejection_reason FROM copy_intents WHERE id = ?")
-                .bind(id).fetch_one(&db.pool).await.unwrap();
+            let state: (String, String) = sqlx::query_as(
+                "SELECT reserved_qty, rejection_reason FROM copy_intents WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
             assert_eq!(state.0, "0");
             assert!(state.1.starts_with("maker-only price floor:"));
             assert!(!immediate_crossing_retry(&db, id).await.unwrap());
             let next = execute_one_intent_with_marker(
-                &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-                &EmptyHistory, &PersistentSubmitMarker {
-                config: &cfg,
-                gate: None,
-            }, id, Utc::now(),
-            ).await.unwrap();
+                &db,
+                &FixedBalance(Decimal::new(100, 0)),
+                &venue,
+                &venue,
+                &EmptyHistory,
+                &PersistentSubmitMarker {
+                    config: &cfg,
+                    gate: None,
+                },
+                id,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
             assert_eq!(next, OrchestrateOutcome::NotClaimed);
             assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
         }
@@ -419,34 +727,57 @@ async fn successful_maker_submit_survives_diagnostic_write_failure() {
     set_maker_only_policy(&db, id).await;
     // Record that diagnostics ran after acceptance, then fail the insert.
     // RAISE(FAIL) preserves earlier trigger statements, unlike RAISE(ABORT).
-    sqlx::raw_sql("CREATE TABLE diagnostic_probe (accepted INTEGER);
+    sqlx::raw_sql(
+        "CREATE TABLE diagnostic_probe (accepted INTEGER);
         CREATE TRIGGER fail_book_diagnostic BEFORE INSERT ON intent_book_snapshots
         BEGIN
           INSERT INTO diagnostic_probe SELECT COUNT(*) FROM order_attempts
             WHERE intent_id = NEW.intent_id AND status = 'accepted';
           SELECT RAISE(FAIL, 'injected diagnostic failure');
-        END;")
-        .execute(&db.pool).await.unwrap();
+        END;",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let venue = FakeVenue::succeeding(Decimal::new(5, 0));
     let outcome = execute_one_intent_with_marker(
-        &db, &FixedBalance(Decimal::new(100, 0)), &venue, &venue,
-        &EmptyHistory, &PersistentSubmitMarker {
-                config: &cfg,
-                gate: None,
-            }, id, Utc::now(),
-    ).await.unwrap();
+        &db,
+        &FixedBalance(Decimal::new(100, 0)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        &PersistentSubmitMarker {
+            config: &cfg,
+            gate: None,
+        },
+        id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome, OrchestrateOutcome::Resting);
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
     let accepted: i64 = sqlx::query_scalar("SELECT accepted FROM diagnostic_probe")
-        .fetch_one(&db.pool).await.unwrap();
-    assert_eq!(accepted, 1, "diagnostic must run only after successful submit");
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        accepted, 1,
+        "diagnostic must run only after successful submit"
+    );
     let state: (String, String) = sqlx::query_as(
         "SELECT a.status, i.status FROM order_attempts a JOIN copy_intents i ON i.id = a.intent_id WHERE i.id = ?"
     ).bind(id).fetch_one(&db.pool).await.unwrap();
     assert_eq!(state, ("accepted".to_owned(), "in_progress".to_owned()));
-    for table in ["reconciliation_cases", "persistent_execution_fuse", "intent_book_snapshots"] {
+    for table in [
+        "reconciliation_cases",
+        "persistent_execution_fuse",
+        "intent_book_snapshots",
+    ] {
         let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-            .fetch_one(&db.pool).await.unwrap();
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
         assert_eq!(count, 0, "{table}");
     }
     assert!(!gtd_poll_requires_fuse(&outcome));
@@ -538,8 +869,7 @@ async fn a_maker_only_buy_uses_min_of_leader_price_and_real_time_best_ask() {
     // "best_ask > limit_price" branch: the leader ceiling wins unchanged.
     {
         let intent_id =
-            seed_pending_buy_with_event_key(&db, "activity:maker-only:best_ask-above-limit")
-                .await;
+            seed_pending_buy_with_event_key(&db, "activity:maker-only:best_ask-above-limit").await;
         set_maker_only_policy(&db, intent_id).await;
         let venue = FakeVenue::succeeding(Decimal::new(5, 0));
         // 0.60 is strictly above the leader's limit_price of 0.55, so
@@ -565,8 +895,7 @@ async fn a_maker_only_buy_uses_min_of_leader_price_and_real_time_best_ask() {
     // and verify the result is 0.54 (best_ask - tick_size), not 0.55.
     {
         let intent_id =
-            seed_pending_buy_with_event_key(&db, "activity:maker-only:best_ask-equals-limit")
-                .await;
+            seed_pending_buy_with_event_key(&db, "activity:maker-only:best_ask-equals-limit").await;
         set_maker_only_policy(&db, intent_id).await;
         let venue = FakeVenue::succeeding(Decimal::new(5, 0));
         *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(55, 2)));
@@ -581,13 +910,12 @@ async fn a_maker_only_buy_uses_min_of_leader_price_and_real_time_best_ask() {
         )
         .await
         .expect("execution must succeed");
-        let envelope_json: String = sqlx::query_scalar(
-            "SELECT envelope_json FROM order_attempts WHERE intent_id = ?",
-        )
-        .bind(intent_id)
-        .fetch_one(&db.pool)
-        .await
-        .expect("envelope json");
+        let envelope_json: String =
+            sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
+                .bind(intent_id)
+                .fetch_one(&db.pool)
+                .await
+                .expect("envelope json");
         let envelope: serde_json::Value =
             serde_json::from_str(&envelope_json).expect("envelope must be JSON");
         let price: String = envelope
@@ -622,13 +950,12 @@ async fn a_maker_only_buy_uses_min_of_leader_price_and_real_time_best_ask() {
     .await
     .expect("execution must succeed");
 
-    let envelope_json: String = sqlx::query_scalar(
-        "SELECT envelope_json FROM order_attempts WHERE intent_id = ?",
-    )
-    .bind(intent_id)
-    .fetch_one(&db.pool)
-    .await
-    .expect("envelope json");
+    let envelope_json: String =
+        sqlx::query_scalar("SELECT envelope_json FROM order_attempts WHERE intent_id = ?")
+            .bind(intent_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("envelope json");
     let envelope: serde_json::Value =
         serde_json::from_str(&envelope_json).expect("envelope must be JSON");
     // PreparedOrderEnvelope serializes price/order_type/post_only at the
@@ -681,8 +1008,7 @@ async fn a_maker_only_buy_fails_closed_when_the_best_ask_fetch_errors() {
     set_maker_only_policy(&db, intent_id).await;
 
     let venue = FakeVenue::succeeding(Decimal::new(5, 0));
-    *venue.best_ask_override.lock().unwrap() =
-        Some(Err("503 service unavailable".to_owned()));
+    *venue.best_ask_override.lock().unwrap() = Some(Err("503 service unavailable".to_owned()));
 
     let outcome = execute_one_intent(
         &db,
@@ -701,13 +1027,12 @@ async fn a_maker_only_buy_fails_closed_when_the_best_ask_fetch_errors() {
         "best-ask fetch failure must produce Rejected, not propagate as a runner error",
     );
 
-    let (status, reason): (String, Option<String>) = sqlx::query_as(
-        "SELECT status, rejection_reason FROM copy_intents WHERE id = ?",
-    )
-    .bind(intent_id)
-    .fetch_one(&db.pool)
-    .await
-    .expect("intent");
+    let (status, reason): (String, Option<String>) =
+        sqlx::query_as("SELECT status, rejection_reason FROM copy_intents WHERE id = ?")
+            .bind(intent_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("intent");
     assert_eq!(status, "rejected");
     let reason = reason.unwrap_or_default();
     assert!(
@@ -726,14 +1051,16 @@ async fn a_maker_only_buy_fails_closed_when_the_best_ask_fetch_errors() {
             .fetch_one(&db.pool)
             .await
             .expect("attempts count");
-    assert_eq!(attempts, 0, "no attempt must be persisted when best-ask fetch fails");
+    assert_eq!(
+        attempts, 0,
+        "no attempt must be persisted when best-ask fetch fails"
+    );
 }
 
 #[tokio::test]
 async fn best_ask_price_pure_function_returns_the_lowest_displayed_level() {
     // The maker-only branch's price selection depends on
-    // `best_ask_price(asks)`, which is a pure helper living next to
-    // `no_fak_sweep_quote` in orchestrate/mod.rs. This test pins the
+    // `best_ask_price(asks)`. This test pins the
     // helper's contract independently of the rest of the orchestrator
     // -- four cases: multi-level (sorted ascending), empty book,
     // invalid level (zero price), invalid level (zero size).
@@ -755,7 +1082,10 @@ async fn best_ask_price_pure_function_returns_the_lowest_displayed_level() {
 
     // Empty book: caller (orchestrate) treats None as a fail-closed
     // trigger via its own "order book has no asks" error.
-    assert_eq!(best_ask_price(std::iter::empty::<(Decimal, Decimal)>()).ok(), Some(None));
+    assert_eq!(
+        best_ask_price(std::iter::empty::<(Decimal, Decimal)>()).ok(),
+        Some(None)
+    );
 
     // Invalid level: zero price is the only structural error that
     // matters for the maker-only path; the helper refuses rather
@@ -790,8 +1120,7 @@ async fn a_maker_only_buy_on_the_retry_path_also_skips_the_fak_path() {
     // attempt is persisted in `rejected` status. This proves the
     // engine saw a real venue response (no phantom uncertainty) and
     // makes the next call a `prepare_new_attempt` invocation.
-    *venue.submit_result.lock().unwrap() =
-        Err(SubmitError::Rejected("price moved".to_owned()));
+    *venue.submit_result.lock().unwrap() = Err(SubmitError::Rejected("price moved".to_owned()));
     assert_eq!(
         execute_one_intent(
             &db,
@@ -812,23 +1141,20 @@ async fn a_maker_only_buy_on_the_retry_path_also_skips_the_fak_path() {
     // submit-side rejection, not a FAK-prepare failure. Capture the
     // pre-retry value so we can confirm the retry does NOT add a FAK
     // prepare.
-    let prepare_count_before_retry =
-        venue.fak_prepare_count.load(Ordering::SeqCst);
-    let submit_count_before_retry =
-        venue.submit_count.load(Ordering::SeqCst);
+    let prepare_count_before_retry = venue.fak_prepare_count.load(Ordering::SeqCst);
+    let submit_count_before_retry = venue.submit_count.load(Ordering::SeqCst);
 
     // Second pass: this is the retry. make the second attempt
     // succeed so we observe a clean Filled outcome, but the
     // assertion we care about is structural: the retry's attempt 2
     // envelope must be GTD + post_only (maker-only), and prepare_count
     // must not have moved (no FAK prepare on the maker-only path).
-    *venue.submit_result.lock().unwrap() =
-        Ok(OrderReceipt::from_fak_buy_budget(
-            Decimal::new(5, 0),
-            Decimal::new(5, 0),
-            Decimal::new(5, 0),
-        )
-        .unwrap());
+    *venue.submit_result.lock().unwrap() = Ok(OrderReceipt::from_fak_buy_budget(
+        Decimal::new(5, 0),
+        Decimal::new(5, 0),
+        Decimal::new(5, 0),
+    )
+    .unwrap());
     let _retry_outcome = execute_one_intent(
         &db,
         &FixedBalance(Decimal::new(100, 0)),

@@ -84,18 +84,48 @@ async fn explicit_fak_strategy_ignores_legacy_maker_flag_and_keeps_140s_budgeted
         sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.execution_strategy','fak_first_v1','$.maker_only',json('true'),'$.price_tolerance_bps',0,'$.max_order_shares',NULL,'$.max_order_notional','5','$.gtd_duration_seconds',140,'$.selected_buy_tier',json(?)) WHERE id=?")
             .bind(r#"{"tier_index":0,"leader_notional_usdc":"10","sizing":{"mode":"fixed_usdc","amount_usdc":"5"}}"#).bind(id).execute(&db.pool).await.unwrap();
         fallback_pricing_enroll(&db, "100").await;
-        let venue = if fallback { FakeVenue::no_fak_then_fill(Decimal::ZERO) } else { FakeVenue::succeeding(Decimal::from(5)) };
+        let venue = if fallback {
+            FakeVenue::no_fak_then_fill(Decimal::ZERO)
+        } else {
+            FakeVenue::succeeding(Decimal::from(5))
+        };
         *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(51, 2)));
         let before = Utc::now();
-        execute_one_intent(&db, &NoHotPathCollateral, &venue, &venue, &EmptyHistory, id, before).await.unwrap();
+        execute_one_intent(
+            &db,
+            &NoHotPathCollateral,
+            &venue,
+            &venue,
+            &EmptyHistory,
+            id,
+            before,
+        )
+        .await
+        .unwrap();
         let orders = fallback_pricing_orders(&db, id).await;
         assert_eq!(orders.len(), if fallback { 2 } else { 1 });
         assert_eq!(orders[0].order_type, "FAK");
         assert!(!orders[0].post_only);
-        assert_eq!(orders[0].buy_budget_usdc.as_deref().unwrap().parse::<Decimal>().unwrap(), Decimal::from(5));
+        assert_eq!(
+            orders[0]
+                .buy_budget_usdc
+                .as_deref()
+                .unwrap()
+                .parse::<Decimal>()
+                .unwrap(),
+            Decimal::from(5)
+        );
         for order in &orders {
             assert!(order.price.parse::<Decimal>().unwrap() <= Decimal::new(505, 3));
-            assert!(order.buy_budget_usdc.as_deref().unwrap().parse::<Decimal>().unwrap() <= Decimal::from(5));
+            assert!(
+                order
+                    .buy_budget_usdc
+                    .as_deref()
+                    .unwrap()
+                    .parse::<Decimal>()
+                    .unwrap()
+                    <= Decimal::from(5)
+            );
         }
         if fallback {
             assert_eq!(orders[1].order_type, "GTD");

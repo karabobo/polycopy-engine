@@ -92,39 +92,11 @@ pub fn derive_gtd_market_spec(
     })
 }
 
-/// Returns the lowest-displayed ask price from a fresh book, ignoring the
-/// advertised size at that level. The maker-only execution path caps a
-/// post-only GTD BUY at this value (when it is more favorable than the
-/// leader-derived ceiling) so the resting order never crosses an existing
-/// ask on arrival. Unlike `no_fak_sweep_quote`, this helper does NOT
-/// validate against a target share count: the maker-only path is shares-
-/// pinned by `SizeRatio` *or* `max_order_shares`, and the price is the
-/// only thing the live book informs. Empty book returns `Ok(None)` so the
-/// caller (orchestrate) can fail closed with a distinct message rather
-/// than parsing a "no asks" error string.
-pub fn best_ask_price<I>(asks: I) -> Result<Option<Decimal>, String>
-where
-    I: IntoIterator<Item = (Decimal, Decimal)>,
-{
-    let mut levels: Vec<_> = asks.into_iter().collect();
-    levels.sort_by_key(|(price, _)| *price);
-    let Some((price, size)) = levels.into_iter().next() else {
-        return Ok(None);
-    };
-    if price <= Decimal::ZERO || price >= Decimal::ONE || size <= Decimal::ZERO {
-        return Err("fresh order book contains an invalid best ask level".to_owned());
-    }
-    Ok(Some(price))
-}
-
 /// Returns the best valid displayed ask from a fresh book. `target_shares` is
 /// retained as a mandatory positive guard for the fixed-share retry contract;
 /// it must not influence the price ceiling, otherwise a thin book turns a
 /// retry into an unbounded multi-level sweep.
-pub fn no_fak_sweep_quote<I>(
-    asks: I,
-    target_shares: Decimal,
-) -> Result<NoFakSweepQuote, String>
+pub fn no_fak_sweep_quote<I>(asks: I, target_shares: Decimal) -> Result<NoFakSweepQuote, String>
 where
     I: IntoIterator<Item = (Decimal, Decimal)>,
 {
@@ -132,14 +104,9 @@ where
         return Err("fixed-share no-FAK retry has a non-positive target".to_owned());
     }
 
-    let mut levels: Vec<_> = asks.into_iter().collect();
-    levels.sort_by_key(|(price, _)| *price);
-    let Some((price, size)) = levels.into_iter().next() else {
-        return Err("fresh order book has no asks".to_owned());
-    };
-    if price <= Decimal::ZERO || price >= Decimal::ONE || size <= Decimal::ZERO {
-        return Err("fresh order book contains an invalid ask level".to_owned());
-    }
+    let (price, size) = crate::copytrading::book_observation::best_ask_level(asks)
+        .map_err(|()| "fresh order book contains an invalid ask level".to_owned())?
+        .ok_or_else(|| "fresh order book has no asks".to_owned())?;
     Ok(NoFakSweepQuote {
         limit_price: price,
         visible_shares: size,

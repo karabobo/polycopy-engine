@@ -65,27 +65,48 @@ async fn warm(adapter: &IntlClobCopyAdapter, token: &str) {
 
 /// Recognize only the fixed-window series explicitly covered by this warmer.
 fn windows(slug: &str, now: i64) -> Vec<String> {
-    let Some((prefix, timestamp)) = slug.rsplit_once('-') else { return vec![] };
-    if timestamp.parse::<i64>().is_err() { return vec![]; }
-    let period = if prefix.ends_with("-updown-5m") { 300 }
-        else if prefix.ends_with("-updown-15m") { 900 }
-        else { return vec![]; };
+    let Some((prefix, timestamp)) = slug.rsplit_once('-') else {
+        return vec![];
+    };
+    if timestamp.parse::<i64>().is_err() {
+        return vec![];
+    }
+    let period = if prefix.ends_with("-updown-5m") {
+        300
+    } else if prefix.ends_with("-updown-15m") {
+        900
+    } else {
+        return vec![];
+    };
     let start = now.div_euclid(period) * period;
-    (0..3).map(|offset| format!("{prefix}-{}", start + offset * period)).collect()
+    (0..3)
+        .map(|offset| format!("{prefix}-{}", start + offset * period))
+        .collect()
 }
 
-pub fn spawn_window_warmer(pool: SqlitePool, adapter: IntlClobCopyAdapter) -> tokio::task::JoinHandle<()> {
+pub fn spawn_window_warmer(
+    pool: SqlitePool,
+    adapter: IntlClobCopyAdapter,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let http = match reqwest::Client::builder().timeout(TIMEOUT).build() {
             Ok(client) => client,
-            Err(error) => { eprintln!("metadata warmer initialization failed: {error}"); return; }
+            Err(error) => {
+                eprintln!("metadata warmer initialization failed: {error}");
+                return;
+            }
         };
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            match tokio::time::timeout(Duration::from_secs(20), warm_windows(&pool, &adapter, &http)).await {
-                Ok(Ok(())) => {},
+            match tokio::time::timeout(
+                Duration::from_secs(20),
+                warm_windows(&pool, &adapter, &http),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
                 Ok(Err(error)) => eprintln!("metadata window discovery failed: {error}"),
                 Err(_) => eprintln!("metadata window pass timed out"),
             }
@@ -98,10 +119,16 @@ async fn recent_windows(pool: &SqlitePool, now: i64) -> Result<BTreeSet<String>,
     let cutoff = chrono::DateTime::from_timestamp(now - 86400, 0)
         .ok_or_else(|| "invalid warmer cutoff".to_owned())?
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let rows: Vec<String> = sqlx::query_scalar(RECENT_WINDOWS_SQL).bind(cutoff).fetch_all(pool).await.map_err(|e| e.to_string())?;
+    let rows: Vec<String> = sqlx::query_scalar(RECENT_WINDOWS_SQL)
+        .bind(cutoff)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut slugs = BTreeSet::new();
     for raw in rows {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
         let payload = value.get("payload").unwrap_or(&value);
         if let Some(slug) = payload.get("slug").and_then(|v| v.as_str()) {
             slugs.extend(windows(slug, now));
@@ -110,7 +137,11 @@ async fn recent_windows(pool: &SqlitePool, now: i64) -> Result<BTreeSet<String>,
     Ok(slugs)
 }
 
-async fn warm_windows(pool: &SqlitePool, adapter: &IntlClobCopyAdapter, http: &reqwest::Client) -> Result<(), String> {
+async fn warm_windows(
+    pool: &SqlitePool,
+    adapter: &IntlClobCopyAdapter,
+    http: &reqwest::Client,
+) -> Result<(), String> {
     let slugs = recent_windows(pool, chrono::Utc::now().timestamp()).await?;
     // Sequential HTTP requests deliberately bound concurrency to one.
     for slug in slugs.into_iter().take(48) {
@@ -122,33 +153,52 @@ async fn warm_windows(pool: &SqlitePool, adapter: &IntlClobCopyAdapter, http: &r
             }
         };
         for market in markets {
-            if market.get("slug").and_then(|v| v.as_str()) != Some(&slug) { continue; }
+            if market.get("slug").and_then(|v| v.as_str()) != Some(&slug) {
+                continue;
+            }
             warm_discovered_market(adapter, &market).await;
             let tokens = match market.get("clobTokenIds") {
-                Some(serde_json::Value::String(raw)) => serde_json::from_str::<Vec<String>>(raw).unwrap_or_default(),
-                Some(serde_json::Value::Array(values)) => values.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
+                Some(serde_json::Value::String(raw)) => {
+                    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+                }
+                Some(serde_json::Value::Array(values)) => values
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect(),
                 _ => vec![],
             };
-            for token in tokens.into_iter().take(2) { warm(adapter, &token).await; }
+            for token in tokens.into_iter().take(2) {
+                warm(adapter, &token).await;
+            }
         }
     }
     Ok(())
 }
 
-pub(crate) async fn warm_discovered_market(adapter: &IntlClobCopyAdapter, market: &serde_json::Value) {
+pub(crate) async fn warm_discovered_market(
+    adapter: &IntlClobCopyAdapter,
+    market: &serde_json::Value,
+) {
     if let Some(condition) = market.get("conditionId").and_then(|v| v.as_str()) {
         match tokio::time::timeout(TIMEOUT, adapter.cached_market(condition)).await {
-            Ok(Ok(_)) => {},
+            Ok(Ok(_)) => {}
             Ok(Err(error)) => eprintln!("market prefetch failed: {error}"),
             Err(_) => eprintln!("market prefetch timed out"),
         }
     }
 }
 
-async fn discover_market(http: &reqwest::Client, slug: &str) -> Result<Vec<serde_json::Value>, reqwest::Error> {
+async fn discover_market(
+    http: &reqwest::Client,
+    slug: &str,
+) -> Result<Vec<serde_json::Value>, reqwest::Error> {
     http.get("https://gamma-api.polymarket.com/markets")
-        .query(&[("slug", slug)]).send().await?
-        .error_for_status()?.json().await
+        .query(&[("slug", slug)])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await
 }
 
 #[cfg(test)]
@@ -202,8 +252,11 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_uses_enabled_recent_leaders_and_never_writes() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
-            .connect("sqlite::memory:").await.unwrap();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
         sqlx::raw_sql("CREATE TABLE leader_config(id INTEGER, enabled INTEGER);
             CREATE TABLE leader_events(id INTEGER, leader_id INTEGER, occurred_at TEXT);
             CREATE INDEX leader_events_occurred_at ON leader_events(occurred_at);
@@ -215,23 +268,56 @@ mod tests {
             (2,'{\"slug\":\"eth-updown-5m-900\"}'),
             (3,'{\"slug\":\"sol-updown-15m-900\"}');")
             .execute(&pool).await.unwrap();
-        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!("EXPLAIN QUERY PLAN {RECENT_WINDOWS_SQL}"))
-            .bind("1969-12-31T00:20:50.000Z").fetch_all(&pool).await.unwrap();
-        assert!(plan.iter().any(|row| row.3.contains("USING INDEX leader_events_occurred_at (occurred_at>?)")), "{plan:?}");
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(&format!("EXPLAIN QUERY PLAN {RECENT_WINDOWS_SQL}"))
+                .bind("1969-12-31T00:20:50.000Z")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(
+            plan.iter().any(|row| row
+                .3
+                .contains("USING INDEX leader_events_occurred_at (occurred_at>?)")),
+            "{plan:?}"
+        );
         let before: i64 = sqlx::query_scalar("SELECT total_changes()")
-            .fetch_one(&pool).await.unwrap();
-        sqlx::query("PRAGMA query_only = ON").execute(&pool).await.unwrap();
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA query_only = ON")
+            .execute(&pool)
+            .await
+            .unwrap();
         let found = recent_windows(&pool, 1250).await.unwrap();
-        assert_eq!(found, windows("btc-updown-5m-900", 1250).into_iter().collect());
+        assert_eq!(
+            found,
+            windows("btc-updown-5m-900", 1250).into_iter().collect()
+        );
         let after: i64 = sqlx::query_scalar("SELECT total_changes()")
-            .fetch_one(&pool).await.unwrap();
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(before, after);
     }
 
     #[test]
     fn only_recurring_series_produce_current_and_next_two_windows() {
-        assert_eq!(windows("btc-updown-5m-900", 1250), vec!["btc-updown-5m-1200", "btc-updown-5m-1500", "btc-updown-5m-1800"]);
-        assert_eq!(windows("eth-updown-15m-900", 1250), vec!["eth-updown-15m-900", "eth-updown-15m-1800", "eth-updown-15m-2700"]);
+        assert_eq!(
+            windows("btc-updown-5m-900", 1250),
+            vec![
+                "btc-updown-5m-1200",
+                "btc-updown-5m-1500",
+                "btc-updown-5m-1800"
+            ]
+        );
+        assert_eq!(
+            windows("eth-updown-15m-900", 1250),
+            vec![
+                "eth-updown-15m-900",
+                "eth-updown-15m-1800",
+                "eth-updown-15m-2700"
+            ]
+        );
         assert!(windows("unrelated-900", 1250).is_empty());
         assert!(windows("btc-updown-5m-invalid", 1250).is_empty());
     }

@@ -13,6 +13,7 @@ use chrono::{DateTime, Local, TimeZone};
 use rust_decimal::Decimal;
 
 use super::live_config::LivePolicy;
+use crate::copytrading::strategy::ExecutionStrategy;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
@@ -30,7 +31,12 @@ pub struct FieldRow {
     pub effect: Effect,
 }
 
-fn row(name: &'static str, value: impl Into<String>, note: impl Into<String>, effect: Effect) -> FieldRow {
+fn row(
+    name: &'static str,
+    value: impl Into<String>,
+    note: impl Into<String>,
+    effect: Effect,
+) -> FieldRow {
     FieldRow {
         name,
         value: value.into(),
@@ -114,6 +120,13 @@ pub fn sizing_mode(policy: &LivePolicy) -> SizingMode {
     }
 }
 
+fn execution_strategy(policy: &LivePolicy) -> Option<ExecutionStrategy> {
+    policy
+        .execution_strategy
+        .as_deref()
+        .and_then(|value| ExecutionStrategy::parse(value).ok())
+}
+
 /// One sentence describing how this leader's BUYs are sized and placed.
 pub fn strategy_summary(policy: &LivePolicy) -> String {
     let sizing = match sizing_mode(policy) {
@@ -129,14 +142,10 @@ pub fn strategy_summary(policy: &LivePolicy) -> String {
         ),
         SizingMode::Notional => format!("每次最多 {} USDC", policy.max_order_notional),
     };
-    let placement = if policy.execution_strategy.as_deref() == Some("post_only_gtd_v1") {
-        "直接挂单(GTD)"
-    } else if policy.execution_strategy.as_deref() == Some("fak_first_v1") {
-        "先吃单(FAK),吃不到再挂单"
-    } else if policy.maker_only {
-        "只挂 maker 单(不吃单)"
-    } else {
-        "先吃单(FAK),吃不到再挂单"
+    let placement = match execution_strategy(policy) {
+        Some(ExecutionStrategy::PostOnlyGtdV1) => "直接挂单(GTD)",
+        None if policy.maker_only => "只挂 maker 单(不吃单)",
+        Some(ExecutionStrategy::FakFirstV1) | None => "先吃单(FAK),吃不到再挂单",
     };
     format!("{sizing};{placement}")
 }
@@ -167,12 +176,13 @@ pub fn leader_field_rows(policy: &LivePolicy) -> Vec<FieldRow> {
     let mut rows = Vec::new();
     rows.push(row(
         "执行方式",
-        match policy.execution_strategy.as_deref() {
-            Some("fak_first_v1") => "FAK 优先，未成交再挂 GTD",
-            Some("post_only_gtd_v1") => "直接挂单 GTD",
-            _ => "沿用账户设置",
+        match execution_strategy(policy) {
+            Some(ExecutionStrategy::FakFirstV1) => "FAK 优先，未成交再挂 GTD",
+            Some(ExecutionStrategy::PostOnlyGtdV1) => "直接挂单 GTD",
+            None => "沿用账户设置",
         },
-        "明确设置时优先于账户执行方式和只挂 maker 单选项", Active,
+        "明确设置时优先于账户执行方式和只挂 maker 单选项",
+        Active,
     ));
     rows.push(row(
         "首笔金额过滤",
@@ -183,7 +193,18 @@ pub fn leader_field_rows(policy: &LivePolicy) -> Vec<FieldRow> {
         "仅用于买入；按 Leader 在该代币上的第一笔买入判断",
         Active,
     ));
-    rows.push(row("挂单期限", if policy.gtd_expiry_mode.as_deref() == Some("market_close") { "至市场结束".to_owned() } else if let Some(seconds) = policy.gtd_duration_seconds { format!("{seconds} 秒") } else { "固定 200 秒".to_owned() }, "用于新 GTD 订单", Effect::Active));
+    rows.push(row(
+        "挂单期限",
+        if policy.gtd_expiry_mode.as_deref() == Some("market_close") {
+            "至市场结束".to_owned()
+        } else if let Some(seconds) = policy.gtd_duration_seconds {
+            format!("{seconds} 秒")
+        } else {
+            "固定 200 秒".to_owned()
+        },
+        "用于新 GTD 订单",
+        Effect::Active,
+    ));
 
     let tiers = policy.buy_notional_tiers_json.as_deref().map(|raw| {
         serde_json::from_str::<Vec<crate::copytrading::notional_tiers::BuyNotionalTier>>(raw)
@@ -231,17 +252,45 @@ pub fn leader_field_rows(policy: &LivePolicy) -> Vec<FieldRow> {
         Some(ratio) => row(
             "跟单比例",
             percent(ratio),
-            if mode==SizingMode::NotionalTiers {"BUY按金额分档；SELL沿用此比例".to_owned()} else {format!("leader 买 100 份,我们买 {}", (decimal(ratio).unwrap_or_default() * Decimal::ONE_HUNDRED).normalize())},
-            if mode==SizingMode::NotionalTiers {Inactive}else{Active},
+            if mode == SizingMode::NotionalTiers {
+                "BUY按金额分档；SELL沿用此比例".to_owned()
+            } else {
+                format!(
+                    "leader 买 100 份,我们买 {}",
+                    (decimal(ratio).unwrap_or_default() * Decimal::ONE_HUNDRED).normalize()
+                )
+            },
+            if mode == SizingMode::NotionalTiers {
+                Inactive
+            } else {
+                Active
+            },
         ),
-        None => row("跟单比例", "未设置", if mode==SizingMode::NotionalTiers {"BUY比例由各档决定；SELL沿用原退出方式"} else {"不按比例下单"}, Inactive),
+        None => row(
+            "跟单比例",
+            "未设置",
+            if mode == SizingMode::NotionalTiers {
+                "BUY比例由各档决定；SELL沿用原退出方式"
+            } else {
+                "不按比例下单"
+            },
+            Inactive,
+        ),
     });
 
     rows.push(match (&policy.max_order_shares, mode) {
-        (Some(shares), SizingMode::FixedShares) => {
-            row("固定下单份数", format!("{shares} 份"), "每次固定买这么多份", Active)
-        }
-        (Some(shares), SizingMode::NotionalTiers) => row("固定下单份数",format!("{shares} 份"),"买入由金额分档决定",Inactive),
+        (Some(shares), SizingMode::FixedShares) => row(
+            "固定下单份数",
+            format!("{shares} 份"),
+            "每次固定买这么多份",
+            Active,
+        ),
+        (Some(shares), SizingMode::NotionalTiers) => row(
+            "固定下单份数",
+            format!("{shares} 份"),
+            "买入由金额分档决定",
+            Inactive,
+        ),
         (Some(shares), _) => row(
             "固定下单份数",
             format!("{shares} 份"),
@@ -252,7 +301,12 @@ pub fn leader_field_rows(policy: &LivePolicy) -> Vec<FieldRow> {
     });
 
     rows.push(match mode {
-        SizingMode::NotionalTiers => row("单笔上限",format!("{} USDC",policy.max_order_notional),"金额档位仍受此上限约束",Active),
+        SizingMode::NotionalTiers => row(
+            "单笔上限",
+            format!("{} USDC", policy.max_order_notional),
+            "金额档位仍受此上限约束",
+            Active,
+        ),
         SizingMode::Ratio => row(
             "单笔上限",
             format!("{} USDC", policy.max_order_notional),
@@ -281,33 +335,48 @@ pub fn leader_field_rows(policy: &LivePolicy) -> Vec<FieldRow> {
         } else {
             "先按市价吃单,吃不到再挂单"
         },
-        if policy.execution_strategy.is_some() { Inactive } else { Active },
+        if policy.execution_strategy.is_some() {
+            Inactive
+        } else {
+            Active
+        },
     ));
 
-    rows.push(match (&policy.maker_floor_below_leader, policy.maker_floor_mode.as_deref()) {
-        (Some(max), Some("enforce")) => row(
-            "挂单价下限",
-            format!("{}(生效)", decimal(max).map_or_else(|| max.clone(), |m| m.normalize().to_string())),
-            "挂单价比 leader 成交价低超过这个值就不挂,穿价重试也一样",
-            Active,
-        ),
-        (Some(max), _) => row(
-            "挂单价下限",
-            format!("{}(影子:只记录,照常挂单)", decimal(max).map_or_else(|| max.clone(), |m| m.normalize().to_string())),
-            "影子模式不拦单,只在日志和盘口快照里标记本应跳过的单",
-            Inactive,
-        ),
-        (None, _) => row(
-            "挂单价下限",
-            "未设置",
-            if policy.maker_only {
-                "卖一价跌到 leader 价以下时照样挂单"
-            } else {
-                "只对只挂 maker 单的 leader 有意义"
-            },
-            Inactive,
-        ),
-    });
+    rows.push(
+        match (
+            &policy.maker_floor_below_leader,
+            policy.maker_floor_mode.as_deref(),
+        ) {
+            (Some(max), Some("enforce")) => row(
+                "挂单价下限",
+                format!(
+                    "{}(生效)",
+                    decimal(max).map_or_else(|| max.clone(), |m| m.normalize().to_string())
+                ),
+                "挂单价比 leader 成交价低超过这个值就不挂,穿价重试也一样",
+                Active,
+            ),
+            (Some(max), _) => row(
+                "挂单价下限",
+                format!(
+                    "{}(影子:只记录,照常挂单)",
+                    decimal(max).map_or_else(|| max.clone(), |m| m.normalize().to_string())
+                ),
+                "影子模式不拦单,只在日志和盘口快照里标记本应跳过的单",
+                Inactive,
+            ),
+            (None, _) => row(
+                "挂单价下限",
+                "未设置",
+                if policy.maker_only {
+                    "卖一价跌到 leader 价以下时照样挂单"
+                } else {
+                    "只对只挂 maker 单的 leader 有意义"
+                },
+                Inactive,
+            ),
+        },
+    );
 
     rows.push(row(
         "允许同方向连续加仓",
@@ -325,13 +394,21 @@ pub fn leader_field_rows(policy: &LivePolicy) -> Vec<FieldRow> {
         "价格容差(绝对值)",
         abs.normalize().to_string(),
         effective_tolerance_note(policy),
-        if abs > Decimal::ZERO { Active } else { Inactive },
+        if abs > Decimal::ZERO {
+            Active
+        } else {
+            Inactive
+        },
     ));
     rows.push(row(
         "价格容差(比例)",
         format!("{} bps", policy.price_tolerance_bps),
         "1 bps = 0.01%;与绝对值容差取较大者",
-        if policy.price_tolerance_bps > 0 { Active } else { Inactive },
+        if policy.price_tolerance_bps > 0 {
+            Active
+        } else {
+            Inactive
+        },
     ));
 
     rows.push(row(
@@ -350,24 +427,35 @@ pub fn leader_field_rows(policy: &LivePolicy) -> Vec<FieldRow> {
         } else {
             "0 = 不限制;太小的单会在下单前被拒"
         },
-        if min_size > Decimal::ZERO { Active } else { Inactive },
+        if min_size > Decimal::ZERO {
+            Active
+        } else {
+            Inactive
+        },
     ));
 
-    rows.push(match (&policy.rolling_budget_usdc, policy.budget_window_seconds) {
-        (Some(budget), Some(window)) => row(
-            "leader 滚动预算",
-            format!("{budget} USDC / {}", duration_zh(window)),
-            "这段时间内最多花这么多,超出的信号被拒",
-            Active,
-        ),
-        (Some(budget), None) => row(
-            "leader 滚动预算",
-            format!("{budget} USDC"),
-            "窗口沿用账户预算窗口",
-            Active,
-        ),
-        _ => row("leader 滚动预算", "未设置", "只受账户滚动预算限制", Inactive),
-    });
+    rows.push(
+        match (&policy.rolling_budget_usdc, policy.budget_window_seconds) {
+            (Some(budget), Some(window)) => row(
+                "leader 滚动预算",
+                format!("{budget} USDC / {}", duration_zh(window)),
+                "这段时间内最多花这么多,超出的信号被拒",
+                Active,
+            ),
+            (Some(budget), None) => row(
+                "leader 滚动预算",
+                format!("{budget} USDC"),
+                "窗口沿用账户预算窗口",
+                Active,
+            ),
+            _ => row(
+                "leader 滚动预算",
+                "未设置",
+                "只受账户滚动预算限制",
+                Inactive,
+            ),
+        },
+    );
 
     rows.push(row(
         "信号时效",
@@ -390,7 +478,11 @@ pub fn leader_field_rows(policy: &LivePolicy) -> Vec<FieldRow> {
         } else {
             "不做特殊处理"
         },
-        if policy.balance_within_market { Active } else { Inactive },
+        if policy.balance_within_market {
+            Active
+        } else {
+            Inactive
+        },
     ));
 
     rows.push(row(
@@ -489,11 +581,17 @@ mod tests {
     #[test]
     fn tolerance_note_reflects_which_tolerance_applies() {
         let mut policy = ratio_maker();
-        assert_eq!(effective_tolerance_note(&policy), "最多比 leader 成交价高 0.02");
+        assert_eq!(
+            effective_tolerance_note(&policy),
+            "最多比 leader 成交价高 0.02"
+        );
         policy.price_tolerance_bps = 300;
         assert!(effective_tolerance_note(&policy).starts_with("取两者较大"));
         policy.price_tolerance_abs = "0".into();
-        assert_eq!(effective_tolerance_note(&policy), "最多比 leader 成交价高 3%");
+        assert_eq!(
+            effective_tolerance_note(&policy),
+            "最多比 leader 成交价高 3%"
+        );
     }
 
     #[test]
@@ -512,7 +610,10 @@ mod tests {
     fn ledger_times_are_shown_in_the_local_zone() {
         let beijing = chrono::FixedOffset::east_opt(8 * 3_600).unwrap();
         // 21:33 UTC is already the next morning in Beijing.
-        assert_eq!(ledger_time_in("2026-09-28T21:33:52.123Z", &beijing), "09-29 05:33:52");
+        assert_eq!(
+            ledger_time_in("2026-09-28T21:33:52.123Z", &beijing),
+            "09-29 05:33:52"
+        );
         assert_eq!(ledger_time_in("2026-09-25", &beijing), "2026-09-25");
     }
 }

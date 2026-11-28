@@ -34,7 +34,9 @@ pub fn should_skip_wait_by_count(
     consecutive: u32,
 ) -> bool {
     immediate_retry
-        || (consecutive < MAX_IMMEDIATE_ROUNDS && remaining_work > 0 && executed_and_no_longer_queued)
+        || (consecutive < MAX_IMMEDIATE_ROUNDS
+            && remaining_work > 0
+            && executed_and_no_longer_queued)
 }
 
 pub fn polls_due(

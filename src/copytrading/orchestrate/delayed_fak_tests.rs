@@ -8,30 +8,69 @@ async fn delayed_fak_polls_without_resubmission_and_finalizes_once() {
     let intent_id = seed_pending_buy(&db).await;
     let venue = FakeVenue::succeeding(Decimal::new(5, 0));
     *venue.submit_result.lock().unwrap() = Err(SubmitError::Delayed("accepted pending".into()));
-    let first = execute_one_intent(&db, &FixedBalance(Decimal::from(100)), &venue, &venue,
-        &EmptyHistory, intent_id, Utc::now()).await.unwrap();
+    let first = execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::from(100)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        intent_id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
     assert_eq!(first, OrchestrateOutcome::Resting);
     assert_eq!(attempt_status(&db, intent_id).await, "accepted");
     let (polls, hot) = list_runnable_intents_by_phase(&db, 1).await.unwrap();
-    assert_eq!(polls, vec![intent_id]); assert!(!hot.contains(&intent_id));
+    assert_eq!(polls, vec![intent_id]);
+    assert!(!hot.contains(&intent_id));
     let reserved: String = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id=?")
-        .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+        .bind(intent_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
     assert!(reserved.parse::<Decimal>().unwrap() > Decimal::ZERO);
     for result in [Ok(None), Err("temporary lookup failure".into())] {
         *venue.query_receipt_result.lock().unwrap() = Some(result);
-        let fetched = delayed_fak::fetch(&db, &venue, intent_id).await.unwrap().unwrap();
-        assert_eq!(delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(), OrchestrateOutcome::Resting);
+        let fetched = delayed_fak::fetch(&db, &venue, intent_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(),
+            OrchestrateOutcome::Resting
+        );
         assert_eq!(attempt_status(&db, intent_id).await, "accepted");
-        let retained: String = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id=?")
-            .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+        let retained: String =
+            sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id=?")
+                .bind(intent_id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
         assert_eq!(retained, reserved);
     }
-    let receipt = OrderReceipt::from_fak_buy_shares(Decimal::from(5), Decimal::from(5), Decimal::from(2)).unwrap();
+    let receipt =
+        OrderReceipt::from_fak_buy_shares(Decimal::from(5), Decimal::from(5), Decimal::from(2))
+            .unwrap();
     *venue.query_receipt_result.lock().unwrap() = Some(Ok(Some(receipt)));
-    let first = delayed_fak::fetch(&db, &venue, intent_id).await.unwrap().unwrap();
-    let stale = delayed_fak::fetch(&db, &venue, intent_id).await.unwrap().unwrap();
-    assert_eq!(delayed_fak::apply(&db, first, Utc::now()).await.unwrap(), OrchestrateOutcome::Filled { filled_qty: Decimal::from(2) });
-    assert_eq!(delayed_fak::apply(&db, stale, Utc::now()).await.unwrap(), OrchestrateOutcome::NotClaimed);
+    let first = delayed_fak::fetch(&db, &venue, intent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let stale = delayed_fak::fetch(&db, &venue, intent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        delayed_fak::apply(&db, first, Utc::now()).await.unwrap(),
+        OrchestrateOutcome::Filled {
+            filled_qty: Decimal::from(2)
+        }
+    );
+    assert_eq!(
+        delayed_fak::apply(&db, stale, Utc::now()).await.unwrap(),
+        OrchestrateOutcome::NotClaimed
+    );
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
     assert_eq!(venue.prepare_count.load(Ordering::SeqCst), 1);
     assert_eq!(attempt_status(&db, intent_id).await, "finalized");
@@ -40,13 +79,23 @@ async fn delayed_fak_polls_without_resubmission_and_finalizes_once() {
 #[tokio::test]
 async fn delayed_fak_deadline_survives_restart_and_keeps_funds_for_reconciliation() {
     let db = TestDb::new().await;
-    seed_account_and_schedule(&db).await; seed_leader(&db, 1).await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
     let intent_id = seed_pending_buy(&db).await;
     let venue = FakeVenue::succeeding(Decimal::from(5));
     *venue.submit_result.lock().unwrap() = Err(SubmitError::Delayed("pending".into()));
     let now = Utc::now();
-    execute_one_intent(&db, &FixedBalance(Decimal::from(100)), &venue, &venue,
-        &EmptyHistory, intent_id, now).await.unwrap();
+    execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::from(100)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        intent_id,
+        now,
+    )
+    .await
+    .unwrap();
     // A fresh executor sees only the durable accepted attempt, never submits it.
     let restarted = FakeVenue::succeeding(Decimal::from(5));
     let outcome = execute_one_intent(
@@ -68,10 +117,17 @@ async fn delayed_fak_deadline_survives_restart_and_keeps_funds_for_reconciliatio
     assert_eq!(restarted.submit_count.load(Ordering::SeqCst), 0);
     assert_eq!(attempt_status(&db, intent_id).await, "accepted");
     let reserved: String = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id=?")
-        .bind(intent_id).fetch_one(&db.pool).await.unwrap();
+        .bind(intent_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
     assert!(reserved.parse::<Decimal>().unwrap() > Decimal::ZERO);
-    let cases:i64 = sqlx::query_scalar("SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL")
-        .fetch_one(&db.pool).await.unwrap(); assert_eq!(cases, 1);
+    let cases: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(cases, 1);
 }
 
 #[tokio::test]
@@ -152,7 +208,7 @@ async fn delayed_fak_zero_after_signal_expiry_retains_reservation_for_one_gtd() 
             .await
             .unwrap();
     assert!(reserved.unwrap().parse::<Decimal>().unwrap() > Decimal::ZERO);
-    assert!(continuation::scheduled(&db,id).await.unwrap());
+    assert!(continuation::scheduled(&db, id).await.unwrap());
     assert_eq!(attempt_status(&db, id).await, "finalized");
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
     assert_eq!(venue.prepare_count.load(Ordering::SeqCst), 1);

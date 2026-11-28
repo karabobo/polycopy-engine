@@ -136,7 +136,9 @@ pub(super) async fn apply_observed_trade(
             if matches!(&outcome, ProcessOutcome::DatabaseError(error) if is_sqlite_busy(error)) {
                 eprintln!(
                     "DB_BUSY: component=ingest source={} retry={} delay_ms={}",
-                    observation.source, attempt + 1, delay.as_millis()
+                    observation.source,
+                    attempt + 1,
+                    delay.as_millis()
                 );
                 tokio::time::sleep(*delay).await;
                 continue;
@@ -147,7 +149,11 @@ pub(super) async fn apply_observed_trade(
     };
     #[cfg(feature = "execute")]
     if matches!(observation.source, "activity_ws" | "activity_backfill") {
-        if let ProcessOutcome::Ingested { canonical_event_key, .. } = &outcome {
+        if let ProcessOutcome::Ingested {
+            canonical_event_key,
+            ..
+        } = &outcome
+        {
             crate::copytrading::timing::observe_ingested(canonical_event_key, started);
         }
     }
@@ -246,7 +252,9 @@ async fn apply_trade_once(
             Ok(key) => key,
             Err(error) => return ProcessOutcome::DatabaseError(error.to_string()),
         }
-    } else { canonical_event_key };
+    } else {
+        canonical_event_key
+    };
 
     // A WS arrival during an interrupted REST page must not grant its
     // unstaged tail a fresh deadline. This conservative bound applies only
@@ -293,8 +301,18 @@ async fn apply_trade_once(
     }
 
     if matches!(source, "activity_ws" | "activity_backfill") {
-        if let Err(error) = super::groups::record(&mut tx, leader_id, trade,
-            &canonical_event_key, source, source_identifier, raw_payload, received_at).await {
+        if let Err(error) = super::groups::record(
+            &mut tx,
+            leader_id,
+            trade,
+            &canonical_event_key,
+            source,
+            source_identifier,
+            raw_payload,
+            received_at,
+        )
+        .await
+        {
             return ProcessOutcome::DatabaseError(error.to_string());
         }
     }
@@ -503,7 +521,10 @@ mod tests {
 
         assert!(matches!(first, ProcessOutcome::Ingested { .. }));
         assert!(matches!(second, ProcessOutcome::Ingested { .. }));
-        assert_eq!(first, second, "observations share the provisional group credit");
+        assert_eq!(
+            first, second,
+            "observations share the provisional group credit"
+        );
 
         let event_count: i64 =
             sqlx::query("SELECT COUNT(*) FROM leader_events WHERE tx_hash = '0xshared'")
@@ -515,8 +536,15 @@ mod tests {
             event_count, 1,
             "complete group evidence is required for additional rights"
         );
-        let observations:i64=sqlx::query_scalar("SELECT count(*) FROM signal_group_observations").fetch_one(&*db).await.unwrap();
-        assert_eq!(observations,2,"neither distinct-size observation is discarded");
+        let observations: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM signal_group_observations")
+                .fetch_one(&*db)
+                .await
+                .unwrap();
+        assert_eq!(
+            observations, 2,
+            "neither distinct-size observation is discarded"
+        );
     }
 
     #[tokio::test]
@@ -830,9 +858,16 @@ mod tests {
                 .fetch_one(&*db)
                 .await
                 .unwrap();
-        assert_eq!(events, 1, "price alone cannot grant another execution right");
-        let prices:Vec<String>=sqlx::query_scalar("SELECT price FROM signal_group_observations ORDER BY id").fetch_all(&*db).await.unwrap();
-        assert_eq!(prices,vec!["0.51","0.52"]);
+        assert_eq!(
+            events, 1,
+            "price alone cannot grant another execution right"
+        );
+        let prices: Vec<String> =
+            sqlx::query_scalar("SELECT price FROM signal_group_observations ORDER BY id")
+                .fetch_all(&*db)
+                .await
+                .unwrap();
+        assert_eq!(prices, vec!["0.51", "0.52"]);
     }
 
     #[tokio::test]

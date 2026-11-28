@@ -10,8 +10,6 @@ PAIR = re.compile(r"(\w+)=([^\s]+)")
 
 
 def analyze(lines, first, second, first_submit=1, second_submit=1):
-    if first_submit < 1 or second_submit < 1:
-        raise ValueError("submit indices are one-based")
     scopes = {str(first): [], str(second): []}
     for line in lines:
         if "execution_boundary:" not in line:
@@ -20,6 +18,13 @@ def analyze(lines, first, second, first_submit=1, second_submit=1):
         if fields.get("scope") in scopes:
             scopes[fields["scope"]].append(fields)
     a, b = scopes[str(first)], scopes[str(second)]
+    return analyze_scopes(a, b, first_submit, second_submit)
+
+
+def analyze_scopes(a, b, first_submit=1, second_submit=1):
+    """Measure the selected submissions from two ordered lists of boundary records."""
+    if first_submit < 1 or second_submit < 1:
+        raise ValueError("submit indices are one-based")
     epochs = {r.get("process_epoch_ns") for r in a + b}
     if not a or not b or len(epochs) != 1 or None in epochs:
         return {"status": "unavailable", "reason": "missing scopes or mixed processes"}

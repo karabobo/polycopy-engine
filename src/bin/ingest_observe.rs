@@ -35,7 +35,6 @@
 //! afterward -- it needs this run's exact start/stop window to scope its
 //! query and cannot produce a trustworthy report without it.
 
-#[cfg(feature = "ingest")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     use std::{process, sync::Arc, time::Duration};
@@ -203,16 +202,9 @@ async fn main() {
     }
 }
 
-#[cfg(feature = "ingest")]
 fn required(name: &'static str) -> Result<String, String> {
     std::env::var(name)
         .ok()
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| format!("missing {name}"))
-}
-
-#[cfg(not(feature = "ingest"))]
-fn main() {
-    eprintln!("ingest_observe requires the ingest feature");
-    std::process::exit(2);
 }

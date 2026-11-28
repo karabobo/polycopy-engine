@@ -278,7 +278,13 @@ fn decode_entries(values: &[Value]) -> Result<Decoded, DecodeError> {
                     _ => return Err(o.bad("unknown order event", "type")),
                 };
                 let status: Option<String> = o.optional("status")?;
-                let state = if status.as_deref().is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(),"canceled"|"cancelled")) { "cancellation" } else { state };
+                let state = if status.as_deref().is_some_and(|s| {
+                    matches!(s.to_ascii_lowercase().as_str(), "canceled" | "cancelled")
+                }) {
+                    "cancellation"
+                } else {
+                    state
+                };
                 out.push(UserEvent {
                     order_id: o.text("id")?,
                     market: o.required::<B256>("market")?.to_string(),
@@ -381,8 +387,11 @@ fn decode_entries(values: &[Value]) -> Result<Decoded, DecodeError> {
 }
 
 pub trait EventSink: Send + Sync {
-    fn cancellation(&self, order_id: &str, raw: &str)
-        -> impl Future<Output = Result<(), String>> + Send;
+    fn cancellation(
+        &self,
+        order_id: &str,
+        raw: &str,
+    ) -> impl Future<Output = Result<(), String>> + Send;
     fn connected(&self, connected: bool) -> impl Future<Output = Result<(), String>> + Send;
     fn events(&self, events: Vec<UserEvent>) -> impl Future<Output = Result<(), String>> + Send;
 }
@@ -397,10 +406,13 @@ pub(crate) async fn receive_message<S: EventSink>(raw: &str, sink: &S) -> Result
         if item.get("event_type").and_then(Value::as_str) != Some("order") {
             continue;
         }
-        let is_cancel = item.get("type").and_then(Value::as_str)
+        let is_cancel = item
+            .get("type")
+            .and_then(Value::as_str)
             .is_some_and(|s| s.eq_ignore_ascii_case("cancellation"))
-            || item.get("status").and_then(Value::as_str)
-                .is_some_and(|s| s.eq_ignore_ascii_case("canceled") || s.eq_ignore_ascii_case("cancelled"));
+            || item.get("status").and_then(Value::as_str).is_some_and(|s| {
+                s.eq_ignore_ascii_case("canceled") || s.eq_ignore_ascii_case("cancelled")
+            });
         if !is_cancel {
             continue;
         }
@@ -410,7 +422,9 @@ pub(crate) async fn receive_message<S: EventSink>(raw: &str, sink: &S) -> Result
         let object = if value.is_array() {
             let objects = match &originals {
                 Some(objects) => objects,
-                None => originals.insert(serde_json::from_str(raw).map_err(|_| "invalid user batch")?),
+                None => {
+                    originals.insert(serde_json::from_str(raw).map_err(|_| "invalid user batch")?)
+                }
             };
             objects[index].get()
         } else {
@@ -425,7 +439,10 @@ pub(crate) async fn receive_message<S: EventSink>(raw: &str, sink: &S) -> Result
         error.reason
     })?;
     if !decoded.skipped.is_empty() {
-        eprintln!("user_feedback: ignored non order/trade entries: {}", decoded.skipped.join(","));
+        eprintln!(
+            "user_feedback: ignored non order/trade entries: {}",
+            decoded.skipped.join(",")
+        );
     }
     if !decoded.events.is_empty() {
         sink.events(decoded.events).await.map_err(|error| {

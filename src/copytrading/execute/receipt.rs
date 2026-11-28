@@ -53,7 +53,15 @@ pub(crate) async fn finalize_gtd_receipt(
     receipt: &OrderReceipt,
     settlement: &crate::venue::types::GtdSettlement,
 ) -> Result<(), ExecuteError> {
-    finalize_receipt_transaction(pool, intent_id, attempt_id, receipt, Some(settlement), false).await
+    finalize_receipt_transaction(
+        pool,
+        intent_id,
+        attempt_id,
+        receipt,
+        Some(settlement),
+        false,
+    )
+    .await
 }
 
 pub(super) async fn finalize_receipt_transaction(
@@ -142,7 +150,7 @@ pub(crate) async fn finalize_receipt_with_conn(
     attempt_id: i64,
     receipt: &OrderReceipt,
 ) -> Result<(), ExecuteError> {
-    if !crate::copytrading::user_feedback::verify_settled_quantity(
+    if !crate::copytrading::feedback::verify_settled_quantity(
         conn,
         attempt_id,
         receipt.filled_qty(),
@@ -163,9 +171,14 @@ pub(crate) async fn finalize_gtd_receipt_with_conn(
     receipt: &OrderReceipt,
     settlement: &crate::venue::types::GtdSettlement,
 ) -> Result<(), ExecuteError> {
-    if !crate::copytrading::user_feedback::verify_gtd_members(conn, attempt_id, receipt.filled_qty(), settlement)
-        .await
-        .map_err(ExecuteError::Database)?
+    if !crate::copytrading::feedback::verify_gtd_members(
+        conn,
+        attempt_id,
+        receipt.filled_qty(),
+        settlement,
+    )
+    .await
+    .map_err(ExecuteError::Database)?
     {
         return Err(ExecuteError::SettlementPending);
     }
@@ -211,8 +224,11 @@ pub(crate) async fn record_confirmed_receipt(
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
     let (account_id, leader_id, token_id, side, accounted_so_far) = row;
-    crate::copytrading::shared_funding::apply_receipt_with_conn(conn,intent_id,attempt_id,receipt)
-        .await.map_err(ExecuteError::Database)?;
+    crate::copytrading::shared_funding::apply_receipt_with_conn(
+        conn, intent_id, attempt_id, receipt,
+    )
+    .await
+    .map_err(ExecuteError::Database)?;
     let side = Side::from_str(&side).ok_or(ExecuteError::InvalidSide)?;
     let accounted_so_far: Decimal = accounted_so_far
         .parse()
@@ -312,13 +328,24 @@ pub(crate) async fn record_confirmed_receipt(
          FROM copy_intents i JOIN order_attempts a ON a.intent_id = i.id WHERE i.id = ? AND a.id = ?"
     ).bind(intent_id).bind(attempt_id).fetch_one(&mut *conn).await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    if let (Some(rate), Some(exponent), "FAK") = (fee_policy.0, fee_policy.1, fee_policy.2.as_str()) {
-        let principal = receipt.executed_principal().ok_or(ExecuteError::InvalidDecimal("FAK receipt actual principal unavailable"))?;
+    if let (Some(rate), Some(exponent), "FAK") = (fee_policy.0, fee_policy.1, fee_policy.2.as_str())
+    {
+        let principal = receipt
+            .executed_principal()
+            .ok_or(ExecuteError::InvalidDecimal(
+                "FAK receipt actual principal unavailable",
+            ))?;
         let fees = crate::venue::fees::TakerFees {
-            rate: rate.parse().map_err(|_| ExecuteError::InvalidDecimal("taker_fee_rate"))?,
-            exponent: exponent.try_into().map_err(|_| ExecuteError::InvalidDecimal("taker_fee_exponent"))?,
+            rate: rate
+                .parse()
+                .map_err(|_| ExecuteError::InvalidDecimal("taker_fee_rate"))?,
+            exponent: exponent
+                .try_into()
+                .map_err(|_| ExecuteError::InvalidDecimal("taker_fee_exponent"))?,
         };
-        let fee = if receipt.filled_qty() == Decimal::ZERO { Decimal::ZERO } else {
+        let fee = if receipt.filled_qty() == Decimal::ZERO {
+            Decimal::ZERO
+        } else {
             fees.fee(receipt.filled_qty(), principal / receipt.filled_qty())
                 .map_err(ExecuteError::InvalidDecimal)?
         };

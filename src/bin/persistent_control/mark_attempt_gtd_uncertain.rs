@@ -47,9 +47,7 @@ pub async fn run(pool: &SqlitePool) -> Result<(), polycopy_engine::copytrading::
         })?
         .parse()
         .map_err(|_| {
-            polycopy_engine::copytrading::PersistentError::Config(
-                "invalid attempt id".to_owned(),
-            )
+            polycopy_engine::copytrading::PersistentError::Config("invalid attempt id".to_owned())
         })?;
     // Account-bound lookup: refuse if the attempt either
     // does not exist or belongs to a different account.
@@ -69,9 +67,7 @@ pub async fn run(pool: &SqlitePool) -> Result<(), polycopy_engine::copytrading::
     .bind(account_id)
     .fetch_optional(pool)
     .await
-    .map_err(|error| {
-        polycopy_engine::copytrading::PersistentError::Database(error.to_string())
-    })?;
+    .map_err(|error| polycopy_engine::copytrading::PersistentError::Database(error.to_string()))?;
     let (intent_id, attempt_status, order_type) = lookup.ok_or_else(|| {
         polycopy_engine::copytrading::PersistentError::Config(format!(
             "attempt {attempt_id} not found for account {account_id} \
@@ -79,31 +75,32 @@ pub async fn run(pool: &SqlitePool) -> Result<(), polycopy_engine::copytrading::
         ))
     })?;
     if order_type != "GTD" {
-        return Err(polycopy_engine::copytrading::PersistentError::Config(format!(
-            "mark-attempt-gtd-uncertain only applies to GTD attempts; \
+        return Err(polycopy_engine::copytrading::PersistentError::Config(
+            format!(
+                "mark-attempt-gtd-uncertain only applies to GTD attempts; \
              attempt {attempt_id} has order_type={order_type:?} \
              (the orchestrator already has recovery machinery for non-GTD `'accepted'` attempts)"
-        )));
+            ),
+        ));
     }
     if attempt_status != "accepted" {
-        return Err(polycopy_engine::copytrading::PersistentError::Config(format!(
+        return Err(polycopy_engine::copytrading::PersistentError::Config(
+            format!(
             "mark-attempt-gtd-uncertain only applies to `'accepted'` GTD attempts; \
              attempt {attempt_id} has status={attempt_status:?} \
              (re-routing through the recovery matrix is the orchestrator's job, not this command's)"
-        )));
+        ),
+        ));
     }
     let detail = "operator manually marked GTD attempt uncertain after \
          poll_resting_gtd's live-order lookup went cold \
          (see docs/poll-resting-gtd-404-permanently-blocks-startup.md)"
         .to_owned();
-    let transitioned =
-        mark_attempt_gtd_lookup_failed(pool, intent_id, attempt_id, &detail)
-            .await
-            .map_err(|error| {
-                polycopy_engine::copytrading::PersistentError::Database(
-                    error.to_string(),
-                )
-            })?;
+    let transitioned = mark_attempt_gtd_lookup_failed(pool, intent_id, attempt_id, &detail)
+        .await
+        .map_err(|error| {
+            polycopy_engine::copytrading::PersistentError::Database(error.to_string())
+        })?;
     if !transitioned {
         return Err(polycopy_engine::copytrading::PersistentError::Config(
             "mark-attempt-gtd-uncertain: attempt row was no longer in \

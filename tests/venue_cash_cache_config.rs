@@ -12,7 +12,7 @@
 //! the owner edits, the apply function, the exporter -- so it fails on
 //! behaviour, not on a compiler error, while the field does not exist yet.
 
-#![cfg(all(feature = "execute", feature = "ops_panel"))]
+#![cfg(feature = "ops_panel")]
 
 use std::collections::BTreeMap;
 
@@ -157,8 +157,14 @@ async fn a12_a_valid_block_is_parsed_applied_and_exported_again() {
         value["account"]["venue_cash_cache"]["enabled"], true,
         "exported config: {exported}"
     );
-    assert_eq!(value["account"]["venue_cash_cache"]["refresh_interval_seconds"], 2);
-    assert_eq!(value["account"]["venue_cash_cache"]["max_snapshot_age_seconds"], 10);
+    assert_eq!(
+        value["account"]["venue_cash_cache"]["refresh_interval_seconds"],
+        2
+    );
+    assert_eq!(
+        value["account"]["venue_cash_cache"]["max_snapshot_age_seconds"],
+        10
+    );
 
     // The exported file must apply again without changing anything.
     let reparsed = parse_unified(&exported).expect("the exported file must parse again");
@@ -170,7 +176,10 @@ async fn a12_a_valid_block_is_parsed_applied_and_exported_again() {
     )
     .await
     .expect("re-apply");
-    assert_eq!(summary.account_change, polycopy_engine::copytrading::ChangeKind::Unchanged);
+    assert_eq!(
+        summary.account_change,
+        polycopy_engine::copytrading::ChangeKind::Unchanged
+    );
 }
 
 /// A12: an absent block is the legacy behaviour. An old config file without
@@ -356,12 +365,11 @@ async fn a12_a_chain_enrolled_account_cannot_gain_the_venue_cash_cache() {
         (None, None, None),
         "a refused conflict must not enable the cache"
     );
-    let gate: String = sqlx::query_scalar(
-        "SELECT gate FROM shared_funding_accounts WHERE account_id = 1",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("enrolment");
+    let gate: String =
+        sqlx::query_scalar("SELECT gate FROM shared_funding_accounts WHERE account_id = 1")
+            .fetch_one(&pool)
+            .await
+            .expect("enrolment");
     assert_eq!(
         gate, "ready",
         "the enrolled account must not be migrated or deregistered"
@@ -402,7 +410,10 @@ async fn a12_the_block_does_not_mutate_the_persisted_schedule() {
     .expect("schedule row");
     assert_eq!(version, 1);
     assert_eq!(algorithm, "hash_mod_lane_count");
-    assert_eq!(lanes, 3, "the venue cash cache must not change the lane schedule");
+    assert_eq!(
+        lanes, 3,
+        "the venue cash cache must not change the lane schedule"
+    );
 }
 
 /// A12: the panel preview explains the change, and it explains it as the
@@ -434,7 +445,13 @@ async fn a12_the_panel_preview_explains_the_cache_change() {
     .await
     .expect("apply");
     let after = load_live_config(&pool).await.expect("live config");
-    let changes = describe_changes(&before, &after, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
+    let changes = describe_changes(
+        &before,
+        &after,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
     assert!(
         changes
             .iter()
@@ -442,7 +459,9 @@ async fn a12_the_panel_preview_explains_the_cache_change() {
         "the preview must explain the opt-in: {changes:?}"
     );
     assert!(
-        !changes.iter().any(|change| change.text.contains("没有任何改动")),
+        !changes
+            .iter()
+            .any(|change| change.text.contains("没有任何改动")),
         "the preview must not claim that nothing changed"
     );
 }
@@ -489,10 +508,15 @@ fn trading_config_closed(block: Option<bool>) -> TradingConfig {
 }
 
 async fn apply(pool: &sqlx::SqlitePool, config: &TradingConfig) -> Result<(), String> {
-    apply_trading_config(pool, config, SIGNING_ADDRESS, &ConfigApplyOptions::default())
-        .await
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    apply_trading_config(
+        pool,
+        config,
+        SIGNING_ADDRESS,
+        &ConfigApplyOptions::default(),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| error.to_string())
 }
 
 /// One finished BUY attempt with a recorded, not yet retired spend of
@@ -551,7 +575,9 @@ async fn seed_uncovered_spend(pool: &sqlx::SqlitePool) -> (i64, i64) {
 async fn close_is_refused_while_an_uncovered_spend_is_held() {
     for block in [Some(false), None] {
         let pool = temp_pool("close-held").await;
-        apply(&pool, &trading_config_with_cache(2, 10)).await.expect("enable");
+        apply(&pool, &trading_config_with_cache(2, 10))
+            .await
+            .expect("enable");
         seed_uncovered_spend(&pool).await;
 
         let outcome = apply(&pool, &trading_config_closed(block)).await;
@@ -571,7 +597,9 @@ async fn close_is_refused_while_an_uncovered_spend_is_held() {
 #[tokio::test]
 async fn close_is_allowed_when_nothing_is_held() {
     let pool = temp_pool("close-clear").await;
-    apply(&pool, &trading_config_with_cache(2, 10)).await.expect("enable");
+    apply(&pool, &trading_config_with_cache(2, 10))
+        .await
+        .expect("enable");
     apply(&pool, &trading_config_closed(Some(false)))
         .await
         .expect("closing with nothing held must succeed");
@@ -584,19 +612,31 @@ async fn close_is_allowed_when_nothing_is_held() {
 async fn close_is_allowed_once_the_spend_is_confirmed_and_retired() {
     use polycopy_engine::copytrading::venue_cash_cache;
     let pool = temp_pool("close-retired").await;
-    apply(&pool, &trading_config_with_cache(2, 10)).await.expect("enable");
+    apply(&pool, &trading_config_with_cache(2, 10))
+        .await
+        .expect("enable");
     let (_, attempt_id) = seed_uncovered_spend(&pool).await;
     {
         let mut conn = pool.acquire().await.expect("connection");
         venue_cash_cache::record_confirmation_with_conn(
-            &mut conn, 1, attempt_id, "20".parse().unwrap(), 1,
+            &mut conn,
+            1,
+            attempt_id,
+            "20".parse().unwrap(),
+            1,
         )
         .await
         .expect("confirm");
     }
-    let request = venue_cash_cache::issue_snapshot_request(&pool, 1).await.expect("issue");
+    let request = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .expect("issue");
     venue_cash_cache::adopt_snapshot(
-        &pool, 1, &request, "100".parse().unwrap(), "100".parse().unwrap(),
+        &pool,
+        1,
+        &request,
+        "100".parse().unwrap(),
+        "100".parse().unwrap(),
         chrono::Utc::now().timestamp_millis(),
     )
     .await
@@ -611,7 +651,9 @@ async fn close_is_allowed_once_the_spend_is_confirmed_and_retired() {
 #[tokio::test]
 async fn close_is_refused_while_a_buy_is_in_flight() {
     let pool = temp_pool("close-inflight").await;
-    apply(&pool, &trading_config_with_cache(2, 10)).await.expect("enable");
+    apply(&pool, &trading_config_with_cache(2, 10))
+        .await
+        .expect("enable");
     let (intent_id, _) = seed_uncovered_spend(&pool).await;
     sqlx::query(
         "UPDATE copy_intents SET status='in_progress', reserved_qty='10', planned_price='0.5', \
@@ -622,9 +664,14 @@ async fn close_is_refused_while_a_buy_is_in_flight() {
     .await
     .expect("in flight");
     // Remove the spend so the reservation is the only hold.
-    sqlx::query("DELETE FROM venue_cash_pending_spends").execute(&pool).await.expect("clear");
+    sqlx::query("DELETE FROM venue_cash_pending_spends")
+        .execute(&pool)
+        .await
+        .expect("clear");
     assert!(
-        apply(&pool, &trading_config_closed(Some(false))).await.is_err(),
+        apply(&pool, &trading_config_closed(Some(false)))
+            .await
+            .is_err(),
         "an in-flight BUY holds money and must block the close"
     );
 }

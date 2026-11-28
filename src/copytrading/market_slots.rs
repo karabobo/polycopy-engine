@@ -326,9 +326,7 @@ async fn entry_unused(
     }
     for attempt in attempts {
         #[cfg(feature = "execute")]
-        if !super::user_feedback::verify_settled_quantity(conn, attempt.id, Decimal::ZERO, true)
-            .await?
-        {
+        if !super::feedback::verify_settled_quantity(conn, attempt.id, Decimal::ZERO, true).await? {
             return Ok(false);
         }
 

@@ -1,4 +1,4 @@
-#![cfg(all(feature = "copy_run", feature = "execute"))]
+#![cfg(feature = "copy_run")]
 mod common;
 use common::{seed_account_and_schedule, seed_intent_in_condition};
 use polycopy_engine::{
@@ -472,7 +472,10 @@ async fn pr43_ws_match_advances_repeated_buy_without_settlement_and_failed_stays
         .fetch_one(&pool)
         .await
         .unwrap();
-        if let EventKind::Trade { state, quantity, .. } = &mut event.event {
+        if let EventKind::Trade {
+            state, quantity, ..
+        } = &mut event.event
+        {
             if identity_conflict {
                 *state = TradeState::Confirmed;
                 *quantity = common::dec("3");
@@ -498,7 +501,11 @@ async fn pr43_ws_match_advances_repeated_buy_without_settlement_and_failed_stays
             Err(ReconcileError::Database(message)) if message.contains("execution evidence requires a wait")
         ));
         if !identity_conflict {
-            assert!(!list_runnable_intents_by_phase(&pool, 1).await.unwrap().1.contains(&b));
+            assert!(!list_runnable_intents_by_phase(&pool, 1)
+                .await
+                .unwrap()
+                .1
+                .contains(&b));
         }
     }
 }

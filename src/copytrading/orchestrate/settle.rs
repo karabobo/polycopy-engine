@@ -16,13 +16,18 @@ where
         LostSubmissionRecoveryOutcome::NeedsReconcile => {
             Ok(OrchestrateOutcome::NeedsReconcile("lost submission"))
         }
-        LostSubmissionRecoveryOutcome::Recovered { order_id, matched_qty } => {
+        LostSubmissionRecoveryOutcome::Recovered {
+            order_id,
+            matched_qty,
+        } => {
             if attempt.envelope.order_type == "FAK" && attempt.envelope.side == "SELL" {
                 // The adapter's GTD settlement marker does not describe a FAK.
                 // Use the exact signed envelope's confirmed trade receipt.
                 match execution.query_delayed_fak(&attempt.envelope).await {
-                    Ok(Some(receipt)) if receipt.filled_qty() >= matched_qty
-                        && receipt.remaining_qty() == Decimal::ZERO => {
+                    Ok(Some(receipt))
+                        if receipt.filled_qty() >= matched_qty
+                            && receipt.remaining_qty() == Decimal::ZERO =>
+                    {
                         match finalize_receipt(pool, intent_id, attempt.id, &receipt).await {
                             Ok(()) => {
                                 return Ok(OrchestrateOutcome::Filled {
@@ -109,7 +114,9 @@ where
                         "recovered order receipt conflicts with durable execution evidence",
                     )
                     .await?;
-                    return Ok(OrchestrateOutcome::NeedsReconcile("recovered settlement unresolved"));
+                    return Ok(OrchestrateOutcome::NeedsReconcile(
+                        "recovered settlement unresolved",
+                    ));
                 }
                 result => result?,
             }
@@ -181,8 +188,7 @@ pub(super) fn receipt_from_terminal_order_state(
             state.status, state.order_id.0
         ));
     }
-    if state.order_id.0 != envelope.expected_taker_order_id
-        || !state.gtd_settlement.is_confirmed()
+    if state.order_id.0 != envelope.expected_taker_order_id || !state.gtd_settlement.is_confirmed()
     {
         return Err("order recovery lacks exact-order confirmed settlement".into());
     }
@@ -193,7 +199,10 @@ pub(super) fn receipt_from_terminal_order_state(
         ));
     }
     if envelope.order_type == "GTD" {
-        let requested = envelope.size.parse::<Decimal>().map_err(|_| "invalid GTD size")?;
+        let requested = envelope
+            .size
+            .parse::<Decimal>()
+            .map_err(|_| "invalid GTD size")?;
         // An order's matched shares are not its USDC principal. Leave the
         // entire funding obligation for independent cash reconciliation.
         return OrderReceipt::from_expired_gtd_shares(requested, state.size_matched)
@@ -204,7 +213,7 @@ pub(super) fn receipt_from_terminal_order_state(
     if envelope.order_type == "FAK" && envelope.side == "BUY" {
         return Err("strict BUY order lookup lacks actual USDC principal".to_owned());
     }
-    receipt_from_submitted_envelope(envelope, state.size_matched, state.size_matched)
+    envelope.matched_receipt(state.size_matched, state.size_matched)
 }
 
 pub(super) fn is_terminal_filled_order_status(status: &str) -> bool {
@@ -246,7 +255,10 @@ pub(crate) const GTD_ISOLATION_DETAIL: &str =
 
 /// Closes this attempt's isolation case once venue terminal evidence has been
 /// applied (the attempt is no longer accepted).
-pub(in crate::copytrading) async fn resolve_isolation(pool: &SqlitePool, attempt: i64) -> Result<(), OrchestrateError> {
+pub(in crate::copytrading) async fn resolve_isolation(
+    pool: &SqlitePool,
+    attempt: i64,
+) -> Result<(), OrchestrateError> {
     sqlx::query(
         "UPDATE reconciliation_cases SET resolved_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'), \
          resolution='venue terminal evidence applied' \
@@ -354,7 +366,9 @@ pub(super) async fn mark_attempt_accepted(
         pool,
         intent_id,
         attempt_id,
-        crate::copytrading::feedback::Feedback::state(crate::copytrading::feedback::ExecutionState::Accepted),
+        crate::copytrading::feedback::Feedback::state(
+            crate::copytrading::feedback::ExecutionState::Accepted,
+        ),
     )
     .await
 }
@@ -379,9 +393,11 @@ pub(super) async fn accept_feedback(
             ReconcileError::InvalidAttemptTransition,
         ));
     }
-    crate::copytrading::feedback::record_with_conn(&mut tx, intent_id, attempt_id, "submit", feedback)
-        .await
-        .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?;
+    crate::copytrading::feedback::record_with_conn(
+        &mut tx, intent_id, attempt_id, "submit", feedback,
+    )
+    .await
+    .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?;
     let committing = std::time::Instant::now();
     tx.commit()
         .await

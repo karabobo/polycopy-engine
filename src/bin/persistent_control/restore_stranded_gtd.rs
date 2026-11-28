@@ -21,8 +21,10 @@ pub async fn run(pool: &SqlitePool) -> Result<(), polycopy_engine::copytrading::
             );
         }
     } else {
-        let usage = || polycopy_engine::copytrading::PersistentError::Config(
-            "usage: persistent_control restore-stranded-gtd [<intent-id> --reason <text> [--apply]]".to_owned());
+        let usage = || {
+            polycopy_engine::copytrading::PersistentError::Config(
+            "usage: persistent_control restore-stranded-gtd [<intent-id> --reason <text> [--apply]]".to_owned())
+        };
         let intent_id = args[0].parse::<i64>().map_err(|_| usage())?;
         let mut reason = Vec::new();
         let mut apply = false;
@@ -42,8 +44,9 @@ pub async fn run(pool: &SqlitePool) -> Result<(), polycopy_engine::copytrading::
         }
         let found = find_stranded_gtd_intents(pool, account_id).await?;
         let Some(s) = found.into_iter().find(|s| s.intent_id == intent_id) else {
-            return Err(polycopy_engine::copytrading::PersistentError::Config(format!(
-                "intent {intent_id} does not have the stranded GTD shape; nothing changed")));
+            return Err(polycopy_engine::copytrading::PersistentError::Config(
+                format!("intent {intent_id} does not have the stranded GTD shape; nothing changed"),
+            ));
         };
         if !apply {
             println!(

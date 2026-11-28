@@ -43,7 +43,9 @@ struct Sink {
     connections: std::sync::atomic::AtomicUsize,
 }
 impl EventSink for Sink {
-    async fn cancellation(&self, _: &str, _: &str) -> Result<(), String> { Ok(()) }
+    async fn cancellation(&self, _: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
     async fn connected(&self, _: bool) -> Result<(), String> {
         self.connections
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

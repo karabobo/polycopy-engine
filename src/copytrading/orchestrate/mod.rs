@@ -8,25 +8,27 @@ pub use delayed_fak::{resolve_isolated_fak, IsolatedFakResolution};
 mod gtd_eligibility;
 pub(crate) mod post_only_repricing;
 
-mod market_spec;
-mod scheduling;
-mod gtd_poll;
-mod maker_only;
 mod execute_flow;
 mod fallback;
-mod submit;
+mod gtd_poll;
+mod maker_only;
+mod market_spec;
+mod scheduling;
 mod settle;
+mod submit;
 mod venue_factory;
-pub use market_spec::*;
-pub use scheduling::*;
-pub use gtd_poll::*;
-use maker_only::*;
+pub use crate::copytrading::book_observation::best_ask_price;
 pub use execute_flow::*;
 pub use fallback::*;
-use submit::*;
+pub use gtd_poll::*;
+use maker_only::*;
+pub use market_spec::*;
+pub use scheduling::*;
 pub(crate) use settle::*;
+use submit::*;
 
 use crate::copytrading::book_observation::{observe_book, BookObservation};
+use crate::copytrading::gate::submission_admitted;
 use chrono::{DateTime, Utc};
 use std::{collections::HashSet, future::Future, pin::Pin, sync::Arc};
 
@@ -58,7 +60,6 @@ use crate::{
     },
     venue::{
         intl_clob::{StrictAccountBalanceReader, StrictTradeHistoryReader},
-        intl_clob_exec::receipt_from_submitted_envelope,
         OrderReceipt,
     },
 };
@@ -116,7 +117,8 @@ pub trait EnvelopeFactory {
     }
 
     fn market_spec_until_close<'a>(
-        &'a self, _condition_id: &'a str,
+        &'a self,
+        _condition_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<GtdMarketSpec, String>> + Send + 'a>> {
         Box::pin(async { Err("market close lookup unavailable".into()) })
     }
@@ -151,16 +153,24 @@ pub trait EnvelopeFactory {
         Box::pin(async { Err("post-only GTD maker retry is unavailable".to_owned()) })
     }
 
-    fn prepare_post_only_gtd<'a>(&'a self,decision:&'a SizedDecision,expires_at:DateTime<Utc>)
-        -> Pin<Box<dyn Future<Output=Result<PreparedOrderEnvelope,String>>+Send+'a>> {
-        if decision.side==super::execute::Side::Buy {self.prepare_post_only_gtd_buy(decision,expires_at)}
-        else {Box::pin(async {Err("post-only SELL construction unavailable".into())})}
+    fn prepare_post_only_gtd<'a>(
+        &'a self,
+        decision: &'a SizedDecision,
+        expires_at: DateTime<Utc>,
+    ) -> Pin<Box<dyn Future<Output = Result<PreparedOrderEnvelope, String>> + Send + 'a>> {
+        if decision.side == super::execute::Side::Buy {
+            self.prepare_post_only_gtd_buy(decision, expires_at)
+        } else {
+            Box::pin(async { Err("post-only SELL construction unavailable".into()) })
+        }
     }
 }
 
 pub trait SubmitAttemptMarker {
     /// Unknown marker implementations do not authorize cancellation writes.
-    fn allows_repricing(&self) -> bool { false }
+    fn allows_repricing(&self) -> bool {
+        false
+    }
 
     fn mark_submitting<'a>(
         &'a self,
@@ -184,7 +194,7 @@ pub struct StandardSubmitAttemptMarker {
 
 impl SubmitAttemptMarker for StandardSubmitAttemptMarker {
     fn allows_repricing(&self) -> bool {
-        self.gate.as_ref().is_none_or(|gate| gate.admission_is_open())
+        submission_admitted(self.gate.as_deref())
     }
 
     fn mark_submitting<'a>(
@@ -195,17 +205,22 @@ impl SubmitAttemptMarker for StandardSubmitAttemptMarker {
         now: DateTime<Utc>,
     ) -> Pin<Box<dyn Future<Output = Result<(), OrchestrateError>> + Send + 'a>> {
         Box::pin(async move {
-            if self.gate.as_ref().is_some_and(|gate| !gate.admission_is_open()) {
+            if !submission_admitted(self.gate.as_deref()) {
                 return Err(OrchestrateError::Persistent(
                     crate::copytrading::persistent::PersistentError::AdmissionClosed,
                 ));
             }
             mark_attempt_submitting(pool, intent_id, attempt_id, now)
                 .await
-                .map_err(|error|match error {
-                    ReconcileError::Database(ref message) if message==super::shared_funding::ADMISSION_CLOSED =>
-                        OrchestrateError::Persistent(crate::copytrading::persistent::PersistentError::AdmissionClosed),
-                    _=>OrchestrateError::Reconcile(error),
+                .map_err(|error| match error {
+                    ReconcileError::Database(ref message)
+                        if message == super::shared_funding::ADMISSION_CLOSED =>
+                    {
+                        OrchestrateError::Persistent(
+                            crate::copytrading::persistent::PersistentError::AdmissionClosed,
+                        )
+                    }
+                    _ => OrchestrateError::Reconcile(error),
                 })
         })
     }
@@ -213,13 +228,18 @@ impl SubmitAttemptMarker for StandardSubmitAttemptMarker {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrchestrateOutcome {
-    Filled { filled_qty: Decimal },
+    Filled {
+        filled_qty: Decimal,
+    },
     /// A GTD or delayed FAK is accepted and awaits terminal evidence. Its
     /// reservation stays active; the next runner tick polls the exact order.
     Resting,
     /// The live-order read failed while the GTD is within its expiry margin.
     /// No order state or reservation changed; retry the read on the next tick.
-    GtdLookupRetry { detail: String, remaining: chrono::Duration },
+    GtdLookupRetry {
+        detail: String,
+        remaining: chrono::Duration,
+    },
     Uncertain,
     NeedsReconcile(&'static str),
     Expired,
@@ -235,9 +255,12 @@ pub enum OrchestrateOutcome {
 /// Retryable GTD lookup failures leave new work eligible; unknown venue truth
 /// requiring reconciliation stops the tick before any further submission.
 pub fn gtd_poll_requires_fuse(outcome: &OrchestrateOutcome) -> bool {
-    matches!(outcome, OrchestrateOutcome::Uncertain
-        | OrchestrateOutcome::NeedsReconcile(_)
-        | OrchestrateOutcome::Blocked(_))
+    matches!(
+        outcome,
+        OrchestrateOutcome::Uncertain
+            | OrchestrateOutcome::NeedsReconcile(_)
+            | OrchestrateOutcome::Blocked(_)
+    )
 }
 
 #[derive(Debug)]

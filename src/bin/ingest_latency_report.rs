@@ -23,15 +23,14 @@
 //! running without a usable window, which this binary still does (for
 //! debugging) but always flags as untrustworthy.
 
-#[cfg(feature = "ingest")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     use std::{fs, process};
 
     use polycopy_engine::copytrading::{
         ingest::{
-            build_connection_health_report, build_ws_pool_report, build_report, parse_observe_window,
-            query_observation_rows,
+            build_connection_health_report, build_report, build_ws_pool_report,
+            parse_observe_window, query_observation_rows,
         },
         open_read_only,
     };
@@ -202,10 +201,4 @@ async fn main() {
             process::exit(3);
         }
     }
-}
-
-#[cfg(not(feature = "ingest"))]
-fn main() {
-    eprintln!("ingest_latency_report requires the ingest feature");
-    std::process::exit(2);
 }

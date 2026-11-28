@@ -12,18 +12,21 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     str::FromStr,
 };
-#[cfg(test)]
-#[path = "funding_evidence_tests.rs"]
-mod protocol_tests;
-mod rpc;
-mod history;
 mod cash_audit;
 mod cutover;
 mod cutover_allocation;
 mod cutover_proof;
-pub use cutover_allocation::{allocate_cutover_cash, CutoverOrder, CutoverTreatment, CutoverCashAllocation, CutoverOrderAllocation};
-pub use cutover::{CashOrderObservation, CashOrderReader, VerifiedClosedOrderCash};
+mod history;
+#[cfg(test)]
+#[path = "funding_evidence_tests.rs"]
+mod protocol_tests;
+mod rpc;
 pub use cash_audit::{CashHistoryAudit, CashOrderAudit};
+pub use cutover::{CashOrderObservation, CashOrderReader, VerifiedClosedOrderCash};
+pub use cutover_allocation::{
+    allocate_cutover_cash, CutoverCashAllocation, CutoverOrder, CutoverOrderAllocation,
+    CutoverTreatment,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FundingBinding {
@@ -35,6 +38,19 @@ pub struct FundingBinding {
     /// Initial complete audit lower bound; never inferred from empty history.
     pub history_start_block: u64,
 }
+
+impl FundingBinding {
+    fn validate_history_boundary(&self) -> Result<(), String> {
+        if self.chain_id != 137 || self.history_start_block == 0 {
+            return Err("unsupported chain or missing audit boundary".into());
+        }
+        for address in [&self.signer, &self.holder, &self.collateral] {
+            address_topic(address)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Anchor {
     pub number: u64,
@@ -132,10 +148,13 @@ impl VerifiedHealth {
     }
 }
 impl VerifiedReconciliation {
-    pub fn cash_members(&self) -> Option<&[CashCutoverMember]> { self.cash_members.as_deref() }
+    pub fn cash_members(&self) -> Option<&[CashCutoverMember]> {
+        self.cash_members.as_deref()
+    }
     #[cfg(test)]
     pub(crate) fn fixture_cutover(mut self, members: Vec<CashCutoverMember>) -> Self {
-        self.cash_members = Some(members); self
+        self.cash_members = Some(members);
+        self
     }
     pub fn request(&self) -> &ReconciliationRequest {
         &self.request
@@ -634,6 +653,10 @@ pub struct CashCheckpoint {
 #[async_trait::async_trait]
 pub trait FundingProgress: Send + Sync {
     async fn load(&self, request: &ReconciliationRequest) -> Result<Vec<CashCheckpoint>, String>;
-    async fn save(&self, request: &ReconciliationRequest, checkpoint: &CashCheckpoint) -> Result<(),String>;
-    async fn invalidate(&self, request: &ReconciliationRequest, from: u64) -> Result<(),String>;
+    async fn save(
+        &self,
+        request: &ReconciliationRequest,
+        checkpoint: &CashCheckpoint,
+    ) -> Result<(), String>;
+    async fn invalidate(&self, request: &ReconciliationRequest, from: u64) -> Result<(), String>;
 }

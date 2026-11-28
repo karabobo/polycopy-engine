@@ -51,18 +51,17 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use rust_decimal::Decimal;
 use sqlx::{SqliteConnection, SqlitePool};
 
-/// Process startup and paused-fuse cache warmup.
-#[cfg(all(feature = "execute", feature = "intl_clob"))]
-#[path = "venue_cash_cache/startup.rs"]
-pub mod startup;
+/// Compatibility path for process startup and paused-fuse cache warmup.
+#[cfg(feature = "execute")]
+pub use super::persistent::cash_startup as startup;
 
 /// The bounded background worker and the authenticated exact-trade
 /// confirmation.
-#[cfg(all(feature = "execute", feature = "intl_clob"))]
+#[cfg(feature = "execute")]
 #[path = "venue_cash_cache/worker.rs"]
 pub mod worker;
 
-#[cfg(all(feature = "execute", feature = "intl_clob"))]
+#[cfg(feature = "execute")]
 pub use worker::request_refresh;
 
 /// Default background refresh cadence when the mode is enabled without an
@@ -243,7 +242,9 @@ impl CacheNotReady {
         match self {
             CacheNotReady::Cold => "venue cash cache has no observation yet",
             CacheNotReady::Stale => "venue cash cache observation is stale",
-            CacheNotReady::ProcessChanged => "venue cash cache observation belongs to another process",
+            CacheNotReady::ProcessChanged => {
+                "venue cash cache observation belongs to another process"
+            }
         }
     }
 }
@@ -265,12 +266,13 @@ pub async fn issue_snapshot_request(
     account_id: i64,
 ) -> Result<SnapshotRequest, String> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
-    let row: Option<(i64, i64)> =
-        sqlx::query_as("SELECT last_issued_seq, last_applied_seq FROM venue_cash_cache_state WHERE account_id=?")
-            .bind(account_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db)?;
+    let row: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT last_issued_seq, last_applied_seq FROM venue_cash_cache_state WHERE account_id=?",
+    )
+    .bind(account_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?;
     let (last_issued, last_applied) = row.unwrap_or((0, 0));
     let seq = next_sequence(last_issued.max(last_applied));
     let issued_at_ms = chrono::Utc::now().timestamp_millis();
@@ -401,7 +403,9 @@ pub async fn adopt_snapshot(
         retired += delta;
     }
     tx.commit().await.map_err(db)?;
-    Ok(Adoption::Applied { retired_usdc: retired })
+    Ok(Adoption::Applied {
+        retired_usdc: retired,
+    })
 }
 
 /// Records that the background worker failed to refresh or confirm.
@@ -495,10 +499,19 @@ pub async fn admission_with_conn(
 /// Recheck a prepared BUY inside the submit-marker transaction. Existing
 /// accepted/uncertain orders keep their query-only recovery paths.
 #[cfg(feature = "execute")]
-pub async fn ensure_submit_with_conn(conn: &mut SqliteConnection, intent_id: i64) -> Result<(), String> {
-    let (account, side): (i64, String) = sqlx::query_as("SELECT account_id,side FROM copy_intents WHERE id=?")
-        .bind(intent_id).fetch_one(&mut *conn).await.map_err(db)?;
-    if side != "BUY" { return Ok(()); }
+pub async fn ensure_submit_with_conn(
+    conn: &mut SqliteConnection,
+    intent_id: i64,
+) -> Result<(), String> {
+    let (account, side): (i64, String) =
+        sqlx::query_as("SELECT account_id,side FROM copy_intents WHERE id=?")
+            .bind(intent_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db)?;
+    if side != "BUY" {
+        return Ok(());
+    }
     match admission_with_conn(conn, account, None, chrono::Utc::now().timestamp_millis()).await? {
         None => Ok(()),
         Some(CacheAdmission::Ready(view)) if view.snapshot_min >= view.held => Ok(()),
@@ -574,8 +587,13 @@ async fn held_amount_with_conn(
             None => reserved_qty * price,
         };
         let fee = parse_decimal(planned_fee.as_deref().unwrap_or("0"))?;
-        let reservation = notional.checked_add(fee).ok_or("venue cash reservation overflow")?;
-        let spend = spend_by_intent.get(intent_id).copied().unwrap_or(Decimal::ZERO);
+        let reservation = notional
+            .checked_add(fee)
+            .ok_or("venue cash reservation overflow")?;
+        let spend = spend_by_intent
+            .get(intent_id)
+            .copied()
+            .unwrap_or(Decimal::ZERO);
         total += reservation.max(spend);
         active_intents.insert(*intent_id);
     }
@@ -602,7 +620,11 @@ pub async fn held_before_close_with_conn(
     account_id: i64,
 ) -> Result<Option<Decimal>, String> {
     let held = held_amount_with_conn(conn, account_id, None).await?;
-    Ok(if held > Decimal::ZERO { Some(held) } else { None })
+    Ok(if held > Decimal::ZERO {
+        Some(held)
+    } else {
+        None
+    })
 }
 
 /// Records a new confirmed spending fact for one attempt.
@@ -776,9 +798,8 @@ pub async fn record_bounded_confirmation_with_conn(
     // over-reservation: the venue debited only the confirmed amount, so the
     // booked spend shrinks to it. This applies once, even when the confirmed
     // amount equals an earlier partial confirmation.
-    let release = coverage == QuantityCoverage::Complete
-        && confirmed_cumulative < recorded
-        && spend.2 == 0;
+    let release =
+        coverage == QuantityCoverage::Complete && confirmed_cumulative < recorded && spend.2 == 0;
     if confirmed_cumulative <= confirmed && !release {
         // An older or equal confirmation is a no-op: it never lowers the
         // confirmed amount and never raises the retirement floor.
@@ -918,17 +939,26 @@ pub async fn diagnostics(
     let Some(settings) = settings else {
         return Ok(None);
     };
-    type DiagnosticRow = (String, i64, i64, Option<String>, Option<String>, i64, String, i64, i64);
-    let row: Option<DiagnosticRow> =
-        sqlx::query_as(
-            "SELECT process_session, last_issued_seq, last_applied_seq, observed_balance, \
+    type DiagnosticRow = (
+        String,
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+        i64,
+        String,
+        i64,
+        i64,
+    );
+    let row: Option<DiagnosticRow> = sqlx::query_as(
+        "SELECT process_session, last_issued_seq, last_applied_seq, observed_balance, \
              observed_allowance, observed_issued_at_ms, last_failure_reason, last_failure_at_ms, \
              cutover_at_ms FROM venue_cash_cache_state WHERE account_id = ?",
-        )
-        .bind(account_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(db)?;
+    )
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(db)?;
     let mut conn = pool.acquire().await.map_err(db)?;
     let held = held_amount_with_conn(&mut conn, account_id, None).await?;
     drop(conn);
@@ -954,20 +984,17 @@ pub async fn diagnostics(
             pending_usdc += uncovered;
         }
     }
-    let (session, last_issued_seq, last_applied_seq, balance, allowance, observed_issued_at_ms, failure, failure_at, cutover_at_ms) =
-        row.unwrap_or_else(|| {
-            (
-                String::new(),
-                0,
-                0,
-                None,
-                None,
-                0,
-                String::new(),
-                0,
-                0,
-            )
-        });
+    let (
+        session,
+        last_issued_seq,
+        last_applied_seq,
+        balance,
+        allowance,
+        observed_issued_at_ms,
+        failure,
+        failure_at,
+        cutover_at_ms,
+    ) = row.unwrap_or_else(|| (String::new(), 0, 0, None, None, 0, String::new(), 0, 0));
     let cache_age_ms = if observed_issued_at_ms == 0 {
         -1
     } else {
@@ -982,9 +1009,8 @@ pub async fn diagnostics(
     } else if observed_issued_at_ms + settings.max_age_ms <= now_ms {
         freshness_reason = Some(CacheNotReady::Stale.as_str().to_owned());
     } else {
-        let snapshot_min =
-            parse_decimal(balance.as_deref().unwrap_or("0"))?
-                .min(parse_decimal(allowance.as_deref().unwrap_or("0"))?);
+        let snapshot_min = parse_decimal(balance.as_deref().unwrap_or("0"))?
+            .min(parse_decimal(allowance.as_deref().unwrap_or("0"))?);
         available_usdc = Some((snapshot_min - held).max(Decimal::ZERO));
     }
     Ok(Some(CacheDiagnostics {
@@ -1087,8 +1113,14 @@ pub async fn record_receipt_spend_with_conn(
         Some(principal) => principal,
         None => {
             let price_source = if order_type == "GTD" {
-                Some(signed_price.as_deref().ok_or("GTD receipt requires its signed attempt price")?)
-            } else { planned_price.as_deref() };
+                Some(
+                    signed_price
+                        .as_deref()
+                        .ok_or("GTD receipt requires its signed attempt price")?,
+                )
+            } else {
+                planned_price.as_deref()
+            };
             let price = price_source
                 .map(parse_decimal)
                 .transpose()?
@@ -1099,7 +1131,9 @@ pub async fn record_receipt_spend_with_conn(
     let fee_total = match (fee_rate, fee_exponent) {
         (Some(rate), Some(exponent)) if order_type == "FAK" && principal_total > Decimal::ZERO => {
             let fees = crate::venue::fees::TakerFees {
-                rate: rate.parse().map_err(|_| "invalid taker fee rate".to_owned())?,
+                rate: rate
+                    .parse()
+                    .map_err(|_| "invalid taker fee rate".to_owned())?,
                 exponent: u32::try_from(exponent)
                     .map_err(|_| "invalid taker fee exponent".to_owned())?,
             };
@@ -1116,7 +1150,11 @@ pub async fn record_receipt_spend_with_conn(
     // execution price or a late fee cannot be allocated by the share delta.
     let prior: Option<(String, String)> = sqlx::query_as(
         "SELECT principal, fee FROM venue_cash_receipt_watermarks WHERE attempt_id=?",
-    ).bind(attempt_id).fetch_optional(&mut *conn).await.map_err(db)?;
+    )
+    .bind(attempt_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db)?;
     let (previous_principal, previous_fee) = match prior {
         Some((principal, fee)) => (parse_decimal(&principal)?, parse_decimal(&fee)?),
         // An older partial replay must not establish a smaller legacy cash
@@ -1130,10 +1168,16 @@ pub async fn record_receipt_spend_with_conn(
     };
     let principal_delta = (principal_total - previous_principal).max(Decimal::ZERO);
     let fee_delta = (fee_total - previous_fee).max(Decimal::ZERO);
-    sqlx::query("INSERT INTO venue_cash_receipt_watermarks(attempt_id, principal, fee) VALUES(?,?,?) \
-        ON CONFLICT(attempt_id) DO UPDATE SET principal=excluded.principal, fee=excluded.fee")
-        .bind(attempt_id).bind(previous_principal.max(principal_total).to_string())
-        .bind(previous_fee.max(fee_total).to_string()).execute(&mut *conn).await.map_err(db)?;
+    sqlx::query(
+        "INSERT INTO venue_cash_receipt_watermarks(attempt_id, principal, fee) VALUES(?,?,?) \
+        ON CONFLICT(attempt_id) DO UPDATE SET principal=excluded.principal, fee=excluded.fee",
+    )
+    .bind(attempt_id)
+    .bind(previous_principal.max(principal_total).to_string())
+    .bind(previous_fee.max(fee_total).to_string())
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
     record_spend_with_conn(
         conn,
         account_id,
@@ -1147,7 +1191,9 @@ pub async fn record_receipt_spend_with_conn(
 }
 
 pub(crate) fn parse_decimal(value: &str) -> Result<Decimal, String> {
-    let value: Decimal = value.parse().map_err(|_| "invalid venue cash decimal".to_owned())?;
+    let value: Decimal = value
+        .parse()
+        .map_err(|_| "invalid venue cash decimal".to_owned())?;
     if value < Decimal::ZERO {
         return Err("negative venue cash amount".into());
     }

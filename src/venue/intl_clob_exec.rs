@@ -31,11 +31,11 @@ const CLOB_HOST: &str = "https://clob.polymarket.com";
 // Test-only routing for debug binaries. Release builds never read this override.
 #[cfg(debug_assertions)]
 fn debug_clob_host(raw: &str) -> Result<&str, CopyAdapterError> {
-    let invalid = || CopyAdapterError::ClientInitialization(
-        polymarket_client_sdk_v2::error::Error::validation(
+    let invalid = || {
+        CopyAdapterError::ClientInitialization(polymarket_client_sdk_v2::error::Error::validation(
             "debug CLOB endpoint must be HTTP loopback with an explicit port",
-        ),
-    );
+        ))
+    };
     let url = reqwest::Url::parse(raw).map_err(|_| invalid())?;
     if url.scheme() != "http"
         || !matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
@@ -70,7 +70,17 @@ pub struct IntlClobCopyAdapter {
     signer: PrivateKeySigner,
     funder: Option<Address>,
     signature_type: SignatureType,
-    markets: std::sync::Arc<tokio::sync::Mutex<HashMap<String, (tokio::time::Instant, polymarket_client_sdk_v2::clob::types::response::MarketResponse)>>>,
+    markets: std::sync::Arc<
+        tokio::sync::Mutex<
+            HashMap<
+                String,
+                (
+                    tokio::time::Instant,
+                    polymarket_client_sdk_v2::clob::types::response::MarketResponse,
+                ),
+            >,
+        >,
+    >,
 }
 
 /// Credential identity exposed only to the application's startup binding check.
@@ -105,8 +115,8 @@ impl IntlClobCopyAdapter {
             .map_err(|_| CopyAdapterError::InvalidPrivateKey)?
             .with_chain_id(Some(POLYGON));
 
-        let unauthenticated = Client::new(host, Config::default())
-            .map_err(CopyAdapterError::ClientInitialization)?;
+        let unauthenticated =
+            Client::new(host, Config::default()).map_err(CopyAdapterError::ClientInitialization)?;
         let credentials = match credential_source_from_lookup(&lookup)? {
             CredentialSource::Existing {
                 api_key,
@@ -199,26 +209,41 @@ impl IntlClobCopyAdapter {
     /// (`/markets-by-token` then `/clob-markets`). It is only a hint: a failed
     /// read, or a market that does not list this token, leaves the normal
     /// per-token lookups below to fetch what is still missing.
-    pub async fn warm_token_metadata(&self, token_id: &str, condition_id: Option<&str>) -> Result<(), String> {
-        let token = token_id.parse::<polymarket_client_sdk_v2::types::U256>()
+    pub async fn warm_token_metadata(
+        &self,
+        token_id: &str,
+        condition_id: Option<&str>,
+    ) -> Result<(), String> {
+        let token = token_id
+            .parse::<polymarket_client_sdk_v2::types::U256>()
             .map_err(|error| error.to_string())?;
-        if let Some(condition) = condition_id.filter(|_| self.client.cached_tick_size(token).is_none()) {
+        if let Some(condition) =
+            condition_id.filter(|_| self.client.cached_tick_size(token).is_none())
+        {
             let (_, _) = tokio::join!(
-                crate::venue::telemetry::measure("metadata_market_info", self.client.clob_market_info(condition)),
+                crate::venue::telemetry::measure(
+                    "metadata_market_info",
+                    self.client.clob_market_info(condition)
+                ),
                 crate::venue::telemetry::measure("metadata_version", self.client.version()),
             );
         }
         let (tick, risk, fee, version) = tokio::join!(
             crate::venue::telemetry::measure("metadata_tick", self.client.tick_size(token)),
             crate::venue::telemetry::measure("metadata_neg_risk", self.client.neg_risk(token)),
-            crate::venue::telemetry::measure("metadata_fee_exponent", self.client.fee_exponent(token)),
+            crate::venue::telemetry::measure(
+                "metadata_fee_exponent",
+                self.client.fee_exponent(token)
+            ),
             crate::venue::telemetry::measure("metadata_version", self.client.version()),
         );
         tick.map_err(|error| error.to_string())?;
         risk.map_err(|error| error.to_string())?;
         fee.map_err(|error| error.to_string())?;
         if version.map_err(|error| error.to_string())? == 1 {
-            crate::venue::telemetry::measure("metadata_fee_rate", self.client.fee_rate_bps(token)).await.map_err(|error| error.to_string())?;
+            crate::venue::telemetry::measure("metadata_fee_rate", self.client.fee_rate_bps(token))
+                .await
+                .map_err(|error| error.to_string())?;
         }
         Ok(())
     }
@@ -235,7 +260,10 @@ impl IntlClobCopyAdapter {
     }
 
     /// Cache raw responses only. Expiry of the signed order is derived later.
-    pub async fn cached_market(&self, condition: &str) -> Result<polymarket_client_sdk_v2::clob::types::response::MarketResponse, String> {
+    pub async fn cached_market(
+        &self,
+        condition: &str,
+    ) -> Result<polymarket_client_sdk_v2::clob::types::response::MarketResponse, String> {
         let cache_start = std::time::Instant::now();
         let mut markets = self.markets.lock().await;
         // Recurring markets can report today's midnight as end_date_iso
@@ -243,20 +271,34 @@ impl IntlClobCopyAdapter {
         // derive_gtd_market_spec checks closed/accepting_orders on every use.
         markets.retain(|_, (fetched, _)| fetched.elapsed() < std::time::Duration::from_secs(60));
         if let Some((_, market)) = markets.get(condition) {
-            crate::venue::telemetry::record("gtd_market_cache", cache_start.elapsed(), &[("cache_hit", 1)]);
+            crate::venue::telemetry::record(
+                "gtd_market_cache",
+                cache_start.elapsed(),
+                &[("cache_hit", 1)],
+            );
             return Ok(market.clone());
         }
         // Never hold the cache lock over HTTP: a slow advisory warmer must
         // not serialize unrelated execution lookups behind its request.
         drop(markets);
-        let market = crate::venue::telemetry::measure("gtd_market_fetch", self.client.market(condition)).await.map_err(|error| format!("market end lookup failed: {error}"))?;
+        let market =
+            crate::venue::telemetry::measure("gtd_market_fetch", self.client.market(condition))
+                .await
+                .map_err(|error| format!("market end lookup failed: {error}"))?;
         let mut markets = self.markets.lock().await;
         if markets.len() >= 256 {
-            if let Some(oldest) = markets.iter().min_by_key(|(_, (time, _))| *time).map(|(key, _)| key.clone()) {
+            if let Some(oldest) = markets
+                .iter()
+                .min_by_key(|(_, (time, _))| *time)
+                .map(|(key, _)| key.clone())
+            {
                 markets.remove(&oldest);
             }
         }
-        markets.insert(condition.to_owned(), (tokio::time::Instant::now(), market.clone()));
+        markets.insert(
+            condition.to_owned(),
+            (tokio::time::Instant::now(), market.clone()),
+        );
         Ok(market)
     }
 
@@ -272,7 +314,11 @@ impl IntlClobCopyAdapter {
     /// and the settlement classification the resting-order poll derives from
     /// them, using the same order lookup and unfiltered trade window.
     pub async fn gtd_settlement_diagnostic(&self, order_id: &str) -> Result<Vec<String>, String> {
-        let response = self.client.order(order_id).await.map_err(|error| error.to_string())?;
+        let response = self
+            .client
+            .order(order_id)
+            .await
+            .map_err(|error| error.to_string())?;
         let token = OutcomeTokenId::from_str(&response.asset_id.to_string())
             .map_err(|error| error.to_string())?;
         let after = crate::venue::gtd_settlement::history_after(response.created_at)
@@ -292,14 +338,23 @@ impl IntlClobCopyAdapter {
             format!("window trades={}", trades.len()),
         ];
         for trade in &trades {
-            let own: Vec<_> = trade.maker_orders.iter().filter(|fill| fill.order_id == response.id).collect();
+            let own: Vec<_> = trade
+                .maker_orders
+                .iter()
+                .filter(|fill| fill.order_id == response.id)
+                .collect();
             if own.is_empty() && !response.associate_trades.contains(&trade.trade_id) {
                 continue;
             }
             lines.push(format!(
                 "trade id={} role={:?} status={:?} own_fills={} amounts={:?}",
-                trade.trade_id, trade.role, trade.status, own.len(),
-                own.iter().map(|fill| fill.matched_amount.to_string()).collect::<Vec<_>>()
+                trade.trade_id,
+                trade.role,
+                trade.status,
+                own.len(),
+                own.iter()
+                    .map(|fill| fill.matched_amount.to_string())
+                    .collect::<Vec<_>>()
             ));
         }
         lines.push(format!(
@@ -314,53 +369,16 @@ impl IntlClobCopyAdapter {
     }
 }
 
-/// Builds a FAK receipt from the persisted request size and the venue's
-/// maker/taker amounts. `requested_qty` is always `envelope.size`.
-///
-/// Shares filled:
-/// - BUY: `taking_amount` (Phase 0.5 Result 3)
-/// - SELL: `making_amount` (SDK `order_builder` swaps maker/taker by side)
-///
-/// P2-7: the single strict parse of `envelope.size`. Both the submit-path
-/// receipt builder and the query-first recovery path use this; a malformed
-/// persisted size is always an error, never a silent zero.
-fn parsed_envelope_size(envelope: &PreparedOrderEnvelope) -> Result<Decimal, String> {
-    Decimal::from_str(&envelope.size)
-        .map_err(|_| format!("invalid envelope size: {}", envelope.size))
-}
-
-/// New BUY envelopes carry the maker-side USDC budget separately from the
-/// signed taker/share size. Fall back only for historical envelopes so an
-/// already-submitted attempt remains queryable without rebuilding it.
-fn parsed_buy_budget(envelope: &PreparedOrderEnvelope) -> Result<Decimal, String> {
-    let raw = envelope.buy_budget_usdc.as_deref().unwrap_or(&envelope.size);
-    Decimal::from_str(raw).map_err(|_| format!("invalid BUY budget: {raw}"))
-}
-
+/// Convert the CLOB response's maker/taker units to shares and principal.
 pub fn receipt_from_submitted_envelope(
     envelope: &PreparedOrderEnvelope,
     making_amount: Decimal,
     taking_amount: Decimal,
 ) -> Result<OrderReceipt, String> {
-    match envelope.side.as_str() {
-        "BUY" => {
-            if envelope.buy_shares_exact {
-                let shares = parsed_envelope_size(envelope)?;
-                return OrderReceipt::from_fak_buy_shares(shares, shares, taking_amount)
-                    .and_then(|receipt| receipt.with_executed_principal(making_amount))
-                    .map_err(|error| error.to_string());
-            }
-            let budget = parsed_buy_budget(envelope)?;
-            OrderReceipt::from_fak_buy_budget(budget, budget, taking_amount)
-                .and_then(|receipt| receipt.with_executed_principal(making_amount))
-                .map_err(|error| error.to_string())
-        }
-        "SELL" => {
-            let requested = parsed_envelope_size(envelope)?;
-            OrderReceipt::from_fak_sell_shares(requested, requested, making_amount)
-                .map_err(|error| error.to_string())
-        }
-        other => Err(format!("unsupported envelope side: {other}")),
+    if envelope.side == "BUY" {
+        envelope.matched_receipt(taking_amount, making_amount)
+    } else {
+        envelope.matched_receipt(making_amount, taking_amount)
     }
 }
 
@@ -443,9 +461,14 @@ pub fn classify_sdk_submit_error(error: &polymarket_client_sdk_v2::error::Error)
 #[allow(clippy::manual_async_fn)]
 impl CopyExecution for IntlClobCopyAdapter {
     async fn cancel_order(&self, order_id: &OrderId) -> Result<OrderId, String> {
-        let response = self.client.cancel_order(&order_id.0).await.map_err(|e| e.to_string())?;
+        let response = self
+            .client
+            .cancel_order(&order_id.0)
+            .await
+            .map_err(|e| e.to_string())?;
         if response.canceled.iter().any(|id| id == &order_id.0)
-            && !response.not_canceled.contains_key(&order_id.0) {
+            && !response.not_canceled.contains_key(&order_id.0)
+        {
             Ok(order_id.clone())
         } else {
             Err("venue did not acknowledge cancellation of the exact order".into())
@@ -482,16 +505,27 @@ impl CopyExecution for IntlClobCopyAdapter {
             // Only resting-order polling/recovery reaches this read. The
             // signal-to-submit path and FAK submit response remain unchanged.
             if response.order_type == polymarket_client_sdk_v2::clob::types::OrderType::GTD
-                && matches!(response.status.to_string().to_ascii_lowercase().as_str(),
-                    "matched" | "filled" | "confirmed" | "mined" | "canceled" | "cancelled" | "expired")
+                && matches!(
+                    response.status.to_string().to_ascii_lowercase().as_str(),
+                    "matched"
+                        | "filled"
+                        | "confirmed"
+                        | "mined"
+                        | "canceled"
+                        | "cancelled"
+                        | "expired"
+                )
             {
                 let token = OutcomeTokenId::from_str(&response.asset_id.to_string())
                     .map_err(|error| error.to_string())?;
                 let after = crate::venue::gtd_settlement::history_after(response.created_at)
                     .ok_or("invalid GTD creation time")?;
-                let trades = read.trades_between_unfiltered(&token, after, chrono::Utc::now()).await
+                let trades = read
+                    .trades_between_unfiltered(&token, after, chrono::Utc::now())
+                    .await
                     .map_err(|error| error.to_string())?;
-                gtd_settlement = crate::venue::gtd_settlement::verify_order_trades(&response, &trades);
+                gtd_settlement =
+                    crate::venue::gtd_settlement::verify_order_trades(&response, &trades);
             }
             Ok(VenueOrderState {
                 gtd_settlement,
@@ -517,37 +551,12 @@ impl CopyExecution for IntlClobCopyAdapter {
             let window = TradeHistoryWindow::new(now - chrono::Duration::hours(24), now)
                 .map_err(|error| error.to_string())?;
             match lookup_prepared_fak_in_trade_history(&read, &envelope, window).await {
-                Ok(TradeHistoryLookup::Recovered { filled_qty, maker_notional_usdc, .. }) => {
-                    // P2-7: fail closed on an unparseable envelope.size.
-                    // This used to `unwrap_or(Decimal::ZERO)`, which on the
-                    // query-first recovery path (AGENTS.md-mandatory after
-                    // an uncertain submission) turned a corrupted persisted
-                    // size into a receipt whose requested budget was zero
-                    // while filled_qty came from real venue history -- a
-                    // phantom lot straight into finalize_receipt. The
-                    // strict parse mirrors receipt_from_submitted_envelope,
-                    // and OrderReceipt's FillOnZeroRequest guard now backs
-                    // this up as defense in depth.
-                    let receipt = match envelope.side.as_str() {
-                        "BUY" => {
-                            if envelope.buy_shares_exact {
-                                let shares = parsed_envelope_size(&envelope)?;
-                                OrderReceipt::from_fak_buy_shares(shares, shares, filled_qty)
-                            } else {
-                                let budget = parsed_buy_budget(&envelope)?;
-                                OrderReceipt::from_fak_buy_budget(budget, budget, filled_qty)
-                            }
-                        }
-                        "SELL" => {
-                            let size = parsed_envelope_size(&envelope)?;
-                            OrderReceipt::from_fak_sell_shares(size, size, filled_qty)
-                        }
-                        other => return Err(format!("unsupported envelope side: {other}")),
-                    }
-                    .map_err(|error| error.to_string())?;
-                    let receipt = if envelope.side == "BUY" {
-                        receipt.with_executed_principal(maker_notional_usdc).map_err(|error| error.to_string())?
-                    } else { receipt };
+                Ok(TradeHistoryLookup::Recovered {
+                    filled_qty,
+                    maker_notional_usdc,
+                    ..
+                }) => {
+                    let receipt = envelope.matched_receipt(filled_qty, maker_notional_usdc)?;
                     Ok(Some(receipt))
                 }
                 Ok(TradeHistoryLookup::NotFound) => Ok(None),
@@ -564,13 +573,17 @@ impl CopyExecution for IntlClobCopyAdapter {
         let read = self.read.clone();
         let envelope = envelope.clone();
         async move {
-            let order = client.order(&envelope.expected_taker_order_id).await
+            let order = client
+                .order(&envelope.expected_taker_order_id)
+                .await
                 .map_err(|e| e.to_string())?;
-            let token = OutcomeTokenId::from_str(&envelope.token_id).map_err(|e|e.to_string())?;
+            let token = OutcomeTokenId::from_str(&envelope.token_id).map_err(|e| e.to_string())?;
             let after = crate::venue::gtd_settlement::history_after(order.created_at)
                 .ok_or("invalid delayed FAK creation time")?;
-            let trades = read.trades_between_unfiltered(&token, after, chrono::Utc::now()).await
-                .map_err(|e|e.to_string())?;
+            let trades = read
+                .trades_between_unfiltered(&token, after, chrono::Utc::now())
+                .await
+                .map_err(|e| e.to_string())?;
             super::delayed_fak::settled_receipt(&envelope, &order, &trades)
         }
     }
@@ -679,9 +692,13 @@ impl CopyExecution for IntlClobCopyAdapter {
                 ("typed_decode_us", timing.http.typed_decode),
                 ("resolve_us", timing.resolve),
             ] {
-                if let Some(value) = value { fields.push((name, value.as_micros())); }
+                if let Some(value) = value {
+                    fields.push((name, value.as_micros()));
+                }
             }
-            if let Some(status) = timing.http.status_code { fields.push(("http_status", u128::from(status))); }
+            if let Some(status) = timing.http.status_code {
+                fields.push(("http_status", u128::from(status)));
+            }
             crate::venue::telemetry::record("sdk_submit", sdk_start.elapsed(), &fields);
             let response = match response {
                 Ok(response) => response,
@@ -989,7 +1006,12 @@ mod startup_error_tests {
     use polymarket_client_sdk_v2::error::{Error as SdkError, Method, StatusCode};
 
     fn status(code: StatusCode) -> SdkError {
-        SdkError::status(code, Method::GET, "/auth/derive-api-key".to_owned(), "synthetic")
+        SdkError::status(
+            code,
+            Method::GET,
+            "/auth/derive-api-key".to_owned(),
+            "synthetic",
+        )
     }
 
     // 2026-11-14 06:22 CST (OPS-04): an OS upgrade restarted the engine and
@@ -1011,15 +1033,38 @@ mod startup_error_tests {
 
     #[test]
     fn venue_overload_is_transient_but_rejection_and_local_errors_are_not() {
-        for code in [StatusCode::BAD_GATEWAY, StatusCode::SERVICE_UNAVAILABLE, StatusCode::TOO_MANY_REQUESTS] {
-            assert!(CopyAdapterError::CredentialDerivation(status(code)).is_transient(), "{code}");
-            assert!(CopyAdapterError::ClientInitialization(status(code)).is_transient(), "{code}");
-            assert!(CopyAdapterError::Authentication(status(code)).is_transient(), "{code}");
+        for code in [
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            assert!(
+                CopyAdapterError::CredentialDerivation(status(code)).is_transient(),
+                "{code}"
+            );
+            assert!(
+                CopyAdapterError::ClientInitialization(status(code)).is_transient(),
+                "{code}"
+            );
+            assert!(
+                CopyAdapterError::Authentication(status(code)).is_transient(),
+                "{code}"
+            );
         }
-        for code in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN, StatusCode::BAD_REQUEST] {
-            assert!(!CopyAdapterError::CredentialDerivation(status(code)).is_transient(), "{code}");
+        for code in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::BAD_REQUEST,
+        ] {
+            assert!(
+                !CopyAdapterError::CredentialDerivation(status(code)).is_transient(),
+                "{code}"
+            );
         }
-        assert!(!CopyAdapterError::CredentialDerivation(SdkError::validation("synthetic")).is_transient());
+        assert!(
+            !CopyAdapterError::CredentialDerivation(SdkError::validation("synthetic"))
+                .is_transient()
+        );
         assert!(!CopyAdapterError::MissingPrivateKey.is_transient());
         assert!(!CopyAdapterError::IncompleteL2Credentials.is_transient());
     }
@@ -1047,23 +1092,46 @@ mod tests {
         }
     }
 
-    fn post_response(status: &str, making: &str, taking: &str) -> polymarket_client_sdk_v2::clob::types::response::PostOrderResponse {
+    fn post_response(
+        status: &str,
+        making: &str,
+        taking: &str,
+    ) -> polymarket_client_sdk_v2::clob::types::response::PostOrderResponse {
         serde_json::from_value(serde_json::json!({
             "success": true, "errorMsg": "", "orderID": "0xabc", "status": status,
             "makingAmount": making, "takingAmount": taking, "tradeIDs": [], "transactionsHashes": []
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     #[test]
     fn fak_post_response_keeps_zero_or_delayed_results_uncertain() {
         for status in ["live", "unmatched", "matched", "future-status"] {
             for side in ["BUY", "SELL"] {
-                assert!(matches!(receipt_from_post_response(&envelope(side, "5"), &post_response(status, "0", "0")), Err(SubmitError::Transport(_))), "status={status} side={side}");
+                assert!(
+                    matches!(
+                        receipt_from_post_response(
+                            &envelope(side, "5"),
+                            &post_response(status, "0", "0")
+                        ),
+                        Err(SubmitError::Transport(_))
+                    ),
+                    "status={status} side={side}"
+                );
             }
         }
-        assert!(matches!(receipt_from_post_response(&envelope("BUY", "5"), &post_response("delayed", "1", "2")), Err(SubmitError::Delayed(_))));
+        assert!(matches!(
+            receipt_from_post_response(&envelope("BUY", "5"), &post_response("delayed", "1", "2")),
+            Err(SubmitError::Delayed(_))
+        ));
         for (making, taking) in [("0", "2"), ("1", "0"), ("-1", "2"), ("1", "-2")] {
-            assert!(matches!(receipt_from_post_response(&envelope("BUY", "5"), &post_response("matched", making, taking)), Err(SubmitError::Transport(_))));
+            assert!(matches!(
+                receipt_from_post_response(
+                    &envelope("BUY", "5"),
+                    &post_response("matched", making, taking)
+                ),
+                Err(SubmitError::Transport(_))
+            ));
         }
     }
 
@@ -1073,9 +1141,15 @@ mod tests {
         for id in ["", "another-order"] {
             let mut response = post_response("delayed", "0", "0");
             response.order_id = id.into();
-            assert!(matches!(receipt_from_post_response(&expected, &response), Err(SubmitError::Transport(_))));
+            assert!(matches!(
+                receipt_from_post_response(&expected, &response),
+                Err(SubmitError::Transport(_))
+            ));
         }
-        assert!(matches!(receipt_from_post_response(&expected, &post_response("delayed", "-1", "0")), Err(SubmitError::Transport(_))));
+        assert!(matches!(
+            receipt_from_post_response(&expected, &post_response("delayed", "-1", "0")),
+            Err(SubmitError::Transport(_))
+        ));
     }
 
     #[test]
@@ -1084,7 +1158,10 @@ mod tests {
         e.expected_taker_order_id = "0xabc".into();
         let result = receipt_from_post_response(&e, &post_response("delayed", "0", "0"));
         assert!(!matches!(result, Err(SubmitError::Transport(_))));
-        assert!(result.is_err(), "a pending acknowledgement is not a settled receipt");
+        assert!(
+            result.is_err(),
+            "a pending acknowledgement is not a settled receipt"
+        );
     }
 
     #[test]
@@ -1100,7 +1177,10 @@ mod tests {
         let mut rejected = post_response("unmatched", "0", "0");
         rejected.success = false;
         rejected.error_msg = Some("no orders found to match with FAK order".into());
-        assert!(matches!(receipt_from_post_response(&envelope("BUY", "5"), &rejected), Err(SubmitError::Rejected(_))));
+        assert!(matches!(
+            receipt_from_post_response(&envelope("BUY", "5"), &rejected),
+            Err(SubmitError::Rejected(_))
+        ));
         let mut gtd = envelope("BUY", "5");
         gtd.order_type = "GTD".into();
         assert!(receipt_from_post_response(&gtd, &post_response("live", "0", "0")).is_ok());
@@ -1199,11 +1279,15 @@ mod tests {
         // P2-7 pin: the shared parse must fail closed. The query-first
         // recovery path used to unwrap_or(ZERO) here, which combined with
         // real venue history would have minted a phantom lot.
-        let error = parsed_envelope_size(&envelope("BUY", "not-a-number"))
+        let error = envelope("SELL", "not-a-number")
+            .matched_receipt(RustDecimal::ONE, RustDecimal::ONE)
             .expect_err("a malformed size must fail closed");
         assert_eq!(error, "invalid envelope size: not-a-number");
         assert_eq!(
-            parsed_envelope_size(&envelope("SELL", "5")).expect("valid size"),
+            envelope("SELL", "5")
+                .matched_receipt(RustDecimal::ONE, RustDecimal::ONE)
+                .expect("valid size")
+                .requested_qty(),
             RustDecimal::new(5, 0)
         );
     }
@@ -1293,10 +1377,17 @@ mod debug_endpoint_tests {
         for allowed in ["http://127.0.0.1:12345", "http://[::1]:12345/"] {
             assert!(debug_clob_host(allowed).is_ok());
         }
-        for denied in ["https://example.invalid", "http://example.invalid:12345",
-            "http://127.0.0.1:0", "http://127.0.0.1", "http://127.0.0.1:12345/path",
-            "http://user@127.0.0.1:12345", "http://127.0.0.1:12345/?q=1",
-            "https://127.0.0.1:12345", "http://127.0.0.1:12345/#fragment"] {
+        for denied in [
+            "https://example.invalid",
+            "http://example.invalid:12345",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1",
+            "http://127.0.0.1:12345/path",
+            "http://user@127.0.0.1:12345",
+            "http://127.0.0.1:12345/?q=1",
+            "https://127.0.0.1:12345",
+            "http://127.0.0.1:12345/#fragment",
+        ] {
             assert!(debug_clob_host(denied).is_err(), "accepted {denied}");
         }
     }

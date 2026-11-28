@@ -63,9 +63,10 @@ pub(crate) async fn fetch<E: CopyExecution>(
         .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
         .map(|s| s.with_timezone(&Utc));
     // Authenticated user-channel terminal first: it needs no venue request.
-    if let Some(receipt) = super::super::user_feedback::fak_ws_terminal(pool, attempt.id)
-        .await
-        .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?
+    if let Some(receipt) =
+        super::super::feedback::confirmed_members::fak_ws_terminal(pool, attempt.id)
+            .await
+            .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?
     {
         return Ok(Some(FakFetch {
             intent_id,
@@ -75,9 +76,10 @@ pub(crate) async fn fetch<E: CopyExecution>(
     }
     // EXEC-26: an authenticated CANCELLATION with no trade lets the complete
     // history decide a zero seconds after it, not 30 minutes after submit.
-    let zero_from = super::super::user_feedback::fak_cancellation_zero_from(pool, attempt.id)
-        .await
-        .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?;
+    let zero_from =
+        super::super::feedback::confirmed_members::fak_cancellation_zero_from(pool, attempt.id)
+            .await
+            .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?;
     let observation = match submitted {
         Some(started) if started <= now => tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -288,7 +290,9 @@ where
     let token = crate::venue::intl_clob::OutcomeTokenId::from_str(&envelope.token_id)
         .map_err(|_| "invalid envelope token id")?;
     let after = started
-        - chrono::Duration::seconds(crate::copytrading::reconcile::TRADE_HISTORY_TIMESTAMP_SKEW_SECONDS);
+        - chrono::Duration::seconds(
+            crate::copytrading::reconcile::TRADE_HISTORY_TIMESTAMP_SKEW_SECONDS,
+        );
     let trades = reader
         .trades_between_unfiltered(&token, after, now)
         .await
@@ -337,7 +341,7 @@ where
             None => members.push(member),
         }
     }
-    let receipt = super::super::user_feedback::fak_history_terminal(pool, attempt_id, &members)
+    let receipt = super::super::feedback::confirmed_members::fak_history_terminal(pool, attempt_id, &members)
         .await?
         .ok_or(
             "authenticated confirmed history does not match the durable WS members for this order; refusing",

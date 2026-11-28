@@ -10,22 +10,19 @@
 //! runner and render what it reports. Keeping the loop in the library is what
 //! makes it testable; `tests/concurrent_execution.rs` drives this same code.
 
-#[cfg(feature = "copy_run")]
 mod live {
     use std::{collections::BTreeSet, env, future::Future, pin::Pin, sync::Arc, time::Duration};
 
     use polycopy_engine::{
         copytrading::{
-            ingest::{
-                spawn_supervised_ingest_with_prefetch, AddressResolver, IngestSupervisor,
-            },
             gate::SupervisorGate,
+            ingest::{spawn_supervised_ingest_with_prefetch, AddressResolver, IngestSupervisor},
             runner::{
                 RoundReport, Runner, RunnerError, RunnerEvent, RunnerSettings, RunnerStopHandle,
                 RunnerWakeup,
             },
-            verify_schedule_compatible_with_pending_work, PersistentError, PersistentRuntimeConfig,
-            OwnedPersistentSubmitMarker,
+            verify_schedule_compatible_with_pending_work, OwnedPersistentSubmitMarker,
+            PersistentError, PersistentRuntimeConfig,
         },
         venue::intl_clob_exec::IntlClobCopyAdapter,
         EngineLock, EngineLockError,
@@ -44,7 +41,8 @@ mod live {
 
     /// Funding evidence endpoints. The same two hash-pinned providers serve
     /// the startup activation bridge and the health-renewal loop.
-    fn funding_rpc_from_env() -> Result<Option<Arc<polycopy_engine::venue::gtd_chain_evidence::Rpc>>, RunnerError> {
+    fn funding_rpc_from_env(
+    ) -> Result<Option<Arc<polycopy_engine::venue::gtd_chain_evidence::Rpc>>, RunnerError> {
         let Ok(raw) = env::var("POLYCOPY_FUNDING_RPC_URLS") else {
             return Ok(None);
         };
@@ -71,10 +69,7 @@ mod live {
             self.0.ingestion_finished()
         }
 
-        fn wait_for_work(
-            &self,
-            tick: Duration,
-        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        fn wait_for_work(&self, tick: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
             Box::pin(async move { self.0.wait_for_work(tick).await })
         }
     }
@@ -132,7 +127,10 @@ mod live {
     }
 
     async fn run(stop_slot: StopSlot) -> Result<(), RunnerError> {
-        eprintln!("copy_persistent build commit {}", polycopy_engine::BUILD_GIT_COMMIT);
+        eprintln!(
+            "copy_persistent build commit {}",
+            polycopy_engine::BUILD_GIT_COMMIT
+        );
         let db_path = env::var(DB_PATH_ENV).map_err(|_| {
             RunnerError::Persistent(PersistentError::Config(
                 "missing POLYCOPY_DB_PATH".to_owned(),
@@ -149,7 +147,8 @@ mod live {
             .await
             .map_err(|error| RunnerError::Other(error.to_string()))?;
         polycopy_engine::copytrading::shared_funding::recover_after_restart(&pool)
-            .await.map_err(RunnerError::Other)?;
+            .await
+            .map_err(RunnerError::Other)?;
 
         polycopy_engine::copytrading::persistent::verify_config(&pool, &config)
             .await
@@ -160,7 +159,7 @@ mod live {
         verify_single_allowed_leader_scope(&pool, &config.allowed_leader_ids)
             .await
             .map_err(RunnerError::Persistent)?;
-        polycopy_engine::copytrading::venue_cash_cache::startup::check(&pool, config.account_id)
+        polycopy_engine::copytrading::persistent::cash_startup::check(&pool, config.account_id)
             .await
             .map_err(RunnerError::Persistent)?;
 
@@ -340,20 +339,24 @@ mod live {
         // process's cached observation -- every pending amount and every
         // watermark survives -- and the background worker takes a fresh
         // snapshot off the hot path before anything may be admitted.
-        let _venue_cash_worker =
-            polycopy_engine::copytrading::venue_cash_cache::startup::start(
-                &pool, config.account_id, Arc::new(adapter.read_adapter().clone()),
-            )
-            .await
-            .map_err(RunnerError::Other)?;
-        let resolver = Arc::new(AddressResolver::new());        resolver
+        let _venue_cash_worker = polycopy_engine::copytrading::persistent::cash_startup::start(
+            &pool,
+            config.account_id,
+            Arc::new(adapter.read_adapter().clone()),
+        )
+        .await
+        .map_err(RunnerError::Other)?;
+        let resolver = Arc::new(AddressResolver::new());
+        resolver
             .reload_from_db(&pool)
             .await
             .map_err(|error| RunnerError::Other(error.to_string()))?;
         let (prefetch, ingest_warmer) =
             polycopy_engine::copytrading::metadata_warmer::spawn_ingest_warmer(adapter.clone());
-        let window_warmer =
-            polycopy_engine::copytrading::metadata_warmer::spawn_window_warmer(pool.clone(), adapter.clone());
+        let window_warmer = polycopy_engine::copytrading::metadata_warmer::spawn_window_warmer(
+            pool.clone(),
+            adapter.clone(),
+        );
         let _warmer_guard = WarmerGuard(ingest_warmer, window_warmer);
         // Shared-funding health renewal runs off the signal-to-submit path and
         // only when an operator configured the two evidence RPC providers. It
@@ -522,12 +525,13 @@ mod live {
         // Read the column as a nullable integer on purpose: this driver
         // decodes a NULL column into a plain `i64` as 0, which would turn
         // "the operator never set a capacity" into "capacity zero".
-        let stored: Option<i64> =
-            sqlx::query_scalar::<_, Option<i64>>("SELECT max_inflight_orders FROM accounts WHERE id = ?")
-                .bind(account_id)
-                .fetch_one(pool)
-                .await
-                .map_err(|error| RunnerError::Other(error.to_string()))?;
+        let stored: Option<i64> = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT max_inflight_orders FROM accounts WHERE id = ?",
+        )
+        .bind(account_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|error| RunnerError::Other(error.to_string()))?;
         // The stored value is written by the config apply, which refuses
         // zero. A row that somehow holds zero is refused here rather than
         // silently treated as "no capacity": the operator asked for
@@ -537,9 +541,9 @@ mod live {
             Some(value) if value < 1 => Err(RunnerError::Other(
                 "accounts.max_inflight_orders must be at least 1".to_owned(),
             )),
-            Some(value) => u32::try_from(value).map(Some).map_err(|_| RunnerError::Other(
-                "accounts.max_inflight_orders exceeds u32 range".to_owned(),
-            )),
+            Some(value) => u32::try_from(value).map(Some).map_err(|_| {
+                RunnerError::Other("accounts.max_inflight_orders exceeds u32 range".to_owned())
+            }),
         }
     }
 
@@ -563,35 +567,55 @@ mod live {
         use super::*;
         #[tokio::test]
         async fn startup_capacity_load_checks_full_integer_range() {
-            let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
-            sqlx::query("CREATE TABLE accounts(id INTEGER PRIMARY KEY, max_inflight_orders INTEGER)").execute(&pool).await.unwrap();
-            sqlx::query("INSERT INTO accounts VALUES(1,NULL)").execute(&pool).await.unwrap();
-            assert_eq!(read_persisted_max_inflight_orders(&pool,1).await.unwrap(), None);
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .unwrap();
+            sqlx::query(
+                "CREATE TABLE accounts(id INTEGER PRIMARY KEY, max_inflight_orders INTEGER)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO accounts VALUES(1,NULL)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                read_persisted_max_inflight_orders(&pool, 1).await.unwrap(),
+                None
+            );
             for value in [1i64, 3, u32::MAX as i64] {
-                sqlx::query("UPDATE accounts SET max_inflight_orders=?").bind(value).execute(&pool).await.unwrap();
-                assert_eq!(read_persisted_max_inflight_orders(&pool,1).await.unwrap(), Some(value as u32));
+                sqlx::query("UPDATE accounts SET max_inflight_orders=?")
+                    .bind(value)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    read_persisted_max_inflight_orders(&pool, 1).await.unwrap(),
+                    Some(value as u32)
+                );
             }
             for value in [-1i64, 0, 4294967296, i64::MAX] {
-                sqlx::query("UPDATE accounts SET max_inflight_orders=?").bind(value).execute(&pool).await.unwrap();
-                assert!(read_persisted_max_inflight_orders(&pool,1).await.is_err(), "invalid stored capacity {value}");
+                sqlx::query("UPDATE accounts SET max_inflight_orders=?")
+                    .bind(value)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                assert!(
+                    read_persisted_max_inflight_orders(&pool, 1).await.is_err(),
+                    "invalid stored capacity {value}"
+                );
             }
         }
     }
-
-
 }
 
-#[cfg(feature = "copy_run")]
 #[tokio::main]
 async fn main() {
     if let Err(error) = live::run_until_signal().await {
         eprintln!("{error}");
         std::process::exit(error.exit_code());
     }
-}
-
-#[cfg(not(feature = "copy_run"))]
-fn main() {
-    eprintln!("copy_persistent requires --features copy_run");
-    std::process::exit(2);
 }

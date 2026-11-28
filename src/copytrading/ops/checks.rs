@@ -11,15 +11,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rust_decimal::Decimal;
 
-use super::{
-    env_file::EnvFile,
-    labels::short_address,
-    live_config::LiveConfig,
-};
+use super::{env_file::EnvFile, labels::short_address, live_config::LiveConfig};
 use crate::copytrading::persistent::{
     PersistentRuntimeConfig, ACCOUNT_ID_ENV, ALLOWED_LEADERS_ENV, BACKFILL_SECONDS_ENV,
-    BUDGET_WINDOW_ENV, ENGINE_EXECUTE_ENV, EXECUTE_ENV, MAX_ORDER_NOTIONAL_ENV,
-    ROLLING_BUDGET_ENV, TICK_SECONDS_ENV,
+    BUDGET_WINDOW_ENV, ENGINE_EXECUTE_ENV, EXECUTE_ENV, MAX_ORDER_NOTIONAL_ENV, ROLLING_BUDGET_ENV,
+    TICK_SECONDS_ENV,
 };
 
 pub const SIGNATURE_TYPE_ENV: &str = "POLYCOPY_CLOB_SIGNATURE_TYPE";
@@ -60,7 +56,10 @@ pub fn consistency_checks(
     let name_of = |id: i64| -> String {
         match live.leader_label(id) {
             Some(label) => {
-                let shown = display_names.get(label).map(String::as_str).unwrap_or(label);
+                let shown = display_names
+                    .get(label)
+                    .map(String::as_str)
+                    .unwrap_or(label);
                 format!("{shown}(#{id})")
             }
             None => format!("#{id}(数据库里不存在)"),
@@ -70,7 +69,10 @@ pub fn consistency_checks(
         if ids.is_empty() {
             "无".to_owned()
         } else {
-            ids.iter().map(|id| name_of(*id)).collect::<Vec<_>>().join("、")
+            ids.iter()
+                .map(|id| name_of(*id))
+                .collect::<Vec<_>>()
+                .join("、")
         }
     };
 
@@ -84,15 +86,17 @@ pub fn consistency_checks(
             None
         }
         Some(env) => {
-            let switches_on = env.get(ENGINE_EXECUTE_ENV) == Some("yes")
-                && env.get(EXECUTE_ENV) == Some("yes");
+            let switches_on =
+                env.get(ENGINE_EXECUTE_ENV) == Some("yes") && env.get(EXECUTE_ENV) == Some("yes");
             checks.push(if switches_on {
                 check(Level::Ok, "交易总开关", "已打开")
             } else {
                 check(
                     Level::Error,
                     "交易总开关",
-                    format!("{ENGINE_EXECUTE_ENV} 和 {EXECUTE_ENV} 都必须是 yes,否则交易服务会立即退出"),
+                    format!(
+                        "{ENGINE_EXECUTE_ENV} 和 {EXECUTE_ENV} 都必须是 yes,否则交易服务会立即退出"
+                    ),
                 )
             });
             match runtime_from_env(env) {
@@ -130,12 +134,20 @@ pub fn consistency_checks(
         ) {
             Ok(runtime) => {
                 if !runtime.enabled {
-                    checks.push(check(Level::Error, "数据库运行参数", "被停用,交易服务不会运行"));
+                    checks.push(check(
+                        Level::Error,
+                        "数据库运行参数",
+                        "被停用,交易服务不会运行",
+                    ));
                 }
                 Some(runtime)
             }
             Err(error) => {
-                checks.push(check(Level::Error, "数据库运行参数", format!("无效:{error}")));
+                checks.push(check(
+                    Level::Error,
+                    "数据库运行参数",
+                    format!("无效:{error}"),
+                ));
                 None
             }
         },
@@ -216,7 +228,10 @@ pub fn consistency_checks(
             checks.push(check(
                 Level::Error,
                 "账户",
-                format!("运行参数指向账户 #{},但数据库里没有这个账户", runtime.account_id),
+                format!(
+                    "运行参数指向账户 #{},但数据库里没有这个账户",
+                    runtime.account_id
+                ),
             ));
         }
 
@@ -268,19 +283,21 @@ pub fn consistency_checks(
         }
         let env_funder = env.get(FUNDER_ENV).map(|v| v.trim().to_ascii_lowercase());
         match (env_funder.as_deref(), account.funder_address.as_deref()) {
-            (Some(env_value), Some(db_value)) if env_value == db_value => checks.push(check(
-                Level::Ok,
-                "资金地址",
-                short_address(db_value),
-            )),
+            (Some(env_value), Some(db_value)) if env_value == db_value => {
+                checks.push(check(Level::Ok, "资金地址", short_address(db_value)))
+            }
             (None, None) => checks.push(check(Level::Ok, "资金地址", "不需要(eoa 签名)")),
             (env_value, db_value) => checks.push(check(
                 Level::Error,
                 "资金地址",
                 format!(
                     "配置文件是 {},数据库账户是 {}",
-                    env_value.map(short_address).unwrap_or_else(|| "未设置".to_owned()),
-                    db_value.map(short_address).unwrap_or_else(|| "未设置".to_owned())
+                    env_value
+                        .map(short_address)
+                        .unwrap_or_else(|| "未设置".to_owned()),
+                    db_value
+                        .map(short_address)
+                        .unwrap_or_else(|| "未设置".to_owned())
                 ),
             )),
         }
@@ -289,7 +306,11 @@ pub fn consistency_checks(
     checks.push(match secrets_present {
         Some(true) => check(Level::Ok, "私钥", "已配置(内容不显示)"),
         Some(false) => check(Level::Error, "私钥", "私钥文件不存在,交易服务无法启动"),
-        None => check(Level::Warn, "私钥", "没有权限检查私钥文件(请用 root 运行面板)"),
+        None => check(
+            Level::Warn,
+            "私钥",
+            "没有权限检查私钥文件(请用 root 运行面板)",
+        ),
     });
 
     checks
@@ -420,12 +441,16 @@ mod tests {
     }
 
     fn names() -> BTreeMap<String, String> {
-        BTreeMap::from([("leader2-fixed-5-shares".into(), "leader2-ratio-maker".into())])
+        BTreeMap::from([(
+            "leader2-fixed-5-shares".into(),
+            "leader2-ratio-maker".into(),
+        )])
     }
 
     #[test]
     fn matching_production_shape_is_all_green() {
-        let checks = consistency_checks(&live(), Some(&env("2", "10", FUNDER)), Some(true), &names());
+        let checks =
+            consistency_checks(&live(), Some(&env("2", "10", FUNDER)), Some(true), &names());
         let red: Vec<_> = checks.iter().filter(|c| c.level != Level::Ok).collect();
         assert!(red.is_empty(), "unexpected problems: {red:?}");
         assert!(checks
@@ -435,10 +460,19 @@ mod tests {
 
     #[test]
     fn env_allowing_a_disabled_leader_is_reported_as_a_start_failure() {
-        let checks = consistency_checks(&live(), Some(&env("1,2", "10", FUNDER)), Some(true), &names());
+        let checks = consistency_checks(
+            &live(),
+            Some(&env("1,2", "10", FUNDER)),
+            Some(true),
+            &names(),
+        );
         assert_eq!(worst_level(&checks), Level::Error);
-        assert!(checks.iter().any(|c| c.title == "允许运行的 leader" && c.level == Level::Error));
-        assert!(checks.iter().any(|c| c.title == "正在跟的 leader" && c.level == Level::Error));
+        assert!(checks
+            .iter()
+            .any(|c| c.title == "允许运行的 leader" && c.level == Level::Error));
+        assert!(checks
+            .iter()
+            .any(|c| c.title == "正在跟的 leader" && c.level == Level::Error));
     }
 
     #[test]
@@ -451,7 +485,9 @@ mod tests {
         );
         for title in ["账户单笔上限(USDC)", "资金地址", "私钥", "leader 单笔上限"] {
             assert!(
-                checks.iter().any(|c| c.title == title && c.level == Level::Error),
+                checks
+                    .iter()
+                    .any(|c| c.title == title && c.level == Level::Error),
                 "{title} not flagged: {checks:?}"
             );
         }
@@ -462,15 +498,24 @@ mod tests {
         let mut config = live();
         config.runtime = None;
         let checks = consistency_checks(&config, None, None, &names());
-        assert!(checks.iter().any(|c| c.title == "公开配置文件" && c.level == Level::Error));
-        assert!(checks.iter().any(|c| c.title == "数据库运行参数" && c.level == Level::Error));
-        assert!(checks.iter().any(|c| c.title == "私钥" && c.level == Level::Warn));
+        assert!(checks
+            .iter()
+            .any(|c| c.title == "公开配置文件" && c.level == Level::Error));
+        assert!(checks
+            .iter()
+            .any(|c| c.title == "数据库运行参数" && c.level == Level::Error));
+        assert!(checks
+            .iter()
+            .any(|c| c.title == "私钥" && c.level == Level::Warn));
     }
 
     #[test]
     fn switches_off_are_an_error() {
         let text = "POLYCOPY_ENGINE_EXECUTE=no\n".to_owned();
-        let checks = consistency_checks(&live(), Some(&EnvFile::parse(&text)), Some(true), &names());
-        assert!(checks.iter().any(|c| c.title == "交易总开关" && c.level == Level::Error));
+        let checks =
+            consistency_checks(&live(), Some(&EnvFile::parse(&text)), Some(true), &names());
+        assert!(checks
+            .iter()
+            .any(|c| c.title == "交易总开关" && c.level == Level::Error));
     }
 }

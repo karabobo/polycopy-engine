@@ -2,6 +2,44 @@ use super::*;
 pub(super) type CashSnapshot = (Anchor, Decimal, Vec<CashSettlement>, Vec<Value>, Decimal);
 
 impl Rpc {
+    /// Reject a provider that serves a balance for an impossible block hash.
+    /// Without this negative control a latest-state response could pass as pinned.
+    async fn require_hash_pinned_balance(
+        &self,
+        url: &str,
+        binding: &FundingBinding,
+    ) -> Result<(), String> {
+        let impossible = Anchor {
+            number: 0,
+            hash: format!("0x{}", "0".repeat(64)),
+            timestamp_ms: 0,
+        };
+        if self
+            .funding_balance(url, binding, &impossible)
+            .await
+            .is_ok()
+        {
+            return Err("RPC ignores hash-pinned state requests".into());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn verified_finalized_anchor(
+        &self,
+        binding: &FundingBinding,
+        chain_mismatch: &'static str,
+    ) -> Result<Anchor, String> {
+        let mut height = u64::MAX;
+        for url in &self.endpoints {
+            if hex(&self.call(url, "eth_chainId", json!([])).await?)? != binding.chain_id {
+                return Err(chain_mismatch.into());
+            }
+            self.require_hash_pinned_balance(url, binding).await?;
+            height = height.min(self.funding_anchor(url, json!("finalized")).await?.number);
+        }
+        self.agreed_funding_anchor(height).await
+    }
+
     /// Health is a veto/freshness observation, never a new funding baseline.
     pub async fn prove_funding_health<B: crate::venue::intl_clob::StrictAccountBalanceReader>(
         &self,
@@ -14,22 +52,8 @@ impl Rpc {
             if hex(&self.call(url, "eth_chainId", json!([])).await?)? != request.binding.chain_id {
                 return Err("funding health chain changed".into());
             }
-            // Negative control: a provider that ignores blockHash would
-            // otherwise satisfy the health proof from latest state while the
-            // proof claims the adopted finalized anchor. Same barrier as
-            // prove_funding.
-            let impossible = Anchor {
-                number: 0,
-                hash: format!("0x{}", "0".repeat(64)),
-                timestamp_ms: 0,
-            };
-            if self
-                .funding_balance(url, &request.binding, &impossible)
-                .await
-                .is_ok()
-            {
-                return Err("RPC ignores hash-pinned state requests".into());
-            }
+            self.require_hash_pinned_balance(url, &request.binding)
+                .await?;
             if self
                 .funding_anchor(url, json!(format!("0x{:x}", request.anchor.number)))
                 .await?
@@ -151,58 +175,35 @@ impl Rpc {
         request: ReconciliationRequest,
         venue: &V,
     ) -> Result<VerifiedReconciliation, String> {
-        self.prove_funding_with_progress(request, venue, &super::history::NoProgress).await
+        self.prove_funding_with_progress(request, venue, &super::history::NoProgress)
+            .await
     }
 
     pub async fn prove_funding_with_progress<V: FundingVenueAudit, P: FundingProgress>(
-        &self, request: ReconciliationRequest, venue: &V, progress: &P,
-    ) -> Result<VerifiedReconciliation,String> {
-        if request.binding.chain_id != 137 || request.binding.history_start_block == 0 {
-            return Err("unsupported chain or missing audit boundary".into());
-        }
-        for value in [
-            &request.binding.signer,
-            &request.binding.holder,
-            &request.binding.collateral,
-        ] {
-            address_topic(value)?;
-        }
+        &self,
+        request: ReconciliationRequest,
+        venue: &V,
+        progress: &P,
+    ) -> Result<VerifiedReconciliation, String> {
+        request.binding.validate_history_boundary()?;
         let _ = venue.audit_quiescent(&request).await?;
-        let mut height = u64::MAX;
-        for url in &self.endpoints {
-            if hex(&self.call(url, "eth_chainId", json!([])).await?)? != request.binding.chain_id {
-                return Err("funding chain mismatch".into());
-            }
-            // Negative control: a provider ignoring blockHash would otherwise
-            // make two latest-state reads appear to prove an anchored balance.
-            let impossible = Anchor {
-                number: 0,
-                hash: format!("0x{}", "0".repeat(64)),
-                timestamp_ms: 0,
-            };
-            if self
-                .funding_balance(url, &request.binding, &impossible)
-                .await
-                .is_ok()
-            {
-                return Err("RPC ignores hash-pinned state requests".into());
-            }
-            height = height.min(self.funding_anchor(url, json!("finalized")).await?.number);
-        }
-        let target = self.agreed_funding_anchor(height).await?;
+        let target = self
+            .verified_finalized_anchor(&request.binding, "funding chain mismatch")
+            .await?;
         let mut history = self.start_cash_history(&request, &target).await?;
         let cached = match progress.load(&request).await {
             Ok(cached) => cached,
             Err(error) => {
-                progress.invalidate(&request,history.cursor.number).await?;
+                progress.invalidate(&request, history.cursor.number).await?;
                 return Err(error);
             }
         };
-        if let Err(error) = history.validate_checkpoints(&cached,target.number) {
-            progress.invalidate(&request,history.cursor.number).await?;
+        if let Err(error) = history.validate_checkpoints(&cached, target.number) {
+            progress.invalidate(&request, history.cursor.number).await?;
             return Err(error);
         }
-        self.collect_cash_through(&request, &mut history, &target, &cached, progress).await?;
+        self.collect_cash_through(&request, &mut history, &target, &cached, progress)
+            .await?;
         let anchor = history.cursor.clone();
         let mut zero_fill_attempts = Vec::new();
         for obligation in &request.obligations {
@@ -213,8 +214,12 @@ impl Rpc {
                 .ok_or("invalid submitted time")?;
             let settled = chrono::DateTime::from_timestamp_millis(obligation.mature_after_ms)
                 .ok_or("invalid settled time")?;
-            let start = self.first_block_at(u64::try_from(obligation.submitted_ms)
-                .map_err(|_| "invalid submitted time")? / 1000).await?;
+            let start = self
+                .first_block_at(
+                    u64::try_from(obligation.submitted_ms).map_err(|_| "invalid submitted time")?
+                        / 1000,
+                )
+                .await?;
             // Cash needs a fresh finalized anchor; absence needs an older,
             // fully mature order boundary. Reusing the fresh tip would keep
             // moving the 128-block finality target on every retry.
@@ -243,9 +248,14 @@ impl Rpc {
         // to a newly agreed finalized tip after all historical/absence work.
         for _ in 0..3 {
             let target = self.current_funding_anchor().await?;
-            if target.number < history.cursor.number { return Err("finalized funding height regressed".into()); }
-            if target.number == history.cursor.number { break; }
-            self.collect_cash_through(&request, &mut history, &target, &[], progress).await?;
+            if target.number < history.cursor.number {
+                return Err("finalized funding height regressed".into());
+            }
+            if target.number == history.cursor.number {
+                break;
+            }
+            self.collect_cash_through(&request, &mut history, &target, &[], progress)
+                .await?;
         }
         history.verify_totals(&request)?;
         let anchor = history.cursor.clone();
@@ -258,8 +268,11 @@ impl Rpc {
         }
         for checkpoint in &history.checkpoints {
             if self.agreed_funding_anchor(checkpoint.start.number).await? != checkpoint.start
-                || self.agreed_funding_anchor(checkpoint.end.number).await? != checkpoint.end {
-                progress.invalidate(&request, checkpoint.start.number).await?;
+                || self.agreed_funding_anchor(checkpoint.end.number).await? != checkpoint.end
+            {
+                progress
+                    .invalidate(&request, checkpoint.start.number)
+                    .await?;
                 return Err("funding history changed during audit".into());
             }
         }
@@ -276,7 +289,7 @@ impl Rpc {
                 return Err("cash changed after candidate anchor".into());
             }
         }
-        if !(0..=120_000).contains(&(chrono::Utc::now().timestamp_millis()-anchor.timestamp_ms)) {
+        if !(0..=120_000).contains(&(chrono::Utc::now().timestamp_millis() - anchor.timestamp_ms)) {
             return Err("finalized funding anchor became stale during audit".into());
         }
         Ok(VerifiedReconciliation {
@@ -292,14 +305,22 @@ impl Rpc {
     }
 
     pub(super) async fn funding_segment(
-        &self, url: &str, request: &ReconciliationRequest, before: &Anchor, anchor: &Anchor,
+        &self,
+        url: &str,
+        request: &ReconciliationRequest,
+        before: &Anchor,
+        anchor: &Anchor,
     ) -> Result<CashSnapshot, String> {
         let binding = &request.binding;
         let start = before.number;
         if anchor.number < start || anchor.number - start > 20_000 {
             return Err("funding audit exceeds bounded complete scan window".into());
         }
-        if self.funding_anchor(url, json!(format!("0x{start:x}"))).await? != *before {
+        if self
+            .funding_anchor(url, json!(format!("0x{start:x}")))
+            .await?
+            != *before
+        {
             return Err("previous funding anchor is no longer canonical".into());
         }
         let decimals = self
@@ -433,9 +454,15 @@ impl Rpc {
             }
             .ok_or("settlement price overflow")?;
             if (side == "BUY"
-                && principal > limit_cost.checked_add(Decimal::new(1, 6)).ok_or("settlement price overflow")?)
+                && principal
+                    > limit_cost
+                        .checked_add(Decimal::new(1, 6))
+                        .ok_or("settlement price overflow")?)
                 || (side == "SELL"
-                    && principal.checked_add(Decimal::new(1, 6)).ok_or("settlement price overflow")? < limit_cost)
+                    && principal
+                        .checked_add(Decimal::new(1, 6))
+                        .ok_or("settlement price overflow")?
+                        < limit_cost)
             {
                 return Err("settlement violates signed price".into());
             }

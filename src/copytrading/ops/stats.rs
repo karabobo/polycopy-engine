@@ -62,12 +62,11 @@ pub async fn outcomes_since(
     since: DateTime<Utc>,
 ) -> Result<OutcomeCounts, sqlx::Error> {
     let cutoff = since.to_rfc3339_opts(SecondsFormat::Millis, true);
-    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT status, rejection_reason FROM copy_intents WHERE created_at >= ?",
-    )
-    .bind(cutoff)
-    .fetch_all(pool)
-    .await?;
+    let rows: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT status, rejection_reason FROM copy_intents WHERE created_at >= ?")
+            .bind(cutoff)
+            .fetch_all(pool)
+            .await?;
     let mut counts = OutcomeCounts::default();
     for (status, reason) in rows {
         classify(&status, reason.as_deref().unwrap_or_default(), &mut counts);
@@ -151,9 +150,14 @@ pub async fn account_budget(
         .rolling_budget_usdc
         .parse()
         .map_err(|_| format!("滚动额度无效:{}", runtime.rolling_budget_usdc))?;
-    let used = rolling_reserved_total(pool, runtime.account_id, std::time::Duration::from_secs(window), now)
-        .await
-        .map_err(|error| error.to_string())?;
+    let used = rolling_reserved_total(
+        pool,
+        runtime.account_id,
+        std::time::Duration::from_secs(window),
+        now,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     let cutoff = (now - Duration::seconds(runtime.budget_window_seconds))
         .to_rfc3339_opts(SecondsFormat::Millis, true);
     let oldest: Option<String> = sqlx::query_scalar(
@@ -189,9 +193,15 @@ mod tests {
         for (status, reason) in [
             ("completed", ""),
             ("partially_filled", ""),
-            ("cancelled", "post-only GTD expired or cancelled without a fill"),
+            (
+                "cancelled",
+                "post-only GTD expired or cancelled without a fill",
+            ),
             ("cancelled", "decision deadline expired"),
-            ("rejected", "computed buy notional is below the CLOB minimum of 1 USDC"),
+            (
+                "rejected",
+                "computed buy notional is below the CLOB minimum of 1 USDC",
+            ),
             ("in_progress", ""),
             ("needs_reconcile", ""),
         ] {
@@ -236,7 +246,10 @@ mod tests {
         // Reservations reference attempts; the arithmetic under test does
         // not, so this one connection skips the foreign keys.
         let mut conn = db.pool.acquire().await.unwrap();
-        sqlx::query("PRAGMA foreign_keys = OFF").execute(&mut *conn).await.unwrap();
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
         for (attempt, account, amount, reserved_at, state) in [
             (1, 1, "100", at(3_600), "reserved"),
             (2, 1, "50.5", at(60), "reserved"),
@@ -271,8 +284,14 @@ mod tests {
         let budget = account_budget(&db.pool, &runtime, now).await.unwrap();
         assert_eq!(budget.used, "150.5".parse::<Decimal>().unwrap());
         assert_eq!(budget.percent(), 25);
-        let release = DateTime::parse_from_rfc3339(budget.first_release_at.as_deref().unwrap()).unwrap();
+        let release =
+            DateTime::parse_from_rfc3339(budget.first_release_at.as_deref().unwrap()).unwrap();
         let expected = now - Duration::seconds(3_600) + Duration::seconds(86_400);
-        assert!((release.with_timezone(&Utc) - expected).num_milliseconds().abs() < 2);
+        assert!(
+            (release.with_timezone(&Utc) - expected)
+                .num_milliseconds()
+                .abs()
+                < 2
+        );
     }
 }
