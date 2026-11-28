@@ -37,7 +37,7 @@ export TARGET_HOST=ali-47  # 选择 47.238.228.42；另一台使用 aliyun-8-220
 | Binaries | `/opt/polycopy-engine/current/target/release/` |
 | Public environment | `/etc/polycopy-engine/persistent-public.env` |
 | Credentials | `/etc/polycopy-engine/credentials/` (systemd `LoadCredential`, root-only) |
-| Database | 以目标服务器 `persistent-public.env` 的 `POLYCOPY_DB_PATH` 为准；8.220.180.39 当前账本为 `polycopy-leader-new-20261112T180504Z.sqlite`，此前的 `polycopy-20261103.sqlite` 与 `polycopy.sqlite` 归档保留 |
+| Database | 以目标服务器 `persistent-public.env` 的 `POLYCOPY_DB_PATH` 为准；8.220.180.39 当前账本为 `/var/lib/polycopy-engine/polycopy-33d0-fresh.sqlite`（2026-11-26 起）。2026-11-29 核对：数据目录只有这一个账本，根分区上已找不到更早的 `polycopy-leader-new-20261112T180504Z.sqlite`、`polycopy-20261103.sqlite`、`polycopy.sqlite`，`backups/` 中也没有它们的备份 |
 | Backups | `/var/lib/polycopy-engine/backups/` |
 
 **Services:**
