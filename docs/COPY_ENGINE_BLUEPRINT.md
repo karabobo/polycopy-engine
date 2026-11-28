@@ -49,6 +49,42 @@ mapping before treating child components as missing implementation. Model labels
 and scores do not override the implementation specification or release record.
 
 
+### State ownership and review queue
+
+Trace a change from its producer through the durable decision to its consumer.
+Transaction-scoped helpers take the caller's SQLite connection so that receipt
+application, reservations and final state commit or roll back together.
+
+| State or contract | Authority and mutation boundary | Reader / verification |
+|---|---|---|
+| Account and Leader policy | Declarative apply in `setup`, version captured by `plan` | Panel preview and runner use persisted policy (ADR 0001) |
+| Activity identity and executable work | `ingest/` groups WS/REST evidence and queues planning in SQLite | Planner creates intents. Wakeups only trigger another read |
+| Dispatch ownership | Persisted lane schedule plus process-local `registry` intent, token and market guards | Runner, submit and feedback workers share ownership rules |
+| Signed attempt and network uncertainty | `prepare`, `reconcile` and `orchestrate/` persist the identity before submission | Venue lookup and authenticated feedback resolve that same attempt |
+| Confirmed positions and cash | `execute` receipt transaction updates lots and reservations. Config selects the funding authority | `shared_funding` tracks chain-backed obligations; `venue_cash_cache` tracks snapshot coverage (ADRs 0002–0003) |
+| Admission and recovery | Persistent account fuse, startup checks and unresolved ledger cases | Runner gates and explicit operator commands; process exits feed systemd |
+| Identity and permissions | Engine lock, account binding and service credentials at process startup | Venue receives signing capability; read-only reports open separate read-only connections |
+| Operator presentation | `ops/` maps engine state into labels and service actions, `control_tower` builds ledger views | Terminal panel and notification worker have distinct output contracts |
+| Timing evidence | Engine emits process-scoped boundary records; offline tools select comparable scopes | Pair and benchmark reports; sampler writes a separate observation store |
+
+The following queue records decisions against concrete callers. Keep historical
+migrations and externally visible CLI, report and Rust API names stable.
+
+* Centralize main-ledger pool settings in `db`. Emergency fuse commands open an
+  existing file without migrating it or changing journal mode. The sampler's
+  independent output database has its own durability contract.
+* Parse execution boundary fields once per benchmark record and use the same
+  pair calculation for live observations and synthetic waits. Journal stage
+  summaries retain their own numeric conversion and redaction policy.
+* Check supported standalone Cargo features against their actual targets.
+  All-features builds mask references to disabled modules.
+* Preserve the venue-neutral public re-exports until their compatibility contract
+  changes. Keep policy-specific decimal validation and RPC evidence checks with
+  their callers where acceptance rules or error semantics differ.
+* A split of the receipt transaction across crates would change ownership of
+  atomic writes. Defer that decision pending a demonstrated benefit and a
+  replay/fault-injection design that preserves single-transaction settlement.
+
 ### Archyl source mapping and interpretation
 
 The shared library is named `Src (PolycopyRustLibrary)` in Archyl to associate it
