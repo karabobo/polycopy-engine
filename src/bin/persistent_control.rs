@@ -85,12 +85,7 @@ async fn main() {
             polycopy_engine::copytrading::open_read_only(&db_path).await
         } else if matches!(command.as_str(), "pause" | "resume") {
             // Emergency fuse controls must work without loading migrations.
-            let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&db_path)
-                .create_if_missing(false).foreign_keys(true)
-                .synchronous(sqlx::sqlite::SqliteSynchronous::Full)
-                .busy_timeout(std::time::Duration::from_secs(5));
-            sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect_with(options).await
-                .map_err(polycopy_engine::copytrading::db::DbError::Connect)
+            polycopy_engine::copytrading::db::open_existing_for_fuse(&db_path).await
         } else {
             open_and_migrate(&db_path).await
         }

@@ -60,19 +60,25 @@ pub async fn open_and_migrate(database_path: impl AsRef<Path>) -> Result<SqliteP
 /// Opens the pool without running migrations, for callers (tests, tools)
 /// that need to control migration timing explicitly.
 pub async fn open(database_path: impl AsRef<Path>) -> Result<SqlitePool, DbError> {
-    let options = SqliteConnectOptions::new()
-        .filename(database_path.as_ref())
+    let options = writable_options(database_path.as_ref())
         .create_if_missing(true)
-        .foreign_keys(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Full)
-        .busy_timeout(BUSY_TIMEOUT);
+        .journal_mode(SqliteJournalMode::Wal);
+    connect(options).await
+}
 
-    SqlitePoolOptions::new()
-        .max_connections(LIVE_POOL_MAX_CONNECTIONS)
-        .connect_with(options)
-        .await
-        .map_err(DbError::Connect)
+/// Open the existing ledger for an emergency fuse command, preserving its
+/// journal mode and schema even when a migration or engine startup is blocked.
+pub async fn open_existing_for_fuse(
+    database_path: impl AsRef<Path>,
+) -> Result<SqlitePool, DbError> {
+    connect(writable_options(database_path.as_ref()).create_if_missing(false)).await
+}
+
+fn writable_options(path: &Path) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .foreign_keys(true)
+        .synchronous(SqliteSynchronous::Full)
 }
 
 /// Opens a connection strictly read-only: no migration, no PRAGMA that
@@ -84,12 +90,14 @@ pub async fn open(database_path: impl AsRef<Path>) -> Result<SqlitePool, DbError
 pub async fn open_read_only(database_path: impl AsRef<Path>) -> Result<SqlitePool, DbError> {
     let options = SqliteConnectOptions::new()
         .filename(database_path.as_ref())
-        .read_only(true)
-        .busy_timeout(BUSY_TIMEOUT);
+        .read_only(true);
+    connect(options).await
+}
 
+async fn connect(options: SqliteConnectOptions) -> Result<SqlitePool, DbError> {
     SqlitePoolOptions::new()
         .max_connections(LIVE_POOL_MAX_CONNECTIONS)
-        .connect_with(options)
+        .connect_with(options.busy_timeout(BUSY_TIMEOUT))
         .await
         .map_err(DbError::Connect)
 }
@@ -141,6 +149,29 @@ mod tests {
         ));
         assert!(is_sqlite_busy("SQLITE_BUSY: another writer"));
         assert!(!is_sqlite_busy("database disk image is malformed"));
+    }
+
+    #[tokio::test]
+    async fn fuse_connection_preserves_existing_file_and_journal_contract() {
+        let path = unique_temp_db_path();
+        assert!(open_existing_for_fuse(&path).await.is_err());
+        assert!(!path.exists());
+
+        fs::File::create(&path).unwrap();
+        let pool = open_existing_for_fuse(&path).await.unwrap();
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(mode, "delete");
+        let tables: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(tables, 0);
+        pool.close().await;
+        fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
