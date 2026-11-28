@@ -649,6 +649,16 @@ pub struct PolicySnapshot {
     pub maker_floor_mode: Option<String>,
 }
 
+impl PolicySnapshot {
+    /// Direct, versioned GTD orders have their own pricing and replacement rules.
+    /// An older maker-only BUY snapshot follows its original execution contract.
+    #[cfg(feature = "execute")]
+    pub(crate) fn uses_direct_post_only(&self) -> bool {
+        self.execution_strategy.as_deref()
+            == Some(super::strategy::ExecutionStrategy::PostOnlyGtdV1.as_str())
+    }
+}
+
 fn shard_for(account_id: i64, token_id: &str, lane_count: i64) -> i64 {
     if lane_count <= 1 {
         return 0;

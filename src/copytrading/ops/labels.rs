@@ -13,6 +13,7 @@ use chrono::{DateTime, Local, TimeZone};
 use rust_decimal::Decimal;
 
 use super::live_config::LivePolicy;
+use crate::copytrading::strategy::ExecutionStrategy;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
@@ -114,6 +115,10 @@ pub fn sizing_mode(policy: &LivePolicy) -> SizingMode {
     }
 }
 
+fn execution_strategy(policy: &LivePolicy) -> Option<ExecutionStrategy> {
+    policy.execution_strategy.as_deref().and_then(|value| ExecutionStrategy::parse(value).ok())
+}
+
 /// One sentence describing how this leader's BUYs are sized and placed.
 pub fn strategy_summary(policy: &LivePolicy) -> String {
     let sizing = match sizing_mode(policy) {
@@ -129,14 +134,10 @@ pub fn strategy_summary(policy: &LivePolicy) -> String {
         ),
         SizingMode::Notional => format!("每次最多 {} USDC", policy.max_order_notional),
     };
-    let placement = if policy.execution_strategy.as_deref() == Some("post_only_gtd_v1") {
-        "直接挂单(GTD)"
-    } else if policy.execution_strategy.as_deref() == Some("fak_first_v1") {
-        "先吃单(FAK),吃不到再挂单"
-    } else if policy.maker_only {
-        "只挂 maker 单(不吃单)"
-    } else {
-        "先吃单(FAK),吃不到再挂单"
+    let placement = match execution_strategy(policy) {
+        Some(ExecutionStrategy::PostOnlyGtdV1) => "直接挂单(GTD)",
+        None if policy.maker_only => "只挂 maker 单(不吃单)",
+        Some(ExecutionStrategy::FakFirstV1) | None => "先吃单(FAK),吃不到再挂单",
     };
     format!("{sizing};{placement}")
 }
@@ -167,10 +168,10 @@ pub fn leader_field_rows(policy: &LivePolicy) -> Vec<FieldRow> {
     let mut rows = Vec::new();
     rows.push(row(
         "执行方式",
-        match policy.execution_strategy.as_deref() {
-            Some("fak_first_v1") => "FAK 优先，未成交再挂 GTD",
-            Some("post_only_gtd_v1") => "直接挂单 GTD",
-            _ => "沿用账户设置",
+        match execution_strategy(policy) {
+            Some(ExecutionStrategy::FakFirstV1) => "FAK 优先，未成交再挂 GTD",
+            Some(ExecutionStrategy::PostOnlyGtdV1) => "直接挂单 GTD",
+            None => "沿用账户设置",
         },
         "明确设置时优先于账户执行方式和只挂 maker 单选项", Active,
     ));

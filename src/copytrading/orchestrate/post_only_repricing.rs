@@ -475,7 +475,7 @@ async fn quote<F: EnvelopeFactory>(
     trace: &mut QuoteTrace,
 ) -> Result<Option<(Decimal, Decimal, PrefetchedMakerBook)>, OrchestrateError> {
     let policy = super::super::execute::load_policy_snapshot(pool, claimed.intent_id).await?;
-    if policy.execution_strategy.as_deref() != Some("post_only_gtd_v1") {
+    if !policy.uses_direct_post_only() {
         trace.skip("not post_only_gtd_v1");
         return Ok(None);
     }

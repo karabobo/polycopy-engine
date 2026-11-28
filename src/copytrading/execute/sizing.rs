@@ -123,7 +123,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     };
     let SideSizing { qty, limit_price, buy_budget, .. } = sizing;
 
-    let qty=if policy.execution_strategy.as_deref()==Some("post_only_gtd_v1") {round_order_qty_down(qty)} else {qty};
+    let qty=if policy.uses_direct_post_only() {round_order_qty_down(qty)} else {qty};
     if qty<=Decimal::ZERO {return Ok(SizingOutcome::Rejected("post-only quantity is below the share increment"));}
     let planned_notional = buy_budget.unwrap_or(qty * limit_price);
     let fees = if claimed.side == Side::Buy && !policy.maker_only {
@@ -199,7 +199,7 @@ fn sized_decision(
         limit_price,
         buy_budget,
         buy_shares_exact: claimed.side == Side::Buy
-            && (policy.execution_strategy.as_deref()==Some("post_only_gtd_v1") ||
+            && (policy.uses_direct_post_only() ||
                 ((policy.max_order_shares.is_some() || policy.size_ratio.is_some() || (policy.maker_only && policy.selected_buy_tier.as_ref().and_then(|tier| tier.fixed_usdc()).is_some()))
                 && (policy.maker_only || policy.size_ratio.is_none()))),
         maker_only: crate::copytrading::strategy::post_only(policy.execution_strategy.as_deref(),policy.maker_only,claimed.side).map_err(ExecuteError::Database)?,

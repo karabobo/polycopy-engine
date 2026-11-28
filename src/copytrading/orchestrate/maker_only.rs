@@ -100,7 +100,7 @@ where
             (policy, envelopes.fetch_best_ask_for_maker_only(&decision.token_id, leader_price).await)
         }
     };
-    if policy.execution_strategy.as_deref() == Some("post_only_gtd_v1") {
+    if policy.uses_direct_post_only() {
         if let Some(expiry) = sqlx::query_scalar::<_, String>("SELECT original_expiry FROM post_only_repricing WHERE intent_id=?")
             .bind(claimed.intent_id).fetch_optional(pool).await.map_err(|e|MakerOnlyError::Prepare(e.to_string()))? {
             market.expires_at = expiry.parse().map_err(|_|MakerOnlyError::Prepare("invalid original GTD expiry".into()))?;
@@ -121,7 +121,7 @@ where
     // The GTD limit builder accepts a two-decimal share size and a maker
     // amount with tick decimals + two places. Do not force the cost down to
     // whole cents by walking the price away from the leader's limit.
-    let maker_price = if !is_buy || policy.execution_strategy.as_deref()==Some("post_only_gtd_v1") {
+    let maker_price = if !is_buy || policy.uses_direct_post_only() {
         let age=Utc::now()-book.fetched_at;
         if age<chrono::Duration::zero() || age>chrono::Duration::seconds(2) {return Err(MakerOnlyError::BestAsk("post-only book is stale".into()));}
         crate::copytrading::strategy::MakerPrice {side:decision.side,limit:decision.limit_price,opposite,tick:market.tick_size,
@@ -179,7 +179,7 @@ where
         } else {
             MakerOnlyError::Prepare(message)
         })?;
-    if policy.execution_strategy.as_deref() == Some("post_only_gtd_v1") {
+    if policy.uses_direct_post_only() {
         sqlx::query("INSERT OR IGNORE INTO post_only_repricing(intent_id,original_qty,original_limit,original_budget,original_expiry,last_action_ms) VALUES(?,?,?,?,?,?)")
             .bind(claimed.intent_id).bind(decision.qty.to_string()).bind(decision.limit_price.to_string())
             .bind(decision.buy_budget.unwrap_or(Decimal::ZERO).to_string()).bind(market.expires_at.to_rfc3339())

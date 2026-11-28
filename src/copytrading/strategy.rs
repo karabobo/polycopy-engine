@@ -18,11 +18,10 @@ impl ExecutionStrategy {
         }
     }
     pub fn parse(value: &str) -> Result<Self, String> {
-        match value {
-            "post_only_gtd_v1" => Ok(Self::PostOnlyGtdV1),
-            "fak_first_v1" => Ok(Self::FakFirstV1),
-            _ => Err("unknown execution strategy version".into()),
-        }
+        [Self::PostOnlyGtdV1, Self::FakFirstV1]
+            .into_iter()
+            .find(|strategy| strategy.as_str() == value)
+            .ok_or_else(|| "unknown execution strategy version".into())
     }
 }
 pub fn post_only(
@@ -85,6 +84,20 @@ pub(crate) fn fixed_gtd_expiration(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn config_and_persisted_strategy_names_round_trip() {
+        for (strategy, name) in [
+            (ExecutionStrategy::PostOnlyGtdV1, "post_only_gtd_v1"),
+            (ExecutionStrategy::FakFirstV1, "fak_first_v1"),
+        ] {
+            let wire = serde_json::json!(name);
+            assert_eq!(serde_json::to_value(strategy).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<ExecutionStrategy>(wire).unwrap(), strategy);
+            assert_eq!(strategy.as_str(), name);
+            assert_eq!(ExecutionStrategy::parse(name), Ok(strategy));
+        }
+    }
+
     #[test]
     fn explicit_versions_override_legacy_policy_for_both_sides() {
         for side in [Side::Buy, Side::Sell] {
