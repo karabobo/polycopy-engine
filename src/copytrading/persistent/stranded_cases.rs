@@ -140,55 +140,43 @@ pub async fn restore_stranded_gtd_intent(
     if reason.trim().is_empty() {
         return Err(PersistentError::Config("a non-empty reason is required".into()));
     }
-    let mut conn = pool.acquire().await.map_err(db_err)?;
-    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await.map_err(db_err)?;
-    let result: Result<StrandedGtdIntent, PersistentError> = async {
-        let stranded = stranded_gtd_shape(&mut conn, account_id, intent_id)
-            .await?
-            .ok_or(PersistentError::UnresolvedRecovery)?;
-        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-        let updated = sqlx::query(
-            "UPDATE copy_intents SET status = 'in_progress', updated_at = ? \
-             WHERE id = ? AND account_id = ? AND status = 'needs_reconcile'",
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
+
+    let stranded = stranded_gtd_shape(&mut tx, account_id, intent_id)
+        .await?
+        .ok_or(PersistentError::UnresolvedRecovery)?;
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let updated = sqlx::query(
+        "UPDATE copy_intents SET status = 'in_progress', updated_at = ? \
+         WHERE id = ? AND account_id = ? AND status = 'needs_reconcile'",
+    )
+    .bind(&now)
+    .bind(intent_id)
+    .bind(account_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if updated.rows_affected() != 1 {
+        return Err(PersistentError::UnresolvedRecovery);
+    }
+    let note = format!(
+        " | {now} operator restored GTD attempt {} polling; case left open: {}",
+        stranded.gtd_attempt_id,
+        reason.trim()
+    );
+    for case_id in &stranded.case_ids {
+        sqlx::query(
+            "UPDATE reconciliation_cases SET detail = COALESCE(detail, '') || ? \
+             WHERE id = ? AND resolved_at IS NULL",
         )
-        .bind(&now)
-        .bind(intent_id)
-        .bind(account_id)
-        .execute(&mut *conn)
+        .bind(&note)
+        .bind(case_id)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        if updated.rows_affected() != 1 {
-            return Err(PersistentError::UnresolvedRecovery);
-        }
-        let note = format!(
-            " | {now} operator restored GTD attempt {} polling; case left open: {}",
-            stranded.gtd_attempt_id,
-            reason.trim()
-        );
-        for case_id in &stranded.case_ids {
-            sqlx::query(
-                "UPDATE reconciliation_cases SET detail = COALESCE(detail, '') || ? \
-                 WHERE id = ? AND resolved_at IS NULL",
-            )
-            .bind(&note)
-            .bind(case_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(db_err)?;
-        }
-        Ok(stranded)
     }
-    .await;
-    match result {
-        Ok(stranded) => {
-            sqlx::query("COMMIT").execute(&mut *conn).await.map_err(db_err)?;
-            Ok(stranded)
-        }
-        Err(error) => {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-            Err(error)
-        }
-    }
+    tx.commit().await.map_err(db_err)?;
+    Ok(stranded)
 }
 
 /// Resolves a pre-submit SELL case only when the durable virtual ledger proves

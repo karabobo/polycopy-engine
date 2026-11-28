@@ -1007,17 +1007,13 @@ async fn fully_accounted_confirmed_members_skip_the_write_transaction() {
     // Another writer holds the database. A pass with nothing new must not
     // queue behind it for the write lock or the token/market guards.
     let other = crate::copytrading::db::open(&f.path).await.unwrap();
-    let mut writer = other.acquire().await.unwrap();
-    sqlx::query("BEGIN IMMEDIATE")
-        .execute(&mut *writer)
-        .await
-        .unwrap();
+    let writer = other.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let pass = tokio::time::timeout(
         std::time::Duration::from_millis(500),
         apply_confirmed(&f.pool, 1, &registry),
     )
     .await;
-    sqlx::query("ROLLBACK").execute(&mut *writer).await.unwrap();
+    writer.rollback().await.unwrap();
     assert_eq!(
         pass.expect("accounted pass waited for the write lock")
             .unwrap(),

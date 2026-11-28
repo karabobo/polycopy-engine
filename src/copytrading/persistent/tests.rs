@@ -1678,6 +1678,29 @@ async fn seed_stranded_gtd(db: &SqlitePool, key: &str) -> (i64, i64, i64) {
 }
 
 #[tokio::test]
+async fn failed_recovery_commit_rolls_back_before_connection_reuse_and_retry() {
+    let db = TestDb::new().await;
+    seed_base(&db).await;
+    let (intent, _, _) = seed_stranded_gtd(&db, "commit-failure").await;
+    // Make the updates succeed and only the final COMMIT fail.
+    sqlx::raw_sql(
+        "CREATE TABLE injected_fault (id INTEGER REFERENCES accounts(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER inject_commit_failure AFTER UPDATE OF status ON copy_intents
+         BEGIN INSERT INTO injected_fault VALUES (-1); END;",
+    )
+    .execute(&*db)
+    .await
+    .unwrap();
+    let error = restore_stranded_gtd_intent(&db, 1, intent, "first").await.unwrap_err();
+    assert!(matches!(error, PersistentError::Database(_)));
+    let status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id=?")
+        .bind(intent).fetch_one(&*db).await.unwrap();
+    assert_eq!(status, "needs_reconcile");
+    sqlx::query("DROP TRIGGER inject_commit_failure").execute(&*db).await.unwrap();
+    restore_stranded_gtd_intent(&db, 1, intent, "retry").await.unwrap();
+}
+
+#[tokio::test]
 async fn stranded_gtd_intent_is_found_and_restored_without_closing_the_case() {
     let db = TestDb::new().await;
     seed_base(&db).await;

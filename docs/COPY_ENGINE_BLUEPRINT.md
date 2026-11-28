@@ -52,7 +52,8 @@ and scores do not override the implementation specification or release record.
 
 Trace a change from its producer through the durable decision to its consumer.
 Transaction-scoped helpers take the caller's SQLite connection so that receipt
-application, reservations and final state commit or roll back together.
+application, reservations and final state commit or roll back together. See
+[ADR 0004](adr/0004-ledger-transaction-ownership.md#decision) for transaction ownership.
 
 | State or contract | Authority and mutation boundary | Reader / verification |
 |---|---|---|

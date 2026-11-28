@@ -115,73 +115,47 @@ pub async fn load_or_prepare_attempt(
     attempt_number: i64,
     candidate: &PreparedOrderEnvelope,
 ) -> Result<PreparedOrderEnvelope, ReconcileError> {
-    let mut conn = pool.acquire().await.map_err(db_err)?;
-    sqlx::query("BEGIN IMMEDIATE")
-        .execute(&mut *conn)
-        .await
-        .map_err(db_err)?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
 
-    let result: Result<PreparedOrderEnvelope, ReconcileError> = async {
-        let existing: Option<String> = sqlx::query_scalar(
-            "SELECT envelope_json FROM order_attempts WHERE intent_id = ? AND attempt_number = ?",
-        )
-        .bind(intent_id)
-        .bind(attempt_number)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(db_err)?;
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT envelope_json FROM order_attempts WHERE intent_id = ? AND attempt_number = ?",
+    )
+    .bind(intent_id)
+    .bind(attempt_number)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_err)?;
 
-        if let Some(existing) = existing {
-            return serde_json::from_str(&existing).map_err(|_| ReconcileError::InvalidEnvelope);
-        }
-
-        let envelope_json = serde_json::to_string(candidate).map_err(|_| ReconcileError::InvalidEnvelope)?;
-        let gtd_order_id = if candidate.order_type == "GTD" {
-            let id = candidate.expected_taker_order_id.trim();
-            if id.is_empty() || id != candidate.expected_taker_order_id {
-                return Err(ReconcileError::MissingVenueOrderId);
-            }
-            Some(id)
-        } else {
-            None
-        };
-        sqlx::query(
-            "INSERT INTO order_attempts (intent_id, attempt_number, envelope_json, status, requested_qty, venue_order_id) \
-             VALUES (?, ?, ?, 'prepared', ?, ?)",
-        )
-        .bind(intent_id)
-        .bind(attempt_number)
-        .bind(envelope_json)
-        .bind(candidate.buy_budget_usdc.as_deref().unwrap_or(&candidate.size))
-        .bind(gtd_order_id)
-        .execute(&mut *conn)
-        .await
-        .map_err(db_err)?;
-
-        Ok(candidate.clone())
-    }
-    .await;
-
-    match &result {
-        Ok(_) => {
-            let commit_result = sqlx::query("COMMIT").execute(&mut *conn).await;
-            if let Err(commit_error) = commit_result {
-                // P2-1: COMMIT itself failed (rare -- e.g. I/O error
-                // mid-flush). Best-effort ROLLBACK so the pooled
-                // connection is never handed back with an open BEGIN
-                // IMMEDIATE transaction, which would make the next
-                // acquirer silently write inside a foreign transaction.
-                // The original commit error is what the caller wants.
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                return Err(db_err(commit_error));
-            }
-        }
-        Err(_) => {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-        }
+    if let Some(existing) = existing {
+        let envelope = serde_json::from_str(&existing).map_err(|_| ReconcileError::InvalidEnvelope)?;
+        tx.commit().await.map_err(db_err)?;
+        return Ok(envelope);
     }
 
-    result
+    let envelope_json = serde_json::to_string(candidate).map_err(|_| ReconcileError::InvalidEnvelope)?;
+    let gtd_order_id = if candidate.order_type == "GTD" {
+        let id = candidate.expected_taker_order_id.trim();
+        if id.is_empty() || id != candidate.expected_taker_order_id {
+            return Err(ReconcileError::MissingVenueOrderId);
+        }
+        Some(id)
+    } else {
+        None
+    };
+    sqlx::query(
+        "INSERT INTO order_attempts (intent_id, attempt_number, envelope_json, status, requested_qty, venue_order_id) \
+         VALUES (?, ?, ?, 'prepared', ?, ?)",
+    )
+    .bind(intent_id)
+    .bind(attempt_number)
+    .bind(envelope_json)
+    .bind(candidate.buy_budget_usdc.as_deref().unwrap_or(&candidate.size))
+    .bind(gtd_order_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+    Ok(candidate.clone())
 }
 
 /// Atomically records that an already-persisted envelope is about to cross the
@@ -894,101 +868,71 @@ pub async fn open_local_submission_failure_case(
     order_attempt_id: i64,
     detail: &str,
 ) -> Result<(), ReconcileError> {
-    let mut conn = pool.acquire().await.map_err(db_err)?;
-    sqlx::query("BEGIN IMMEDIATE")
-        .execute(&mut *conn)
-        .await
-        .map_err(db_err)?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
 
-    let result: Result<(), ReconcileError> = async {
-        let (account_id, token_id): (i64, String) =
-            sqlx::query_as("SELECT account_id, token_id FROM copy_intents WHERE id = ?")
-                .bind(intent_id)
-                .fetch_one(&mut *conn)
-                .await
-                .map_err(db_err)?;
+    let (account_id, token_id): (i64, String) =
+        sqlx::query_as("SELECT account_id, token_id FROM copy_intents WHERE id = ?")
+            .bind(intent_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
 
-        sqlx::query(
-            "UPDATE copy_intents SET status = 'needs_reconcile', \
-             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
-        )
-        .bind(intent_id)
-        .execute(&mut *conn)
-        .await
-        .map_err(db_err)?;
+    sqlx::query(
+        "UPDATE copy_intents SET status = 'needs_reconcile', \
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+    )
+    .bind(intent_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
 
-        sqlx::query(
-            "UPDATE order_attempts \
-             SET status = 'uncertain', failure_detail = ?, \
-                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
-             WHERE id = ? AND intent_id = ? AND status IN ('submitting', 'uncertain')",
-        )
-        .bind(detail)
-        .bind(order_attempt_id)
-        .bind(intent_id)
-        .execute(&mut *conn)
-        .await
-        .map_err(db_err)?;
+    sqlx::query(
+        "UPDATE order_attempts \
+         SET status = 'uncertain', failure_detail = ?, \
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+         WHERE id = ? AND intent_id = ? AND status IN ('submitting', 'uncertain')",
+    )
+    .bind(detail)
+    .bind(order_attempt_id)
+    .bind(intent_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
 
-        // Release any persistent rolling-budget reservation associated with
-        // this attempt. This call is a no-op (zero rows affected) when the
-        // standard, non-persistent marker is in use, so it is safe to make
-        // unconditionally from this helper.
-        crate::copytrading::persistent::release_pre_boundary_failure_with_conn(
-            &mut conn,
-            order_attempt_id,
-            "local submission failed before network boundary",
-        )
-        .await
-        .map_err(|error| ReconcileError::Database(error.to_string()))?;
+    // Release any persistent rolling-budget reservation associated with
+    // this attempt. This call is a no-op (zero rows affected) when the
+    // standard, non-persistent marker is in use, so it is safe to make
+    // unconditionally from this helper.
+    crate::copytrading::persistent::release_pre_boundary_failure_with_conn(
+        &mut tx,
+        order_attempt_id,
+        "local submission failed before network boundary",
+    )
+    .await
+    .map_err(|error| ReconcileError::Database(error.to_string()))?;
 
-        sqlx::query(
-            "INSERT INTO reconciliation_cases \
-             (account_id, token_id, intent_id, order_attempt_id, case_type, detail) \
-             SELECT ?, ?, ?, ?, 'local_submission_failure', ? \
-             WHERE NOT EXISTS ( \
-                 SELECT 1 FROM reconciliation_cases \
-                 WHERE intent_id = ? AND order_attempt_id IS ? \
-                   AND case_type = 'local_submission_failure' AND resolved_at IS NULL \
-             )",
-        )
-        .bind(account_id)
-        .bind(token_id)
-        .bind(intent_id)
-        .bind(order_attempt_id)
-        .bind(detail)
-        .bind(intent_id)
-        .bind(order_attempt_id)
-        .execute(&mut *conn)
-        .await
-        .map_err(db_err)?;
-
-        Ok(())
-    }
-    .await;
-
-    match &result {
-        Ok(()) => {
-            let commit_result = sqlx::query("COMMIT").execute(&mut *conn).await;
-            if let Err(commit_error) = commit_result {
-                // COMMIT itself failed (rare -- e.g., I/O error mid-flush).
-                // Best-effort ROLLBACK so subsequent acquirers do not
-                // inherit an open transaction. The original commit
-                // error is the one the caller wants.
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                return Err(db_err(commit_error));
-            }
-        }
-        Err(_) => {
-            // Best-effort rollback; ignore the rollback error (the
-            // original error is what the caller wants). A failure here
-            // would indicate a deeper SQLite-level fault that the
-            // caller is already handling via the original Err.
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-        }
-    }
-
-    result
+    sqlx::query(
+        "INSERT INTO reconciliation_cases \
+         (account_id, token_id, intent_id, order_attempt_id, case_type, detail) \
+         SELECT ?, ?, ?, ?, 'local_submission_failure', ? \
+         WHERE NOT EXISTS ( \
+             SELECT 1 FROM reconciliation_cases \
+             WHERE intent_id = ? AND order_attempt_id IS ? \
+               AND case_type = 'local_submission_failure' AND resolved_at IS NULL \
+         )",
+    )
+    .bind(account_id)
+    .bind(token_id)
+    .bind(intent_id)
+    .bind(order_attempt_id)
+    .bind(detail)
+    .bind(intent_id)
+    .bind(order_attempt_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+    Ok(())
 }
 
 fn db_err(error: sqlx::Error) -> ReconcileError {

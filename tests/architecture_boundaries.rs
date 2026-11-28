@@ -12,7 +12,9 @@ impl<'ast> Visit<'ast> for VenueDependencies {
     fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
         if module.attrs.iter().any(|attr| {
             attr.path().is_ident("cfg")
-                && attr.parse_args::<syn::Path>().is_ok_and(|path| path.is_ident("test"))
+                && attr
+                    .parse_args::<syn::Path>()
+                    .is_ok_and(|path| path.is_ident("test"))
         }) {
             return;
         }
@@ -59,17 +61,92 @@ fn venue_production_modules_do_not_depend_on_application_or_database() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut errors = Vec::new();
     inspect_modules(&root.join("src/venue/mod.rs"), &mut errors);
-    assert!(errors.is_empty(), "venue boundary violations:\n{}", errors.join("\n"));
+    assert!(
+        errors.is_empty(),
+        "venue boundary violations:\n{}",
+        errors.join("\n")
+    );
 }
 
 #[test]
 fn boundary_check_detects_grouped_aliases_and_ignores_docs_and_test_modules() {
-    let result = inspect(r#"
+    let result = inspect(
+        r#"
         //! crate::copytrading is described here, not imported.
         use crate::{copytrading::Thing as Alias, venue::Thing};
         fn database(_: &sqlx::SqlitePool) {}
         #[cfg(test)] mod tests { use crate::copytrading::TestFixture; }
         const TEXT: &str = "copytrading sqlx";
-    "#);
+    "#,
+    );
     assert_eq!(result.violations, ["copytrading", "sqlx"]);
+}
+
+/// Raw transaction statements bypass SQLx's rollback-on-drop bookkeeping.
+/// Inspect query arguments so documentation and SQL trigger bodies remain valid.
+#[derive(Default)]
+struct RawTransactions(Vec<String>);
+
+impl<'ast> Visit<'ast> for RawTransactions {
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if let (syn::Expr::Path(function), Some(syn::Expr::Lit(argument))) =
+            (call.func.as_ref(), call.args.first())
+        {
+            if let syn::Lit::Str(sql) = &argument.lit {
+                let name = function.path.segments.last().unwrap().ident.to_string();
+                let statement = sql.value();
+                let verb = statement
+                    .trim_start()
+                    .split([' ', ';', '\n', '\t', '\r'])
+                    .next();
+                if matches!(
+                    name.as_str(),
+                    "query" | "raw_sql" | "query_scalar" | "query_as"
+                ) && verb.is_some_and(|v| {
+                    matches!(
+                        v.to_ascii_uppercase().as_str(),
+                        "BEGIN" | "COMMIT" | "ROLLBACK" | "END"
+                    )
+                }) {
+                    self.0.push(statement);
+                }
+            }
+        }
+        syn::visit::visit_expr_call(self, call);
+    }
+}
+
+#[test]
+fn ledger_transactions_are_owned_by_sqlx() {
+    let mut pending = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            pending.extend(
+                fs::read_dir(path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            let mut raw = RawTransactions::default();
+            raw.visit_file(&syn::parse_file(&fs::read_to_string(&path).unwrap()).unwrap());
+            assert!(
+                raw.0.is_empty(),
+                "{} uses raw transaction SQL: {:?}",
+                path.display(),
+                raw.0
+            );
+        }
+    }
+}
+
+#[test]
+fn transaction_guard_distinguishes_owned_and_raw_begin() {
+    let source = r#"fn sample() {
+        pool.begin_with("BEGIN IMMEDIATE");
+        sqlx::query(" begin immediate");
+        sqlx::raw_sql("ROLLBACK;");
+    }"#;
+    let mut raw = RawTransactions::default();
+    raw.visit_file(&syn::parse_file(source).unwrap());
+    assert_eq!(raw.0, [" begin immediate", "ROLLBACK;"]);
 }
