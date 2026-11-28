@@ -46,12 +46,15 @@ pub(super) fn settled_receipt(
         if !matches!(status.as_str(), "canceled" | "cancelled")
             || !expected.is_empty()
             || trades.iter().any(|t| {
-                t.taker_order_id == order.id || t.maker_orders.iter().any(|m| m.order_id == order.id)
+                t.taker_order_id == order.id
+                    || t.maker_orders.iter().any(|m| m.order_id == order.id)
             })
         {
             return Ok(None);
         }
-        return envelope.matched_receipt(Decimal::ZERO, Decimal::ZERO).map(Some);
+        return envelope
+            .matched_receipt(Decimal::ZERO, Decimal::ZERO)
+            .map(Some);
     }
     if expected.is_empty() {
         return Ok(None);
@@ -154,13 +157,15 @@ pub(super) fn confirmed_history(
                 t.size
                     .checked_mul(t.price)
                     .ok_or("fill principal overflow")?
-                    .round_dp_with_strategy(6, rust_decimal::RoundingStrategy::MidpointAwayFromZero),
+                    .round_dp_with_strategy(
+                        6,
+                        rust_decimal::RoundingStrategy::MidpointAwayFromZero,
+                    ),
             )
             .ok_or("fill principal overflow")?;
     }
     Ok((!seen.is_empty()).then_some((qty, principal)))
 }
-
 
 /// Exchange-only terminal for a FAK whose exact order is unavailable once the
 /// 30-minute settlement point has passed (ADR 0003: no chain proof). A FAK
@@ -308,7 +313,6 @@ mod tests {
         }
     }
 
-
     /// 2026-11-18..20 production: DELAYED 9807 FAKs got a CANCELLATION without
     /// a matched quantity and the exact order lookup failed, so every one sat
     /// 45 minutes and isolated its token although the complete authenticated
@@ -336,7 +340,11 @@ mod tests {
         let submitted = chrono::DateTime::from_timestamp(1700000000, 0).unwrap();
         let zero_from = submitted + chrono::Duration::milliseconds(6_300);
         for (now, history, expect) in [
-            (zero_from - chrono::Duration::milliseconds(1), vec![], "none"),
+            (
+                zero_from - chrono::Duration::milliseconds(1),
+                vec![],
+                "none",
+            ),
             (zero_from, vec![], "zero"),
             (zero_from, trades.clone(), "err"),
         ] {
@@ -460,15 +468,19 @@ mod tests {
                     .expect("confirmed BUY fills must not be capped by rounded original_size")
                     .expect("complete confirmed trade must settle");
                 assert_eq!(receipt.filled_qty(), order.size_matched);
-                let principal = (trades[0].size * trades[0].price)
-                    .round_dp_with_strategy(6, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+                let principal = (trades[0].size * trades[0].price).round_dp_with_strategy(
+                    6,
+                    rust_decimal::RoundingStrategy::MidpointAwayFromZero,
+                );
                 assert_eq!(receipt.executed_principal(), Some(principal));
                 let recovered = confirmed_history(&envelope, &trades).unwrap().unwrap();
                 assert_eq!(recovered, (order.size_matched, principal));
                 assert_eq!(receipt.remaining_qty(), Decimal::ZERO);
                 // The relaxed BUY bound must not accept an incomplete trade total.
                 trades[0].size -= Decimal::new(1, 6);
-                assert!(settled_receipt(&envelope, &order, &trades).unwrap().is_none());
+                assert!(settled_receipt(&envelope, &order, &trades)
+                    .unwrap()
+                    .is_none());
             }
         }
     }
@@ -546,7 +558,10 @@ mod tests {
         // An unrelated maker member does not block a proven zero fill.
         maker_hit.maker_orders[0].order_id = "unrelated".into();
         assert_eq!(
-            settled_receipt(&e, &o, &[maker_hit]).unwrap().unwrap().filled_qty(),
+            settled_receipt(&e, &o, &[maker_hit])
+                .unwrap()
+                .unwrap()
+                .filled_qty(),
             Decimal::ZERO
         );
     }

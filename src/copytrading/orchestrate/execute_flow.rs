@@ -95,8 +95,11 @@ where
             .fetch_one(pool)
             .await
             .map_err(|e| ExecuteError::Database(e.to_string()))?;
-    if waiting || crate::copytrading::execution_dependencies::waiting(pool, intent_id)
-        .await.map_err(ExecuteError::Database)? {
+    if waiting
+        || crate::copytrading::execution_dependencies::waiting(pool, intent_id)
+            .await
+            .map_err(ExecuteError::Database)?
+    {
         crate::venue::telemetry::checkpoint("execution_dependency_wait");
         return Ok(OrchestrateOutcome::NotAdmitted);
     }
@@ -111,7 +114,10 @@ where
         .await
         .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error)))?
         && !attempt.as_ref().is_some_and(|attempt| {
-            matches!(attempt.status.as_str(), "submitting" | "uncertain" | "accepted" | "finalized")
+            matches!(
+                attempt.status.as_str(),
+                "submitting" | "uncertain" | "accepted" | "finalized"
+            )
         })
     {
         return Ok(OrchestrateOutcome::NotAdmitted);
@@ -151,12 +157,17 @@ where
         },
         prefetch_maker_book(pool, envelopes, &claimed),
         async {
-            if claimed.side == crate::copytrading::execute::Side::Buy && claimed.existing_decision.is_none() {
-                let _span = crate::copytrading::timing::span(crate::copytrading::timing::Stage::MetadataWarm);
+            if claimed.side == crate::copytrading::execute::Side::Buy
+                && claimed.existing_decision.is_none()
+            {
+                let _span = crate::copytrading::timing::span(
+                    crate::copytrading::timing::Stage::MetadataWarm,
+                );
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_millis(500),
                     envelopes.warm_metadata(&claimed.token_id, &claimed.condition_id),
-                ).await;
+                )
+                .await;
             }
         },
     );
@@ -185,14 +196,21 @@ where
             return Ok(OrchestrateOutcome::NotAdmitted);
         }
         SizingOutcome::Rejected(reason) => {
-            if matches!(reason,
+            if matches!(
+                reason,
                 "same-market balancing buy budget exceeds available collateral"
-                | "fixed tier buy budget exceeds available collateral"
-                | "fixed tier buy principal plus fee exceeds available collateral"
-                | "size_ratio buy budget exceeds available collateral"
-                | "fixed-share buy budget exceeds available collateral"
-                | "concurrent reservations consumed the available collateral") && crate::copytrading::execution_dependencies::cash_may_be_released(pool, claimed.intent_id)
-                .await.map_err(ExecuteError::Database)? {
+                    | "fixed tier buy budget exceeds available collateral"
+                    | "fixed tier buy principal plus fee exceeds available collateral"
+                    | "size_ratio buy budget exceeds available collateral"
+                    | "fixed-share buy budget exceeds available collateral"
+                    | "concurrent reservations consumed the available collateral"
+            ) && crate::copytrading::execution_dependencies::cash_may_be_released(
+                pool,
+                claimed.intent_id,
+            )
+            .await
+            .map_err(ExecuteError::Database)?
+            {
                 crate::venue::telemetry::checkpoint("pending_cash_wait");
                 return Ok(OrchestrateOutcome::NotAdmitted);
             }
@@ -215,21 +233,16 @@ where
             Ok(maker) => {
                 let attempt_number = next_attempt_number(pool, intent_id).await?;
                 maker.observation.log_shadow(intent_id, attempt_number);
-                load_or_prepare_attempt(pool, intent_id, attempt_number, &maker.envelope)
-                    .await?;
+                load_or_prepare_attempt(pool, intent_id, attempt_number, &maker.envelope).await?;
                 let attempt = load_latest_attempt(pool, intent_id).await?.ok_or_else(|| {
                     OrchestrateError::Execute(ExecuteError::Database(
                         "missing attempt after maker-only preparation".into(),
                     ))
                 })?;
-                persist_expected_venue_order_id(
-                    pool,
-                    intent_id,
-                    attempt.id,
-                    &attempt.envelope,
-                )
-                .await?;
-                let outcome = submit_prepared(pool, execution, marker, intent_id, attempt, now).await;
+                persist_expected_venue_order_id(pool, intent_id, attempt.id, &attempt.envelope)
+                    .await?;
+                let outcome =
+                    submit_prepared(pool, execution, marker, intent_id, attempt, now).await;
                 record_maker_book_best_effort(pool, intent_id, &maker.observation).await;
                 return outcome;
             }
@@ -237,9 +250,7 @@ where
                 cancel_expired_intent(pool, claimed.intent_id).await?;
                 return Ok(OrchestrateOutcome::Expired);
             }
-            Err(MakerOnlyError::AdmissionClosed) => {
-                return Ok(OrchestrateOutcome::NotAdmitted)
-            }
+            Err(MakerOnlyError::AdmissionClosed) => return Ok(OrchestrateOutcome::NotAdmitted),
             Err(MakerOnlyError::MarketSpec(detail)) => {
                 reject_pre_submit_intent(
                     pool,
@@ -295,7 +306,16 @@ where
         ))
     })?;
     persist_expected_venue_order_id(pool, intent_id, attempt.id, &attempt.envelope).await?;
-    let (outcome, book) = submit_with_fallback_book(pool, execution, marker, envelopes, &claimed, attempt.clone(), now).await?;
+    let (outcome, book) = submit_with_fallback_book(
+        pool,
+        execution,
+        marker,
+        envelopes,
+        &claimed,
+        attempt.clone(),
+        now,
+    )
+    .await?;
     maybe_retry_no_fak_once(
         pool,
         balance_reader,
@@ -366,7 +386,11 @@ where
             .order_for_receipt(&crate::venue::types::OrderId(order_id.clone()))
             .await;
         return post_only_repricing::apply_with_repricing(
-            pool, balance_reader, execution, envelopes, marker,
+            pool,
+            balance_reader,
+            execution,
+            envelopes,
+            marker,
             GtdStatusFetch {
                 intent_id: claimed.intent_id,
                 attempt_id: attempt.id,
@@ -379,15 +403,31 @@ where
         .await;
     }
     if let Some(outcome) = post_only_repricing::resume_ready(
-        pool, balance_reader, execution, envelopes, marker, claimed, now).await? {
+        pool,
+        balance_reader,
+        execution,
+        envelopes,
+        marker,
+        claimed,
+        now,
+    )
+    .await?
+    {
         return Ok(outcome);
     }
     let window_count = attempts_in_window(pool, claimed.intent_id).await?;
     match permitted_recovery_action(&attempt.status, true, window_count) {
         RecoveryAction::MarkSubmittingThenSubmit => {
             let (outcome, book) = submit_with_fallback_book(
-                pool, execution, marker, envelopes, claimed, attempt.clone(), now,
-            ).await?;
+                pool,
+                execution,
+                marker,
+                envelopes,
+                claimed,
+                attempt.clone(),
+                now,
+            )
+            .await?;
             maybe_retry_no_fak_once(
                 pool,
                 balance_reader,

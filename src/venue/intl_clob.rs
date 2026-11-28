@@ -127,8 +127,13 @@ pub trait StrictAccountBalanceReader: StrictTokenBalanceReader {
     async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError>;
 
     /// A fresh snapshot. Venue adapters can obtain both values in one request.
-    async fn collateral_snapshot_strict(&self) -> Result<(Decimal, Decimal), StrictCollateralError> {
-        Ok((self.collateral_balance_strict().await?, self.collateral_allowance_strict().await?))
+    async fn collateral_snapshot_strict(
+        &self,
+    ) -> Result<(Decimal, Decimal), StrictCollateralError> {
+        Ok((
+            self.collateral_balance_strict().await?,
+            self.collateral_allowance_strict().await?,
+        ))
     }
 }
 
@@ -221,7 +226,8 @@ impl IntlClobReadAdapter {
             .after(after.timestamp())
             .before(before.timestamp())
             .build();
-        let trades: Vec<TradeResponse> = self.client
+        let trades: Vec<TradeResponse> = self
+            .client
             .stream_data(|client, cursor| client.trades(&request, cursor))
             .try_collect()
             .await
@@ -236,7 +242,10 @@ impl IntlClobReadAdapter {
 #[async_trait]
 impl StrictTradeHistoryReader for IntlClobReadAdapter {
     async fn trades_between_unfiltered(
-        &self, token: &OutcomeTokenId, after: DateTime<Utc>, before: DateTime<Utc>,
+        &self,
+        token: &OutcomeTokenId,
+        after: DateTime<Utc>,
+        before: DateTime<Utc>,
     ) -> Result<Vec<AccountTrade>, StrictTradeHistoryError> {
         Self::trades_between_unfiltered(self, token, after, before).await
     }
@@ -453,27 +462,47 @@ impl StrictTokenBalanceReader for IntlClobReadAdapter {
 #[async_trait]
 impl StrictAccountBalanceReader for IntlClobReadAdapter {
     fn cached_market_tick(&self, token_id: &str) -> Option<Decimal> {
-        self.client.cached_tick_size(token_id.parse().ok()?).map(Decimal::from)
+        self.client
+            .cached_tick_size(token_id.parse().ok()?)
+            .map(Decimal::from)
     }
 
     async fn fetch_market_tick(&self, token_id: &str) -> Result<Decimal, String> {
-        let token = token_id.parse().map_err(|error| format!("invalid tick token: {error}"))?;
-        self.client.tick_size(token).await
+        let token = token_id
+            .parse()
+            .map_err(|error| format!("invalid tick token: {error}"))?;
+        self.client
+            .tick_size(token)
+            .await
             .map(|response| Decimal::from(response.minimum_tick_size))
             .map_err(|error| error.to_string())
     }
 
     async fn taker_fees(&self, token_id: &str) -> Result<crate::venue::fees::TakerFees, String> {
-        let token = token_id.parse().map_err(|error| format!("invalid fee token: {error}"))?;
-        let fee = self.client.fee_info(token).await.map_err(|error| error.to_string())?;
-        Ok(crate::venue::fees::TakerFees { rate: fee.rate, exponent: fee.exponent })
+        let token = token_id
+            .parse()
+            .map_err(|error| format!("invalid fee token: {error}"))?;
+        let fee = self
+            .client
+            .fee_info(token)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(crate::venue::fees::TakerFees {
+            rate: fee.rate,
+            exponent: fee.exponent,
+        })
     }
 
-    async fn collateral_snapshot_strict(&self) -> Result<(Decimal, Decimal), StrictCollateralError> {
+    async fn collateral_snapshot_strict(
+        &self,
+    ) -> Result<(Decimal, Decimal), StrictCollateralError> {
         let request = BalanceAllowanceRequest::builder()
             .asset_type(AssetType::Collateral)
             .build();
-        let response = self.client.balance_allowance(request).await
+        let response = self
+            .client
+            .balance_allowance(request)
+            .await
             .map_err(|source| StrictCollateralError::Query { source })?;
         let balance = from_clob_atomic_units(response.balance);
         Ok((balance, collateral_allowance_from_response(response)?))
@@ -820,14 +849,20 @@ impl<B: StrictAccountBalanceReader> StrictAccountBalanceReader for TickCollatera
     }
 
     async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
-        self.collateral_snapshot_strict().await.map(|(balance, _)| balance)
+        self.collateral_snapshot_strict()
+            .await
+            .map(|(balance, _)| balance)
     }
 
     async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError> {
-        self.collateral_snapshot_strict().await.map(|(_, allowance)| allowance)
+        self.collateral_snapshot_strict()
+            .await
+            .map(|(_, allowance)| allowance)
     }
 
-    async fn collateral_snapshot_strict(&self) -> Result<(Decimal, Decimal), StrictCollateralError> {
+    async fn collateral_snapshot_strict(
+        &self,
+    ) -> Result<(Decimal, Decimal), StrictCollateralError> {
         let mut slot = self.snapshot.lock().await;
         if let Some(cached) = *slot {
             return Ok(cached);
@@ -920,7 +955,10 @@ mod tick_collateral_cache_tests {
 
     #[async_trait]
     impl StrictTokenBalanceReader for SnapshotReader {
-        async fn position_for_token_strict(&self, _: &OutcomeTokenId) -> Result<Decimal, StrictPositionError> {
+        async fn position_for_token_strict(
+            &self,
+            _: &OutcomeTokenId,
+        ) -> Result<Decimal, StrictPositionError> {
             panic!("collateral must not query token positions")
         }
     }
@@ -935,7 +973,9 @@ mod tick_collateral_cache_tests {
             panic!("cache must use the combined endpoint")
         }
 
-        async fn collateral_snapshot_strict(&self) -> Result<(Decimal, Decimal), StrictCollateralError> {
+        async fn collateral_snapshot_strict(
+            &self,
+        ) -> Result<(Decimal, Decimal), StrictCollateralError> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             if self.fail_first && call == 0 {
                 return Err(StrictCollateralError::MissingAllowance);
@@ -946,12 +986,21 @@ mod tick_collateral_cache_tests {
 
     #[tokio::test]
     async fn combined_snapshot_is_one_call_and_preserves_zero_allowance() {
-        let reader = SnapshotReader { calls: AtomicUsize::new(0), fail_first: false };
+        let reader = SnapshotReader {
+            calls: AtomicUsize::new(0),
+            fail_first: false,
+        };
         for expected_calls in 1..=2 {
             let cache = TickCollateralCache::new(&reader);
             for _ in 0..3 {
-                assert_eq!(cache.collateral_balance_strict().await.unwrap(), Decimal::new(100, 0));
-                assert_eq!(cache.collateral_allowance_strict().await.unwrap(), Decimal::ZERO);
+                assert_eq!(
+                    cache.collateral_balance_strict().await.unwrap(),
+                    Decimal::new(100, 0)
+                );
+                assert_eq!(
+                    cache.collateral_allowance_strict().await.unwrap(),
+                    Decimal::ZERO
+                );
             }
             assert_eq!(reader.calls.load(Ordering::SeqCst), expected_calls);
         }
@@ -959,11 +1008,20 @@ mod tick_collateral_cache_tests {
 
     #[tokio::test]
     async fn failed_combined_snapshot_never_populates_either_slot() {
-        let reader = SnapshotReader { calls: AtomicUsize::new(0), fail_first: true };
+        let reader = SnapshotReader {
+            calls: AtomicUsize::new(0),
+            fail_first: true,
+        };
         let cache = TickCollateralCache::new(&reader);
         assert!(cache.collateral_balance_strict().await.is_err());
-        assert_eq!(cache.collateral_allowance_strict().await.unwrap(), Decimal::ZERO);
-        assert_eq!(cache.collateral_balance_strict().await.unwrap(), Decimal::new(100, 0));
+        assert_eq!(
+            cache.collateral_allowance_strict().await.unwrap(),
+            Decimal::ZERO
+        );
+        assert_eq!(
+            cache.collateral_balance_strict().await.unwrap(),
+            Decimal::new(100, 0)
+        );
         assert_eq!(reader.calls.load(Ordering::SeqCst), 2);
     }
 

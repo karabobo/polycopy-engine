@@ -452,39 +452,107 @@ async fn cutover_post_only_partial_cancel_requires_complete_confirmed_maker_rece
 
 #[async_trait::async_trait]
 impl FundingVenueAudit for ClosedVenue {
-    async fn audit_quiescent(&self, request:&ReconciliationRequest)->Result<(Decimal,Decimal),String> {
-        assert!(request.tracked_positions.is_empty(), "cash cutover must not require historical lot correction");
-        Ok((Decimal::from(100),Decimal::from(100)))
+    async fn audit_quiescent(
+        &self,
+        request: &ReconciliationRequest,
+    ) -> Result<(Decimal, Decimal), String> {
+        assert!(
+            request.tracked_positions.is_empty(),
+            "cash cutover must not require historical lot correction"
+        );
+        Ok((Decimal::from(100), Decimal::from(100)))
     }
 }
 #[tokio::test]
 async fn cash_cutover_verifier_uses_current_cash_and_exact_receipts() {
-    let now=chrono::Utc::now().timestamp();
-    let env=envelope("BUY");
-    let rpc=Rpc {transport:Arc::new(DirectRpc {inner:SettlementRpc {base:FakeRpc {failure:"",now},env:env.clone(),bad_transfer:false,wrong_exchange:false,fill_amounts:None}}),endpoints:vec!["https://synthetic-a".into(),"https://synthetic-b".into()]};
-    let mut request=request(); request.cash_cutover=true;
-    request.obligations.push(CashObligation {attempt_id:1,intent_id:1,envelope:env.clone(),filled_qty:"56".into(),debit:"28".into(),submitted_ms:1,mature_after_ms:1});
-    let proof=rpc.prove_cash_cutover(request,&ClosedVenue {env}).await.unwrap();
-    assert_eq!(proof.balance().unwrap(),Decimal::new(715,1));
-    assert_eq!(proof.cash_members().unwrap()[0].retained,"0");
+    let now = chrono::Utc::now().timestamp();
+    let env = envelope("BUY");
+    let rpc = Rpc {
+        transport: Arc::new(DirectRpc {
+            inner: SettlementRpc {
+                base: FakeRpc { failure: "", now },
+                env: env.clone(),
+                bad_transfer: false,
+                wrong_exchange: false,
+                fill_amounts: None,
+            },
+        }),
+        endpoints: vec!["https://synthetic-a".into(), "https://synthetic-b".into()],
+    };
+    let mut request = request();
+    request.cash_cutover = true;
+    request.obligations.push(CashObligation {
+        attempt_id: 1,
+        intent_id: 1,
+        envelope: env.clone(),
+        filled_qty: "56".into(),
+        debit: "28".into(),
+        submitted_ms: 1,
+        mature_after_ms: 1,
+    });
+    let proof = rpc
+        .prove_cash_cutover(request, &ClosedVenue { env })
+        .await
+        .unwrap();
+    assert_eq!(proof.balance().unwrap(), Decimal::new(715, 1));
+    assert_eq!(proof.cash_members().unwrap()[0].retained, "0");
     assert!(proof.cash_members().unwrap()[0].included);
-    assert_eq!(proof.cash_members().unwrap()[0].covered_principal,"28");
+    assert_eq!(proof.cash_members().unwrap()[0].covered_principal, "28");
     assert!(!proof.settlements().is_empty());
 }
 
 #[tokio::test]
 async fn cash_cutover_unproven_order_retains_fee_inclusive_cash_once() {
-    let now=chrono::Utc::now().timestamp();let env=envelope("BUY");
-    let rpc=Rpc {transport:Arc::new(DirectRpc {inner:SettlementRpc {base:FakeRpc {failure:"",now},env:env.clone(),bad_transfer:true,wrong_exchange:false,fill_amounts:None}}),endpoints:vec!["https://synthetic-a".into(),"https://synthetic-b".into()]};
-    let mut request=request();request.cash_cutover=true;
-    let obligation=CashObligation {attempt_id:1,intent_id:1,envelope:env.clone(),filled_qty:"56".into(),debit:"28".into(),submitted_ms:1,mature_after_ms:1};
+    let now = chrono::Utc::now().timestamp();
+    let env = envelope("BUY");
+    let rpc = Rpc {
+        transport: Arc::new(DirectRpc {
+            inner: SettlementRpc {
+                base: FakeRpc { failure: "", now },
+                env: env.clone(),
+                bad_transfer: true,
+                wrong_exchange: false,
+                fill_amounts: None,
+            },
+        }),
+        endpoints: vec!["https://synthetic-a".into(), "https://synthetic-b".into()],
+    };
+    let mut request = request();
+    request.cash_cutover = true;
+    let obligation = CashObligation {
+        attempt_id: 1,
+        intent_id: 1,
+        envelope: env.clone(),
+        filled_qty: "56".into(),
+        debit: "28".into(),
+        submitted_ms: 1,
+        mature_after_ms: 1,
+    };
     request.obligations.push(obligation.clone());
-    assert!(rpc.prove_cash_cutover(request.clone(),&ClosedVenue {env:env.clone()}).await.is_err(),"missing fee parameters cannot release unverified BUY");
-    request.cutover_fees.insert(1,("0.1".into(),1,"0.01".into()));
-    request.obligations.push(CashObligation {attempt_id:2,..obligation});
-    let proof=rpc.prove_cash_cutover(request,&ClosedVenue {env}).await.unwrap();
-    let members=proof.cash_members().unwrap();
-    assert!(!members[0].included); assert_eq!(members[0].retained.parse::<Decimal>().unwrap(),Decimal::new(30772,3));
-    assert_eq!(members[1].owner_attempt_id,1);assert_eq!(members[1].retained,"0");
+    assert!(
+        rpc.prove_cash_cutover(request.clone(), &ClosedVenue { env: env.clone() })
+            .await
+            .is_err(),
+        "missing fee parameters cannot release unverified BUY"
+    );
+    request
+        .cutover_fees
+        .insert(1, ("0.1".into(), 1, "0.01".into()));
+    request.obligations.push(CashObligation {
+        attempt_id: 2,
+        ..obligation
+    });
+    let proof = rpc
+        .prove_cash_cutover(request, &ClosedVenue { env })
+        .await
+        .unwrap();
+    let members = proof.cash_members().unwrap();
+    assert!(!members[0].included);
+    assert_eq!(
+        members[0].retained.parse::<Decimal>().unwrap(),
+        Decimal::new(30772, 3)
+    );
+    assert_eq!(members[1].owner_attempt_id, 1);
+    assert_eq!(members[1].retained, "0");
     assert!(proof.settlements().is_empty());
 }

@@ -2,12 +2,25 @@ use super::*;
 
 #[allow(clippy::manual_async_fn)]
 impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
-    fn prepare_post_only_gtd<'a>(&'a self,decision:&'a SizedDecision,expires_at:DateTime<Utc>)
-        ->Pin<Box<dyn Future<Output=Result<PreparedOrderEnvelope,String>>+Send+'a>> {
+    fn prepare_post_only_gtd<'a>(
+        &'a self,
+        decision: &'a SizedDecision,
+        expires_at: DateTime<Utc>,
+    ) -> Pin<Box<dyn Future<Output = Result<PreparedOrderEnvelope, String>> + Send + 'a>> {
         Box::pin(async move {
-            let resolver=crate::copytrading::prepare::SdkNegRiskResolver {client:self.client()};
-            let preparer=crate::copytrading::prepare::EnvelopePreparer {client:self.client(),signer:self.signer(),neg_risk_resolver:&resolver};
-            preparer.prepare_post_only_gtd(decision,expires_at).await.map(|p|p.envelope).map_err(|e|e.to_string())
+            let resolver = crate::copytrading::prepare::SdkNegRiskResolver {
+                client: self.client(),
+            };
+            let preparer = crate::copytrading::prepare::EnvelopePreparer {
+                client: self.client(),
+                signer: self.signer(),
+                neg_risk_resolver: &resolver,
+            };
+            preparer
+                .prepare_post_only_gtd(decision, expires_at)
+                .await
+                .map(|p| p.envelope)
+                .map_err(|e| e.to_string())
         })
     }
     fn warm_metadata<'a>(
@@ -51,9 +64,10 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
             let token_id = token_id
                 .parse::<alloy::primitives::U256>()
                 .map_err(|_| "invalid outcome token ID for no-FAK best-ask retry".to_owned())?;
-            let request = polymarket_client_sdk_v2::clob::types::request::OrderBookSummaryRequest::builder()
-                .token_id(token_id)
-                .build();
+            let request =
+                polymarket_client_sdk_v2::clob::types::request::OrderBookSummaryRequest::builder()
+                    .token_id(token_id)
+                    .build();
             let book = client
                 .order_book(&request)
                 .await
@@ -66,22 +80,41 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
     }
 
     fn cached_gtd_minimum_order_size(&self, condition_id: &str) -> Option<Decimal> {
-        self.cached_market_only(condition_id).map(|market| market.minimum_order_size)
+        self.cached_market_only(condition_id)
+            .map(|market| market.minimum_order_size)
     }
 
     fn market_spec_until_close<'a>(
-        &'a self, condition_id: &'a str,
+        &'a self,
+        condition_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<GtdMarketSpec, String>> + Send + 'a>> {
         Box::pin(async move {
             let market = self.cached_market(condition_id).await?;
             let mut spec = derive_gtd_market_spec(&market, Utc::now())?;
-            let rows: Vec<serde_json::Value> = crate::venue::telemetry::measure("gtd_market_close_fetch", async {
-                reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build()
-                    .map_err(|e| e.to_string())?.get("https://gamma-api.polymarket.com/markets")
-                    .query(&[("condition_ids", condition_id)]).send().await.map_err(|e| e.to_string())?
-                    .error_for_status().map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())
-            }).await?;
-            spec.expires_at = crate::venue::market_close::expiration(&rows, condition_id, &market.market_slug, Utc::now())?;
+            let rows: Vec<serde_json::Value> =
+                crate::venue::telemetry::measure("gtd_market_close_fetch", async {
+                    reqwest::Client::builder()
+                        .timeout(std::time::Duration::from_secs(5))
+                        .build()
+                        .map_err(|e| e.to_string())?
+                        .get("https://gamma-api.polymarket.com/markets")
+                        .query(&[("condition_ids", condition_id)])
+                        .send()
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .error_for_status()
+                        .map_err(|e| e.to_string())?
+                        .json()
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await?;
+            spec.expires_at = crate::venue::market_close::expiration(
+                &rows,
+                condition_id,
+                &market.market_slug,
+                Utc::now(),
+            )?;
             Ok(spec)
         })
     }
@@ -130,9 +163,10 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
             let token_id = token_id
                 .parse::<alloy::primitives::U256>()
                 .map_err(|_| "invalid outcome token ID for best-ask lookup".to_owned())?;
-            let request = polymarket_client_sdk_v2::clob::types::request::OrderBookSummaryRequest::builder()
-                .token_id(token_id)
-                .build();
+            let request =
+                polymarket_client_sdk_v2::clob::types::request::OrderBookSummaryRequest::builder()
+                    .token_id(token_id)
+                    .build();
             let book = client
                 .order_book(&request)
                 .await

@@ -77,7 +77,10 @@ pub use crate::venue::types::{OrderId, VenueOrderState};
 /// receipt lookup before any lot can change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LostSubmissionRecoveryOutcome {
-    Recovered { order_id: OrderId, matched_qty: Decimal },
+    Recovered {
+        order_id: OrderId,
+        matched_qty: Decimal,
+    },
     NeedsReconcile,
 }
 
@@ -127,12 +130,14 @@ pub async fn load_or_prepare_attempt(
     .map_err(db_err)?;
 
     if let Some(existing) = existing {
-        let envelope = serde_json::from_str(&existing).map_err(|_| ReconcileError::InvalidEnvelope)?;
+        let envelope =
+            serde_json::from_str(&existing).map_err(|_| ReconcileError::InvalidEnvelope)?;
         tx.commit().await.map_err(db_err)?;
         return Ok(envelope);
     }
 
-    let envelope_json = serde_json::to_string(candidate).map_err(|_| ReconcileError::InvalidEnvelope)?;
+    let envelope_json =
+        serde_json::to_string(candidate).map_err(|_| ReconcileError::InvalidEnvelope)?;
     let gtd_order_id = if candidate.order_type == "GTD" {
         let id = candidate.expected_taker_order_id.trim();
         if id.is_empty() || id != candidate.expected_taker_order_id {
@@ -168,11 +173,19 @@ pub async fn mark_attempt_submitting(
     attempt_id: i64,
     submission_started_at: DateTime<Utc>,
 ) -> Result<(), ReconcileError> {
-    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
     // Admission freshness must be sampled after acquiring the write lock.
-    super::venue_cash_cache::ensure_submit_with_conn(&mut tx,intent_id).await.map_err(ReconcileError::Database)?;
-    super::shared_funding::mark_submitting_with_conn(&mut tx,intent_id,attempt_id,Utc::now().timestamp_millis())
-        .await.map_err(ReconcileError::Database)?;
+    super::venue_cash_cache::ensure_submit_with_conn(&mut tx, intent_id)
+        .await
+        .map_err(ReconcileError::Database)?;
+    super::shared_funding::mark_submitting_with_conn(
+        &mut tx,
+        intent_id,
+        attempt_id,
+        Utc::now().timestamp_millis(),
+    )
+    .await
+    .map_err(ReconcileError::Database)?;
     let result = sqlx::query(
         "UPDATE order_attempts \
          SET status = 'submitting', submission_started_at = ?, \
@@ -250,7 +263,7 @@ pub async fn mark_attempt_rejected(
     attempt_id: i64,
     failure_detail: &str,
 ) -> Result<bool, ReconcileError> {
-    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
     let valid: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM order_attempts WHERE id=? AND intent_id=? \
          AND status IN ('submitting','prepared'))",
@@ -411,8 +424,14 @@ where
     if status == "submitting" {
         // Invoked under the operator's EngineLock: a crash-left boundary
         // state is uncertain, never authority to send another envelope.
-        open_reconciliation_case(pool, intent_id, Some(attempt_id), "unknown_submission",
-            "operator recovery of crash-left submitting attempt").await?;
+        open_reconciliation_case(
+            pool,
+            intent_id,
+            Some(attempt_id),
+            "unknown_submission",
+            "operator recovery of crash-left submitting attempt",
+        )
+        .await?;
     }
     let pending =
         load_pending_trade_history_recovery(pool, intent_id, attempt_id, queried_at).await?;
@@ -423,19 +442,21 @@ where
             .as_deref()
             .filter(|id| !id.trim().is_empty())
             .ok_or(ReconcileError::MissingVenueOrderId)?;
-        let (lookup, members) = crate::venue::trade_history_recovery::lookup_gtd_maker_fill_members_in_trade_history(
-            reader,
-            &pending.envelope,
-            maker_order_id,
-            pending.window,
-        )
-        .await
-        .map_err(|error| ReconcileError::StrictTradeHistoryLookup(error.to_string()))?;
-        (lookup, Some(members))
-    } else {
-        let lookup = lookup_prepared_fak_in_trade_history(reader, &pending.envelope, pending.window)
+        let (lookup, members) =
+            crate::venue::trade_history_recovery::lookup_gtd_maker_fill_members_in_trade_history(
+                reader,
+                &pending.envelope,
+                maker_order_id,
+                pending.window,
+            )
             .await
             .map_err(|error| ReconcileError::StrictTradeHistoryLookup(error.to_string()))?;
+        (lookup, Some(members))
+    } else {
+        let lookup =
+            lookup_prepared_fak_in_trade_history(reader, &pending.envelope, pending.window)
+                .await
+                .map_err(|error| ReconcileError::StrictTradeHistoryLookup(error.to_string()))?;
         (lookup, None)
     };
 
@@ -601,23 +622,28 @@ where
         };
 
     match lookup_prepared_fak_in_trade_history(reader, &pending.envelope, pending.window).await {
-        Ok(TradeHistoryLookup::Recovered { order_id, filled_qty, .. }) => {
-            match persist_recovered_order_id(pool, intent_id, attempt_id, &order_id).await {
-                Ok(()) => Ok(LostSubmissionRecoveryOutcome::Recovered { order_id, matched_qty: filled_qty }),
-                Err(error @ ReconcileError::Database(_)) => Err(error),
-                Err(error) => {
-                    open_reconciliation_case(
-                        pool,
-                        intent_id,
-                        Some(attempt_id),
-                        "unknown_submission",
-                        &format!("recovered order ID could not be persisted: {error}"),
-                    )
-                    .await?;
-                    Ok(LostSubmissionRecoveryOutcome::NeedsReconcile)
-                }
+        Ok(TradeHistoryLookup::Recovered {
+            order_id,
+            filled_qty,
+            ..
+        }) => match persist_recovered_order_id(pool, intent_id, attempt_id, &order_id).await {
+            Ok(()) => Ok(LostSubmissionRecoveryOutcome::Recovered {
+                order_id,
+                matched_qty: filled_qty,
+            }),
+            Err(error @ ReconcileError::Database(_)) => Err(error),
+            Err(error) => {
+                open_reconciliation_case(
+                    pool,
+                    intent_id,
+                    Some(attempt_id),
+                    "unknown_submission",
+                    &format!("recovered order ID could not be persisted: {error}"),
+                )
+                .await?;
+                Ok(LostSubmissionRecoveryOutcome::NeedsReconcile)
             }
-        }
+        },
         Ok(TradeHistoryLookup::NotFound) => {
             open_reconciliation_case(
                 pool,
@@ -729,7 +755,8 @@ pub async fn open_reconciliation_case(
     detail: &str,
 ) -> Result<(), ReconcileError> {
     let mut tx = pool.begin().await.map_err(db_err)?;
-    open_reconciliation_case_with_conn(&mut tx, intent_id, order_attempt_id, case_type, detail).await?;
+    open_reconciliation_case_with_conn(&mut tx, intent_id, order_attempt_id, case_type, detail)
+        .await?;
     tx.commit().await.map_err(db_err)
 }
 

@@ -55,7 +55,8 @@ pub(crate) async fn deadline_open(
     Ok(now <= started.with_timezone(&Utc) + chrono::Duration::seconds(window))
 }
 
-pub(crate) const CONTINUATION_CONFLICT: &str = "FAK continuation zero-fill evidence changed; reconcile required";
+pub(crate) const CONTINUATION_CONFLICT: &str =
+    "FAK continuation zero-fill evidence changed; reconcile required";
 
 /// Revalidate while holding the writer lock, both before a new submission and
 /// before releasing an expired decision. Unapplied WS inbox facts count too.
@@ -82,9 +83,7 @@ pub(crate) async fn zero_still_valid(
     {
         return Ok(false);
     }
-    if !super::feedback::verify_settled_quantity(conn, attempt, Decimal::ZERO, true)
-        .await?
-    {
+    if !super::feedback::verify_settled_quantity(conn, attempt, Decimal::ZERO, true).await? {
         return Ok(false);
     }
     let members: Vec<(String, bool, String, String)> = sqlx::query_as(

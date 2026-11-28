@@ -1,5 +1,5 @@
-use crate::copytrading::attempt_eligibility;
 use super::*;
+use crate::copytrading::attempt_eligibility;
 use crate::copytrading::gate::submission_admitted;
 
 /// A submit marker that also honours the shared admission gate.
@@ -21,7 +21,9 @@ pub type PersistentSubmitMarker<'a> = BudgetedSubmitMarker<&'a PersistentRuntime
 /// The runner owns its config so a lane can outlive its spawning stack frame.
 pub type OwnedPersistentSubmitMarker = BudgetedSubmitMarker<PersistentRuntimeConfig>;
 
-impl<C: std::borrow::Borrow<PersistentRuntimeConfig> + Sync> SubmitAttemptMarker for BudgetedSubmitMarker<C> {
+impl<C: std::borrow::Borrow<PersistentRuntimeConfig> + Sync> SubmitAttemptMarker
+    for BudgetedSubmitMarker<C>
+{
     fn allows_repricing(&self) -> bool {
         submission_admitted(self.gate.as_deref())
     }
@@ -37,7 +39,9 @@ impl<C: std::borrow::Borrow<PersistentRuntimeConfig> + Sync> SubmitAttemptMarker
     > {
         Box::pin(async move {
             if !submission_admitted(self.gate.as_deref()) {
-                return Err(OrchestrateError::Persistent(PersistentError::AdmissionClosed));
+                return Err(OrchestrateError::Persistent(
+                    PersistentError::AdmissionClosed,
+                ));
             }
             let config = self.config.borrow();
             reserve_budget_and_mark_submitting(pool, config, intent_id, attempt_id, now)
@@ -118,8 +122,15 @@ pub async fn reserve_budget_and_mark_submitting(
         return Err(PersistentError::FuseOpen);
     }
     if !attempt_eligibility::deadline_open(&mut tx, intent_id, now)
-        .await.map_err(PersistentError::Database)? {
-        if row.1.as_deref().and_then(|v|DateTime::parse_from_rfc3339(v).ok()).is_some_and(|d|now>d) {
+        .await
+        .map_err(PersistentError::Database)?
+    {
+        if row
+            .1
+            .as_deref()
+            .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
+            .is_some_and(|d| now > d)
+        {
             sqlx::query("UPDATE copy_intents SET status='cancelled',rejection_reason='decision deadline expired',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?")
                 .bind(intent_id).execute(&mut *tx).await.map_err(db_err)?;
         }
@@ -129,9 +140,17 @@ pub async fn reserve_budget_and_mark_submitting(
     if row.3 != "in_progress" {
         return Err(PersistentError::InvalidAttemptTransition);
     }
-    let fee: Option<String> = sqlx::query_scalar("SELECT planned_fee_usdc FROM copy_intents WHERE id = ?")
-        .bind(intent_id).fetch_one(&mut *tx).await.map_err(db_err)?;
-    let fee: Decimal = fee.as_deref().unwrap_or("0").parse().map_err(|_| PersistentError::MalformedBudgetState)?;
+    let fee: Option<String> =
+        sqlx::query_scalar("SELECT planned_fee_usdc FROM copy_intents WHERE id = ?")
+            .bind(intent_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+    let fee: Decimal = fee
+        .as_deref()
+        .unwrap_or("0")
+        .parse()
+        .map_err(|_| PersistentError::MalformedBudgetState)?;
     let principal = row
         .2
         .ok_or(PersistentError::MalformedBudgetState)?
@@ -245,10 +264,29 @@ pub async fn reserve_budget_and_mark_submitting(
 
     // Recheck the live lease after the write lock and budget reads;
     // the caller timestamp may predate a contended lock.
-    crate::copytrading::venue_cash_cache::ensure_submit_with_conn(&mut tx,intent_id).await
-        .map_err(|message| if message == crate::copytrading::shared_funding::ADMISSION_CLOSED { PersistentError::AdmissionClosed } else { PersistentError::Database(message) })?;
-    crate::copytrading::shared_funding::mark_submitting_with_conn(&mut tx,intent_id,attempt_id,Utc::now().timestamp_millis())
-        .await.map_err(|message|if message==crate::copytrading::shared_funding::ADMISSION_CLOSED {PersistentError::AdmissionClosed} else {PersistentError::Database(message)})?;
+    crate::copytrading::venue_cash_cache::ensure_submit_with_conn(&mut tx, intent_id)
+        .await
+        .map_err(|message| {
+            if message == crate::copytrading::shared_funding::ADMISSION_CLOSED {
+                PersistentError::AdmissionClosed
+            } else {
+                PersistentError::Database(message)
+            }
+        })?;
+    crate::copytrading::shared_funding::mark_submitting_with_conn(
+        &mut tx,
+        intent_id,
+        attempt_id,
+        Utc::now().timestamp_millis(),
+    )
+    .await
+    .map_err(|message| {
+        if message == crate::copytrading::shared_funding::ADMISSION_CLOSED {
+            PersistentError::AdmissionClosed
+        } else {
+            PersistentError::Database(message)
+        }
+    })?;
     let update = sqlx::query(
         "UPDATE order_attempts SET status = 'submitting', submission_started_at = ?, \
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \

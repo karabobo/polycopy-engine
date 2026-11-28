@@ -80,13 +80,19 @@ pub async fn capture_reconciliation_read_only(
     Ok(request)
 }
 
-pub async fn capture_cash_cutover(pool: &SqlitePool, account_id: i64) -> Result<ReconciliationRequest, String> {
+pub async fn capture_cash_cutover(
+    pool: &SqlitePool,
+    account_id: i64,
+) -> Result<ReconciliationRequest, String> {
     let mut tx = pool.begin().await.map_err(db)?;
     let request = capture_mode(&mut tx, account_id, true).await?;
     tx.commit().await.map_err(db)?;
     Ok(request)
 }
-pub(crate) async fn capture(conn: &mut SqliteConnection, account_id: i64) -> Result<ReconciliationRequest, String> {
+pub(crate) async fn capture(
+    conn: &mut SqliteConnection,
+    account_id: i64,
+) -> Result<ReconciliationRequest, String> {
     capture_mode(conn, account_id, false).await
 }
 async fn capture_mode(
@@ -118,7 +124,9 @@ async fn capture_mode(
         .bind(account_id).fetch_all(&mut *conn).await.map_err(db)?;
     for qty in rejected {
         if decimal(&qty)? != Decimal::ZERO {
-            return Err("rejected historical attempt has accounted shares; reconciliation required".into());
+            return Err(
+                "rejected historical attempt has accounted shares; reconciliation required".into(),
+            );
         }
     }
     let epoch: i64 = row.get("epoch");
@@ -180,7 +188,9 @@ async fn capture_mode(
                 // Cover asynchronous settlement with the existing recovery
                 // margin before choosing the independently finalized endpoint.
                 submitted_ms
-                    .checked_add(crate::copytrading::persistent::GTD_SETTLEMENT_MARGIN_MINUTES * 60_000)
+                    .checked_add(
+                        crate::copytrading::persistent::GTD_SETTLEMENT_MARGIN_MINUTES * 60_000,
+                    )
                     .ok_or("FAK settlement boundary overflow")?
             } else {
                 submitted_ms
@@ -221,7 +231,14 @@ async fn capture_mode(
             .bind(account_id).fetch_all(&mut *conn).await.map_err(db)?;
         for (id, rate, exponent, tick) in fees {
             if let (Some(rate), Some(exponent), Some(tick)) = (rate, exponent, tick) {
-                cutover_fees.insert(id, (rate, u32::try_from(exponent).map_err(|_| "invalid fee exponent")?, tick));
+                cutover_fees.insert(
+                    id,
+                    (
+                        rate,
+                        u32::try_from(exponent).map_err(|_| "invalid fee exponent")?,
+                        tick,
+                    ),
+                );
             }
         }
     }
@@ -244,7 +261,7 @@ async fn capture_mode(
 
 // Progress and final adoption bind all persisted responsibilities, including
 // records without shared-funding receipts. Revision alone is not the inventory.
-async fn inventory_digest(conn: &mut SqliteConnection, account: i64) -> Result<String,String> {
+async fn inventory_digest(conn: &mut SqliteConnection, account: i64) -> Result<String, String> {
     let queries = [
         "SELECT json_object('id',intent_id,'epoch',epoch,'amount',amount,'phase',phase) FROM shared_funding_holds WHERE account_id=? ORDER BY intent_id",
         "SELECT json_object('id',attempt_id,'intent',intent_id,'amount',amount,'retired',retired) FROM post_only_cancel_holds WHERE account_id=? ORDER BY attempt_id",
@@ -257,11 +274,17 @@ async fn inventory_digest(conn: &mut SqliteConnection, account: i64) -> Result<S
         .bind(account).fetch_all(&mut *conn).await.map_err(db)?;
     let mut inventory: Vec<Vec<String>> = Vec::new();
     for query in queries {
-        inventory.push(sqlx::query_scalar(query).bind(account).fetch_all(&mut *conn).await.map_err(db)?);
+        inventory.push(
+            sqlx::query_scalar(query)
+                .bind(account)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(db)?,
+        );
     }
     inventory.push(members);
     let raw = serde_json::to_vec(&inventory).map_err(|_| "cannot encode funding inventory")?;
-    Ok(format!("{:x}",alloy::primitives::keccak256(raw)))
+    Ok(format!("{:x}", alloy::primitives::keccak256(raw)))
 }
 
 pub async fn apply_reconciliation_evidence(
@@ -282,7 +305,12 @@ pub(super) async fn apply_transaction(
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
     require_fresh_proof(proof)?;
-    let fresh = capture_mode(&mut tx, proof.request().account_id, proof.request().cash_cutover).await?;
+    let fresh = capture_mode(
+        &mut tx,
+        proof.request().account_id,
+        proof.request().cash_cutover,
+    )
+    .await?;
     if &fresh != proof.request() {
         return Err("funding epoch/revision/obligations changed during audit".into());
     }
@@ -297,7 +325,9 @@ pub(super) async fn apply_transaction(
     }
     if fresh.cash_cutover {
         super::cash_cutover::install(&mut tx, proof, epoch).await?;
-        if fail_before_commit { return Err("injected funding cutover commit failure".into()); }
+        if fail_before_commit {
+            return Err("injected funding cutover commit failure".into());
+        }
         require_fresh_proof(proof)?;
         return tx.commit().await.map_err(db);
     }
@@ -368,7 +398,10 @@ pub(super) async fn apply_transaction(
         .await
         .map_err(db)?;
     sqlx::query("UPDATE post_only_cancel_holds SET amount='0',retired=1 WHERE account_id=?")
-        .bind(fresh.account_id).execute(&mut *tx).await.map_err(db)?;
+        .bind(fresh.account_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
     sqlx::query("INSERT INTO shared_funding_epochs(account_id,epoch,block_number,block_hash,baseline,proof_json) VALUES(?,?,?,?,?,?)")
         .bind(fresh.account_id).bind(epoch).bind(proof.anchor().number as i64).bind(&proof.anchor().hash).bind(baseline.to_string())
         .bind(serde_json::to_string(proof).map_err(|_|"cannot encode funding proof")?).execute(&mut *tx).await.map_err(db)?;
@@ -381,10 +414,11 @@ pub(super) async fn apply_transaction(
     tx.commit().await.map_err(db)
 }
 
-fn require_fresh_proof(proof: &VerifiedReconciliation) -> Result<(),String> {
+fn require_fresh_proof(proof: &VerifiedReconciliation) -> Result<(), String> {
     let now = chrono::Utc::now().timestamp_millis();
-    if !(0..=10_000).contains(&(now-proof.verified_at_ms()))
-        || !(0..=120_000).contains(&(now-proof.anchor().timestamp_ms)) {
+    if !(0..=10_000).contains(&(now - proof.verified_at_ms()))
+        || !(0..=120_000).contains(&(now - proof.anchor().timestamp_ms))
+    {
         return Err("funding evidence is stale after waiting for the writer".into());
     }
     Ok(())

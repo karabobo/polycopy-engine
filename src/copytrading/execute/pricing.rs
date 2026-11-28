@@ -88,7 +88,11 @@ pub(super) fn max_ratio_qty_for_notional(
 /// maker budget. The CLOB permits `tick decimal places + 2` here (four places
 /// for a 0.01 tick, five for 0.001); this value is informational/persisted
 /// sizing, while the signed maker budget remains authoritative for spend.
-pub(super) fn market_buy_shares_for_budget(budget: Decimal, price: Decimal, tick_size: Decimal) -> Decimal {
+pub(super) fn market_buy_shares_for_budget(
+    budget: Decimal,
+    price: Decimal,
+    tick_size: Decimal,
+) -> Decimal {
     if budget <= Decimal::ZERO || price <= Decimal::ZERO || tick_size <= Decimal::ZERO {
         return Decimal::ZERO;
     }

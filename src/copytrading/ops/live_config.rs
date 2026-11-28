@@ -131,7 +131,18 @@ impl LiveConfig {
 }
 
 pub async fn load_live_config(pool: &SqlitePool) -> Result<LiveConfig, sqlx::Error> {
-    type AccountRow=(i64, String, String, Option<String>, String,Option<String>,Option<i64>,Option<i64>,Option<i64>,Option<i64>);
+    type AccountRow = (
+        i64,
+        String,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    );
     let accounts: Vec<AccountRow> = sqlx::query_as(
         "SELECT id, label, signing_address, funder_address, signature_type,execution_strategy,max_inflight_orders, \
          venue_cash_cache_enabled, venue_cash_cache_refresh_interval_ms, venue_cash_cache_max_age_ms \
@@ -142,23 +153,42 @@ pub async fn load_live_config(pool: &SqlitePool) -> Result<LiveConfig, sqlx::Err
     let accounts = accounts
         .into_iter()
         .map(
-            |(id, label, signing_address, funder_address, signature_type,execution_strategy,max_inflight_orders, cache_enabled, cache_refresh_ms, cache_max_age_ms)| Ok(LiveAccount {
-                execution_strategy,
-                max_inflight_orders: max_inflight_orders.map(|value| {
-                    u32::try_from(value).ok().filter(|v| *v > 0).ok_or_else(||
-                        sqlx::Error::Protocol("accounts.max_inflight_orders must be in 1..=4294967295".to_owned()))
-                }).transpose()?,
-                venue_cash_cache: cache_enabled.map(|enabled| LiveVenueCashCache {
-                    enabled: enabled != 0,
-                    refresh_interval_seconds: cache_refresh_ms.map(|value| value / 1000),
-                    max_snapshot_age_seconds: cache_max_age_ms.map(|value| value / 1000),
-                }),
+            |(
                 id,
                 label,
                 signing_address,
                 funder_address,
                 signature_type,
-            }),
+                execution_strategy,
+                max_inflight_orders,
+                cache_enabled,
+                cache_refresh_ms,
+                cache_max_age_ms,
+            )| {
+                Ok(LiveAccount {
+                    execution_strategy,
+                    max_inflight_orders: max_inflight_orders
+                        .map(|value| {
+                            u32::try_from(value).ok().filter(|v| *v > 0).ok_or_else(|| {
+                                sqlx::Error::Protocol(
+                                    "accounts.max_inflight_orders must be in 1..=4294967295"
+                                        .to_owned(),
+                                )
+                            })
+                        })
+                        .transpose()?,
+                    venue_cash_cache: cache_enabled.map(|enabled| LiveVenueCashCache {
+                        enabled: enabled != 0,
+                        refresh_interval_seconds: cache_refresh_ms.map(|value| value / 1000),
+                        max_snapshot_age_seconds: cache_max_age_ms.map(|value| value / 1000),
+                    }),
+                    id,
+                    label,
+                    signing_address,
+                    funder_address,
+                    signature_type,
+                })
+            },
         )
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
 
@@ -311,9 +341,9 @@ pub fn export_unified_json(
     live: &LiveConfig,
     display_names: &BTreeMap<String, String>,
 ) -> Result<String, String> {
-    let account = live
-        .account()
-        .ok_or_else(|| "无法确定要导出的账户(数据库里没有账户,或有多个账户且缺少运行参数)".to_owned())?;
+    let account = live.account().ok_or_else(|| {
+        "无法确定要导出的账户(数据库里没有账户,或有多个账户且缺少运行参数)".to_owned()
+    })?;
     let mut leaders = Vec::with_capacity(live.leaders.len());
     for leader in &live.leaders {
         let policy = leader
@@ -339,7 +369,12 @@ pub fn export_unified_json(
                 min_first_buy_notional_usdc: policy.min_first_buy_notional_usdc.as_deref(),
                 gtd_expiry_mode: policy.gtd_expiry_mode.as_deref(),
                 gtd_duration_seconds: policy.gtd_duration_seconds,
-                buy_notional_tiers: policy.buy_notional_tiers_json.as_deref().map(serde_json::from_str).transpose().map_err(|e| format!("invalid buy_notional_tiers: {e}"))?,
+                buy_notional_tiers: policy
+                    .buy_notional_tiers_json
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|e| format!("invalid buy_notional_tiers: {e}"))?,
                 size_ratio: policy.size_ratio.as_deref(),
                 maker_only: policy.maker_only,
                 maker_floor_below_leader: policy.maker_floor_below_leader.as_deref(),
@@ -368,8 +403,12 @@ pub fn export_unified_json(
             venue_cash_cache: account.venue_cash_cache.as_ref().map(|cache| {
                 let (refresh_interval_seconds, max_snapshot_age_seconds) =
                     crate::copytrading::venue_cash_cache::resolve_settings(
-                        cache.refresh_interval_seconds.map(|value| value.saturating_mul(1000)),
-                        cache.max_snapshot_age_seconds.map(|value| value.saturating_mul(1000)),
+                        cache
+                            .refresh_interval_seconds
+                            .map(|value| value.saturating_mul(1000)),
+                        cache
+                            .max_snapshot_age_seconds
+                            .map(|value| value.saturating_mul(1000)),
                     )
                     .map(|settings| {
                         (
@@ -534,7 +573,12 @@ mod tests {
             .unwrap();
         assert_eq!(summary.account_change, ChangeKind::Unchanged);
         for leader in &summary.leaders {
-            assert_eq!(leader.change, ChangeKind::Unchanged, "{} changed: {text}", leader.label);
+            assert_eq!(
+                leader.change,
+                ChangeKind::Unchanged,
+                "{} changed: {text}",
+                leader.label
+            );
         }
         assert_eq!(load_live_config(&db.pool).await.unwrap(), live);
         // A leader without a chosen name is written out under its label, so
@@ -581,7 +625,7 @@ mod tests {
     async fn notional_tiers_survive_panel_export_and_reapply() {
         let db = TestDb::new().await;
         let mut input = config();
-        input.leaders[0].policy.gtd_expiry_mode=Some("market_close".into());
+        input.leaders[0].policy.gtd_expiry_mode = Some("market_close".into());
         input.leaders[0].policy.buy_notional_tiers=Some(serde_json::from_str(r#"[{"min_leader_notional_usdc":"10","sizing":{"mode":"fixed_usdc","amount_usdc":"3"}},{"min_leader_notional_usdc":"100","sizing":{"mode":"ratio","ratio":"0.1"}}]"#).unwrap());
         apply_trading_config(&db.pool, &input, SIGNER, &options())
             .await
@@ -590,7 +634,10 @@ mod tests {
         let exported = export_unified_json(&live, &BTreeMap::new()).unwrap();
         let parsed: TradingConfig = serde_json::from_str(&exported).unwrap();
         assert!(parsed.leaders[0].policy.buy_notional_tiers.is_some());
-        assert_eq!(parsed.leaders[0].policy.gtd_expiry_mode.as_deref(),Some("market_close"));
+        assert_eq!(
+            parsed.leaders[0].policy.gtd_expiry_mode.as_deref(),
+            Some("market_close")
+        );
         let applied = apply_trading_config(&db.pool, &parsed, SIGNER, &options())
             .await
             .unwrap();
@@ -622,25 +669,45 @@ mod tests {
     #[tokio::test]
     async fn leader_execution_strategy_survives_export_and_clear() {
         let db = TestDb::new().await;
-        apply_trading_config(&db.pool, &config(), SIGNER, &options()).await.unwrap();
-        let exported = export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new()).unwrap();
+        apply_trading_config(&db.pool, &config(), SIGNER, &options())
+            .await
+            .unwrap();
+        let exported =
+            export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new())
+                .unwrap();
         let mut json: serde_json::Value = serde_json::from_str(&exported).unwrap();
         json["account"]["execution_strategy"] = serde_json::json!("post_only_gtd_v1");
         json["leaders"][1]["policy"]["execution_strategy"] = serde_json::json!("fak_first_v1");
         let input: TradingConfig = serde_json::from_value(json).unwrap();
-        apply_trading_config(&db.pool, &input, SIGNER, &options()).await.unwrap();
-        let exported = export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new()).unwrap();
+        apply_trading_config(&db.pool, &input, SIGNER, &options())
+            .await
+            .unwrap();
+        let exported =
+            export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new())
+                .unwrap();
         let mut json: serde_json::Value = serde_json::from_str(&exported).unwrap();
-        assert_eq!(json["leaders"][1]["policy"]["execution_strategy"], "fak_first_v1");
+        assert_eq!(
+            json["leaders"][1]["policy"]["execution_strategy"],
+            "fak_first_v1"
+        );
         assert_eq!(json["account"]["execution_strategy"], "post_only_gtd_v1");
         assert!(crate::copytrading::ops::edit::parse_unified(&exported).is_ok());
         let reapplied: TradingConfig = serde_json::from_str(&exported).unwrap();
-        let applied = apply_trading_config(&db.pool, &reapplied, SIGNER, &options()).await.unwrap();
-        assert!(applied.leaders.iter().all(|l| l.change == ChangeKind::Unchanged));
+        let applied = apply_trading_config(&db.pool, &reapplied, SIGNER, &options())
+            .await
+            .unwrap();
+        assert!(applied
+            .leaders
+            .iter()
+            .all(|l| l.change == ChangeKind::Unchanged));
         json["leaders"][1]["policy"]["execution_strategy"] = serde_json::Value::Null;
         let cleared: TradingConfig = serde_json::from_value(json).unwrap();
-        apply_trading_config(&db.pool, &cleared, SIGNER, &options()).await.unwrap();
-        let exported = export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new()).unwrap();
+        apply_trading_config(&db.pool, &cleared, SIGNER, &options())
+            .await
+            .unwrap();
+        let exported =
+            export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new())
+                .unwrap();
         let json: serde_json::Value = serde_json::from_str(&exported).unwrap();
         assert!(json["leaders"][1]["policy"]["execution_strategy"].is_null());
     }
@@ -710,12 +777,15 @@ mod tests {
     #[tokio::test]
     async fn unsupported_leader_execution_strategy_is_rejected_by_config_parser() {
         let db = TestDb::new().await;
-        apply_trading_config(&db.pool, &config(), SIGNER, &options()).await.unwrap();
-        let exported = export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new()).unwrap();
+        apply_trading_config(&db.pool, &config(), SIGNER, &options())
+            .await
+            .unwrap();
+        let exported =
+            export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new())
+                .unwrap();
         let mut json: serde_json::Value = serde_json::from_str(&exported).unwrap();
         json["leaders"][1]["policy"]["execution_strategy"] = serde_json::json!("unknown_strategy");
         assert!(serde_json::from_value::<TradingConfig>(json.clone()).is_err());
         assert!(crate::copytrading::ops::edit::parse_unified(&json.to_string()).is_err());
     }
-
 }

@@ -90,7 +90,16 @@ mod panel {
     impl Journal {
         fn follow(unit: &str) -> Result<Self, String> {
             let mut child = Command::new("journalctl")
-                .args(["-u", unit, "-f", "-n", "300", "-o", "short-iso", "--no-pager"])
+                .args([
+                    "-u",
+                    unit,
+                    "-f",
+                    "-n",
+                    "300",
+                    "-o",
+                    "short-iso",
+                    "--no-pager",
+                ])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
@@ -155,7 +164,12 @@ mod panel {
         let _ = terminal.draw(|frame| draw(frame, state));
     }
 
-    fn flow_push(terminal: &mut DefaultTerminal, state: &mut AppState, level: Level, text: impl Into<String>) {
+    fn flow_push(
+        terminal: &mut DefaultTerminal,
+        state: &mut AppState,
+        level: Level,
+        text: impl Into<String>,
+    ) {
         if let Some(flow) = &mut state.flow {
             flow.push(level, text);
         }
@@ -305,20 +319,21 @@ mod panel {
         };
         let generated_env = generate_env(&current_env, &dry.runtime, &account, &stamp);
         let env_changed = env_values_differ(&current_env, &generated_env);
-        let db_config_changed = dry.summary.account_change
-            != polycopy_engine::copytrading::ChangeKind::Unchanged
-            || dry
-                .summary
-                .leaders
-                .iter()
-                .any(|leader| leader.change != polycopy_engine::copytrading::ChangeKind::Unchanged);
+        let db_config_changed =
+            dry.summary.account_change != polycopy_engine::copytrading::ChangeKind::Unchanged
+                || dry.summary.leaders.iter().any(|leader| {
+                    leader.change != polycopy_engine::copytrading::ChangeKind::Unchanged
+                });
 
         flow.push(Level::Ok, "试运行通过。改动如下:");
         for change in &dry.changes {
             flow.push(change.level, format!("  • {}", change.text));
         }
         if env_changed {
-            flow.push(Level::Warn, "  • 公开配置文件 persistent-public.env 会同步更新");
+            flow.push(
+                Level::Warn,
+                "  • 公开配置文件 persistent-public.env 会同步更新",
+            );
         }
         flow.push(Level::Ok, "");
         if dry.needs_service_stop || env_changed {
@@ -348,15 +363,24 @@ mod panel {
         });
     }
 
-    fn archive(paths: &Paths, context: &EditContext, session: &EditSession) -> Result<PathBuf, String> {
+    fn archive(
+        paths: &Paths,
+        context: &EditContext,
+        session: &EditSession,
+    ) -> Result<PathBuf, String> {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = paths
             .archive_root
             .join(Local::now().format("%Y%m%d-%H%M%S").to_string());
         std::fs::create_dir_all(&dir).map_err(|error| format!("无法创建备份目录:{error}"))?;
-        let _ = std::fs::set_permissions(&paths.archive_root, std::fs::Permissions::from_mode(0o700));
+        let _ =
+            std::fs::set_permissions(&paths.archive_root, std::fs::Permissions::from_mode(0o700));
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        write_atomically(&dir.join("trading-config.before.json"), &context.before_export, 0o600)?;
+        write_atomically(
+            &dir.join("trading-config.before.json"),
+            &context.before_export,
+            0o600,
+        )?;
         if let Ok(text) = std::fs::read_to_string(&paths.trading_config) {
             write_atomically(&dir.join("trading-config.previous-file.json"), &text, 0o600)?;
         }
@@ -394,11 +418,20 @@ mod panel {
             Ok(dir) => dir,
             Err(error) => return finish_without_changes(terminal, state, error),
         };
-        flow_push(terminal, state, Level::Ok, format!("✓ 修改前的配置已备份到 {}", archive_dir.display()));
+        flow_push(
+            terminal,
+            state,
+            Level::Ok,
+            format!("✓ 修改前的配置已备份到 {}", archive_dir.display()),
+        );
         context.archive_dir = Some(archive_dir.clone());
 
         if let Err(error) = std::fs::create_dir_all(&paths.backup_root) {
-            return finish_without_changes(terminal, state, format!("无法创建数据库备份目录:{error}"));
+            return finish_without_changes(
+                terminal,
+                state,
+                format!("无法创建数据库备份目录:{error}"),
+            );
         }
         let backup = paths.backup_root.join(format!(
             "polycopy-{}.sqlite",
@@ -411,13 +444,22 @@ mod panel {
             use std::os::unix::fs::PermissionsExt as _;
             let _ = std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o600));
         }
-        flow_push(terminal, state, Level::Ok, format!("✓ 数据库已备份到 {}", backup.display()));
+        flow_push(
+            terminal,
+            state,
+            Level::Ok,
+            format!("✓ 数据库已备份到 {}", backup.display()),
+        );
 
         let stops = session.dry.needs_service_stop || session.env_changed;
         if stops {
             flow_push(terminal, state, Level::Warn, "… 正在停止交易服务");
             if let Err(error) = systemctl_action(Action::Stop, TRADING_UNIT) {
-                return finish_without_changes(terminal, state, format!("停止交易服务失败:{error}"));
+                return finish_without_changes(
+                    terminal,
+                    state,
+                    format!("停止交易服务失败:{error}"),
+                );
             }
             if !wait_for_state(TRADING_UNIT, &["inactive", "failed"], 30).await {
                 return fail_after_stop(terminal, state, "交易服务 30 秒内没有停下来");
@@ -428,7 +470,12 @@ mod panel {
         if let Err(error) = write_atomically(&paths.trading_config, &session.edited_text, 0o640) {
             return fail_after_stop(terminal, state, error);
         }
-        flow_push(terminal, state, Level::Ok, format!("✓ 已写入 {}", paths.trading_config.display()));
+        flow_push(
+            terminal,
+            state,
+            Level::Ok,
+            format!("✓ 已写入 {}", paths.trading_config.display()),
+        );
 
         if session.db_config_changed {
             let ceiling = parse_unified(&session.edited_text)
@@ -438,12 +485,20 @@ mod panel {
                 Ok(ceiling) => ceiling,
                 Err(error) => return fail_after_stop(terminal, state, error),
             };
-            flow_push(terminal, state, Level::Warn, "… 正在把配置写入数据库(copy_config_apply)");
+            flow_push(
+                terminal,
+                state,
+                Level::Warn,
+                "… 正在把配置写入数据库(copy_config_apply)",
+            );
             match run_with_env_files(
                 &paths.public_env,
                 Some(&paths.secrets),
                 &[
-                    ("POLYCOPY_SETUP_CONFIG", paths.trading_config.to_string_lossy().to_string()),
+                    (
+                        "POLYCOPY_SETUP_CONFIG",
+                        paths.trading_config.to_string_lossy().to_string(),
+                    ),
                     ("POLYCOPY_CONFIG_MAX_NOTIONAL_CEILING", ceiling),
                 ],
                 &paths.bin_dir.join("copy_config_apply"),
@@ -451,11 +506,21 @@ mod panel {
             ) {
                 Ok(output) => {
                     flow_push(terminal, state, Level::Ok, "✓ 数据库配置已更新");
-                    for line in output.lines().filter(|l| !l.starts_with("CONFIG_APPLIED")).take(8) {
+                    for line in output
+                        .lines()
+                        .filter(|l| !l.starts_with("CONFIG_APPLIED"))
+                        .take(8)
+                    {
                         flow_push(terminal, state, Level::Ok, format!("    {line}"));
                     }
                 }
-                Err(error) => return fail_after_stop(terminal, state, format!("copy_config_apply 失败:{error}")),
+                Err(error) => {
+                    return fail_after_stop(
+                        terminal,
+                        state,
+                        format!("copy_config_apply 失败:{error}"),
+                    )
+                }
             }
         }
 
@@ -467,7 +532,12 @@ mod panel {
         }
 
         if session.env_changed || session.dry.before.runtime != session.dry.after.runtime {
-            flow_push(terminal, state, Level::Warn, "… 正在同步运行参数(persistent_control reconfigure)");
+            flow_push(
+                terminal,
+                state,
+                Level::Warn,
+                "… 正在同步运行参数(persistent_control reconfigure)",
+            );
             if let Err(error) = run_with_env_files(
                 &paths.public_env,
                 None,
@@ -481,7 +551,12 @@ mod panel {
         }
 
         match verify(pool, paths, state).await {
-            Ok(()) => flow_push(terminal, state, Level::Ok, "✓ 复查通过:数据库、公开配置文件、运行参数三处一致"),
+            Ok(()) => flow_push(
+                terminal,
+                state,
+                Level::Ok,
+                "✓ 复查通过:数据库、公开配置文件、运行参数三处一致",
+            ),
             Err(problems) => {
                 for problem in problems {
                     flow_push(terminal, state, Level::Error, format!("✗ {problem}"));
@@ -508,7 +583,9 @@ mod panel {
         paths: &Paths,
         state: &mut AppState,
     ) -> Result<(), Vec<String>> {
-        let live = load_live_config(pool).await.map_err(|error| vec![error.to_string()])?;
+        let live = load_live_config(pool)
+            .await
+            .map_err(|error| vec![error.to_string()])?;
         let env = read_env(&paths.public_env);
         let names = std::fs::read_to_string(&paths.trading_config)
             .map(|text| display_names_from_json(&text))
@@ -539,7 +616,11 @@ mod panel {
         redraw(terminal, state);
     }
 
-    fn fail_after_stop(terminal: &mut DefaultTerminal, state: &mut AppState, error: impl Into<String>) {
+    fn fail_after_stop(
+        terminal: &mut DefaultTerminal,
+        state: &mut AppState,
+        error: impl Into<String>,
+    ) {
         if let Some(flow) = &mut state.flow {
             flow.title = "修改配置 · 出错".to_owned();
             flow.push(Level::Error, format!("✗ {}", error.into()));
@@ -592,7 +673,10 @@ mod panel {
             &paths.public_env,
             Some(&paths.secrets),
             &[
-                ("POLYCOPY_SETUP_CONFIG", paths.trading_config.to_string_lossy().to_string()),
+                (
+                    "POLYCOPY_SETUP_CONFIG",
+                    paths.trading_config.to_string_lossy().to_string(),
+                ),
                 ("POLYCOPY_CONFIG_MAX_NOTIONAL_CEILING", ceiling),
             ],
             &paths.bin_dir.join("copy_config_apply"),
@@ -600,7 +684,12 @@ mod panel {
         ) {
             Ok(_) => flow_push(terminal, state, Level::Ok, "✓ 数据库配置已恢复"),
             Err(error) => {
-                flow_push(terminal, state, Level::Error, format!("✗ 恢复数据库配置失败:{error}"));
+                flow_push(
+                    terminal,
+                    state,
+                    Level::Error,
+                    format!("✗ 恢复数据库配置失败:{error}"),
+                );
                 ok = false;
             }
         }
@@ -613,7 +702,12 @@ mod panel {
         ) {
             Ok(_) => flow_push(terminal, state, Level::Ok, "✓ 运行参数已恢复"),
             Err(error) => {
-                flow_push(terminal, state, Level::Error, format!("✗ 恢复运行参数失败:{error}"));
+                flow_push(
+                    terminal,
+                    state,
+                    Level::Error,
+                    format!("✗ 恢复运行参数失败:{error}"),
+                );
                 ok = false;
             }
         }
@@ -628,12 +722,18 @@ mod panel {
         }
         if let Some(flow) = &mut state.flow {
             if ok {
-                flow.push(Level::Warn, "已回滚到修改前的配置。交易服务目前是停止状态。");
+                flow.push(
+                    Level::Warn,
+                    "已回滚到修改前的配置。交易服务目前是停止状态。",
+                );
                 flow.stage = FlowStage::AskStart;
             } else {
                 flow.push(
                     Level::Error,
-                    format!("回滚没有完全成功,请不要启动交易服务,把以上信息发给维护人员。备份在 {}", dir.display()),
+                    format!(
+                        "回滚没有完全成功,请不要启动交易服务,把以上信息发给维护人员。备份在 {}",
+                        dir.display()
+                    ),
                 );
                 flow.stage = FlowStage::Finished;
             }
@@ -761,14 +861,21 @@ mod panel {
                     Ok(live) => {
                         let secrets_present = match std::fs::metadata(&paths.secrets) {
                             Ok(_) => Some(true),
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                Some(false)
+                            }
                             Err(_) => None,
                         };
                         let env = read_env(&paths.public_env);
-                        state.checks =
-                            consistency_checks(&live, env.as_ref(), secrets_present, &state.display_names);
+                        state.checks = consistency_checks(
+                            &live,
+                            env.as_ref(),
+                            secrets_present,
+                            &state.display_names,
+                        );
                         match &live.runtime {
-                            Some(runtime) => match account_budget(&pool, runtime, Utc::now()).await {
+                            Some(runtime) => match account_budget(&pool, runtime, Utc::now()).await
+                            {
                                 Ok(budget) => state.account_budget = Some(budget),
                                 Err(error) => errors.push(format!("账户额度:{error}")),
                             },
@@ -806,7 +913,8 @@ mod panel {
                 Ok(false) => continue,
                 Err(error) => break 'main format!("读取按键失败:{error}"),
             };
-            let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+            let ctrl_c =
+                key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
 
             // The config-change flow owns the keyboard while it is open.
             if let Some(stage) = state.flow.as_ref().map(|flow| flow.stage) {
@@ -819,10 +927,14 @@ mod panel {
                     }
                     (FlowStage::Preview | FlowStage::Invalid, KeyCode::Char('e')) => {
                         if let Some(context) = &mut edit {
-                            edit_and_preview(&mut terminal, &mut state, &pool, &paths, context).await;
+                            edit_and_preview(&mut terminal, &mut state, &pool, &paths, context)
+                                .await;
                         }
                     }
-                    (FlowStage::Preview | FlowStage::Invalid, KeyCode::Char('n') | KeyCode::Esc) => {
+                    (
+                        FlowStage::Preview | FlowStage::Invalid,
+                        KeyCode::Char('n') | KeyCode::Esc,
+                    ) => {
                         let _ = std::fs::remove_file(&paths.edit_copy);
                         state.flow = None;
                         edit = None;
@@ -844,7 +956,10 @@ mod panel {
                     }
                     (FlowStage::Failed, KeyCode::Char('n')) => {
                         if let Some(flow) = &mut state.flow {
-                            flow.push(Level::Error, "交易服务保持停止,配置可能处于修改到一半的状态。");
+                            flow.push(
+                                Level::Error,
+                                "交易服务保持停止,配置可能处于修改到一半的状态。",
+                            );
                             flow.stage = FlowStage::Finished;
                         }
                     }
@@ -874,7 +989,11 @@ mod panel {
                         state.message = Some(match systemctl_action(pending.action, unit.unit) {
                             Ok(()) => (
                                 Level::Ok,
-                                format!("已{}「{}」,几秒后状态会刷新", pending.action.name(), unit.name),
+                                format!(
+                                    "已{}「{}」,几秒后状态会刷新",
+                                    pending.action.name(),
+                                    unit.name
+                                ),
                             ),
                             Err(error) => (
                                 Level::Error,
@@ -943,13 +1062,14 @@ mod panel {
                             state.log_lines.clear();
                             state.log_scroll = 0;
                             drop(journal.take());
-                            journal = match Journal::follow(state.services[state.log_unit].unit.unit) {
-                                Ok(follower) => Some(follower),
-                                Err(error) => {
-                                    state.message = Some((Level::Error, error));
-                                    None
-                                }
-                            };
+                            journal =
+                                match Journal::follow(state.services[state.log_unit].unit.unit) {
+                                    Ok(follower) => Some(follower),
+                                    Err(error) => {
+                                        state.message = Some((Level::Error, error));
+                                        None
+                                    }
+                                };
                         }
                         KeyCode::Char('i') => state.important_only = !state.important_only,
                         KeyCode::Char(' ') => state.log_paused = !state.log_paused,
@@ -963,7 +1083,9 @@ mod panel {
                     Page::Config => {
                         let count = state.live.as_ref().map_or(0, |live| live.leaders.len());
                         match code {
-                            KeyCode::Up => state.selected_leader = state.selected_leader.saturating_sub(1),
+                            KeyCode::Up => {
+                                state.selected_leader = state.selected_leader.saturating_sub(1)
+                            }
                             KeyCode::Down if count > 0 => {
                                 state.selected_leader = (state.selected_leader + 1).min(count - 1)
                             }

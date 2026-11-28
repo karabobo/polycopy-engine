@@ -92,7 +92,10 @@ mod tests {
         ] {
             let wire = serde_json::json!(name);
             assert_eq!(serde_json::to_value(strategy).unwrap(), wire);
-            assert_eq!(serde_json::from_value::<ExecutionStrategy>(wire).unwrap(), strategy);
+            assert_eq!(
+                serde_json::from_value::<ExecutionStrategy>(wire).unwrap(),
+                strategy
+            );
             assert_eq!(strategy.as_str(), name);
             assert_eq!(ExecutionStrategy::parse(name), Ok(strategy));
         }

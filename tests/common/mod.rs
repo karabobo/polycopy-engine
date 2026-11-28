@@ -29,8 +29,8 @@ use polycopy_engine::{
         SizedDecision, SubmitAttemptMarker, SubmitError, VenueOrderState,
     },
     venue::fees::TakerFees,
-    AccountTrade, OrderReceipt, OutcomeTokenId, StrictAccountBalanceReader,
-    StrictCollateralError, StrictPositionError, StrictTokenBalanceReader, StrictTradeHistoryError,
+    AccountTrade, OrderReceipt, OutcomeTokenId, StrictAccountBalanceReader, StrictCollateralError,
+    StrictPositionError, StrictTokenBalanceReader, StrictTradeHistoryError,
     StrictTradeHistoryReader,
 };
 use rust_decimal::Decimal;
@@ -200,12 +200,10 @@ pub async fn set_fixed_share_policy(pool: &SqlitePool, shares: &str) {
 /// planning time, which is correct engine behaviour but makes it impossible
 /// to build a backlog for a queueing test.
 pub async fn set_allow_repeated_market_direction(pool: &SqlitePool) {
-    sqlx::query(
-        "UPDATE leader_policy SET allow_repeated_market_direction = 1 WHERE leader_id = 1",
-    )
-    .execute(pool)
-    .await
-    .expect("policy update");
+    sqlx::query("UPDATE leader_policy SET allow_repeated_market_direction = 1 WHERE leader_id = 1")
+        .execute(pool)
+        .await
+        .expect("policy update");
 }
 
 /// Adds a second enabled leader that mirrors the first one's policy.
@@ -293,10 +291,7 @@ pub async fn seed_intent_for_leader(
 /// The gate starts closed: a submit for that token waits until the test
 /// adds a permit. Unlike a delay this is deterministic, so a test can prove
 /// that one submit was still open while another one ran.
-pub fn gate_submits(
-    script: &mut VenueScript,
-    token: &str,
-) -> Arc<tokio::sync::Semaphore> {
+pub fn gate_submits(script: &mut VenueScript, token: &str) -> Arc<tokio::sync::Semaphore> {
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     script
         .submit_gates
@@ -339,10 +334,10 @@ pub async fn make_maker_only_and_resting(pool: &SqlitePool, intent_id: i64) {
     // order's GTD lives in its attempt envelope, which is what the poll
     // path reads.
     sqlx::query("UPDATE copy_intents SET status = 'in_progress' WHERE id = ?")
-    .bind(intent_id)
-    .execute(pool)
-    .await
-    .expect("intent update");
+        .bind(intent_id)
+        .execute(pool)
+        .await
+        .expect("intent update");
     sqlx::query(
         "INSERT INTO order_attempts (intent_id, attempt_number, envelope_json, status, requested_qty) \
          VALUES (?, 1, ?, 'accepted', '10')",
@@ -450,7 +445,10 @@ pub async fn tokens_in_distinct_shards(pool: &SqlitePool, count: i64) -> Vec<Str
             found.push(token);
         }
         candidate += 1;
-        assert!(candidate < 910_000, "could not find {count} distinct shards");
+        assert!(
+            candidate < 910_000,
+            "could not find {count} distinct shards"
+        );
     }
     found
 }
@@ -547,8 +545,7 @@ pub struct VenueScript {
     /// among healthy ones": it poisons whichever token is asked about
     /// first, so a test cannot prove that the batch still reaches the
     /// candidates behind it.
-    pub trade_query_error_by_token:
-        Mutex<std::collections::HashMap<OutcomeTokenId, String>>,
+    pub trade_query_error_by_token: Mutex<std::collections::HashMap<OutcomeTokenId, String>>,
     /// The tokens whose history was queried, in call order. A batch that
     /// always visits the same head can never rotate past a poisoned or
     /// parked candidate, and that is only observable from the order of the
@@ -673,16 +670,8 @@ impl VenueLog {
     /// for a whole batch before starting the next one cannot satisfy it.
     pub fn replied_before(&self, early: &str, late: &str) -> bool {
         let windows = self.submit_windows.lock().expect("log lock");
-        let last_early = windows
-            .iter()
-            .filter(|w| w.0 == early)
-            .map(|w| w.2)
-            .max();
-        let first_late = windows
-            .iter()
-            .filter(|w| w.0 == late)
-            .map(|w| w.2)
-            .min();
+        let last_early = windows.iter().filter(|w| w.0 == early).map(|w| w.2).max();
+        let first_late = windows.iter().filter(|w| w.0 == late).map(|w| w.2).min();
         match (last_early, first_late) {
             (Some(last_early), Some(first_late)) => last_early < first_late,
             _ => false,
@@ -763,11 +752,23 @@ impl StrictAccountBalanceReader for FakeVenue {
 
     async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
         self.log.strict_balance_reads.fetch_add(1, Ordering::SeqCst);
-        let barrier = { self.script.balance_barrier.lock().expect("script lock").clone() };
+        let barrier = {
+            self.script
+                .balance_barrier
+                .lock()
+                .expect("script lock")
+                .clone()
+        };
         if let Some(barrier) = barrier {
             barrier.wait().await;
         }
-        let release = { self.script.balance_release.lock().expect("script lock").clone() };
+        let release = {
+            self.script
+                .balance_release
+                .lock()
+                .expect("script lock")
+                .clone()
+        };
         if let Some(release) = release {
             release.notified().await;
         }
@@ -862,9 +863,17 @@ impl CopyExecution for FakeVenue {
 
     async fn order_for_receipt(&self, order_id: &OrderId) -> Result<VenueOrderState, String> {
         let live = self.log.concurrent_lookups.fetch_add(1, Ordering::SeqCst) + 1;
-        self.log.max_concurrent_lookups.fetch_max(live, Ordering::SeqCst);
+        self.log
+            .max_concurrent_lookups
+            .fetch_max(live, Ordering::SeqCst);
         self.log.order_lookups.fetch_add(1, Ordering::SeqCst);
-        let outcome = match self.script.order_lookup_error.lock().expect("script lock").take() {
+        let outcome = match self
+            .script
+            .order_lookup_error
+            .lock()
+            .expect("script lock")
+            .take()
+        {
             Some(detail) => Err(detail),
             None => Ok(VenueOrderState {
                 gtd_settlement: polycopy_engine::venue::types::GtdSettlement::Confirmed,
@@ -876,7 +885,11 @@ impl CopyExecution for FakeVenue {
         // The order id has the form `synthetic-order-<token>`; key the
         // per-token counter by the trailing token so a test can ask
         // `lookups_for(<token>)`.
-        let token = order_id.0.rsplit_once('-').map(|(_, t)| t.to_owned()).unwrap_or(order_id.0.clone());
+        let token = order_id
+            .0
+            .rsplit_once('-')
+            .map(|(_, t)| t.to_owned())
+            .unwrap_or(order_id.0.clone());
         self.log
             .order_lookups_by_token
             .lock()
@@ -888,7 +901,10 @@ impl CopyExecution for FakeVenue {
         outcome
     }
 
-    async fn query_delayed_fak(&self, _: &PreparedOrderEnvelope) -> Result<Option<OrderReceipt>, String> {
+    async fn query_delayed_fak(
+        &self,
+        _: &PreparedOrderEnvelope,
+    ) -> Result<Option<OrderReceipt>, String> {
         tokio::time::sleep(self.script.lookup_delay).await;
         Ok(None)
     }
@@ -913,11 +929,11 @@ impl CopyExecution for FakeVenue {
             .push((envelope.token_id.clone(), submitted_at));
         let outcome = self.submit_inner(envelope).await;
         let replied_at = Instant::now();
-        self.log
-            .submit_windows
-            .lock()
-            .expect("log lock")
-            .push((envelope.token_id.clone(), submitted_at, replied_at));
+        self.log.submit_windows.lock().expect("log lock").push((
+            envelope.token_id.clone(),
+            submitted_at,
+            replied_at,
+        ));
         self.log.live_submits.fetch_sub(1, Ordering::SeqCst);
         outcome
     }
@@ -930,7 +946,13 @@ impl FakeVenue {
     ) -> Result<OrderReceipt, SubmitError> {
         // Bind before awaiting: a `std::sync::MutexGuard` held across an await
         // point would make this future non-Send, and the runner spawns it.
-        let barrier = { self.script.submit_barrier.lock().expect("script lock").clone() };
+        let barrier = {
+            self.script
+                .submit_barrier
+                .lock()
+                .expect("script lock")
+                .clone()
+        };
         if let Some(barrier) = barrier {
             barrier.wait().await;
         }
@@ -981,7 +1003,11 @@ impl FakeVenue {
             tokio::time::sleep(token_delay).await;
         }
         if std::mem::take(&mut *self.script.submit_delayed_once.lock().expect("script lock")) {
-            self.log.submits.lock().expect("log lock").push(envelope.token_id.clone());
+            self.log
+                .submits
+                .lock()
+                .expect("log lock")
+                .push(envelope.token_id.clone());
             return Err(SubmitError::Delayed("accepted pending".into()));
         }
         let injected = { self.script.submit_error.lock().expect("script lock").take() };

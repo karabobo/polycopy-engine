@@ -19,9 +19,7 @@ pub async fn run(pool: &SqlitePool) -> Result<(), polycopy_engine::copytrading::
         })?
         .parse()
         .map_err(|_| {
-            polycopy_engine::copytrading::PersistentError::Config(
-                "invalid attempt id".to_owned(),
-            )
+            polycopy_engine::copytrading::PersistentError::Config("invalid attempt id".to_owned())
         })?;
     // Refuse before any authenticated lookup: a GTD can still fill
     // until its signed expiry, so history read before the
@@ -55,8 +53,7 @@ pub async fn run(pool: &SqlitePool) -> Result<(), polycopy_engine::copytrading::
     match lookup {
         OperatorUncertainLookup::NotFound => {
             return Err(polycopy_engine::copytrading::PersistentError::Config(
-                "strict history did not recover this envelope; do not invent a fill"
-                    .to_owned(),
+                "strict history did not recover this envelope; do not invent a fill".to_owned(),
             ));
         }
         OperatorUncertainLookup::Recovered {

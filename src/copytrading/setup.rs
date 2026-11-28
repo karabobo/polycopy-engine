@@ -141,13 +141,12 @@ impl VenueCashCacheConfig {
     /// defaults for the fields the operator left out.
     pub fn resolve(&self) -> Result<(i64, i64), String> {
         let settings = super::venue_cash_cache::resolve_settings(
-            self.refresh_interval_seconds.map(|value| value.saturating_mul(1000)),
-            self.max_snapshot_age_seconds.map(|value| value.saturating_mul(1000)),
+            self.refresh_interval_seconds
+                .map(|value| value.saturating_mul(1000)),
+            self.max_snapshot_age_seconds
+                .map(|value| value.saturating_mul(1000)),
         )?;
-        Ok((
-            settings.refresh_interval_ms,
-            settings.max_age_ms,
-        ))
+        Ok((settings.refresh_interval_ms, settings.max_age_ms))
     }
 }
 
@@ -334,15 +333,18 @@ pub async fn apply_trading_config(
     // Refused before the transaction opens, so an invalid capacity writes
     // nothing at all -- not the account, not a leader, not a policy.
     validate_max_inflight_orders(config.account.max_inflight_orders).map_err(|_| {
-        ConfigError::InvalidMaxInflightOrders(config.account.max_inflight_orders.unwrap_or_default())
+        ConfigError::InvalidMaxInflightOrders(
+            config.account.max_inflight_orders.unwrap_or_default(),
+        )
     })?;
     // The venue cash cache's freshness bounds are refused before the
     // transaction opens, so an invalid value writes nothing at all.
     let venue_cash_cache = match &config.account.venue_cash_cache {
         None => None,
         Some(block) => {
-            let (refresh_ms, max_age_ms) =
-                block.resolve().map_err(ConfigError::InvalidVenueCashCache)?;
+            let (refresh_ms, max_age_ms) = block
+                .resolve()
+                .map_err(ConfigError::InvalidVenueCashCache)?;
             Some((block.enabled, refresh_ms, max_age_ms))
         }
     };
@@ -433,10 +435,20 @@ pub async fn apply_trading_config(
         }
     };
 
-    let strategy=config.account.execution_strategy.map(|v|v.as_str());
-    let changed=sqlx::query("UPDATE accounts SET execution_strategy=? WHERE id=? AND execution_strategy IS NOT ?")
-        .bind(strategy).bind(account_id).bind(strategy).execute(&mut *tx).await.map_err(ConfigError::Database)?.rows_affected();
-    if changed>0 && account_change==ChangeKind::Unchanged {account_change=ChangeKind::Updated;}
+    let strategy = config.account.execution_strategy.map(|v| v.as_str());
+    let changed = sqlx::query(
+        "UPDATE accounts SET execution_strategy=? WHERE id=? AND execution_strategy IS NOT ?",
+    )
+    .bind(strategy)
+    .bind(account_id)
+    .bind(strategy)
+    .execute(&mut *tx)
+    .await
+    .map_err(ConfigError::Database)?
+    .rows_affected();
+    if changed > 0 && account_change == ChangeKind::Unchanged {
+        account_change = ChangeKind::Updated;
+    }
 
     // The venue cash cache is a second funding authority, so it may not be
     // enabled for an account that already holds the shared (chain-funded)
@@ -472,7 +484,9 @@ pub async fn apply_trading_config(
                 .await
                 .map_err(|reason| ConfigError::Database(sqlx::Error::Protocol(reason)))?
         {
-            return Err(ConfigError::VenueCashCacheCloseBlocked(held.normalize().to_string()));
+            return Err(ConfigError::VenueCashCacheCloseBlocked(
+                held.normalize().to_string(),
+            ));
         }
     }
     // The opt-in switch and its two freshness settings are account-level
@@ -480,9 +494,11 @@ pub async fn apply_trading_config(
     // account. An absent block clears them, which keeps the declarative
     // contract of ADR 0001: the file describes the intended state exactly.
     let (cache_enabled, cache_refresh_ms, cache_max_age_ms) = match venue_cash_cache {
-        Some((enabled, refresh_ms, max_age_ms)) => {
-            (Some(if enabled { 1i64 } else { 0i64 }), Some(refresh_ms), Some(max_age_ms))
-        }
+        Some((enabled, refresh_ms, max_age_ms)) => (
+            Some(if enabled { 1i64 } else { 0i64 }),
+            Some(refresh_ms),
+            Some(max_age_ms),
+        ),
         None => (None, None, None),
     };
     let changed=sqlx::query("UPDATE accounts SET venue_cash_cache_enabled=?, \
@@ -493,15 +509,27 @@ pub async fn apply_trading_config(
         .bind(account_id)
         .bind(cache_enabled).bind(cache_refresh_ms).bind(cache_max_age_ms)
         .execute(&mut *tx).await.map_err(ConfigError::Database)?.rows_affected();
-    if changed>0 && account_change==ChangeKind::Unchanged {account_change=ChangeKind::Updated;}
+    if changed > 0 && account_change == ChangeKind::Unchanged {
+        account_change = ChangeKind::Updated;
+    }
 
     // The hot-operation capacity is account-level runtime policy, like the
     // execution strategy above: it is applied, persisted and exported again
     // with the rest of the account, and it never touches the shard schedule.
-    let capacity=config.account.max_inflight_orders.map(|value| value as i64);
-    let changed=sqlx::query("UPDATE accounts SET max_inflight_orders=? WHERE id=? AND max_inflight_orders IS NOT ?")
-        .bind(capacity).bind(account_id).bind(capacity).execute(&mut *tx).await.map_err(ConfigError::Database)?.rows_affected();
-    if changed>0 && account_change==ChangeKind::Unchanged {account_change=ChangeKind::Updated;}
+    let capacity = config.account.max_inflight_orders.map(|value| value as i64);
+    let changed = sqlx::query(
+        "UPDATE accounts SET max_inflight_orders=? WHERE id=? AND max_inflight_orders IS NOT ?",
+    )
+    .bind(capacity)
+    .bind(account_id)
+    .bind(capacity)
+    .execute(&mut *tx)
+    .await
+    .map_err(ConfigError::Database)?
+    .rows_affected();
+    if changed > 0 && account_change == ChangeKind::Unchanged {
+        account_change = ChangeKind::Updated;
+    }
 
     sqlx::query(
         "INSERT OR IGNORE INTO execution_schedule \
@@ -1013,7 +1041,9 @@ fn normalize_policy(
     };
     if let Some(seconds) = policy.gtd_duration_seconds {
         if gtd_expiry_mode.is_some() {
-            return Err(ConfigError::InvalidPolicyField("gtd_duration_seconds/gtd_expiry_mode"));
+            return Err(ConfigError::InvalidPolicyField(
+                "gtd_duration_seconds/gtd_expiry_mode",
+            ));
         }
         super::strategy::fixed_gtd_expiration(seconds, Utc::now())
             .map_err(|_| ConfigError::InvalidPolicyField("gtd_duration_seconds"))?;
@@ -1044,11 +1074,21 @@ fn normalize_policy(
         .transpose()?;
 
     validate_maker_floor(policy)?;
-    let maker_floor_below_leader = policy.maker_floor_below_leader.as_deref()
-        .map(|raw| raw.parse::<Decimal>().expect("validated floor").normalize().to_string());
+    let maker_floor_below_leader = policy.maker_floor_below_leader.as_deref().map(|raw| {
+        raw.parse::<Decimal>()
+            .expect("validated floor")
+            .normalize()
+            .to_string()
+    });
     // Keep legacy rows NULL so applying an unchanged legacy config is a no-op.
     let maker_floor_mode = if maker_floor_below_leader.is_some() {
-        Some(policy.maker_floor_mode.as_deref().unwrap_or("shadow").to_owned())
+        Some(
+            policy
+                .maker_floor_mode
+                .as_deref()
+                .unwrap_or("shadow")
+                .to_owned(),
+        )
     } else {
         policy.maker_floor_mode.clone()
     };
@@ -1089,12 +1129,22 @@ pub(crate) fn validate_min_price(raw: &str) -> Result<Decimal, ConfigError> {
 }
 
 pub(crate) fn validate_maker_floor(policy: &LeaderPolicyInput) -> Result<(), ConfigError> {
-    if policy.maker_floor_mode.as_deref().is_some_and(|mode| !matches!(mode, "shadow" | "enforce")) {
+    if policy
+        .maker_floor_mode
+        .as_deref()
+        .is_some_and(|mode| !matches!(mode, "shadow" | "enforce"))
+    {
         return Err(ConfigError::InvalidPolicyField("maker_floor_mode"));
     }
     if let Some(raw) = &policy.maker_floor_below_leader {
-        let value: Decimal = raw.parse().map_err(|_| ConfigError::InvalidPolicyField("maker_floor_below_leader"))?;
-        if !policy.maker_only || value < Decimal::ZERO || value > MAX_PRICE_TOLERANCE_ABS || value.scale() > 3 {
+        let value: Decimal = raw
+            .parse()
+            .map_err(|_| ConfigError::InvalidPolicyField("maker_floor_below_leader"))?;
+        if !policy.maker_only
+            || value < Decimal::ZERO
+            || value > MAX_PRICE_TOLERANCE_ABS
+            || value.scale() > 3
+        {
             return Err(ConfigError::InvalidPolicyField("maker_floor_below_leader"));
         }
     }
@@ -1357,19 +1407,28 @@ mod tests {
         for seconds in [60, 86_400] {
             config.leaders[0].policy.budget_window_seconds = Some(seconds);
             apply_trading_config(&db, &config, SIGNING_ADDRESS, &options)
-                .await.expect("inclusive budget window bounds remain valid");
+                .await
+                .expect("inclusive budget window bounds remain valid");
         }
         for seconds in [-1, 0, 59, 86_401] {
             config.leaders[0].policy.budget_window_seconds = Some(seconds);
-            assert!(matches!(
-                apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await,
-                Err(ConfigError::InvalidPolicyField("budget_window_seconds"))
-            ), "unexpected validation for {seconds}");
+            assert!(
+                matches!(
+                    apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await,
+                    Err(ConfigError::InvalidPolicyField("budget_window_seconds"))
+                ),
+                "unexpected validation for {seconds}"
+            );
         }
         config.leaders[0].policy.budget_window_seconds = Some(86_400);
-        let summary = apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
-        assert_eq!(summary.leaders[0].change, ChangeKind::Unchanged,
-            "invalid windows must not change the previous valid configuration");
+        let summary = apply_trading_config(&db, &config, SIGNING_ADDRESS, &options)
+            .await
+            .unwrap();
+        assert_eq!(
+            summary.leaders[0].change,
+            ChangeKind::Unchanged,
+            "invalid windows must not change the previous valid configuration"
+        );
     }
 
     #[tokio::test]
@@ -1405,32 +1464,66 @@ mod tests {
         let db = TestDb::new().await;
         let mut config = config_with_one_leader("1");
         let options = ConfigApplyOptions::default();
-        apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
-        let unchanged = apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
+        apply_trading_config(&db, &config, SIGNING_ADDRESS, &options)
+            .await
+            .unwrap();
+        let unchanged = apply_trading_config(&db, &config, SIGNING_ADDRESS, &options)
+            .await
+            .unwrap();
         assert_eq!(unchanged.leaders[0].change, ChangeKind::Unchanged);
-        let old: (Option<String>, Option<String>) = sqlx::query_as("SELECT maker_floor_below_leader, maker_floor_mode FROM leader_policy")
-            .fetch_one(&*db).await.unwrap();
+        let old: (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT maker_floor_below_leader, maker_floor_mode FROM leader_policy")
+                .fetch_one(&*db)
+                .await
+                .unwrap();
         assert_eq!(old, (None, None));
         for raw in ["no", "-0.001", "0.101", "0.0001", "0.0150"] {
             config.leaders[0].policy.maker_only = true;
             config.leaders[0].policy.maker_floor_below_leader = Some(raw.into());
-            assert!(apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.is_err(), "{raw}");
-            let maker: bool = sqlx::query_scalar("SELECT maker_only FROM leader_policy").fetch_one(&*db).await.unwrap();
+            assert!(
+                apply_trading_config(&db, &config, SIGNING_ADDRESS, &options)
+                    .await
+                    .is_err(),
+                "{raw}"
+            );
+            let maker: bool = sqlx::query_scalar("SELECT maker_only FROM leader_policy")
+                .fetch_one(&*db)
+                .await
+                .unwrap();
             assert!(!maker, "invalid config must not partially apply");
         }
         config.leaders[0].policy.maker_floor_below_leader = Some("0.015".into());
         config.leaders[0].policy.maker_only = false;
-        assert!(apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.is_err());
+        assert!(
+            apply_trading_config(&db, &config, SIGNING_ADDRESS, &options)
+                .await
+                .is_err()
+        );
         config.leaders[0].policy.maker_only = true;
         config.leaders[0].policy.maker_floor_mode = Some("typo".into());
-        assert!(apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.is_err());
+        assert!(
+            apply_trading_config(&db, &config, SIGNING_ADDRESS, &options)
+                .await
+                .is_err()
+        );
         config.leaders[0].policy.maker_floor_mode = None;
-        apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
-        let stored: (String, String) = sqlx::query_as("SELECT maker_floor_below_leader, maker_floor_mode FROM leader_policy").fetch_one(&*db).await.unwrap();
+        apply_trading_config(&db, &config, SIGNING_ADDRESS, &options)
+            .await
+            .unwrap();
+        let stored: (String, String) =
+            sqlx::query_as("SELECT maker_floor_below_leader, maker_floor_mode FROM leader_policy")
+                .fetch_one(&*db)
+                .await
+                .unwrap();
         assert_eq!(stored, ("0.015".into(), "shadow".into()));
         config.leaders[0].policy.maker_floor_mode = Some("enforce".into());
-        apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
-        let mode: String = sqlx::query_scalar("SELECT maker_floor_mode FROM leader_policy").fetch_one(&*db).await.unwrap();
+        apply_trading_config(&db, &config, SIGNING_ADDRESS, &options)
+            .await
+            .unwrap();
+        let mode: String = sqlx::query_scalar("SELECT maker_floor_mode FROM leader_policy")
+            .fetch_one(&*db)
+            .await
+            .unwrap();
         assert_eq!(mode, "enforce");
         for raw in ["0", "0.1", "0.100"] {
             config.leaders[0].policy.maker_floor_below_leader = Some(raw.into());
@@ -2159,11 +2252,20 @@ mod tests {
         let mut config = config_with_one_leader("1");
         config.leaders[0].policy.size_ratio = Some("0.2".to_owned());
         config.leaders[0].policy.maker_only = false;
-        let summary = apply_trading_config(&db, &config, SIGNING_ADDRESS, &ConfigApplyOptions::default())
-            .await.unwrap();
-        let stored: (String, i64) = sqlx::query_as(
-            "SELECT size_ratio, maker_only FROM leader_policy WHERE leader_id = ?",
-        ).bind(summary.leaders[0].leader_id).fetch_one(&*db).await.unwrap();
+        let summary = apply_trading_config(
+            &db,
+            &config,
+            SIGNING_ADDRESS,
+            &ConfigApplyOptions::default(),
+        )
+        .await
+        .unwrap();
+        let stored: (String, i64) =
+            sqlx::query_as("SELECT size_ratio, maker_only FROM leader_policy WHERE leader_id = ?")
+                .bind(summary.leaders[0].leader_id)
+                .fetch_one(&*db)
+                .await
+                .unwrap();
         assert_eq!(stored, ("0.2".to_owned(), 0));
     }
 
@@ -2184,13 +2286,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let stored: Option<String> = sqlx::query_scalar(
-            "SELECT size_ratio FROM leader_policy WHERE leader_id = ?",
-        )
-        .bind(summary.leaders[0].leader_id)
-        .fetch_one(&*db)
-        .await
-        .unwrap();
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT size_ratio FROM leader_policy WHERE leader_id = ?")
+                .bind(summary.leaders[0].leader_id)
+                .fetch_one(&*db)
+                .await
+                .unwrap();
         assert_eq!(stored.as_deref(), Some("1"));
     }
 
@@ -2299,17 +2400,35 @@ mod tests {
         let db = TestDb::new().await;
         let mut config = config_with_one_leader("100");
         config.leaders[0].policy.gtd_expiry_mode = Some("market_close".into());
-        let options = ConfigApplyOptions { max_notional_ceiling: Decimal::from(100) };
-        apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
-        let value: Option<String> = sqlx::query_scalar("SELECT gtd_expiry_mode FROM leader_policy").fetch_one(&*db).await.unwrap();
+        let options = ConfigApplyOptions {
+            max_notional_ceiling: Decimal::from(100),
+        };
+        apply_trading_config(&db, &config, SIGNING_ADDRESS, &options)
+            .await
+            .unwrap();
+        let value: Option<String> = sqlx::query_scalar("SELECT gtd_expiry_mode FROM leader_policy")
+            .fetch_one(&*db)
+            .await
+            .unwrap();
         assert_eq!(value.as_deref(), Some("market_close"));
-        let again = apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
+        let again = apply_trading_config(&db, &config, SIGNING_ADDRESS, &options)
+            .await
+            .unwrap();
         assert_eq!(again.leaders[0].change, ChangeKind::Unchanged);
         config.leaders[0].policy.gtd_expiry_mode = Some("unknown".into());
-        assert!(apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.is_err());
+        assert!(
+            apply_trading_config(&db, &config, SIGNING_ADDRESS, &options)
+                .await
+                .is_err()
+        );
         config.leaders[0].policy.gtd_expiry_mode = None;
-        apply_trading_config(&db, &config, SIGNING_ADDRESS, &options).await.unwrap();
-        let value: Option<String> = sqlx::query_scalar("SELECT gtd_expiry_mode FROM leader_policy").fetch_one(&*db).await.unwrap();
+        apply_trading_config(&db, &config, SIGNING_ADDRESS, &options)
+            .await
+            .unwrap();
+        let value: Option<String> = sqlx::query_scalar("SELECT gtd_expiry_mode FROM leader_policy")
+            .fetch_one(&*db)
+            .await
+            .unwrap();
         assert_eq!(value, None);
     }
 
@@ -2326,10 +2445,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let seconds: Option<i64> = sqlx::query_scalar("SELECT gtd_duration_seconds FROM leader_policy")
-            .fetch_one(&*db)
-            .await
-            .unwrap();
+        let seconds: Option<i64> =
+            sqlx::query_scalar("SELECT gtd_duration_seconds FROM leader_policy")
+                .fetch_one(&*db)
+                .await
+                .unwrap();
         assert_eq!(seconds, Some(3600));
         let unchanged = apply_trading_config(
             &db,
@@ -2349,10 +2469,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let seconds: Option<i64> = sqlx::query_scalar("SELECT gtd_duration_seconds FROM leader_policy")
-            .fetch_one(&*db)
-            .await
-            .unwrap();
+        let seconds: Option<i64> =
+            sqlx::query_scalar("SELECT gtd_duration_seconds FROM leader_policy")
+                .fetch_one(&*db)
+                .await
+                .unwrap();
         assert_eq!(seconds, None);
     }
 
@@ -2383,5 +2504,4 @@ mod tests {
             assert_eq!(accounts, 0);
         }
     }
-
 }

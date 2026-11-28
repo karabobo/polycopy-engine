@@ -7,7 +7,8 @@ impl Rpc {
         if self.endpoints.len() != 2 || binding.chain_id != 137 {
             return Err("cash cutover requires two Polygon providers".into());
         }
-        self.verified_finalized_anchor(binding, "cash cutover chain mismatch").await
+        self.verified_finalized_anchor(binding, "cash cutover chain mismatch")
+            .await
     }
     pub async fn prove_cash_cutover<V: FundingVenueAudit + CashOrderReader>(
         &self,

@@ -13,7 +13,9 @@ pub async fn run(pool: &SqlitePool) -> Result<(), polycopy_engine::copytrading::
             "strict collateral preflight could not authenticate: {error}"
         ))
     })?;
-    adapter.verify_account_identity(pool, config.account_id).await?;
+    adapter
+        .verify_account_identity(pool, config.account_id)
+        .await?;
     let balance = adapter
         .read_adapter()
         .collateral_balance_strict()
@@ -34,14 +36,14 @@ pub async fn run(pool: &SqlitePool) -> Result<(), polycopy_engine::copytrading::
         })?;
     let usable = balance.min(allowance);
     if usable < config.max_order_notional {
-        return Err(polycopy_engine::copytrading::PersistentError::Config(format!(
+        return Err(polycopy_engine::copytrading::PersistentError::Config(
+            format!(
             "strict preflight usable collateral {usable} is below the configured per-order cap {}",
             config.max_order_notional
-        )));
+        ),
+        ));
     }
     let case_id = resolve_pre_submit_balance_case(pool, config.account_id).await?;
-    println!(
-        "pre-submit reconciliation resolved: case_id={case_id} usable_collateral={usable}"
-    );
+    println!("pre-submit reconciliation resolved: case_id={case_id} usable_collateral={usable}");
     Ok(())
 }

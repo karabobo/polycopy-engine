@@ -96,10 +96,7 @@ pub fn derive_gtd_market_spec(
 /// retained as a mandatory positive guard for the fixed-share retry contract;
 /// it must not influence the price ceiling, otherwise a thin book turns a
 /// retry into an unbounded multi-level sweep.
-pub fn no_fak_sweep_quote<I>(
-    asks: I,
-    target_shares: Decimal,
-) -> Result<NoFakSweepQuote, String>
+pub fn no_fak_sweep_quote<I>(asks: I, target_shares: Decimal) -> Result<NoFakSweepQuote, String>
 where
     I: IntoIterator<Item = (Decimal, Decimal)>,
 {

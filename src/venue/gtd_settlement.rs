@@ -234,7 +234,10 @@ mod tests {
         for lag in [0, 1, 2, 30] {
             let created = matched + chrono::Duration::seconds(lag);
             let after = history_after(created).unwrap();
-            assert!(matched.timestamp() > after.timestamp(), "lag {lag}s excluded the fill");
+            assert!(
+                matched.timestamp() > after.timestamp(),
+                "lag {lag}s excluded the fill"
+            );
         }
     }
 }

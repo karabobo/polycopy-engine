@@ -16,8 +16,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use polycopy_engine::copytrading::execute::{size_and_reserve, ClaimedIntent, SizingOutcome};
-use polycopy_engine::copytrading::venue_cash_cache::{self, CacheAdmission, VenueCashCacheSettings};
 use polycopy_engine::copytrading::open_and_migrate;
+use polycopy_engine::copytrading::venue_cash_cache::{
+    self, CacheAdmission, VenueCashCacheSettings,
+};
 use polycopy_engine::venue::execution_contract::Side;
 use polycopy_engine::venue::intl_clob::{
     OutcomeTokenId, StrictAccountBalanceReader, StrictCollateralError, StrictPositionError,
@@ -86,7 +88,10 @@ impl StrictAccountBalanceReader for NoCollateralReader {
         panic!("the BUY hot path must not read the venue collateral allowance");
     }
 
-    async fn taker_fees(&self, _token_id: &str) -> Result<polycopy_engine::venue::fees::TakerFees, String> {
+    async fn taker_fees(
+        &self,
+        _token_id: &str,
+    ) -> Result<polycopy_engine::venue::fees::TakerFees, String> {
         Ok(polycopy_engine::venue::fees::TakerFees {
             rate: d("0.07"),
             exponent: 1,
@@ -404,7 +409,10 @@ async fn a13_the_per_order_cap_and_the_fee_ceiling_still_apply() {
     .expect("planned");
     let notional = d(&planned.0);
     let fee = d(&planned.1);
-    assert!(fee > Decimal::ZERO, "the taker fee ceiling must be persisted");
+    assert!(
+        fee > Decimal::ZERO,
+        "the taker fee ceiling must be persisted"
+    );
     assert!(
         notional + fee <= d("100"),
         "the fee-inclusive budget must fit the snapshot"
@@ -433,7 +441,10 @@ async fn a13_the_cache_changes_neither_the_schedule_nor_the_capacity() {
     .fetch_one(&pool)
     .await
     .expect("schedule");
-    assert_eq!((version, algorithm.as_str(), lanes), (1, "hash_mod_lane_count", 3));
+    assert_eq!(
+        (version, algorithm.as_str(), lanes),
+        (1, "hash_mod_lane_count", 3)
+    );
 
     let capacity: Option<i64> =
         sqlx::query_scalar("SELECT max_inflight_orders FROM accounts WHERE id = 1")
@@ -514,39 +525,83 @@ async fn a14_the_background_worker_makes_the_request_the_hot_path_no_longer_make
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(worker.is_finished(), "the worker must stop when it is cancelled");
+    assert!(
+        worker.is_finished(),
+        "the worker must stop when it is cancelled"
+    );
 }
 
 async fn fallback_after_locked_cash_change(stale: bool) {
-    let pool=temp_pool(if stale {"fallback-expired"} else {"fallback-withdrawal"}).await;
-    let id=seed(&pool,"1000").await;
+    let pool = temp_pool(if stale {
+        "fallback-expired"
+    } else {
+        "fallback-withdrawal"
+    })
+    .await;
+    let id = seed(&pool, "1000").await;
     sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.max_order_shares','40'),planned_qty='40',reserved_qty='40',planned_price='0.5',planned_notional_usdc='20',planned_fee_usdc='0' WHERE id=?")
         .bind(id).execute(&pool).await.unwrap();
-    warm_cache(&pool,"100","100").await;
-    let mut c=claimed(id);c.existing_decision=Some((d("40"),d("0.5"),d("20")));
-    let path:String=sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name='main'").fetch_one(&pool).await.unwrap();
-    let writer=open_and_migrate(path).await.unwrap();
-    let mut lock=writer.begin_with("BEGIN IMMEDIATE").await.unwrap();
-    let task_pool=pool.clone();
-    let task=tokio::spawn(async move {
-        polycopy_engine::copytrading::execute::reprice_fixed_share_buy_after_no_fak(&task_pool,&NoCollateralReader::new(Duration::ZERO),&c,d("0.48")).await
+    warm_cache(&pool, "100", "100").await;
+    let mut c = claimed(id);
+    c.existing_decision = Some((d("40"), d("0.5"), d("20")));
+    let path: String =
+        sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name='main'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let writer = open_and_migrate(path).await.unwrap();
+    let mut lock = writer.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let task_pool = pool.clone();
+    let task = tokio::spawn(async move {
+        polycopy_engine::copytrading::execute::reprice_fixed_share_buy_after_no_fak(
+            &task_pool,
+            &NoCollateralReader::new(Duration::ZERO),
+            &c,
+            d("0.48"),
+        )
+        .await
     });
     // WAL readers can finish preflight while the writer prevents reservation.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!task.is_finished(),"fallback must wait for the writer");
+    assert!(!task.is_finished(), "fallback must wait for the writer");
     if stale {
-        sqlx::query("UPDATE venue_cash_cache_state SET observed_issued_at_ms=1 WHERE account_id=1").execute(&mut *lock).await.unwrap();
+        sqlx::query("UPDATE venue_cash_cache_state SET observed_issued_at_ms=1 WHERE account_id=1")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
     } else {
-        sqlx::query("UPDATE venue_cash_cache_state SET observed_balance='10' WHERE account_id=1").execute(&mut *lock).await.unwrap();
+        sqlx::query("UPDATE venue_cash_cache_state SET observed_balance='10' WHERE account_id=1")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
     }
     lock.commit().await.unwrap();
-    let outcome=task.await.unwrap().unwrap();
-    if stale { assert!(matches!(outcome,SizingOutcome::CashCacheNotReady(_)),"{outcome:?}"); }
-    else { assert!(matches!(outcome,SizingOutcome::Rejected(_)),"{outcome:?}"); }
-    let notional:String=sqlx::query_scalar("SELECT planned_notional_usdc FROM copy_intents WHERE id=?").bind(id).fetch_one(&pool).await.unwrap();
-    assert_eq!(d(&notional),d("20"),"refused fallback must not change the reservation");
+    let outcome = task.await.unwrap().unwrap();
+    if stale {
+        assert!(
+            matches!(outcome, SizingOutcome::CashCacheNotReady(_)),
+            "{outcome:?}"
+        );
+    } else {
+        assert!(matches!(outcome, SizingOutcome::Rejected(_)), "{outcome:?}");
+    }
+    let notional: String =
+        sqlx::query_scalar("SELECT planned_notional_usdc FROM copy_intents WHERE id=?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        d(&notional),
+        d("20"),
+        "refused fallback must not change the reservation"
+    );
 }
 #[tokio::test]
-async fn fix_fallback_rechecks_cash_after_writer_lock() { fallback_after_locked_cash_change(false).await; }
+async fn fix_fallback_rechecks_cash_after_writer_lock() {
+    fallback_after_locked_cash_change(false).await;
+}
 #[tokio::test]
-async fn fix_fallback_rechecks_cache_age_after_writer_lock() { fallback_after_locked_cash_change(true).await; }
+async fn fix_fallback_rechecks_cache_age_after_writer_lock() {
+    fallback_after_locked_cash_change(true).await;
+}

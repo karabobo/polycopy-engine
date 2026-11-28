@@ -1157,7 +1157,6 @@ async fn gtd_settlement_cancel_accounting_failure_rolls_back_before_replay() {
     assert_eq!(old_cash, held);
 }
 
-
 #[tokio::test]
 async fn pr43_user_feedback_keeps_cancel_pending_for_runner_replacement() {
     let (db, id, venue) = fixture().await;
@@ -1359,7 +1358,10 @@ async fn pr43_replacement_marker_rechecks_late_old_order_feedback() {
         OrchestrateOutcome::NeedsReconcile(_)
     ));
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
-    assert_eq!(load_latest_attempt(&db, id).await.unwrap().unwrap().status, "prepared");
+    assert_eq!(
+        load_latest_attempt(&db, id).await.unwrap().unwrap().status,
+        "prepared"
+    );
     let attempt: i64 = sqlx::query_scalar(
         "SELECT order_attempt_id FROM reconciliation_cases WHERE intent_id=? AND resolved_at IS NULL",
     )
@@ -1385,12 +1387,20 @@ async fn reprice_evaluation_logs_book_and_skip_reason_only_inside_the_window() {
         .await
         .unwrap();
     take_eval_lines();
-    assert_eq!(step(&db, id, &venue, start).await, OrchestrateOutcome::Resting);
+    assert_eq!(
+        step(&db, id, &venue, start).await,
+        OrchestrateOutcome::Resting
+    );
     // Too soon after placement: the gate reason is logged, no book read.
-    assert_eq!(step(&db, id, &venue, Utc::now()).await, OrchestrateOutcome::Resting);
+    assert_eq!(
+        step(&db, id, &venue, Utc::now()).await,
+        OrchestrateOutcome::Resting
+    );
     let lines = take_eval_lines();
     assert!(
-        lines.iter().any(|l| l.contains("outcome=skip:min interval") && l.contains("best_ask=none")),
+        lines
+            .iter()
+            .any(|l| l.contains("outcome=skip:min interval") && l.contains("best_ask=none")),
         "{lines:?}"
     );
     // Book unchanged (ask 0.49 -> candidate 0.48 = old price): no improvement.
@@ -1433,15 +1443,25 @@ async fn reprice_evaluation_is_silent_after_the_decision_deadline() {
         .execute(&db.pool)
         .await
         .unwrap();
-    assert_eq!(step(&db, id, &venue, start).await, OrchestrateOutcome::Resting);
+    assert_eq!(
+        step(&db, id, &venue, start).await,
+        OrchestrateOutcome::Resting
+    );
     take_eval_lines();
     *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(52, 2)));
     assert_eq!(
         step(&db, id, &venue, start + chrono::Duration::seconds(60)).await,
         OrchestrateOutcome::Resting
     );
-    assert!(take_eval_lines().is_empty(), "no per-poll logging after the window");
-    assert_eq!(venue.cancel_count.load(Ordering::SeqCst), 0, "decision unchanged");
+    assert!(
+        take_eval_lines().is_empty(),
+        "no per-poll logging after the window"
+    );
+    assert_eq!(
+        venue.cancel_count.load(Ordering::SeqCst),
+        0,
+        "decision unchanged"
+    );
 }
 
 #[tokio::test]
@@ -1454,7 +1474,10 @@ async fn reprice_evaluation_names_the_failing_admission_check() {
         .execute(&db.pool)
         .await
         .unwrap();
-    assert_eq!(step(&db, id, &venue, start).await, OrchestrateOutcome::Resting);
+    assert_eq!(
+        step(&db, id, &venue, start).await,
+        OrchestrateOutcome::Resting
+    );
     *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(52, 2)));
     // Unenrolled account (the production venue-cash mode): named, no book read.
     let enrolled: Vec<(i64, String)> =
@@ -1463,12 +1486,18 @@ async fn reprice_evaluation_names_the_failing_admission_check() {
             .await
             .unwrap();
     assert!(!enrolled.is_empty(), "fixture is enrolled");
-    sqlx::query("PRAGMA foreign_keys=OFF").execute(&db.pool).await.unwrap();
+    sqlx::query("PRAGMA foreign_keys=OFF")
+        .execute(&db.pool)
+        .await
+        .unwrap();
     sqlx::query("CREATE TEMP TABLE saved_sfa AS SELECT * FROM shared_funding_accounts")
         .execute(&db.pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM shared_funding_accounts").execute(&db.pool).await.unwrap();
+    sqlx::query("DELETE FROM shared_funding_accounts")
+        .execute(&db.pool)
+        .await
+        .unwrap();
     take_eval_lines();
     assert_eq!(
         step(&db, id, &venue, start + chrono::Duration::seconds(3)).await,
@@ -1476,8 +1505,10 @@ async fn reprice_evaluation_names_the_failing_admission_check() {
     );
     let lines = take_eval_lines();
     assert!(
-        lines.iter().any(|l| l.contains("outcome=skip:not enrolled in shared funding")
-            && l.contains("best_ask=none")),
+        lines.iter().any(
+            |l| l.contains("outcome=skip:not enrolled in shared funding")
+                && l.contains("best_ask=none")
+        ),
         "{lines:?}"
     );
     sqlx::query("INSERT INTO shared_funding_accounts SELECT * FROM saved_sfa")
@@ -1495,8 +1526,14 @@ async fn reprice_evaluation_names_the_failing_admission_check() {
     );
     let lines = take_eval_lines();
     assert!(
-        lines.iter().any(|l| l.contains("outcome=skip:funding gate not ready")),
+        lines
+            .iter()
+            .any(|l| l.contains("outcome=skip:funding gate not ready")),
         "{lines:?}"
     );
-    assert_eq!(venue.cancel_count.load(Ordering::SeqCst), 0, "decisions unchanged");
+    assert_eq!(
+        venue.cancel_count.load(Ordering::SeqCst),
+        0,
+        "decisions unchanged"
+    );
 }

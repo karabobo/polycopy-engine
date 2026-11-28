@@ -152,24 +152,32 @@ pub async fn restore_reservation_and_finalize_recovered_fill_with_members(
             );
             PersistentError::UnresolvedRecovery
         })?;
-        require_gtd_expiry_settled(envelope.expires_at.as_deref(), submitted, Utc::now())
-            .map_err(|error| {
+        require_gtd_expiry_settled(envelope.expires_at.as_deref(), submitted, Utc::now()).map_err(
+            |error| {
                 eprintln!("recovered-fill recovery failed: {error}");
                 PersistentError::UnresolvedRecovery
-            })?;
+            },
+        )?;
     }
     let receipt = if envelope.order_type == "GTD" {
-        let requested = envelope.size.parse().map_err(|_| PersistentError::UnresolvedRecovery)?;
+        let requested = envelope
+            .size
+            .parse()
+            .map_err(|_| PersistentError::UnresolvedRecovery)?;
         crate::venue::OrderReceipt::from_expired_gtd_shares(requested, filled_qty)
             .map_err(|_| PersistentError::UnresolvedRecovery)?
     } else {
-        envelope.matched_receipt(filled_qty, maker_notional_usdc).map_err(|error| {
-            eprintln!("recovered-fill recovery failed: recovered receipt is invalid: {error}");
-            PersistentError::UnresolvedRecovery
-        })?
+        envelope
+            .matched_receipt(filled_qty, maker_notional_usdc)
+            .map_err(|error| {
+                eprintln!("recovered-fill recovery failed: recovered receipt is invalid: {error}");
+                PersistentError::UnresolvedRecovery
+            })?
     };
     if receipt.filled_qty() != filled_qty {
-        eprintln!("recovered-fill recovery failed: recovered receipt fill disagrees with strict history");
+        eprintln!(
+            "recovered-fill recovery failed: recovered receipt fill disagrees with strict history"
+        );
         return Err(PersistentError::UnresolvedRecovery);
     }
     if let Some(members) = rest_members {
@@ -177,7 +185,11 @@ pub async fn restore_reservation_and_finalize_recovered_fill_with_members(
             .iter()
             .try_fold(Decimal::ZERO, |sum, (_, qty)| sum.checked_add(*qty))
             .ok_or(PersistentError::UnresolvedRecovery)?;
-        if total != filled_qty || members.iter().any(|(id, qty)| id.is_empty() || *qty <= Decimal::ZERO) {
+        if total != filled_qty
+            || members
+                .iter()
+                .any(|(id, qty)| id.is_empty() || *qty <= Decimal::ZERO)
+        {
             eprintln!("recovered-fill recovery failed: REST trade members do not add up to the recovered fill");
             return Err(PersistentError::UnresolvedRecovery);
         }
@@ -193,8 +205,10 @@ pub async fn restore_reservation_and_finalize_recovered_fill_with_members(
             .await
         }
         None => {
-            crate::copytrading::feedback::verify_settled_quantity(&mut tx, attempt_id, filled_qty, true)
-                .await
+            crate::copytrading::feedback::verify_settled_quantity(
+                &mut tx, attempt_id, filled_qty, true,
+            )
+            .await
         }
     };
     match feedback {
@@ -221,14 +235,23 @@ pub async fn restore_reservation_and_finalize_recovered_fill_with_members(
     .fetch_all(&mut *tx)
     .await
     .map_err(db_err)?;
-    let primary: Vec<i64> = cases.iter().filter(|(_, kind)| kind != "strict_query_failure")
-        .map(|(id, _)| *id).collect();
-    let strict: Vec<i64> = cases.iter().filter(|(_, kind)| kind == "strict_query_failure")
-        .map(|(id, _)| *id).collect();
+    let primary: Vec<i64> = cases
+        .iter()
+        .filter(|(_, kind)| kind != "strict_query_failure")
+        .map(|(id, _)| *id)
+        .collect();
+    let strict: Vec<i64> = cases
+        .iter()
+        .filter(|(_, kind)| kind == "strict_query_failure")
+        .map(|(id, _)| *id)
+        .collect();
     if primary.len() > 1 || strict.len() > 1 || (primary.is_empty() && strict.is_empty()) {
         return Err(PersistentError::UnresolvedRecovery);
     }
-    let case_id = primary.first().or_else(|| strict.first()).expect("checked nonempty");
+    let case_id = primary
+        .first()
+        .or_else(|| strict.first())
+        .expect("checked nonempty");
 
     let restored = sqlx::query(
         "UPDATE persistent_budget_reservations \
@@ -291,10 +314,17 @@ pub async fn restore_reservation_and_finalize_recovered_fill_with_members(
         return Err(PersistentError::UnresolvedRecovery);
     }
     resolve_linked_strict_query_failure(
-        &mut tx, account_id, intent_id, attempt_id, &now, &resolution,
+        &mut tx,
+        account_id,
+        intent_id,
+        attempt_id,
+        &now,
+        &resolution,
     )
     .await?;
-    crate::copytrading::market_slots::release_if_unused(&mut tx,intent_id).await.map_err(PersistentError::Database)?;
+    crate::copytrading::market_slots::release_if_unused(&mut tx, intent_id)
+        .await
+        .map_err(PersistentError::Database)?;
     tx.commit().await.map_err(db_err)?;
     Ok(*case_id)
 }

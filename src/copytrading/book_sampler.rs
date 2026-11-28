@@ -40,15 +40,23 @@ pub async fn recent_events(source: &SqlitePool, now: DateTime<Utc>) -> Result<Ve
          WHERE realtime_observed = 1 AND observed_at >= ? ORDER BY id",
     )
     .bind(cutoff)
-    .fetch_all(source).await.map_err(|error| error.to_string())?;
-    rows.into_iter().map(|(id, token_id, price, observed_at)| {
-        Ok(Event {
-            id, token_id,
-            leader_price: price.parse().map_err(|error: rust_decimal::Error| error.to_string())?,
-            observed_at: DateTime::parse_from_rfc3339(&observed_at)
-                .map_err(|error| error.to_string())?.with_timezone(&Utc),
+    .fetch_all(source)
+    .await
+    .map_err(|error| error.to_string())?;
+    rows.into_iter()
+        .map(|(id, token_id, price, observed_at)| {
+            Ok(Event {
+                id,
+                token_id,
+                leader_price: price
+                    .parse()
+                    .map_err(|error: rust_decimal::Error| error.to_string())?,
+                observed_at: DateTime::parse_from_rfc3339(&observed_at)
+                    .map_err(|error| error.to_string())?
+                    .with_timezone(&Utc),
+            })
         })
-    }).collect()
+        .collect()
 }
 
 pub async fn init_output(output: &SqlitePool) -> Result<(), sqlx::Error> {
@@ -57,7 +65,9 @@ pub async fn init_output(output: &SqlitePool) -> Result<(), sqlx::Error> {
             event_id INTEGER NOT NULL, token_id TEXT NOT NULL, observed_at TEXT NOT NULL,
             offset_ms INTEGER NOT NULL, scheduled_at TEXT NOT NULL, sampled_at TEXT NOT NULL,
             book_json TEXT, error TEXT, PRIMARY KEY(event_id, offset_ms))",
-    ).execute(output).await?;
+    )
+    .execute(output)
+    .await?;
     Ok(())
 }
 
@@ -78,7 +88,9 @@ where
     for event in events {
         for offset in SLOTS_MS {
             let scheduled_at = event.observed_at + Duration::milliseconds(offset);
-            if scheduled_at > now || !seen.insert((event.id, offset)) { continue; }
+            if scheduled_at > now || !seen.insert((event.id, offset)) {
+                continue;
+            }
             // If the process first sees an event after its slot has passed,
             // retain an error, not a misleading delayed book as an on-time one.
             let book = if now - scheduled_at > Duration::seconds(3) {
@@ -87,10 +99,14 @@ where
                 fetch(event.token_id.clone(), event.leader_price).await
             };
             let row = SampleRow {
-                event_id: event.id, token_id: event.token_id.clone(),
-                observed_at: event.observed_at, offset_ms: offset, scheduled_at,
+                event_id: event.id,
+                token_id: event.token_id.clone(),
+                observed_at: event.observed_at,
+                offset_ms: offset,
+                scheduled_at,
                 sampled_at: Utc::now(),
-                book: book.as_ref().ok().cloned(), error: book.err(),
+                book: book.as_ref().ok().cloned(),
+                error: book.err(),
             };
             let saved = sqlx::query("INSERT OR IGNORE INTO book_samples
                 (event_id, token_id, observed_at, offset_ms, scheduled_at, sampled_at, book_json, error)
@@ -123,53 +139,109 @@ mod tests {
         let _ = std::fs::remove_file(&out);
         let writer = open_and_migrate(&path).await.unwrap();
         sqlx::query("INSERT INTO leader_config (id, label) VALUES (1, 'fixture')")
-            .execute(&writer).await.unwrap();
-        sqlx::query("INSERT INTO leader_events
+            .execute(&writer)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO leader_events
             (canonical_event_key, leader_id, condition_id, token_id, outcome_index, side,
              size, price, occurred_at, observed_at, realtime_observed)
              VALUES ('fixture-event', 1, 'condition', '101', 0, 'BUY',
-             '0.5', '0.50', ?, ?, 1)")
-            .bind(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true))
-            .bind(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true))
-            .execute(&writer).await.unwrap();
+             '0.5', '0.50', ?, ?, 1)",
+        )
+        .bind(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true))
+        .bind(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true))
+        .execute(&writer)
+        .await
+        .unwrap();
         writer.close().await;
         let source = open_read_only(&path).await.unwrap();
         let found = recent_events(&source, Utc::now()).await.unwrap();
-        assert_eq!(found.len(), 1, "small unplanned realtime trade must be sampled");
+        assert_eq!(
+            found.len(),
+            1,
+            "small unplanned realtime trade must be sampled"
+        );
         assert_eq!(found[0].token_id, "101");
-        assert!(sqlx::query("CREATE TABLE forbidden(x INTEGER)").execute(&source).await.is_err());
-        let output = SqlitePool::connect(&format!("sqlite://{}?mode=rwc", out.display())).await.unwrap();
+        assert!(sqlx::query("CREATE TABLE forbidden(x INTEGER)")
+            .execute(&source)
+            .await
+            .is_err());
+        let output = SqlitePool::connect(&format!("sqlite://{}?mode=rwc", out.display()))
+            .await
+            .unwrap();
         init_output(&output).await.unwrap();
         let now = Utc::now();
-        let event = Event { id: 1, token_id: "101".into(), leader_price: Decimal::new(50, 2), observed_at: now };
+        let event = Event {
+            id: 1,
+            token_id: "101".into(),
+            leader_price: Decimal::new(50, 2),
+            observed_at: now,
+        };
         let mut seen = HashSet::new();
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let fetch = |_: String, _: Decimal| {
             let count = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             async move {
-                if count == 0 { Err("HTTP 503".into()) }
-                else { super::super::book_observation::observe_book([], [(Decimal::new(52, 2), Decimal::ONE)], Decimal::new(50, 2), Utc::now()) }
+                if count == 0 {
+                    Err("HTTP 503".into())
+                } else {
+                    super::super::book_observation::observe_book(
+                        [],
+                        [(Decimal::new(52, 2), Decimal::ONE)],
+                        Decimal::new(50, 2),
+                        Utc::now(),
+                    )
+                }
             }
         };
-        let first = sample_due(&output, std::slice::from_ref(&event), &mut seen, now, &fetch).await.unwrap();
+        let first = sample_due(
+            &output,
+            std::slice::from_ref(&event),
+            &mut seen,
+            now,
+            &fetch,
+        )
+        .await
+        .unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].error.as_deref(), Some("HTTP 503"));
-        let second = sample_due(&output, std::slice::from_ref(&event), &mut seen, now + Duration::milliseconds(500), &fetch).await.unwrap();
+        let second = sample_due(
+            &output,
+            std::slice::from_ref(&event),
+            &mut seen,
+            now + Duration::milliseconds(500),
+            &fetch,
+        )
+        .await
+        .unwrap();
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].offset_ms, 500);
         assert!(second[0].book.is_some());
-        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM book_samples").fetch_one(&output).await.unwrap();
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM book_samples")
+            .fetch_one(&output)
+            .await
+            .unwrap();
         assert_eq!(rows, 2);
         for offset in SLOTS_MS.into_iter().skip(2) {
-            let due = sample_due(&output, std::slice::from_ref(&event), &mut seen,
-                now + Duration::milliseconds(offset), &fetch).await.unwrap();
+            let due = sample_due(
+                &output,
+                std::slice::from_ref(&event),
+                &mut seen,
+                now + Duration::milliseconds(offset),
+                &fetch,
+            )
+            .await
+            .unwrap();
             assert_eq!(due.len(), 1);
             assert_eq!(due[0].offset_ms, offset);
             assert_eq!(due[0].scheduled_at, now + Duration::milliseconds(offset));
         }
         assert_eq!(seen.len(), SLOTS_MS.len());
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM book_samples")
-            .fetch_one(&output).await.unwrap();
+            .fetch_one(&output)
+            .await
+            .unwrap();
         assert_eq!(count, SLOTS_MS.len() as i64);
         source.close().await;
         output.close().await;

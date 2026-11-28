@@ -1,6 +1,9 @@
 //! Durable authenticated feedback with direct confirmed-member accounting.
 //! REST repairs gaps and proves whole-order completion independently.
-use super::{feedback::{verify_gtd_members, verify_settled_quantity}, registry::ExecutionRegistry};
+use super::{
+    feedback::{verify_gtd_members, verify_settled_quantity},
+    registry::ExecutionRegistry,
+};
 use crate::venue::{
     execution_contract::{CopyExecution, PreparedOrderEnvelope},
     user_stream::{EventKind, EventSink, TradeState, UserEvent},

@@ -127,16 +127,25 @@ async fn terminal_from(
     for payload in payloads {
         let event: UserEvent =
             serde_json::from_str(&payload).map_err(|_| "invalid durable user feedback")?;
-        if matches!(&event.event, EventKind::Trade {state:TradeState::Failed,..}) {return Ok(None);}
+        if matches!(
+            &event.event,
+            EventKind::Trade {
+                state: TradeState::Failed,
+                ..
+            }
+        ) {
+            return Ok(None);
+        }
         if let EventKind::Order { state, matched, .. } = event.event {
             if matched.is_some_and(|m| m < Decimal::ZERO) {
                 return Ok(None);
             }
             order_matched = order_matched.max(matched.unwrap_or(Decimal::ZERO));
-            cancelled |= matched.is_some() && matches!(
-                state.to_ascii_lowercase().as_str(),
-                "cancellation" | "canceled" | "cancelled"
-            );
+            cancelled |= matched.is_some()
+                && matches!(
+                    state.to_ascii_lowercase().as_str(),
+                    "cancellation" | "canceled" | "cancelled"
+                );
         }
     }
     if history.is_none() && !cancelled {
@@ -293,7 +302,9 @@ fn fak_receipt(terminal: WsTerminal) -> Result<crate::venue::OrderReceipt, Strin
     let member_quantity = terminal
         .members
         .iter()
-        .try_fold(Decimal::ZERO, |total, (_, _, size)| total.checked_add(*size))
+        .try_fold(Decimal::ZERO, |total, (_, _, size)| {
+            total.checked_add(*size)
+        })
         .ok_or("terminal quantity overflow")?;
     let principal = bounded_buy_principal(
         &terminal.envelope,

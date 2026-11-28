@@ -28,7 +28,9 @@ impl Rpc {
         request: ReconciliationRequest,
     ) -> Result<CashHistoryAudit, String> {
         request.binding.validate_history_boundary()?;
-        let target = self.verified_finalized_anchor(&request.binding, "funding chain mismatch").await?;
+        let target = self
+            .verified_finalized_anchor(&request.binding, "funding chain mismatch")
+            .await?;
         let mut history = self.start_cash_history(&request, &target).await?;
         self.collect_cash_through(&request, &mut history, &target, &[], &history::NoProgress)
             .await?;

@@ -1,7 +1,9 @@
 //! Confirmed stream members use the existing cumulative receipt transaction.
 //! No venue reads; whole-order completion remains a separate operation.
 use super::*;
-use crate::copytrading::feedback::confirmed_members::{bounded_buy_principal, decimal, fak_ws_terminal};
+use crate::copytrading::feedback::confirmed_members::{
+    bounded_buy_principal, decimal, fak_ws_terminal,
+};
 use rust_decimal::RoundingStrategy;
 
 pub(crate) async fn apply_confirmed(
@@ -31,8 +33,9 @@ pub(crate) async fn apply_confirmed(
         let result = async {
             let booked = account_confirmed_owned(pool, intent, registry).await?;
             let closed = account_fak_terminal_owned(pool, intent, registry).await?;
-            Ok::<bool,String>(booked || closed)
-        }.await;
+            Ok::<bool, String>(booked || closed)
+        }
+        .await;
         match result {
             Ok(true) => {
                 owner.committed();
@@ -53,22 +56,42 @@ pub(crate) async fn apply_confirmed(
 /// Reuse the venue terminal classifier and the normal receipt/continuation
 /// transaction. Caller owns the intent; this path uses no HTTP query permit.
 pub(crate) async fn account_fak_terminal_owned(
-    pool:&SqlitePool,intent:i64,registry:&Arc<ExecutionRegistry>,
-)->Result<bool,String> {
+    pool: &SqlitePool,
+    intent: i64,
+    registry: &Arc<ExecutionRegistry>,
+) -> Result<bool, String> {
     let row:Option<(i64,i64,i64,String,String)>=sqlx::query_as("SELECT a.id,i.account_id,i.leader_id,i.token_id,e.condition_id FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id JOIN leader_events e ON e.id=i.event_id WHERE i.id=? AND i.status='in_progress' AND a.status='accepted' AND json_extract(a.envelope_json,'$.order_type')='FAK' AND NOT EXISTS(SELECT 1 FROM order_attempts later WHERE later.intent_id=i.id AND later.attempt_number>a.attempt_number)")
         .bind(intent).fetch_optional(pool).await.map_err(db_err)?;
-    let Some((attempt,account,leader,token,market))=row else{return Ok(false);};
-    let Some(receipt)=fak_ws_terminal(pool,attempt).await? else{return Ok(false);};
-    let token_guard=registry.token_guard(account,&token);
-    let _token=token_guard.lock().await;
-    let market_guard=registry.market_guard(account,leader,&market);
-    let _market=market_guard.lock().await;
-    super::super::orchestrate::delayed_fak::apply(pool,super::super::orchestrate::delayed_fak::FakFetch {
-        intent_id:intent,attempt_id:attempt,observation:Ok(Some(receipt)),
-    },chrono::Utc::now()).await.map_err(|e|e.to_string())?;
-    let closed=sqlx::query_scalar::<_,bool>("SELECT status='finalized' FROM order_attempts WHERE id=?")
-        .bind(attempt).fetch_one(pool).await.map_err(db_err)?;
-    if closed {registry.notify_committed();}
+    let Some((attempt, account, leader, token, market)) = row else {
+        return Ok(false);
+    };
+    let Some(receipt) = fak_ws_terminal(pool, attempt).await? else {
+        return Ok(false);
+    };
+    let token_guard = registry.token_guard(account, &token);
+    let _token = token_guard.lock().await;
+    let market_guard = registry.market_guard(account, leader, &market);
+    let _market = market_guard.lock().await;
+    super::super::orchestrate::delayed_fak::apply(
+        pool,
+        super::super::orchestrate::delayed_fak::FakFetch {
+            intent_id: intent,
+            attempt_id: attempt,
+            observation: Ok(Some(receipt)),
+        },
+        chrono::Utc::now(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let closed =
+        sqlx::query_scalar::<_, bool>("SELECT status='finalized' FROM order_attempts WHERE id=?")
+            .bind(attempt)
+            .fetch_one(pool)
+            .await
+            .map_err(db_err)?;
+    if closed {
+        registry.notify_committed();
+    }
     Ok(closed)
 }
 

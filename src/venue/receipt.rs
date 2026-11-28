@@ -195,10 +195,7 @@ fn validate_no_fill_on_zero_request(
     filled_qty: Decimal,
 ) -> Result<(), ReceiptError> {
     if requested_qty == Decimal::ZERO && filled_qty > Decimal::ZERO {
-        return Err(ReceiptError::FillOnZeroRequest {
-            field,
-            filled_qty,
-        });
+        return Err(ReceiptError::FillOnZeroRequest { field, filled_qty });
     }
     Ok(())
 }

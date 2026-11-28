@@ -1,10 +1,9 @@
 //! Process startup checks and cache lifecycle, before ingestion or execution.
+use super::{assert_startup_clear, ensure_fuse_clear, PersistentError};
 use crate::copytrading::venue_cash_cache::{
-    self,
-    load_settings,
+    self, load_settings,
     worker::{spawn_venue_cash_worker, VenueCashWorker},
 };
-use super::{assert_startup_clear, ensure_fuse_clear, PersistentError};
 use crate::venue::intl_clob::{StrictAccountBalanceReader, StrictTradeHistoryReader};
 use sqlx::SqlitePool;
 use std::sync::Arc;

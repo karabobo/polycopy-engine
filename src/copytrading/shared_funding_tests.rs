@@ -845,14 +845,23 @@ impl crate::venue::intl_clob::StrictTokenBalanceReader for FeeTickReader {
 }
 #[async_trait::async_trait]
 impl crate::venue::intl_clob::StrictAccountBalanceReader for FeeTickReader {
-    fn cached_market_tick(&self, _: &str) -> Option<Decimal> { Some(self.0) }
-    async fn taker_fees(&self, _: &str) -> Result<crate::venue::fees::TakerFees, String> {
-        Ok(crate::venue::fees::TakerFees { rate: d("0.07"), exponent: 1 })
+    fn cached_market_tick(&self, _: &str) -> Option<Decimal> {
+        Some(self.0)
     }
-    async fn collateral_balance_strict(&self) -> Result<Decimal, crate::venue::intl_clob::StrictCollateralError> {
+    async fn taker_fees(&self, _: &str) -> Result<crate::venue::fees::TakerFees, String> {
+        Ok(crate::venue::fees::TakerFees {
+            rate: d("0.07"),
+            exponent: 1,
+        })
+    }
+    async fn collateral_balance_strict(
+        &self,
+    ) -> Result<Decimal, crate::venue::intl_clob::StrictCollateralError> {
         panic!("shared funding must not query collateral")
     }
-    async fn collateral_allowance_strict(&self) -> Result<Decimal, crate::venue::intl_clob::StrictCollateralError> {
+    async fn collateral_allowance_strict(
+        &self,
+    ) -> Result<Decimal, crate::venue::intl_clob::StrictCollateralError> {
         panic!("shared funding must not query allowance")
     }
 }
@@ -864,38 +873,58 @@ async fn fee_sizing_fixture(baseline: &str) -> SqlitePool {
         "tick_size":"0.01","min_price":"0.01","max_price":"0.99","max_order_notional":"40",
         "min_leader_trade_size":"0","size_ratio":"0.2","maker_only":false});
     sqlx::query("UPDATE copy_intents SET config_snapshot_json=?")
-        .bind(policy.to_string()).execute(&pool).await.unwrap();
+        .bind(policy.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE leader_events SET size='31.3',price='0.5'")
-        .execute(&pool).await.unwrap();
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE shared_funding_accounts SET baseline=?,health_until_ms=?")
-        .bind(baseline).bind(chrono::Utc::now().timestamp_millis() + 60_000)
-        .execute(&pool).await.unwrap();
+        .bind(baseline)
+        .bind(chrono::Utc::now().timestamp_millis() + 60_000)
+        .execute(&pool)
+        .await
+        .unwrap();
     pool
 }
 
-async fn size_fee_order(pool: &SqlitePool, id: i64, tick: &str)
-    -> Result<crate::copytrading::execute::SizingOutcome, crate::copytrading::execute::ExecuteError>
-{
-    let claimed = crate::copytrading::execute::claim_or_resume_intent(pool, id).await.unwrap().unwrap();
+async fn size_fee_order(
+    pool: &SqlitePool,
+    id: i64,
+    tick: &str,
+) -> Result<crate::copytrading::execute::SizingOutcome, crate::copytrading::execute::ExecuteError> {
+    let claimed = crate::copytrading::execute::claim_or_resume_intent(pool, id)
+        .await
+        .unwrap()
+        .unwrap();
     crate::copytrading::execute::size_and_reserve(pool, &FeeTickReader(d(tick)), &claimed).await
 }
 
 #[tokio::test]
 async fn fee_precision_reserves_atomic_ceiling_and_replays_without_double_hold() {
     use crate::copytrading::execute::SizingOutcome;
-    for (tick, expected) in [("0.01","3.346909"), ("0.005","3.348005"),
-        ("0.0025","3.348553"), ("0.001","3.348881"), ("0.0001","3.349079")] {
+    for (tick, expected) in [
+        ("0.01", "3.346909"),
+        ("0.005", "3.348005"),
+        ("0.0025", "3.348553"),
+        ("0.001", "3.348881"),
+        ("0.0001", "3.349079"),
+    ] {
         let pool = fee_sizing_fixture(expected).await;
         for _ in 0..2 {
             let result = size_fee_order(&pool, 1, tick).await.unwrap();
-            let SizingOutcome::Decision(decision) = result else { panic!("{result:?}") };
+            let SizingOutcome::Decision(decision) = result else {
+                panic!("{result:?}")
+            };
             assert_eq!(decision.buy_budget, Some(d("3.13")));
             assert_eq!(decision.qty, d("6.26"));
             let (held, fee): (String, String) = sqlx::query_as(
                 "SELECT h.amount,i.planned_fee_usdc FROM shared_funding_holds h JOIN copy_intents i ON i.id=h.intent_id WHERE i.id=1")
                 .fetch_one(&pool).await.unwrap();
             assert_eq!(d(&held), d(expected), "tick {tick}");
-            assert_eq!(d(&fee), d(expected)-d("3.13"));
+            assert_eq!(d(&fee), d(expected) - d("3.13"));
             assert_eq!(state(&pool).await.available, Decimal::ZERO);
         }
     }
@@ -906,11 +935,21 @@ async fn fee_precision_other_lane_cannot_spend_rounding_residue() {
     use crate::copytrading::execute::SizingOutcome;
     // Enough for two raw fee estimates, but one atomic unit short of two holds.
     let pool = fee_sizing_fixture("6.698157").await;
-    let raw_fee = crate::venue::fees::TakerFees { rate: d("0.07"), exponent: 1 }
-        .maximum_for_budget(d("3.13"), d("0.0001")).unwrap();
+    let raw_fee = crate::venue::fees::TakerFees {
+        rate: d("0.07"),
+        exponent: 1,
+    }
+    .maximum_for_budget(d("3.13"), d("0.0001"))
+    .unwrap();
     assert!((d("3.13") + raw_fee) * d("2") <= d("6.698157"));
-    assert!(matches!(size_fee_order(&pool, 1, "0.0001").await.unwrap(), SizingOutcome::Decision(_)));
-    assert!(matches!(size_fee_order(&pool, 2, "0.0001").await.unwrap(), SizingOutcome::Rejected(_)));
+    assert!(matches!(
+        size_fee_order(&pool, 1, "0.0001").await.unwrap(),
+        SizingOutcome::Decision(_)
+    ));
+    assert!(matches!(
+        size_fee_order(&pool, 2, "0.0001").await.unwrap(),
+        SizingOutcome::Rejected(_)
+    ));
     assert_eq!(state(&pool).await.held, d("3.349079"));
     assert_eq!(state(&pool).await.available, d("3.349078"));
 }
@@ -922,13 +961,25 @@ async fn fee_precision_hold_failure_rolls_back_decision_before_retry() {
     sqlx::raw_sql("CREATE TRIGGER fail_fee_hold BEFORE INSERT ON shared_funding_holds BEGIN SELECT RAISE(ABORT,'injected hold failure'); END;")
         .execute(&pool).await.unwrap();
     let error = size_fee_order(&pool, 1, "0.001").await.unwrap_err();
-    assert!(error.to_string().contains("injected hold failure"), "{error}");
-    let decision: Option<String> = sqlx::query_scalar("SELECT planned_fee_usdc FROM copy_intents WHERE id=1")
-        .fetch_one(&pool).await.unwrap();
+    assert!(
+        error.to_string().contains("injected hold failure"),
+        "{error}"
+    );
+    let decision: Option<String> =
+        sqlx::query_scalar("SELECT planned_fee_usdc FROM copy_intents WHERE id=1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert!(decision.is_none());
     assert_eq!(state(&pool).await.available, d("100"));
-    sqlx::query("DROP TRIGGER fail_fee_hold").execute(&pool).await.unwrap();
-    assert!(matches!(size_fee_order(&pool, 1, "0.001").await.unwrap(), SizingOutcome::Decision(_)));
+    sqlx::query("DROP TRIGGER fail_fee_hold")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        size_fee_order(&pool, 1, "0.001").await.unwrap(),
+        SizingOutcome::Decision(_)
+    ));
     assert_eq!(state(&pool).await.held, d("3.348881"));
 }
 
@@ -974,7 +1025,10 @@ async fn expired_never_submitted_intents_are_swept_while_closed_admission_recove
     let swept = crate::copytrading::execute::sweep_expired_never_submitted_intents(&pool, 1)
         .await
         .unwrap();
-    assert_eq!(swept, 1, "only the never-submitted expired intent may be swept");
+    assert_eq!(
+        swept, 1,
+        "only the never-submitted expired intent may be swept"
+    );
     let swept_row: (String, String) = sqlx::query_as(
         "SELECT i.status, a.status FROM copy_intents i JOIN order_attempts a ON a.intent_id=i.id WHERE i.id=1",
     )
@@ -1025,12 +1079,9 @@ async fn closed_admission_during_sizing_is_a_refusal_not_a_database_error() {
         .await
         .unwrap()
         .unwrap();
-    let outcome = crate::copytrading::execute::size_and_reserve(
-        &pool,
-        &FeeTickReader(d("0.01")),
-        &claimed,
-    )
-    .await;
+    let outcome =
+        crate::copytrading::execute::size_and_reserve(&pool, &FeeTickReader(d("0.01")), &claimed)
+            .await;
     match outcome {
         Ok(SizingOutcome::AdmissionClosed) => {}
         other => panic!("expected AdmissionClosed, got {other:?}"),
@@ -1099,12 +1150,14 @@ async fn quiescent_enrolled_db() -> (SqlitePool, std::path::PathBuf) {
     ));
     let pool = open_and_migrate(&path).await.unwrap();
     let binding = binding();
-    sqlx::query("INSERT INTO accounts(id,label,signing_address,signature_type) VALUES(1,'test',?,?)")
-        .bind(&binding.signer)
-        .bind(&binding.signature_type)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO accounts(id,label,signing_address,signature_type) VALUES(1,'test',?,?)",
+    )
+    .bind(&binding.signer)
+    .bind(&binding.signature_type)
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO shared_funding_accounts(account_id,epoch,gate,reason,binding_json) VALUES(1,0,'reconcile','restart requires reconciliation',?)",
     )
@@ -1121,9 +1174,7 @@ async fn quiescent_enrolled_pool() -> SqlitePool {
 
 struct FixtureReconciliationProver;
 #[async_trait::async_trait]
-impl crate::copytrading::funding_activation::ReconciliationProver
-    for FixtureReconciliationProver
-{
+impl crate::copytrading::funding_activation::ReconciliationProver for FixtureReconciliationProver {
     async fn prove(
         &self,
         request: crate::venue::funding_evidence::ReconciliationRequest,
@@ -1144,9 +1195,7 @@ impl crate::copytrading::funding_activation::ReconciliationProver
 
 struct NeverReconciliationProver;
 #[async_trait::async_trait]
-impl crate::copytrading::funding_activation::ReconciliationProver
-    for NeverReconciliationProver
-{
+impl crate::copytrading::funding_activation::ReconciliationProver for NeverReconciliationProver {
     async fn prove(
         &self,
         _: crate::venue::funding_evidence::ReconciliationRequest,
@@ -1311,7 +1360,10 @@ async fn startup_activation_defers_then_opens_after_the_sweep_clears_expired_wor
     let swept = crate::copytrading::execute::sweep_expired_never_submitted_intents(&pool, 1)
         .await
         .unwrap();
-    assert_eq!(swept, 1, "the runner's sweeper must clear the expired intent");
+    assert_eq!(
+        swept, 1,
+        "the runner's sweeper must clear the expired intent"
+    );
     let activated = crate::copytrading::funding_activation::activate_after_restart_with(
         &pool,
         1,
@@ -1328,9 +1380,7 @@ async fn startup_activation_defers_then_opens_after_the_sweep_clears_expired_wor
 
 struct FailingReconciliationProver;
 #[async_trait::async_trait]
-impl crate::copytrading::funding_activation::ReconciliationProver
-    for FailingReconciliationProver
-{
+impl crate::copytrading::funding_activation::ReconciliationProver for FailingReconciliationProver {
     async fn prove(
         &self,
         _: crate::venue::funding_evidence::ReconciliationRequest,
@@ -1400,11 +1450,10 @@ async fn dry_run_captures_are_read_only_and_do_not_mutate_the_ledger() {
         .unwrap();
 
     let read_only = open_read_only(&path).await.unwrap();
-    let request = crate::copytrading::shared_funding::capture_reconciliation_read_only(
-        &read_only, 1,
-    )
-    .await
-    .unwrap();
+    let request =
+        crate::copytrading::shared_funding::capture_reconciliation_read_only(&read_only, 1)
+            .await
+            .unwrap();
     assert_eq!(request.account_id, 1);
     assert_eq!(request.epoch, 0);
     assert!(
@@ -1424,7 +1473,10 @@ async fn dry_run_captures_are_read_only_and_do_not_mutate_the_ledger() {
         .fetch_one(&read_only)
         .await
         .unwrap();
-    assert_eq!(after, before, "a dry-run capture must not mutate the ledger");
+    assert_eq!(
+        after, before,
+        "a dry-run capture must not mutate the ledger"
+    );
     assert_eq!(
         migrations_after, migrations_before,
         "a dry-run open must not migrate"
@@ -1472,7 +1524,10 @@ async fn maintenance_requested_from_reconcile_blocks_startup_activation() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(gate, "reconcile", "a stricter reconciliation gate is preserved");
+    assert_eq!(
+        gate, "reconcile",
+        "a stricter reconciliation gate is preserved"
+    );
     assert_eq!(marker, 1, "the maintenance request must be durable");
     recover_after_restart(&pool).await.unwrap();
     let error = activate_after_restart_with(&pool, 1, &FixtureReconciliationProver)
@@ -1516,7 +1571,10 @@ async fn verified_rebase_apply_clears_the_operator_maintenance_request() {
     .await
     .unwrap();
     assert_eq!(gate, "ready");
-    assert_eq!(marker, 0, "an explicit rebase releases the maintenance request");
+    assert_eq!(
+        marker, 0,
+        "an explicit rebase releases the maintenance request"
+    );
 }
 
 #[tokio::test]
@@ -1557,12 +1615,19 @@ async fn fund03_capture_extends_only_zero_fak_and_keeps_millisecond_precision() 
 async fn diagnostic_health_does_not_grant_a_foreign_or_expired_session_authority() {
     let (pool, path) = quiescent_enrolled_db().await;
     crate::copytrading::funding_activation::activate_after_restart_with(
-        &pool, 1, &FixtureReconciliationProver,
-    ).await.unwrap();
+        &pool,
+        1,
+        &FixtureReconciliationProver,
+    )
+    .await
+    .unwrap();
     let expected = capture_health(&pool, 1).await.unwrap().unwrap();
     let read_only = open_read_only(&path).await.unwrap();
     for (session, until) in [
-        ("synthetic-foreign-session", chrono::Utc::now().timestamp_millis() + 60_000),
+        (
+            "synthetic-foreign-session",
+            chrono::Utc::now().timestamp_millis() + 60_000,
+        ),
         ("synthetic-foreign-session", 0),
         (process_session(), 0),
     ] {
@@ -1570,19 +1635,35 @@ async fn diagnostic_health_does_not_grant_a_foreign_or_expired_session_authority
             .bind(session).bind(until).execute(&pool).await.unwrap();
         let before: (String,i64,i64,String,i64) = sqlx::query_as("SELECT gate,revision,health_until_ms,process_session,operator_maintenance FROM shared_funding_accounts WHERE account_id=1")
             .fetch_one(&pool).await.unwrap();
-        let observed = capture_health_read_only(&read_only,1).await.unwrap().unwrap();
-        assert_eq!(observed,expected);
-        assert!(capture_health(&pool,1).await.is_err());
-        assert!(!admission_open(&pool,1).await.unwrap());
-        assert!(available_with_conn(&mut pool.acquire().await.unwrap(),1,None,chrono::Utc::now().timestamp_millis()).await.is_err());
+        let observed = capture_health_read_only(&read_only, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed, expected);
+        assert!(capture_health(&pool, 1).await.is_err());
+        assert!(!admission_open(&pool, 1).await.unwrap());
+        assert!(available_with_conn(
+            &mut pool.acquire().await.unwrap(),
+            1,
+            None,
+            chrono::Utc::now().timestamp_millis()
+        )
+        .await
+        .is_err());
         let proof = crate::venue::funding_evidence::VerifiedHealth::fixture(observed);
-        assert!(apply_health(&pool,&proof).await.is_err(),"diagnosis cannot renew a foreign/expired trading lease");
+        assert!(
+            apply_health(&pool, &proof).await.is_err(),
+            "diagnosis cannot renew a foreign/expired trading lease"
+        );
         let after: (String,i64,i64,String,i64) = sqlx::query_as("SELECT gate,revision,health_until_ms,process_session,operator_maintenance FROM shared_funding_accounts WHERE account_id=1")
             .fetch_one(&pool).await.unwrap();
-        assert_eq!(before,after);
+        assert_eq!(before, after);
     }
-    begin_maintenance(&pool,1).await.unwrap();
-    assert!(capture_health_read_only(&read_only,1).await.unwrap().is_none());
+    begin_maintenance(&pool, 1).await.unwrap();
+    assert!(capture_health_read_only(&read_only, 1)
+        .await
+        .unwrap()
+        .is_none());
     read_only.close().await;
     pool.close().await;
     std::fs::remove_file(path).unwrap();
@@ -1591,28 +1672,42 @@ async fn diagnostic_health_does_not_grant_a_foreign_or_expired_session_authority
 #[tokio::test]
 async fn historical_inventory_change_cannot_retire_a_new_or_changed_hold() {
     let pool = seed().await;
-    reserve(&pool,1,"40").await.unwrap();
+    reserve(&pool, 1, "40").await.unwrap();
     quiet(&pool).await;
-    let candidate = proof(capture_reconciliation(&pool,1).await.unwrap(),"100");
+    let candidate = proof(capture_reconciliation(&pool, 1).await.unwrap(), "100");
     // Simulates a concurrent ledger update without relying solely on revision.
     sqlx::query("UPDATE shared_funding_holds SET amount='41' WHERE intent_id=1")
-        .execute(&pool).await.unwrap();
-    assert!(apply_reconciliation_evidence(&pool,&candidate).await.is_err(),
-        "a complete-history proof must bind the full hold inventory");
-    let held:String = sqlx::query_scalar("SELECT amount FROM shared_funding_holds WHERE intent_id=1")
-        .fetch_one(&pool).await.unwrap();
-    assert_eq!(held,"41");
-    let epoch:i64 = sqlx::query_scalar("SELECT epoch FROM shared_funding_accounts WHERE account_id=1")
-        .fetch_one(&pool).await.unwrap();
-    assert_eq!(epoch,0);
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        apply_reconciliation_evidence(&pool, &candidate)
+            .await
+            .is_err(),
+        "a complete-history proof must bind the full hold inventory"
+    );
+    let held: String =
+        sqlx::query_scalar("SELECT amount FROM shared_funding_holds WHERE intent_id=1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(held, "41");
+    let epoch: i64 =
+        sqlx::query_scalar("SELECT epoch FROM shared_funding_accounts WHERE account_id=1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(epoch, 0);
 }
 
 #[tokio::test]
 async fn historical_checkpoints_survive_reopen_without_releasing_any_cash() {
-    use crate::{copytrading::funding_history::SqliteFundingProgress,
-        venue::funding_evidence::{FundingProgress,CashCheckpoint,Anchor}};
+    use crate::{
+        copytrading::funding_history::SqliteFundingProgress,
+        venue::funding_evidence::{Anchor, CashCheckpoint, FundingProgress},
+    };
     let pool = seed().await;
-    reserve(&pool,1,"40").await.unwrap();
+    reserve(&pool, 1, "40").await.unwrap();
     quiet(&pool).await;
     // A legacy finalized attempt has no shared-funding receipt yet.
     let env = serde_json::json!({"token_id":"900001","side":"BUY","price":"0.5",
@@ -1623,76 +1718,130 @@ async fn historical_checkpoints_survive_reopen_without_releasing_any_cash() {
         .bind(env.to_string()).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO post_only_cancel_holds(attempt_id,intent_id,account_id,amount) VALUES(1,1,1,'12.123456')")
         .execute(&pool).await.unwrap();
-    begin_maintenance(&pool,1).await.unwrap();
-    let request = capture_reconciliation(&pool,1).await.unwrap();
-    assert_eq!(request.obligations.len(),1,"legacy receipt-less attempt must remain in full inventory");
+    begin_maintenance(&pool, 1).await.unwrap();
+    let request = capture_reconciliation(&pool, 1).await.unwrap();
+    assert_eq!(
+        request.obligations.len(),
+        1,
+        "legacy receipt-less attempt must remain in full inventory"
+    );
     let checkpoint = CashCheckpoint {
-        start:Anchor{number:100,hash:format!("0x{:064x}",100),timestamp_ms:1},
-        end:Anchor{number:20_100,hash:format!("0x{:064x}",20_100),timestamp_ms:2},
-        evidence_digest:"synthetic-digest".into(),
+        start: Anchor {
+            number: 100,
+            hash: format!("0x{:064x}", 100),
+            timestamp_ms: 1,
+        },
+        end: Anchor {
+            number: 20_100,
+            hash: format!("0x{:064x}", 20_100),
+            timestamp_ms: 2,
+        },
+        evidence_digest: "synthetic-digest".into(),
     };
-    let store = SqliteFundingProgress::new(pool.clone(),true);
-    store.save(&request,&checkpoint).await.unwrap();
-    store.save(&request,&checkpoint).await.unwrap();
+    let store = SqliteFundingProgress::new(pool.clone(), true);
+    store.save(&request, &checkpoint).await.unwrap();
+    store.save(&request, &checkpoint).await.unwrap();
     drop(store);
-    let path:String = sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name='main'")
-        .fetch_one(&pool).await.unwrap();
+    let path: String =
+        sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name='main'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     pool.close().await;
     let pool = open_and_migrate(&path).await.unwrap();
-    let reopened = SqliteFundingProgress::new(pool.clone(),false);
-    assert_eq!(reopened.load(&request).await.unwrap(),vec![checkpoint.clone()]);
+    let reopened = SqliteFundingProgress::new(pool.clone(), false);
+    assert_eq!(
+        reopened.load(&request).await.unwrap(),
+        vec![checkpoint.clone()]
+    );
     // A read-only diagnostic cannot persist new progress.
-    reopened.save(&request,&checkpoint).await.unwrap();
-    assert_eq!(capture_reconciliation(&pool,1).await.unwrap(),request);
+    reopened.save(&request, &checkpoint).await.unwrap();
+    assert_eq!(capture_reconciliation(&pool, 1).await.unwrap(), request);
     let values:(String,String,i64,i64,i64) = sqlx::query_as("SELECT h.amount,c.amount,c.retired,f.operator_maintenance,f.epoch FROM shared_funding_holds h JOIN post_only_cancel_holds c ON c.intent_id=h.intent_id JOIN shared_funding_accounts f ON f.account_id=h.account_id WHERE h.intent_id=1")
         .fetch_one(&pool).await.unwrap();
-    assert_eq!(values,("40".into(),"12.123456".into(),0,1,0));
-    assert!(!admission_open(&pool,1).await.unwrap());
-    sqlx::query("UPDATE post_only_cancel_holds SET amount='13' WHERE attempt_id=1").execute(&pool).await.unwrap();
-    let store = SqliteFundingProgress::new(pool.clone(),true);
-    assert!(store.save(&request,&checkpoint).await.is_err(),"stale inventory cannot checkpoint over new obligations");
+    assert_eq!(values, ("40".into(), "12.123456".into(), 0, 1, 0));
+    assert!(!admission_open(&pool, 1).await.unwrap());
+    sqlx::query("UPDATE post_only_cancel_holds SET amount='13' WHERE attempt_id=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let store = SqliteFundingProgress::new(pool.clone(), true);
+    assert!(
+        store.save(&request, &checkpoint).await.is_err(),
+        "stale inventory cannot checkpoint over new obligations"
+    );
 }
 
 #[tokio::test]
 async fn complete_history_adoption_rechecks_proof_age_after_waiting_for_the_writer() {
     let pool = seed().await;
     quiet(&pool).await;
-    let candidate = proof(capture_reconciliation(&pool,1).await.unwrap(),"92")
-        .fixture_at(chrono::Utc::now().timestamp_millis()-9_500);
+    let candidate = proof(capture_reconciliation(&pool, 1).await.unwrap(), "92")
+        .fixture_at(chrono::Utc::now().timestamp_millis() - 9_500);
     let lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let other = pool.clone();
-    let pending = tokio::spawn(async move { apply_reconciliation_evidence(&other,&candidate).await });
+    let pending =
+        tokio::spawn(async move { apply_reconciliation_evidence(&other, &candidate).await });
     tokio::time::sleep(std::time::Duration::from_millis(800)).await;
     lock.rollback().await.unwrap();
-    assert!(pending.await.unwrap().is_err(),"waiting for the writer cannot extend proof freshness");
-    let state:(String,i64,String) = sqlx::query_as("SELECT gate,epoch,baseline FROM shared_funding_accounts WHERE account_id=1")
-        .fetch_one(&pool).await.unwrap();
-    assert_eq!(state,("maintenance".into(),0,"100".into()));
+    assert!(
+        pending.await.unwrap().is_err(),
+        "waiting for the writer cannot extend proof freshness"
+    );
+    let state: (String, i64, String) = sqlx::query_as(
+        "SELECT gate,epoch,baseline FROM shared_funding_accounts WHERE account_id=1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, ("maintenance".into(), 0, "100".into()));
 }
 
 #[tokio::test]
 async fn corrupt_history_manifest_can_be_recollected_without_touching_funds() {
-    use crate::{copytrading::funding_history::SqliteFundingProgress,
-        venue::funding_evidence::{FundingProgress,CashCheckpoint,Anchor}};
+    use crate::{
+        copytrading::funding_history::SqliteFundingProgress,
+        venue::funding_evidence::{Anchor, CashCheckpoint, FundingProgress},
+    };
     let pool = seed().await;
-    reserve(&pool,1,"40").await.unwrap();
+    reserve(&pool, 1, "40").await.unwrap();
     quiet(&pool).await;
-    let request = capture_reconciliation(&pool,1).await.unwrap();
-    let checkpoint = CashCheckpoint {start:Anchor{number:100,hash:"synthetic-start".into(),timestamp_ms:1},
-        end:Anchor{number:200,hash:"synthetic-end".into(),timestamp_ms:2},evidence_digest:"synthetic".into()};
-    let store = SqliteFundingProgress::new(pool.clone(),true);
-    store.save(&request,&checkpoint).await.unwrap();
-    sqlx::query("UPDATE funding_history_runs SET request_json='corrupt'").execute(&pool).await.unwrap();
+    let request = capture_reconciliation(&pool, 1).await.unwrap();
+    let checkpoint = CashCheckpoint {
+        start: Anchor {
+            number: 100,
+            hash: "synthetic-start".into(),
+            timestamp_ms: 1,
+        },
+        end: Anchor {
+            number: 200,
+            hash: "synthetic-end".into(),
+            timestamp_ms: 2,
+        },
+        evidence_digest: "synthetic".into(),
+    };
+    let store = SqliteFundingProgress::new(pool.clone(), true);
+    store.save(&request, &checkpoint).await.unwrap();
+    sqlx::query("UPDATE funding_history_runs SET request_json='corrupt'")
+        .execute(&pool)
+        .await
+        .unwrap();
     assert!(store.load(&request).await.is_err());
-    store.invalidate(&request,100).await.unwrap();
-    assert!(store.load(&request).await.unwrap().is_empty(),"invalidated manifest must not poison every retry");
-    store.save(&request,&checkpoint).await.unwrap();
-    assert_eq!(store.load(&request).await.unwrap(),vec![checkpoint]);
-    sqlx::query("UPDATE funding_history_segments SET start_block=50").execute(&pool).await.unwrap();
+    store.invalidate(&request, 100).await.unwrap();
+    assert!(
+        store.load(&request).await.unwrap().is_empty(),
+        "invalidated manifest must not poison every retry"
+    );
+    store.save(&request, &checkpoint).await.unwrap();
+    assert_eq!(store.load(&request).await.unwrap(), vec![checkpoint]);
+    sqlx::query("UPDATE funding_history_segments SET start_block=50")
+        .execute(&pool)
+        .await
+        .unwrap();
     assert!(store.load(&request).await.is_err());
-    store.invalidate(&request,100).await.unwrap();
+    store.invalidate(&request, 100).await.unwrap();
     assert!(store.load(&request).await.unwrap().is_empty());
-    assert_eq!(capture_reconciliation(&pool,1).await.unwrap(),request);
+    assert_eq!(capture_reconciliation(&pool, 1).await.unwrap(), request);
 }
 
 #[tokio::test]
@@ -1701,31 +1850,55 @@ async fn legacy_rejected_attempt_with_accounted_shares_is_never_skipped() {
     quiet(&pool).await;
     sqlx::query("INSERT INTO order_attempts(id,intent_id,attempt_number,envelope_json,requested_qty,status,accounted_filled_qty) VALUES(1,1,1,'{}','56','rejected','1')")
         .execute(&pool).await.unwrap();
-    assert!(capture_reconciliation(&pool,1).await.is_err(),
-        "a contradictory legacy attempt cannot be silently omitted from history");
+    assert!(
+        capture_reconciliation(&pool, 1).await.is_err(),
+        "a contradictory legacy attempt cannot be silently omitted from history"
+    );
 }
 
 #[tokio::test]
 async fn interrupted_checkpoint_transaction_has_no_partial_manifest_or_cash_changes() {
-    use crate::{copytrading::funding_history::SqliteFundingProgress,
-        venue::funding_evidence::{FundingProgress,CashCheckpoint,Anchor}};
+    use crate::{
+        copytrading::funding_history::SqliteFundingProgress,
+        venue::funding_evidence::{Anchor, CashCheckpoint, FundingProgress},
+    };
     let pool = seed().await;
-    reserve(&pool,1,"40").await.unwrap();
+    reserve(&pool, 1, "40").await.unwrap();
     quiet(&pool).await;
-    let request = capture_reconciliation(&pool,1).await.unwrap();
-    let checkpoint = CashCheckpoint {start:Anchor{number:100,hash:"synthetic-start".into(),timestamp_ms:1},
-        end:Anchor{number:200,hash:"synthetic-end".into(),timestamp_ms:2},evidence_digest:"synthetic".into()};
-    let store = SqliteFundingProgress::new(pool.clone(),true);
+    let request = capture_reconciliation(&pool, 1).await.unwrap();
+    let checkpoint = CashCheckpoint {
+        start: Anchor {
+            number: 100,
+            hash: "synthetic-start".into(),
+            timestamp_ms: 1,
+        },
+        end: Anchor {
+            number: 200,
+            hash: "synthetic-end".into(),
+            timestamp_ms: 2,
+        },
+        evidence_digest: "synthetic".into(),
+    };
+    let store = SqliteFundingProgress::new(pool.clone(), true);
     sqlx::raw_sql("CREATE TRIGGER interrupt_checkpoint BEFORE INSERT ON funding_history_segments BEGIN SELECT RAISE(ABORT,'injected checkpoint failure'); END;")
         .execute(&pool).await.unwrap();
-    assert!(store.save(&request,&checkpoint).await.is_err());
-    let count:i64 = sqlx::query_scalar("SELECT COUNT(*) FROM funding_history_runs").fetch_one(&pool).await.unwrap();
-    assert_eq!(count,0,"manifest and checkpoint share the same transaction");
-    assert_eq!(capture_reconciliation(&pool,1).await.unwrap(),request);
-    sqlx::query("DROP TRIGGER interrupt_checkpoint").execute(&pool).await.unwrap();
-    store.save(&request,&checkpoint).await.unwrap();
-    assert_eq!(store.load(&request).await.unwrap(),vec![checkpoint]);
-    assert_eq!(capture_reconciliation(&pool,1).await.unwrap(),request);
+    assert!(store.save(&request, &checkpoint).await.is_err());
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM funding_history_runs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        count, 0,
+        "manifest and checkpoint share the same transaction"
+    );
+    assert_eq!(capture_reconciliation(&pool, 1).await.unwrap(), request);
+    sqlx::query("DROP TRIGGER interrupt_checkpoint")
+        .execute(&pool)
+        .await
+        .unwrap();
+    store.save(&request, &checkpoint).await.unwrap();
+    assert_eq!(store.load(&request).await.unwrap(), vec![checkpoint]);
+    assert_eq!(capture_reconciliation(&pool, 1).await.unwrap(), request);
 }
 
 #[path = "shared_funding_cutover_tests.rs"]

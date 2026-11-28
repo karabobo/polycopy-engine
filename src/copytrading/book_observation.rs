@@ -60,7 +60,10 @@ pub fn observe_book(
     // the lowest displayed ask (not deeper diagnostic levels).
     let best_ask = best_ask_price(asks.iter().copied())?;
     let mut result = BookObservation {
-        fetched_at, best_bid, best_ask, ask_size_at_best: Decimal::ZERO,
+        fetched_at,
+        best_bid,
+        best_ask,
+        ask_size_at_best: Decimal::ZERO,
         ask_size_within_leader: [Decimal::ZERO; 5],
     };
     for (price, size) in asks {
@@ -96,18 +99,28 @@ mod tests {
     fn unordered_levels_aggregate_best_and_inclusive_thresholds() {
         let now = Utc::now();
         let book = observe_book(
-            [(Decimal::new(40, 2), Decimal::ONE), (Decimal::new(42, 2), Decimal::ONE)],
-            [(Decimal::new(56, 2), Decimal::new(4, 0)),
-             (Decimal::new(50, 2), Decimal::new(2, 0)),
-             (Decimal::new(54, 2), Decimal::new(3, 0)),
-             (Decimal::new(50, 2), Decimal::ONE),
-             (Decimal::new(60, 2), Decimal::new(5, 0))],
-            Decimal::new(50, 2), now,
-        ).unwrap();
+            [
+                (Decimal::new(40, 2), Decimal::ONE),
+                (Decimal::new(42, 2), Decimal::ONE),
+            ],
+            [
+                (Decimal::new(56, 2), Decimal::new(4, 0)),
+                (Decimal::new(50, 2), Decimal::new(2, 0)),
+                (Decimal::new(54, 2), Decimal::new(3, 0)),
+                (Decimal::new(50, 2), Decimal::ONE),
+                (Decimal::new(60, 2), Decimal::new(5, 0)),
+            ],
+            Decimal::new(50, 2),
+            now,
+        )
+        .unwrap();
         assert_eq!(book.fetched_at, now);
         assert_eq!(book.best_bid, Some(Decimal::new(42, 2)));
         assert_eq!(book.best_ask, Some(Decimal::new(50, 2)));
         assert_eq!(book.ask_size_at_best, Decimal::new(3, 0));
-        assert_eq!(book.ask_size_within_leader, [3, 3, 6, 10, 15].map(Decimal::from));
+        assert_eq!(
+            book.ask_size_within_leader,
+            [3, 3, 6, 10, 15].map(Decimal::from)
+        );
     }
 }

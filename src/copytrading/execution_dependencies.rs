@@ -173,7 +173,9 @@ mod tests {
             );
             if name != "list_runnable_intents" {
                 assert!(
-                    steps.iter().any(|step| step.contains("order_attempts_status")),
+                    steps
+                        .iter()
+                        .any(|step| step.contains("order_attempts_status")),
                     "{name} must start its probes from in-flight attempts: {steps:#?}"
                 );
             }

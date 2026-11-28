@@ -1,5 +1,5 @@
-use crate::copytrading::attempt_eligibility;
 use super::*;
+use crate::copytrading::attempt_eligibility;
 
 pub(super) async fn prepare_new_attempt<B, F>(
     pool: &SqlitePool,
@@ -12,7 +12,8 @@ where
     B: StrictAccountBalanceReader,
     F: EnvelopeFactory,
 {
-    if (claimed.side == crate::copytrading::execute::Side::Buy && no_fak_rejection_count(pool, claimed.intent_id).await? > 0)
+    if (claimed.side == crate::copytrading::execute::Side::Buy
+        && no_fak_rejection_count(pool, claimed.intent_id).await? > 0)
         || continuation::scheduled(pool, claimed.intent_id).await?
     {
         return match prepare_fallback_gtd(pool, balance_reader, envelopes, claimed, now, None)
@@ -20,7 +21,9 @@ where
         {
             None => Ok(RetryPreparation::Prepared),
             Some(OrchestrateOutcome::Expired) => Ok(RetryPreparation::Expired),
-            Some(OrchestrateOutcome::NeedsReconcile(reason)) => Err(OrchestrateError::Prepare(reason.into())),
+            Some(OrchestrateOutcome::NeedsReconcile(reason)) => {
+                Err(OrchestrateError::Prepare(reason.into()))
+            }
             Some(OrchestrateOutcome::NotAdmitted) => Ok(RetryPreparation::NotAdmitted),
             Some(_) => Ok(RetryPreparation::Rejected),
         };
@@ -72,30 +75,26 @@ where
         // stands; this resume path inherits it.
         match prepare_maker_only_envelope(envelopes, pool, claimed, &decision, now, book).await {
             Err(MakerOnlyError::BelowLeaderFloor(observation)) => {
-                reject_pre_submit_intent(pool, claimed.intent_id, &observation.rejection_reason()).await?;
+                reject_pre_submit_intent(pool, claimed.intent_id, &observation.rejection_reason())
+                    .await?;
                 record_maker_book_best_effort(pool, claimed.intent_id, &observation).await;
                 return Ok(RetryPreparation::Rejected);
             }
             Ok(maker) => {
                 record_maker_book_best_effort(pool, claimed.intent_id, &maker.observation).await;
                 let attempt_number = next_attempt_number(pool, claimed.intent_id).await?;
-                maker.observation.log_shadow(claimed.intent_id, attempt_number);
-                load_or_prepare_attempt(
-                    pool,
-                    claimed.intent_id,
-                    attempt_number,
-                    &maker.envelope,
-                )
-                .await?;
+                maker
+                    .observation
+                    .log_shadow(claimed.intent_id, attempt_number);
+                load_or_prepare_attempt(pool, claimed.intent_id, attempt_number, &maker.envelope)
+                    .await?;
                 return Ok(RetryPreparation::Prepared);
             }
             Err(MakerOnlyError::Expired) => {
                 cancel_expired_intent(pool, claimed.intent_id).await?;
                 return Ok(RetryPreparation::Expired);
             }
-            Err(MakerOnlyError::AdmissionClosed) => {
-                return Ok(RetryPreparation::NotAdmitted)
-            }
+            Err(MakerOnlyError::AdmissionClosed) => return Ok(RetryPreparation::NotAdmitted),
             Err(MakerOnlyError::MarketSpec(detail)) => {
                 reject_pre_submit_intent(
                     pool,
@@ -144,13 +143,21 @@ where
 }
 
 pub(super) async fn submit_with_fallback_book<E: CopyExecution, F: EnvelopeFactory>(
-    pool: &SqlitePool, execution: &E, marker: &impl SubmitAttemptMarker,
-    envelopes: &F, claimed: &ClaimedIntent, attempt: AttemptRow, now: DateTime<Utc>,
+    pool: &SqlitePool,
+    execution: &E,
+    marker: &impl SubmitAttemptMarker,
+    envelopes: &F,
+    claimed: &ClaimedIntent,
+    attempt: AttemptRow,
+    now: DateTime<Utc>,
 ) -> Result<(OrchestrateOutcome, Option<Result<BookObservation, String>>), OrchestrateError> {
-    let mut eligible = attempt.envelope.order_type == "FAK" && claimed.side == crate::copytrading::execute::Side::Buy;
+    let mut eligible = attempt.envelope.order_type == "FAK"
+        && claimed.side == crate::copytrading::execute::Side::Buy;
     if eligible {
         let eligibility = gtd_eligibility::cached_eligibility(
-            envelopes, &claimed.condition_id, attempt.envelope.size.parse::<Decimal>().ok(),
+            envelopes,
+            &claimed.condition_id,
+            attempt.envelope.size.parse::<Decimal>().ok(),
         );
         eligibility.log(claimed.intent_id);
         eligible = !matches!(eligibility, gtd_eligibility::GtdEligibility::FakOnly { .. });
@@ -158,19 +165,48 @@ pub(super) async fn submit_with_fallback_book<E: CopyExecution, F: EnvelopeFacto
     let mut book = None;
     let read = async {
         if eligible {
-            Some(envelopes.fetch_best_ask_for_maker_only(&claimed.token_id, claimed.leader_price).await)
-        } else { None }
+            Some(
+                envelopes
+                    .fetch_best_ask_for_maker_only(&claimed.token_id, claimed.leader_price)
+                    .await,
+            )
+        } else {
+            None
+        }
     };
-    let outcome = submit_prepared_with_book(pool, execution, marker, claimed.intent_id, attempt, now, read, &mut book).await?;
+    let outcome = submit_prepared_with_book(
+        pool,
+        execution,
+        marker,
+        claimed.intent_id,
+        attempt,
+        now,
+        read,
+        &mut book,
+    )
+    .await?;
     Ok((outcome, book))
 }
 
 pub(super) async fn submit_prepared<E: CopyExecution>(
-    pool: &SqlitePool, execution: &E, marker: &impl SubmitAttemptMarker,
-    intent_id: i64, attempt: AttemptRow, now: DateTime<Utc>,
+    pool: &SqlitePool,
+    execution: &E,
+    marker: &impl SubmitAttemptMarker,
+    intent_id: i64,
+    attempt: AttemptRow,
+    now: DateTime<Utc>,
 ) -> Result<OrchestrateOutcome, OrchestrateError> {
-    submit_prepared_with_book(pool, execution, marker, intent_id, attempt, now,
-        std::future::ready(None), &mut None).await
+    submit_prepared_with_book(
+        pool,
+        execution,
+        marker,
+        intent_id,
+        attempt,
+        now,
+        std::future::ready(None),
+        &mut None,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -206,9 +242,24 @@ where
     // Preparation may have consumed the entire decision window. All marker
     // types share this last pre-boundary check with a freshly sampled clock.
     let now = Utc::now();
-    if !attempt_eligibility::deadline_open(&mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?, intent_id, now).await.map_err(ExecuteError::Database)? {
+    if !attempt_eligibility::deadline_open(
+        &mut *pool
+            .acquire()
+            .await
+            .map_err(|e| ExecuteError::Database(e.to_string()))?,
+        intent_id,
+        now,
+    )
+    .await
+    .map_err(ExecuteError::Database)?
+    {
         cancel_expired_intent(pool, intent_id).await?;
-        release_pre_boundary_failure(pool, attempt.id, "decision deadline expired before submission").await?;
+        release_pre_boundary_failure(
+            pool,
+            attempt.id,
+            "decision deadline expired before submission",
+        )
+        .await?;
         return Ok(OrchestrateOutcome::Expired);
     }
     if let Err(error) = marker
@@ -216,22 +267,33 @@ where
         .await
     {
         let reason = match &error {
-            OrchestrateError::Persistent(crate::copytrading::persistent::PersistentError::Database(s))
+            OrchestrateError::Persistent(
+                crate::copytrading::persistent::PersistentError::Database(s),
+            )
             | OrchestrateError::Reconcile(ReconcileError::Database(s)) => s.as_str(),
             _ => "",
         };
         if reason == crate::copytrading::execution_dependencies::WAIT {
             return Ok(OrchestrateOutcome::NotAdmitted);
         }
-        if matches!(reason, attempt_eligibility::CONTINUATION_CONFLICT | attempt_eligibility::REPLACEMENT_CONFLICT) {
-            let (conflicting_attempt, detail) = if reason == attempt_eligibility::REPLACEMENT_CONFLICT {
-                let mut conn = pool.acquire().await.map_err(|e| ExecuteError::Database(e.to_string()))?;
-                let old_attempt = attempt_eligibility::conflicting_canceled_attempt(&mut conn, intent_id)
-                    .await.map_err(ExecuteError::Database)?;
-                (old_attempt, attempt_eligibility::REPLACEMENT_CONFLICT)
-            } else {
-                (Some(attempt.id), attempt_eligibility::CONTINUATION_CONFLICT)
-            };
+        if matches!(
+            reason,
+            attempt_eligibility::CONTINUATION_CONFLICT | attempt_eligibility::REPLACEMENT_CONFLICT
+        ) {
+            let (conflicting_attempt, detail) =
+                if reason == attempt_eligibility::REPLACEMENT_CONFLICT {
+                    let mut conn = pool
+                        .acquire()
+                        .await
+                        .map_err(|e| ExecuteError::Database(e.to_string()))?;
+                    let old_attempt =
+                        attempt_eligibility::conflicting_canceled_attempt(&mut conn, intent_id)
+                            .await
+                            .map_err(ExecuteError::Database)?;
+                    (old_attempt, attempt_eligibility::REPLACEMENT_CONFLICT)
+                } else {
+                    (Some(attempt.id), attempt_eligibility::CONTINUATION_CONFLICT)
+                };
             open_reconciliation_case(
                 pool,
                 intent_id,
@@ -260,18 +322,23 @@ where
                 crate::copytrading::persistent::PersistentError::AdmissionClosed
             )
         ) {
+            release_pre_boundary_failure(pool, attempt.id, "submission admission is closed")
+                .await?;
+            return Ok(OrchestrateOutcome::NotAdmitted);
+        }
+        if matches!(
+            error,
+            OrchestrateError::Persistent(
+                crate::copytrading::persistent::PersistentError::DecisionExpired
+            )
+        ) {
+            cancel_expired_intent(pool, intent_id).await?;
             release_pre_boundary_failure(
                 pool,
                 attempt.id,
-                "submission admission is closed",
+                "decision deadline expired before submission",
             )
             .await?;
-            return Ok(OrchestrateOutcome::NotAdmitted);
-        }
-        if matches!(error, OrchestrateError::Persistent(
-            crate::copytrading::persistent::PersistentError::DecisionExpired)) {
-            cancel_expired_intent(pool, intent_id).await?;
-            release_pre_boundary_failure(pool, attempt.id, "decision deadline expired before submission").await?;
             return Ok(OrchestrateOutcome::Expired);
         }
         // Three budget refusals mean the limit is working, not a fault: a
@@ -326,7 +393,8 @@ where
     // Poll submission first, after the durable boundary marker. The book is
     // advisory and bounded; it cannot turn an uncertain write into a retry.
     let read = async {
-        tokio::time::timeout(std::time::Duration::from_millis(500), read).await
+        tokio::time::timeout(std::time::Duration::from_millis(500), read)
+            .await
             .unwrap_or_else(|_| Some(Err("fallback book read timed out".into())))
     };
     tokio::pin!(submit, read);
@@ -459,9 +527,10 @@ pub(super) async fn ensure_gtd_order_id_before_submit(
     intent_id: i64,
     attempt: &AttemptRow,
 ) -> Result<(), OrchestrateError> {
-    let mut tx = pool.begin().await.map_err(|error| {
-        OrchestrateError::Execute(ExecuteError::Database(error.to_string()))
-    })?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
     let row: Option<(String, Option<String>, String)> = sqlx::query_as(
         "SELECT status, venue_order_id, envelope_json FROM order_attempts WHERE id = ? AND intent_id = ?",
     )
@@ -501,7 +570,9 @@ pub(super) async fn ensure_gtd_order_id_before_submit(
             .bind(intent_id)
             .execute(&mut *tx)
             .await
-            .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+            .map_err(|error| {
+                OrchestrateError::Execute(ExecuteError::Database(error.to_string()))
+            })?;
             if updated.rows_affected() != 1 {
                 return Err(OrchestrateError::Reconcile(
                     ReconcileError::InvalidAttemptTransition,
@@ -509,9 +580,9 @@ pub(super) async fn ensure_gtd_order_id_before_submit(
             }
         }
     }
-    tx.commit().await.map_err(|error| {
-        OrchestrateError::Execute(ExecuteError::Database(error.to_string()))
-    })
+    tx.commit()
+        .await
+        .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))
 }
 
 pub(super) fn is_gtd_amount_rejection(detail: &str) -> bool {

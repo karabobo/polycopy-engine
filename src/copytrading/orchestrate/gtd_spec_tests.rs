@@ -93,8 +93,7 @@ fn derive_gtd_spec_never_sources_expires_at_from_end_date_iso() {
     ];
 
     for end_date_iso in cases {
-        let market =
-            gtd_market_fixture(false, true, Decimal::new(1, 2), end_date_iso);
+        let market = gtd_market_fixture(false, true, Decimal::new(1, 2), end_date_iso);
         let spec = derive_gtd_market_spec(&market, now).expect("open market must be accepted");
         assert_eq!(
             spec.expires_at,
@@ -116,8 +115,7 @@ fn derive_gtd_spec_still_rejects_a_market_with_a_non_positive_tick_size() {
         Some("2099-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap()),
     );
 
-    let error = derive_gtd_market_spec(&market, now)
-        .expect_err("a zero tick_size must be refused");
+    let error = derive_gtd_market_spec(&market, now).expect_err("a zero tick_size must be refused");
     assert!(
         error.contains("invalid minimum_tick_size"),
         "rejection must identify the tick-size failure: {error}",

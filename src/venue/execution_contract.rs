@@ -158,7 +158,11 @@ impl PreparedOrderEnvelope {
         shares: Decimal,
         principal: Decimal,
     ) -> Result<OrderReceipt, String> {
-        let size = || self.size.parse().map_err(|_| format!("invalid envelope size: {}", self.size));
+        let size = || {
+            self.size
+                .parse()
+                .map_err(|_| format!("invalid envelope size: {}", self.size))
+        };
         let receipt = match self.side.as_str() {
             "BUY" if self.buy_shares_exact => {
                 let requested = size()?;
@@ -168,7 +172,9 @@ impl PreparedOrderEnvelope {
             "BUY" => {
                 // Historical budget-denominated BUYs stored their budget in size.
                 let raw = self.buy_budget_usdc.as_deref().unwrap_or(&self.size);
-                let budget = raw.parse().map_err(|_| format!("invalid BUY budget: {raw}"))?;
+                let budget = raw
+                    .parse()
+                    .map_err(|_| format!("invalid BUY budget: {raw}"))?;
                 OrderReceipt::from_fak_buy_budget(budget, budget, shares)
                     .and_then(|receipt| receipt.with_executed_principal(principal))
             }
@@ -201,8 +207,10 @@ pub enum SubmissionFeedback {
 pub trait CopyExecution {
     /// Authenticated exact-order acknowledgement only. This is not evidence
     /// of final matched quantity; callers must subsequently query the order.
-    fn cancel_order(&self, _order_id: &OrderId)
-        -> impl std::future::Future<Output = Result<OrderId, String>> + Send {
+    fn cancel_order(
+        &self,
+        _order_id: &OrderId,
+    ) -> impl std::future::Future<Output = Result<OrderId, String>> + Send {
         async { Err("authenticated cancellation unavailable".into()) }
     }
 

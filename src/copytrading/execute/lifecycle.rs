@@ -1,5 +1,5 @@
-use crate::copytrading::attempt_eligibility;
 use super::*;
+use crate::copytrading::attempt_eligibility;
 
 pub async fn open_reconciliation_case(
     pool: &SqlitePool,
@@ -198,7 +198,9 @@ pub async fn cancel_expired_never_submitted_intent(
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
     if eligible == 0
-        || attempt_eligibility::deadline_open(&mut tx, intent_id, chrono::Utc::now()).await.map_err(ExecuteError::Database)?
+        || attempt_eligibility::deadline_open(&mut tx, intent_id, chrono::Utc::now())
+            .await
+            .map_err(ExecuteError::Database)?
         || !attempt_eligibility::zero_still_valid(&mut tx, intent_id)
             .await
             .map_err(ExecuteError::Database)?
@@ -332,23 +334,53 @@ pub(super) async fn sweep_expired_unsent_maker_replacements(
     for id in &ids {
         sqlx::query("UPDATE order_attempts SET status='rejected',failure_detail='replacement expired before submission' WHERE intent_id=? AND status='prepared' AND submission_started_at IS NULL")
             .bind(id).execute(&mut *tx).await.map_err(err)?;
-        let quantities: Vec<String> = sqlx::query_scalar("SELECT accounted_filled_qty FROM order_attempts WHERE intent_id=?")
-            .bind(id).fetch_all(&mut *tx).await.map_err(err)?;
+        let quantities: Vec<String> =
+            sqlx::query_scalar("SELECT accounted_filled_qty FROM order_attempts WHERE intent_id=?")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(err)?;
         let mut filled = Decimal::ZERO;
-        for qty in quantities { filled += qty.parse::<Decimal>().map_err(|_|ExecuteError::InvalidDecimal("accounted maker fills"))?; }
-        let target: String = sqlx::query_scalar("SELECT original_qty FROM post_only_repricing WHERE intent_id=?")
-            .bind(id).fetch_one(&mut *tx).await.map_err(err)?;
-        let target = target.parse::<Decimal>().map_err(|_|ExecuteError::InvalidDecimal("original maker target"))?;
-        let status = if filled == target { "completed" } else if filled > Decimal::ZERO { "partially_filled" } else { "cancelled" };
+        for qty in quantities {
+            filled += qty
+                .parse::<Decimal>()
+                .map_err(|_| ExecuteError::InvalidDecimal("accounted maker fills"))?;
+        }
+        let target: String =
+            sqlx::query_scalar("SELECT original_qty FROM post_only_repricing WHERE intent_id=?")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(err)?;
+        let target = target
+            .parse::<Decimal>()
+            .map_err(|_| ExecuteError::InvalidDecimal("original maker target"))?;
+        let status = if filled == target {
+            "completed"
+        } else if filled > Decimal::ZERO {
+            "partially_filled"
+        } else {
+            "cancelled"
+        };
         sqlx::query("UPDATE copy_intents SET status=?,reserved_qty='0',rejection_reason=CASE WHEN ?='completed' THEN NULL ELSE 'replacement expired before submission' END WHERE id=?")
             .bind(status).bind(status).bind(id).execute(&mut *tx).await.map_err(err)?;
-        sqlx::query("UPDATE post_only_repricing SET phase='stopped' WHERE intent_id=?").bind(id).execute(&mut *tx).await.map_err(err)?;
+        sqlx::query("UPDATE post_only_repricing SET phase='stopped' WHERE intent_id=?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?;
         sqlx::query("UPDATE shared_funding_holds SET amount='0',phase='released' WHERE intent_id=? AND phase='reserved'")
             .bind(id).execute(&mut *tx).await.map_err(err)?;
-        crate::copytrading::market_slots::release_if_unused(&mut tx, *id).await.map_err(ExecuteError::Database)?;
+        crate::copytrading::market_slots::release_if_unused(&mut tx, *id)
+            .await
+            .map_err(ExecuteError::Database)?;
     }
     if !ids.is_empty() {
-        sqlx::query("UPDATE shared_funding_accounts SET revision=revision+1 WHERE account_id=?").bind(account_id).execute(&mut *tx).await.map_err(err)?;
+        sqlx::query("UPDATE shared_funding_accounts SET revision=revision+1 WHERE account_id=?")
+            .bind(account_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?;
     }
     tx.commit().await.map_err(err)?;
     Ok(ids.len())

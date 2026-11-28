@@ -16,8 +16,8 @@ use crate::venue::intl_clob::{
 };
 
 use super::{
-    adopt_snapshot, issue_snapshot_request, record_bounded_confirmation_with_conn,
-    record_failure, Adoption, QuantityCoverage, VenueCashCacheSettings,
+    adopt_snapshot, issue_snapshot_request, record_bounded_confirmation_with_conn, record_failure,
+    Adoption, QuantityCoverage, VenueCashCacheSettings,
 };
 
 /// The process-wide wake signal for the venue cash worker.
@@ -104,9 +104,7 @@ where
                 _ = wake.notified() => {}
             }
             if let Err(error) = refresh_once(&pool, account_id, reader.as_ref()).await {
-                eprintln!(
-                    "venue cash cache refresh failed for account {account_id}: {error}"
-                );
+                eprintln!("venue cash cache refresh failed for account {account_id}: {error}");
             }
             // The confirmation pass is bounded and off the hot path. A spend
             // it cannot confirm stays held; nothing is released on a timer.
@@ -151,9 +149,8 @@ pub async fn refresh_once<B: StrictAccountBalanceReader>(
         Ok(Ok(snapshot)) => snapshot,
         Ok(Err(error)) => return Err(format!("venue collateral snapshot failed: {error}")),
         Err(_) => {
-            let reason = format!(
-                "venue collateral snapshot timed out after {SNAPSHOT_DEADLINE_MS} ms"
-            );
+            let reason =
+                format!("venue collateral snapshot timed out after {SNAPSHOT_DEADLINE_MS} ms");
             let _ = record_failure(pool, account_id, &reason, now_ms).await;
             return Err(reason);
         }
@@ -269,8 +266,14 @@ pub fn evaluate_bounded_confirmation(
             return outcome(TradeConfirmation::NotFound, Decimal::ZERO, price_conflict);
         }
         // Pagination/reconnect overlap must not multiply settlement evidence.
-        let evidence = (trade.status, trade.size, trade.price,
-            maker_members.first().map(|fill| (fill.matched_amount, fill.price)));
+        let evidence = (
+            trade.status,
+            trade.size,
+            trade.price,
+            maker_members
+                .first()
+                .map(|fill| (fill.matched_amount, fill.price)),
+        );
         if let Some(previous) = seen.insert(&trade.trade_id, evidence) {
             if previous != evidence {
                 return outcome(TradeConfirmation::NotFound, Decimal::ZERO, price_conflict);
@@ -356,9 +359,17 @@ where
     // cancellation therefore cannot keep the oldest rows at the queue head.
     let mut claim = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
     sqlx::query("INSERT OR IGNORE INTO venue_cash_cache_state(account_id) VALUES(?)")
-        .bind(account_id).execute(&mut *claim).await.map_err(db)?;
-    let cursor: i64 = sqlx::query_scalar("SELECT confirmation_cursor FROM venue_cash_cache_state WHERE account_id=?")
-        .bind(account_id).fetch_one(&mut *claim).await.map_err(db)?;
+        .bind(account_id)
+        .execute(&mut *claim)
+        .await
+        .map_err(db)?;
+    let cursor: i64 = sqlx::query_scalar(
+        "SELECT confirmation_cursor FROM venue_cash_cache_state WHERE account_id=?",
+    )
+    .bind(account_id)
+    .fetch_one(&mut *claim)
+    .await
+    .map_err(db)?;
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT s.id, s.attempt_id, s.intent_id, s.venue_order_id, i.token_id, i.side, \
          COALESCE(json_extract(a.envelope_json,'$.order_type'),'') \
@@ -366,11 +377,20 @@ where
          JOIN order_attempts a ON a.id = s.attempt_id \
          WHERE s.account_id = ? AND s.fully_confirmed = 0 AND s.venue_order_id IS NOT NULL \
          ORDER BY CASE WHEN s.id > ? THEN 0 ELSE 1 END, s.id LIMIT ?",
-    ).bind(account_id).bind(cursor).bind(CONFIRMATION_BATCH_SIZE as i64)
-        .fetch_all(&mut *claim).await.map_err(db)?;
+    )
+    .bind(account_id)
+    .bind(cursor)
+    .bind(CONFIRMATION_BATCH_SIZE as i64)
+    .fetch_all(&mut *claim)
+    .await
+    .map_err(db)?;
     if let Some(last) = rows.last() {
         sqlx::query("UPDATE venue_cash_cache_state SET confirmation_cursor=? WHERE account_id=?")
-            .bind(last.0).bind(account_id).execute(&mut *claim).await.map_err(db)?;
+            .bind(last.0)
+            .bind(account_id)
+            .execute(&mut *claim)
+            .await
+            .map_err(db)?;
     }
     claim.commit().await.map_err(db)?;
     if rows.is_empty() {
@@ -437,7 +457,11 @@ where
             .fetch_one(pool)
             .await
             .map_err(db)?;
-        let limit = match signed_price.as_deref().map(super::parse_decimal).transpose() {
+        let limit = match signed_price
+            .as_deref()
+            .map(super::parse_decimal)
+            .transpose()
+        {
             Ok(limit) => limit,
             Err(_) => continue,
         };
@@ -446,7 +470,9 @@ where
             continue;
         }
         let (confirmed, members) = match bounded.verdict {
-            TradeConfirmation::Confirmed { principal, members } if members > 0 => (principal, members),
+            TradeConfirmation::Confirmed { principal, members } if members > 0 => {
+                (principal, members)
+            }
             _ => continue,
         };
         // The quantity the local spend was booked for. Unknown (zero) keeps
@@ -483,18 +509,23 @@ where
              JOIN venue_cash_pending_spends s ON s.attempt_id=a.id AND s.account_id=i.account_id WHERE a.id=?")
             .bind(attempt_id).fetch_one(&mut *conn).await.map_err(db)?;
         let fee = confirmed_taker_fee(&observed, &order_id, side, &policy.0, policy.1, &policy.2)
-            .unwrap_or(Decimal::ZERO).min(super::parse_decimal(&policy.3)?);
+            .unwrap_or(Decimal::ZERO)
+            .min(super::parse_decimal(&policy.3)?);
         let recorded = record_bounded_confirmation_with_conn(
             &mut conn,
             account_id,
             attempt_id,
-            confirmed.checked_add(fee).ok_or("confirmed cash overflow")?,
+            confirmed
+                .checked_add(fee)
+                .ok_or("confirmed cash overflow")?,
             members as i64,
             coverage,
         )
         .await;
         recorded?;
-        conn.commit().await.map_err(|error| format!("venue cash cache database: {error}"))?;
+        conn.commit()
+            .await
+            .map_err(|error| format!("venue cash cache database: {error}"))?;
         confirmed_count += 1;
         let _ = id;
     }
@@ -521,15 +552,23 @@ async fn trade_window(
     Ok((after, chrono::Utc::now()))
 }
 
-fn db(error: sqlx::Error) -> String { format!("venue cash cache database: {error}") }
+fn db(error: sqlx::Error) -> String {
+    format!("venue cash cache database: {error}")
+}
 
 /// Only computed fees for authenticated CONFIRMED taker members qualify.
 /// Missing/invalid policy retains the fee; principal confirmation can progress.
 fn confirmed_taker_fee(
-    trades: &[AccountTrade], order: &str, side: AccountTradeSide,
-    rate: &Option<String>, exponent: Option<i64>, order_type: &str,
+    trades: &[AccountTrade],
+    order: &str,
+    side: AccountTradeSide,
+    rate: &Option<String>,
+    exponent: Option<i64>,
+    order_type: &str,
 ) -> Option<Decimal> {
-    if order_type != "FAK" { return None; }
+    if order_type != "FAK" {
+        return None;
+    }
     let fees = crate::venue::fees::TakerFees {
         rate: rate.as_deref()?.parse().ok()?,
         exponent: exponent?.try_into().ok()?,
@@ -537,8 +576,10 @@ fn confirmed_taker_fee(
     let mut seen = std::collections::BTreeSet::new();
     let mut total = Decimal::ZERO;
     for trade in trades {
-        if trade.taker_order_id == order && trade.role == AccountTradeRole::Taker
-            && trade.side == side && trade.status == AccountTradeStatus::Confirmed
+        if trade.taker_order_id == order
+            && trade.role == AccountTradeRole::Taker
+            && trade.side == side
+            && trade.status == AccountTradeStatus::Confirmed
             && seen.insert(&trade.trade_id)
         {
             total = total.checked_add(fees.fee(trade.size, trade.price).ok()?)?;

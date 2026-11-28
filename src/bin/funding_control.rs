@@ -30,8 +30,7 @@ use polycopy_engine::{
         },
     },
     venue::{
-        funding_evidence::FundingBinding,
-        gtd_chain_evidence::Rpc,
+        funding_evidence::FundingBinding, gtd_chain_evidence::Rpc,
         intl_clob_exec::IntlClobCopyAdapter,
     },
     EngineLock,
@@ -83,7 +82,9 @@ async fn adapter() -> Result<IntlClobCopyAdapter, String> {
 }
 
 fn decimal(value: &str) -> Result<Decimal, String> {
-    value.parse().map_err(|_| format!("invalid decimal {value}"))
+    value
+        .parse()
+        .map_err(|_| format!("invalid decimal {value}"))
 }
 
 fn sum_decimal(values: Vec<String>) -> Result<Decimal, String> {
@@ -98,19 +99,25 @@ fn sum_decimal(values: Vec<String>) -> Result<Decimal, String> {
 
 async fn cash_audit_command(args: &[String]) -> Result<(), String> {
     if args.len() != 3 {
-        return Err("cash-audit is read-only: expected cash-audit <account-id>; no --apply or --collect".into());
+        return Err(
+            "cash-audit is read-only: expected cash-audit <account-id>; no --apply or --collect"
+                .into(),
+        );
     }
     let account = account_arg(args)?;
     let (pool, _lock) = open_for_command(false).await?;
     let request = capture_reconciliation_read_only(&pool, account).await?;
     let report = rpc_from_env()?.audit_cash_history(request).await?;
-    println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+    );
     Ok(())
 }
 
 async fn status() -> Result<(), String> {
-    let db_path = std::env::var("POLYCOPY_DB_PATH")
-        .map_err(|_| "missing POLYCOPY_DB_PATH".to_owned())?;
+    let db_path =
+        std::env::var("POLYCOPY_DB_PATH").map_err(|_| "missing POLYCOPY_DB_PATH".to_owned())?;
     let pool = open_read_only(&db_path)
         .await
         .map_err(|error| error.to_string())?;
@@ -180,7 +187,10 @@ async fn status() -> Result<(), String> {
             .map(|proof| {
                 (
                     proof["anchor"]["number"].as_u64().unwrap_or_default() as i64,
-                    proof["anchor"]["hash"].as_str().unwrap_or_default().to_owned(),
+                    proof["anchor"]["hash"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
                 )
             })
         } else {
@@ -212,8 +222,8 @@ async fn status() -> Result<(), String> {
 }
 
 async fn write_pool() -> Result<(SqlitePool, EngineLock), String> {
-    let db_path = std::env::var("POLYCOPY_DB_PATH")
-        .map_err(|_| "missing POLYCOPY_DB_PATH".to_owned())?;
+    let db_path =
+        std::env::var("POLYCOPY_DB_PATH").map_err(|_| "missing POLYCOPY_DB_PATH".to_owned())?;
     let lock = EngineLock::acquire_for_database(&db_path)
         .map_err(|error| format!("cannot acquire engine lock (stop the engine first): {error}"))?;
     let pool = open_and_migrate(&db_path)
@@ -270,23 +280,33 @@ async fn open_for_command(apply: bool) -> Result<(SqlitePool, Option<EngineLock>
         let (pool, lock) = write_pool().await?;
         return Ok((pool, Some(lock)));
     }
-    let db_path = std::env::var("POLYCOPY_DB_PATH")
-        .map_err(|_| "missing POLYCOPY_DB_PATH".to_owned())?;
-    let pool = open_read_only(&db_path).await.map_err(|error| {
-        format!("read-only open failed (a dry run never migrates): {error}")
-    })?;
+    let db_path =
+        std::env::var("POLYCOPY_DB_PATH").map_err(|_| "missing POLYCOPY_DB_PATH".to_owned())?;
+    let pool = open_read_only(&db_path)
+        .await
+        .map_err(|error| format!("read-only open failed (a dry run never migrates): {error}"))?;
     Ok((pool, None))
 }
 
 async fn retained_plan_command(args: &[String]) -> Result<(), String> {
-    if args.len()!=5 || args.get(3).map(String::as_str)!=Some("--observed-balance") {
-        return Err("usage: retained-plan <account-id> --observed-balance <amount>; read-only, no apply".into());
+    if args.len() != 5 || args.get(3).map(String::as_str) != Some("--observed-balance") {
+        return Err(
+            "usage: retained-plan <account-id> --observed-balance <amount>; read-only, no apply"
+                .into(),
+        );
     }
-    let account=account_arg(args)?;
-    let balance=args[4].parse::<Decimal>().map_err(|_|"invalid observed balance")?;
-    let (pool,_)=open_for_command(false).await?;
-    let plan=polycopy_engine::copytrading::funding_retention_plan::capture(&pool,account,balance).await?;
-    println!("{}",serde_json::to_string_pretty(&plan).map_err(|_|"cannot encode retention plan")?);
+    let account = account_arg(args)?;
+    let balance = args[4]
+        .parse::<Decimal>()
+        .map_err(|_| "invalid observed balance")?;
+    let (pool, _) = open_for_command(false).await?;
+    let plan =
+        polycopy_engine::copytrading::funding_retention_plan::capture(&pool, account, balance)
+            .await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&plan).map_err(|_| "cannot encode retention plan")?
+    );
     Ok(())
 }
 
@@ -294,13 +314,17 @@ async fn rebase_command(args: &[String]) -> Result<(), String> {
     let account = account_arg(args)?;
     let apply = apply_requested(args);
     let collect = args.iter().any(|arg| arg == "--collect");
-    if apply && collect { return Err("--collect and --apply are mutually exclusive".into()); }
-    let cash_cutover = args.get(1).is_some_and(|command|command=="cash-cutover");
-    if cash_cutover && collect {return Err("cash-cutover does not use history checkpoints".into());}
+    if apply && collect {
+        return Err("--collect and --apply are mutually exclusive".into());
+    }
+    let cash_cutover = args.get(1).is_some_and(|command| command == "cash-cutover");
+    if cash_cutover && collect {
+        return Err("cash-cutover does not use history checkpoints".into());
+    }
     let writable = apply || collect;
     let (pool, _lock) = open_for_command(writable).await?;
     let request = if cash_cutover {
-        polycopy_engine::copytrading::shared_funding::capture_cash_cutover(&pool,account).await
+        polycopy_engine::copytrading::shared_funding::capture_cash_cutover(&pool, account).await
     } else if writable {
         capture_reconciliation(&pool, account).await
     } else {
@@ -324,9 +348,16 @@ async fn rebase_command(args: &[String]) -> Result<(), String> {
     );
     let rpc = rpc_from_env()?;
     let adapter = adapter().await?;
-    let progress = polycopy_engine::copytrading::funding_history::SqliteFundingProgress::new(pool.clone(), writable);
-    let proof = if request.cash_cutover { rpc.prove_cash_cutover(request,&adapter).await? }
-        else {rpc.prove_funding_with_progress(request, &adapter, &progress).await?};
+    let progress = polycopy_engine::copytrading::funding_history::SqliteFundingProgress::new(
+        pool.clone(),
+        writable,
+    );
+    let proof = if request.cash_cutover {
+        rpc.prove_cash_cutover(request, &adapter).await?
+    } else {
+        rpc.prove_funding_with_progress(request, &adapter, &progress)
+            .await?
+    };
     println!(
         "proof: anchor=block {} hash {} balance={} settlements={} zero_fill_attempts={}",
         proof.anchor().number,
@@ -335,9 +366,19 @@ async fn rebase_command(args: &[String]) -> Result<(), String> {
         proof.settlements().len(),
         proof.zero_fill_attempts().len(),
     );
-    if let Some(members)=proof.cash_members() {
-        let retained=sum_decimal(members.iter().filter(|m|m.attempt_id==m.owner_attempt_id).map(|m|m.retained.clone()).collect())?;
-        println!("cash classification: members={} included={} retained_cash={retained}",members.len(),members.iter().filter(|m|m.included).count());
+    if let Some(members) = proof.cash_members() {
+        let retained = sum_decimal(
+            members
+                .iter()
+                .filter(|m| m.attempt_id == m.owner_attempt_id)
+                .map(|m| m.retained.clone())
+                .collect(),
+        )?;
+        println!(
+            "cash classification: members={} included={} retained_cash={retained}",
+            members.len(),
+            members.iter().filter(|m| m.included).count()
+        );
     }
     if apply {
         apply_reconciliation_evidence(&pool, &proof).await?;

@@ -77,15 +77,16 @@ pub struct Availability {
     pub available: Decimal,
 }
 
+#[path = "shared_funding_cutover.rs"]
+mod cash_cutover;
 /// Enroll only while the engine lock is held. Enrollment closes admission;
 /// it cannot establish a spendable baseline.
 #[path = "shared_funding_reconcile.rs"]
 mod reconciliation;
-#[path = "shared_funding_cutover.rs"]
-mod cash_cutover;
 pub(crate) use reconciliation::capture as capture_reconciliation_with_conn;
 pub use reconciliation::{
-    apply_reconciliation_evidence, capture_cash_cutover, capture_reconciliation, capture_reconciliation_read_only, enroll,
+    apply_reconciliation_evidence, capture_cash_cutover, capture_reconciliation,
+    capture_reconciliation_read_only, enroll,
 };
 pub async fn capture_health(
     pool: &SqlitePool,
@@ -121,12 +122,11 @@ async fn health_request(
     account: i64,
     access: HealthAccess,
 ) -> Result<Option<crate::venue::funding_evidence::HealthRequest>, String> {
-    let row =
-        sqlx::query("SELECT * FROM shared_funding_accounts WHERE account_id=?")
-            .bind(account)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(db)?;
+    let row = sqlx::query("SELECT * FROM shared_funding_accounts WHERE account_id=?")
+        .bind(account)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db)?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -134,9 +134,11 @@ async fn health_request(
         return Ok(None);
     }
     let view = match access {
-        HealthAccess::Trading => available_with_conn(
-            conn, account, None, chrono::Utc::now().timestamp_millis(),
-        ).await?.ok_or("missing funding account")?,
+        HealthAccess::Trading => {
+            available_with_conn(conn, account, None, chrono::Utc::now().timestamp_millis())
+                .await?
+                .ok_or("missing funding account")?
+        }
         HealthAccess::Diagnostic => availability_snapshot(conn, account, None, &row).await?,
     };
     let binding = serde_json::from_str(&row.get::<String, _>("binding_json"))
@@ -159,9 +161,11 @@ async fn health_request(
         revision: view.revision,
         binding,
         anchor,
-        minimum_balance: if row.get::<i64,_>("cash_cutover")!=0 {
-            (view.baseline-view.debit).max(Decimal::ZERO).to_string()
-        } else {view.available.to_string()},
+        minimum_balance: if row.get::<i64, _>("cash_cutover") != 0 {
+            (view.baseline - view.debit).max(Decimal::ZERO).to_string()
+        } else {
+            view.available.to_string()
+        },
         required_allowance: view.baseline.to_string(),
     }))
 }
@@ -173,7 +177,9 @@ pub async fn apply_health(
         return Ok(false);
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
-    let Some(fresh) = health_request(&mut tx, proof.request().account_id, HealthAccess::Trading).await? else {
+    let Some(fresh) =
+        health_request(&mut tx, proof.request().account_id, HealthAccess::Trading).await?
+    else {
         return Ok(false);
     };
     let observed = proof.request();
@@ -213,7 +219,9 @@ pub async fn available_with_conn(
     {
         return Err(ADMISSION_CLOSED.into());
     }
-    Ok(Some(availability_snapshot(conn, account_id, exclude_intent, &row).await?))
+    Ok(Some(
+        availability_snapshot(conn, account_id, exclude_intent, &row).await?,
+    ))
 }
 
 // Ledger arithmetic only. Callers granting authority must separately enforce
@@ -247,12 +255,25 @@ async fn availability_snapshot(
             .checked_add(decimal(&value)?)
             .ok_or("funding hold overflow")?;
     }
-    let cancelled: Vec<String> = sqlx::query_scalar("SELECT amount FROM post_only_cancel_holds WHERE account_id=? AND retired=0")
-        .bind(account_id).fetch_all(&mut *conn).await.map_err(db)?;
-    for amount in cancelled { held = held.checked_add(decimal(&amount)?).ok_or("cancel hold overflow")?; }
+    let cancelled: Vec<String> = sqlx::query_scalar(
+        "SELECT amount FROM post_only_cancel_holds WHERE account_id=? AND retired=0",
+    )
+    .bind(account_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db)?;
+    for amount in cancelled {
+        held = held
+            .checked_add(decimal(&amount)?)
+            .ok_or("cancel hold overflow")?;
+    }
     let retained: Vec<String> = sqlx::query_scalar("SELECT retained FROM funding_cash_members WHERE account_id=? AND attempt_id=owner_attempt_id")
         .bind(account_id).fetch_all(&mut *conn).await.map_err(db)?;
-    for amount in retained { held = held.checked_add(decimal(&amount)?).ok_or("cutover hold overflow")?; }
+    for amount in retained {
+        held = held
+            .checked_add(decimal(&amount)?)
+            .ok_or("cutover hold overflow")?;
+    }
     Ok(Availability {
         epoch,
         revision: row.get("revision"),
@@ -335,7 +356,10 @@ pub async fn mark_submitting_with_conn(
     if super::execution_dependencies::waiting_at_submit(conn, intent_id).await? {
         return Err(super::execution_dependencies::WAIT.into());
     }
-    if attempt_eligibility::conflicting_canceled_attempt(conn, intent_id).await?.is_some() {
+    if attempt_eligibility::conflicting_canceled_attempt(conn, intent_id)
+        .await?
+        .is_some()
+    {
         return Err(attempt_eligibility::REPLACEMENT_CONFLICT.into());
     }
     if !attempt_eligibility::zero_still_valid(conn, intent_id).await? {
@@ -406,7 +430,9 @@ pub async fn apply_receipt_with_conn(
     if !enabled {
         return Ok(());
     }
-    if cash_cutover::observe_receipt(conn, account_id, attempt_id, receipt).await? { return Ok(()); }
+    if cash_cutover::observe_receipt(conn, account_id, attempt_id, receipt).await? {
+        return Ok(());
+    }
     let row =
         sqlx::query("SELECT * FROM shared_funding_receipts WHERE attempt_id=? AND intent_id=?")
             .bind(attempt_id)
@@ -444,17 +470,29 @@ pub async fn apply_receipt_with_conn(
         // Keep the evidence globally associated with its original attempt;
         // the next reconciliation must account for this newly uncovered sum.
     }
-    let cancelled: Option<String> = sqlx::query_scalar("SELECT amount FROM post_only_cancel_holds WHERE attempt_id=?")
-        .bind(attempt_id).fetch_optional(&mut *conn).await.map_err(db)?;
+    let cancelled: Option<String> =
+        sqlx::query_scalar("SELECT amount FROM post_only_cancel_holds WHERE attempt_id=?")
+            .bind(attempt_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db)?;
     if cancelled.is_some() {
-        invalidate_with_conn(conn, account_id, "new receipt fact after cancellation confirmation").await?;
+        invalidate_with_conn(
+            conn,
+            account_id,
+            "new receipt fact after cancellation confirmation",
+        )
+        .await?;
     }
-    let held: String = if let Some(amount) = &cancelled { amount.clone() } else {
+    let held: String = if let Some(amount) = &cancelled {
+        amount.clone()
+    } else {
         sqlx::query_scalar("SELECT amount FROM shared_funding_holds WHERE intent_id=?")
             .bind(intent_id)
             .fetch_one(&mut *conn)
             .await
-            .map_err(db)? };
+            .map_err(db)?
+    };
     let held = decimal(&held)?;
     let delta = debit - old_debit;
     if delta > held {
@@ -465,9 +503,13 @@ pub async fn apply_receipt_with_conn(
         .execute(&mut *conn).await.map_err(db)?;
     if cancelled.is_some() {
         sqlx::query("UPDATE post_only_cancel_holds SET amount=?,retired=0 WHERE attempt_id=?")
-            .bind((held-delta).max(Decimal::ZERO).to_string()).bind(attempt_id).execute(&mut *conn).await.map_err(db)?;
+            .bind((held - delta).max(Decimal::ZERO).to_string())
+            .bind(attempt_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(db)?;
     } else {
-    sqlx::query("UPDATE shared_funding_holds SET amount=?,phase=CASE WHEN phase='retired' THEN phase ELSE 'settled' END WHERE intent_id=?")
+        sqlx::query("UPDATE shared_funding_holds SET amount=?,phase=CASE WHEN phase='retired' THEN phase ELSE 'settled' END WHERE intent_id=?")
         .bind((held-delta).max(Decimal::ZERO).to_string()).bind(intent_id).execute(&mut *conn).await.map_err(db)?;
     }
     revise(conn, account_id).await
@@ -475,10 +517,15 @@ pub async fn apply_receipt_with_conn(
 
 pub async fn begin_maintenance(pool: &SqlitePool, account_id: i64) -> Result<(), String> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
-    let changed=sqlx::query("UPDATE shared_funding_accounts SET operator_maintenance=1,
+    let changed = sqlx::query(
+        "UPDATE shared_funding_accounts SET operator_maintenance=1,
         gate=CASE WHEN gate='reconcile' THEN gate ELSE 'maintenance' END,
-        revision=revision+1,health_until_ms=0,reason='maintenance requested' WHERE account_id=?")
-        .bind(account_id).execute(&mut *tx).await.map_err(db)?;
+        revision=revision+1,health_until_ms=0,reason='maintenance requested' WHERE account_id=?",
+    )
+    .bind(account_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
     if changed.rows_affected() != 1 {
         return Err(
             "account is not enrolled in shared funding; use the existing account fuse".into(),

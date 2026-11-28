@@ -94,7 +94,9 @@ mod wakeup_tests;
 impl Drop for IngestSupervisor {
     fn drop(&mut self) {
         #[cfg(feature = "execute")]
-        if let Some(worker) = &self.groups { worker.abort(); }
+        if let Some(worker) = &self.groups {
+            worker.abort();
+        }
         self.realtime.abort();
         self.rest.abort();
     }

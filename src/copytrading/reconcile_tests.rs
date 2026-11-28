@@ -150,13 +150,25 @@ async fn new_gtd_attempt_persists_order_id_with_immutable_envelope() {
     let db = TestDb::new().await;
     let intent_id = seed_intent(&db).await;
     let envelope = gtd_envelope(42);
-    load_or_prepare_attempt(&db, intent_id, 1, &envelope).await.unwrap();
+    load_or_prepare_attempt(&db, intent_id, 1, &envelope)
+        .await
+        .unwrap();
     let (status, order_id, raw): (String, Option<String>, String) = sqlx::query_as(
         "SELECT status, venue_order_id, envelope_json FROM order_attempts WHERE intent_id = ?",
-    ).bind(intent_id).fetch_one(&*db).await.unwrap();
+    )
+    .bind(intent_id)
+    .fetch_one(&*db)
+    .await
+    .unwrap();
     assert_eq!(status, "prepared");
-    assert_eq!(order_id.as_deref(), Some(envelope.expected_taker_order_id.as_str()));
-    assert_eq!(serde_json::from_str::<PreparedOrderEnvelope>(&raw).unwrap(), envelope);
+    assert_eq!(
+        order_id.as_deref(),
+        Some(envelope.expected_taker_order_id.as_str())
+    );
+    assert_eq!(
+        serde_json::from_str::<PreparedOrderEnvelope>(&raw).unwrap(),
+        envelope
+    );
 }
 
 #[tokio::test]
@@ -169,9 +181,11 @@ async fn new_gtd_attempt_without_a_valid_expected_id_writes_nothing() {
         load_or_prepare_attempt(&db, intent_id, 1, &envelope).await,
         Err(ReconcileError::MissingVenueOrderId)
     ));
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM order_attempts WHERE intent_id = ?",
-    ).bind(intent_id).fetch_one(&*db).await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM order_attempts WHERE intent_id = ?")
+        .bind(intent_id)
+        .fetch_one(&*db)
+        .await
+        .unwrap();
     assert_eq!(count, 0);
 }
 
@@ -233,7 +247,10 @@ struct FakeTradeHistoryReader {
 #[async_trait::async_trait]
 impl StrictTradeHistoryReader for FakeTradeHistoryReader {
     async fn trades_between_unfiltered(
-        &self, token: &OutcomeTokenId, after: DateTime<Utc>, before: DateTime<Utc>,
+        &self,
+        token: &OutcomeTokenId,
+        after: DateTime<Utc>,
+        before: DateTime<Utc>,
     ) -> Result<Vec<AccountTrade>, StrictTradeHistoryError> {
         self.trades_for_token_between(token, after, before).await
     }
@@ -627,7 +644,11 @@ fn gtd_maker_buy_matches_by_maker_leg_even_when_taker_buys_complement() {
     let mut valid = maker_role_trade(
         "trade-a",
         AccountTradeSide::Buy,
-        vec![maker_fill("maker-a", Decimal::new(2, 0), Decimal::new(49, 2))],
+        vec![maker_fill(
+            "maker-a",
+            Decimal::new(2, 0),
+            Decimal::new(49, 2),
+        )],
         1,
     );
     let expected = TradeHistoryLookup::Recovered {
@@ -635,12 +656,30 @@ fn gtd_maker_buy_matches_by_maker_leg_even_when_taker_buys_complement() {
         filled_qty: Decimal::new(2, 0),
         maker_notional_usdc: Decimal::new(98, 2),
     };
-    assert_eq!(recover_gtd_maker_order_from_trades(&gtd_envelope(42), "maker-a", trade_history_window(), &[valid.clone()]), Ok(expected));
+    assert_eq!(
+        recover_gtd_maker_order_from_trades(
+            &gtd_envelope(42),
+            "maker-a",
+            trade_history_window(),
+            &[valid.clone()]
+        ),
+        Ok(expected)
+    );
     valid.side = AccountTradeSide::Buy;
     valid.token_id = OutcomeTokenId::from_str("654321").unwrap();
-    assert_eq!(recover_gtd_maker_order_from_trades(&gtd_envelope(42), "maker-a", trade_history_window(), &[valid]), Ok(TradeHistoryLookup::Recovered {
-        order_id: OrderId("maker-a".to_owned()), filled_qty: Decimal::new(2, 0), maker_notional_usdc: Decimal::new(98, 2),
-    }));
+    assert_eq!(
+        recover_gtd_maker_order_from_trades(
+            &gtd_envelope(42),
+            "maker-a",
+            trade_history_window(),
+            &[valid]
+        ),
+        Ok(TradeHistoryLookup::Recovered {
+            order_id: OrderId("maker-a".to_owned()),
+            filled_qty: Decimal::new(2, 0),
+            maker_notional_usdc: Decimal::new(98, 2),
+        })
+    );
 }
 
 #[test]
@@ -657,7 +696,12 @@ fn gtd_maker_sell_rejects_wrong_maker_side() {
         1,
     );
     assert_eq!(
-        recover_gtd_maker_order_from_trades(&sell, "maker-a", trade_history_window(), &[valid.clone()]),
+        recover_gtd_maker_order_from_trades(
+            &sell,
+            "maker-a",
+            trade_history_window(),
+            &[valid.clone()]
+        ),
         Ok(TradeHistoryLookup::Recovered {
             order_id: OrderId("maker-a".to_owned()),
             filled_qty: Decimal::new(2, 0),
@@ -665,19 +709,34 @@ fn gtd_maker_sell_rejects_wrong_maker_side() {
         })
     );
     valid.maker_orders[0].side = AccountTradeSide::Buy;
-    assert_eq!(recover_gtd_maker_order_from_trades(&sell, "maker-a", trade_history_window(), &[valid]), Ok(TradeHistoryLookup::NotFound));
+    assert_eq!(
+        recover_gtd_maker_order_from_trades(&sell, "maker-a", trade_history_window(), &[valid]),
+        Ok(TradeHistoryLookup::NotFound)
+    );
 }
 
 #[test]
 fn cross_asset_gtd_maker_fill_recovers_both_legs_with_atomic_price_artifact() {
     let mut envelope = gtd_envelope(42);
     envelope.price = "0.15".to_owned();
-    envelope.token_id = "11111111111111111111111111111111111111111111111111111111111111111111111111111".to_owned();
-    let complementary = OutcomeTokenId::from_str("22222222222222222222222222222222222222222222222222222222222222222222222222222").unwrap();
+    envelope.token_id =
+        "11111111111111111111111111111111111111111111111111111111111111111111111111111".to_owned();
+    let complementary = OutcomeTokenId::from_str(
+        "22222222222222222222222222222222222222222222222222222222222222222222222222222",
+    )
+    .unwrap();
     let own = OutcomeTokenId::from_str(&envelope.token_id).unwrap();
     let make_trade = |id: &str, amount: Decimal, price: Decimal| {
-        let mut trade = maker_role_trade(id, AccountTradeSide::Buy,
-            vec![maker_fill("0xabababababababababababababababababababababababababababababababab", amount, price)], 29);
+        let mut trade = maker_role_trade(
+            id,
+            AccountTradeSide::Buy,
+            vec![maker_fill(
+                "0xabababababababababababababababababababababababababababababababab",
+                amount,
+                price,
+            )],
+            29,
+        );
         trade.token_id = complementary.clone();
         trade.side = AccountTradeSide::Buy;
         trade.match_time = Utc.with_ymd_and_hms(2026, 9, 1, 12, 0, 5).single().unwrap();
@@ -686,40 +745,95 @@ fn cross_asset_gtd_maker_fill_recovers_both_legs_with_atomic_price_artifact() {
     };
     let trades = [
         make_trade("leg-1", Decimal::new(2_370_000, 6), Decimal::new(15, 2)),
-        make_trade("leg-2", Decimal::new(10_623_526, 6), Decimal::from_str("0.1500000094130706").unwrap()),
+        make_trade(
+            "leg-2",
+            Decimal::new(10_623_526, 6),
+            Decimal::from_str("0.1500000094130706").unwrap(),
+        ),
     ];
     let expected = TradeHistoryLookup::Recovered {
-        order_id: OrderId("0xabababababababababababababababababababababababababababababababab".to_owned()),
+        order_id: OrderId(
+            "0xabababababababababababababababababababababababababababababababab".to_owned(),
+        ),
         filled_qty: Decimal::new(12_993_526, 6),
         maker_notional_usdc: Decimal::new(1_949_029, 6),
     };
-    assert_eq!(recover_gtd_maker_order_from_trades(&envelope,
-        "0xabababababababababababababababababababababababababababababababab",
-        trade_history_window(), &trades), Ok(expected));
+    assert_eq!(
+        recover_gtd_maker_order_from_trades(
+            &envelope,
+            "0xabababababababababababababababababababababababababababababababab",
+            trade_history_window(),
+            &trades
+        ),
+        Ok(expected)
+    );
 }
 
 #[test]
 fn gtd_exact_order_hash_on_wrong_maker_asset_is_not_a_fill() {
-    let mut trade = maker_role_trade("wrong-asset", AccountTradeSide::Buy,
-        vec![maker_fill("maker-a", Decimal::new(2, 0), Decimal::new(49, 2))], 1);
+    let mut trade = maker_role_trade(
+        "wrong-asset",
+        AccountTradeSide::Buy,
+        vec![maker_fill(
+            "maker-a",
+            Decimal::new(2, 0),
+            Decimal::new(49, 2),
+        )],
+        1,
+    );
     trade.maker_orders[0].asset_id = OutcomeTokenId::from_str("654321").unwrap();
-    assert_eq!(recover_gtd_maker_order_from_trades(&gtd_envelope(42), "maker-a",
-        trade_history_window(), &[trade]), Ok(TradeHistoryLookup::NotFound));
+    assert_eq!(
+        recover_gtd_maker_order_from_trades(
+            &gtd_envelope(42),
+            "maker-a",
+            trade_history_window(),
+            &[trade]
+        ),
+        Ok(TradeHistoryLookup::NotFound)
+    );
 }
 
 #[test]
 fn gtd_settlement_unresolved_member_must_not_finalize_confirmed_subset() {
-    for status in [AccountTradeStatus::Matched, AccountTradeStatus::Mined,
-        AccountTradeStatus::Retrying, AccountTradeStatus::Failed, AccountTradeStatus::Unknown] {
-        let mut confirmed = maker_role_trade("settled", AccountTradeSide::Buy,
-            vec![maker_fill("maker-a", Decimal::new(3, 0), Decimal::new(49, 2))], 1);
+    for status in [
+        AccountTradeStatus::Matched,
+        AccountTradeStatus::Mined,
+        AccountTradeStatus::Retrying,
+        AccountTradeStatus::Failed,
+        AccountTradeStatus::Unknown,
+    ] {
+        let mut confirmed = maker_role_trade(
+            "settled",
+            AccountTradeSide::Buy,
+            vec![maker_fill(
+                "maker-a",
+                Decimal::new(3, 0),
+                Decimal::new(49, 2),
+            )],
+            1,
+        );
         confirmed.status = AccountTradeStatus::Confirmed;
-        let mut unresolved = maker_role_trade("unresolved", AccountTradeSide::Buy,
-            vec![maker_fill("maker-a", Decimal::new(2, 0), Decimal::new(49, 2))], 2);
+        let mut unresolved = maker_role_trade(
+            "unresolved",
+            AccountTradeSide::Buy,
+            vec![maker_fill(
+                "maker-a",
+                Decimal::new(2, 0),
+                Decimal::new(49, 2),
+            )],
+            2,
+        );
         unresolved.status = status;
-        assert!(recover_gtd_maker_order_from_trades(&gtd_envelope(42), "maker-a",
-            trade_history_window(), &[confirmed, unresolved]).is_err(),
-            "unresolved or failed settlement must retain the obligation, not finalize a subset");
+        assert!(
+            recover_gtd_maker_order_from_trades(
+                &gtd_envelope(42),
+                "maker-a",
+                trade_history_window(),
+                &[confirmed, unresolved]
+            )
+            .is_err(),
+            "unresolved or failed settlement must retain the obligation, not finalize a subset"
+        );
     }
 }
 
@@ -785,7 +899,11 @@ fn recover_gtd_maker_never_reads_the_trades_top_level_size_or_price() {
     let trades = vec![maker_role_trade(
         "trade-a",
         AccountTradeSide::Buy,
-        vec![maker_fill("maker-a", Decimal::new(2, 0), Decimal::new(49, 2))],
+        vec![maker_fill(
+            "maker-a",
+            Decimal::new(2, 0),
+            Decimal::new(49, 2),
+        )],
         1,
     )];
 
@@ -859,7 +977,11 @@ fn recover_gtd_maker_never_matches_a_taker_role_trade_even_with_the_right_order_
             .expect("timestamp must be valid"),
         role: AccountTradeRole::Taker,
         status: AccountTradeStatus::Matched,
-        maker_orders: vec![maker_fill("maker-a", Decimal::new(2, 0), Decimal::new(49, 2))],
+        maker_orders: vec![maker_fill(
+            "maker-a",
+            Decimal::new(2, 0),
+            Decimal::new(49, 2),
+        )],
     };
 
     assert_eq!(
@@ -906,7 +1028,11 @@ fn recover_gtd_maker_excludes_a_fill_priced_worse_than_the_post_only_limit() {
     let trades = vec![maker_role_trade(
         "trade-a",
         AccountTradeSide::Buy,
-        vec![maker_fill("maker-a", Decimal::new(5, 0), Decimal::new(51, 2))],
+        vec![maker_fill(
+            "maker-a",
+            Decimal::new(5, 0),
+            Decimal::new(51, 2),
+        )],
         1,
     )];
 
@@ -926,13 +1052,21 @@ fn recover_gtd_maker_conflicting_duplicate_trade_ids_fail_closed() {
     let first = maker_role_trade(
         "trade-a",
         AccountTradeSide::Buy,
-        vec![maker_fill("maker-a", Decimal::new(2, 0), Decimal::new(49, 2))],
+        vec![maker_fill(
+            "maker-a",
+            Decimal::new(2, 0),
+            Decimal::new(49, 2),
+        )],
         1,
     );
     let second = maker_role_trade(
         "trade-a",
         AccountTradeSide::Buy,
-        vec![maker_fill("maker-a", Decimal::new(3, 0), Decimal::new(49, 2))],
+        vec![maker_fill(
+            "maker-a",
+            Decimal::new(3, 0),
+            Decimal::new(49, 2),
+        )],
         1,
     );
 
@@ -1066,10 +1200,22 @@ async fn operator_inspection_recovers_crash_left_submitting_without_resubmission
     for point in ["after-marker", "during-http", "after-http"] {
         let db = TestDb::new().await;
         let (intent, attempt, _) = prepared_submitting_attempt(&db).await;
-        let reader = FakeTradeHistoryReader { reply: FakeTradeHistoryReply::Trades(vec![]) };
-        let result = inspect_uncertain_attempt_for_operator(&db, &reader, 1, attempt,
-            trade_history_window().before()).await;
-        assert_eq!(result.unwrap(), OperatorUncertainLookup::NotFound, "{point}");
+        let reader = FakeTradeHistoryReader {
+            reply: FakeTradeHistoryReply::Trades(vec![]),
+        };
+        let result = inspect_uncertain_attempt_for_operator(
+            &db,
+            &reader,
+            1,
+            attempt,
+            trade_history_window().before(),
+        )
+        .await;
+        assert_eq!(
+            result.unwrap(),
+            OperatorUncertainLookup::NotFound,
+            "{point}"
+        );
         let row: (String, String) = sqlx::query_as(
             "SELECT a.status, i.status FROM order_attempts a JOIN copy_intents i ON i.id = a.intent_id WHERE a.id = ?")
             .bind(attempt).fetch_one(&db.pool).await.unwrap();
@@ -1077,8 +1223,15 @@ async fn operator_inspection_recovers_crash_left_submitting_without_resubmission
         let cases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND case_type = 'unknown_submission'")
             .bind(intent).fetch_one(&db.pool).await.unwrap();
         assert_eq!(cases, 1);
-        let repeat = inspect_uncertain_attempt_for_operator(&db, &reader, 1, attempt,
-            trade_history_window().before()).await.unwrap();
+        let repeat = inspect_uncertain_attempt_for_operator(
+            &db,
+            &reader,
+            1,
+            attempt,
+            trade_history_window().before(),
+        )
+        .await
+        .unwrap();
         assert_eq!(repeat, OperatorUncertainLookup::NotFound);
     }
 }
@@ -1111,13 +1264,12 @@ async fn operator_inspection_reports_not_found_without_mutating_uncertain_state(
         .fetch_one(&db.pool)
         .await
         .expect("attempt remains durable");
-    let cases: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ?",
-    )
-    .bind(intent_id)
-    .fetch_one(&db.pool)
-    .await
-    .expect("inspection writes no case");
+    let cases: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ?")
+            .bind(intent_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("inspection writes no case");
     assert_eq!(status, "uncertain");
     assert_eq!(cases, 0);
 }
@@ -1141,12 +1293,11 @@ async fn delayed_or_empty_trade_history_blocks_the_key_and_never_retries() {
     .expect("an empty history is handled by the fail-closed recovery path");
     assert_eq!(outcome, LostSubmissionRecoveryOutcome::NeedsReconcile);
 
-    let intent_status: String =
-        sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ?")
-            .bind(intent_id)
-            .fetch_one(&*db)
-            .await
-            .expect("intent must remain queryable");
+    let intent_status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ?")
+        .bind(intent_id)
+        .fetch_one(&*db)
+        .await
+        .expect("intent must remain queryable");
     assert_eq!(intent_status, "needs_reconcile");
     let attempt_status: String =
         sqlx::query_scalar("SELECT status FROM order_attempts WHERE id = ?")
@@ -1544,7 +1695,10 @@ async fn mark_attempt_gtd_lookup_failed_promotes_an_accepted_attempt_to_uncertai
     )
     .await
     .expect("the helper must translate a clean accepted attempt");
-    assert!(transitioned, "the helper must report true when the row was in 'accepted'");
+    assert!(
+        transitioned,
+        "the helper must report true when the row was in 'accepted'"
+    );
 
     let (status, detail, started): (String, Option<String>, Option<String>) = sqlx::query_as(
         "SELECT status, failure_detail, submission_started_at \
@@ -1587,14 +1741,10 @@ async fn mark_attempt_gtd_lookup_failed_promotes_an_accepted_attempt_to_uncertai
     // Idempotence: a second call observes 'uncertain' (not
     // 'accepted') and returns Ok(false); the call site uses that
     // to decide whether to open the reconciliation case.
-    let transitioned_again = mark_attempt_gtd_lookup_failed(
-        &db,
-        intent_id,
-        attempt_id,
-        "second call must be a no-op",
-    )
-    .await
-    .expect("the helper must be safe on already-promoted rows");
+    let transitioned_again =
+        mark_attempt_gtd_lookup_failed(&db, intent_id, attempt_id, "second call must be a no-op")
+            .await
+            .expect("the helper must be safe on already-promoted rows");
     assert!(!transitioned_again);
     let cases_after: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND order_attempt_id = ?",
@@ -1613,7 +1763,9 @@ async fn gtd_lookup_failure_rolls_back_the_attempt_when_case_insertion_fails() {
     let intent_id = seed_intent(&db).await;
     let mut gtd = envelope(42);
     gtd.order_type = "GTD".to_owned();
-    load_or_prepare_attempt(&db, intent_id, 1, &gtd).await.unwrap();
+    load_or_prepare_attempt(&db, intent_id, 1, &gtd)
+        .await
+        .unwrap();
     let attempt_id: i64 = sqlx::query_scalar("SELECT id FROM order_attempts WHERE intent_id = ?")
         .bind(intent_id)
         .fetch_one(&*db)
@@ -1628,21 +1780,29 @@ async fn gtd_lookup_failure_rolls_back_the_attempt_when_case_insertion_fails() {
         .execute(&*db)
         .await
         .unwrap();
-    assert!(mark_attempt_gtd_lookup_failed(&db, intent_id, attempt_id, "404")
-        .await
-        .is_err());
+    assert!(
+        mark_attempt_gtd_lookup_failed(&db, intent_id, attempt_id, "404")
+            .await
+            .is_err()
+    );
     let status: String = sqlx::query_scalar("SELECT status FROM order_attempts WHERE id = ?")
         .bind(attempt_id)
         .fetch_one(&*db)
         .await
         .unwrap();
-    assert_eq!(status, "accepted", "failed case insertion must roll back attempt transition");
+    assert_eq!(
+        status, "accepted",
+        "failed case insertion must roll back attempt transition"
+    );
     let intent_status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ?")
         .bind(intent_id)
         .fetch_one(&*db)
         .await
         .unwrap();
-    assert_ne!(intent_status, "needs_reconcile", "intent update must roll back too");
+    assert_ne!(
+        intent_status, "needs_reconcile",
+        "intent update must roll back too"
+    );
 }
 
 #[tokio::test]
@@ -1657,7 +1817,9 @@ async fn a_promoted_gtd_attempt_with_no_matching_history_reports_not_found_via_t
     let db = TestDb::new().await;
     let intent_id = seed_intent(&db).await;
     let gtd = gtd_envelope(42);
-    load_or_prepare_attempt(&db, intent_id, 1, &gtd).await.unwrap();
+    load_or_prepare_attempt(&db, intent_id, 1, &gtd)
+        .await
+        .unwrap();
     let attempt_id: i64 = sqlx::query_scalar("SELECT id FROM order_attempts WHERE intent_id = ?")
         .bind(intent_id)
         .fetch_one(&*db)
@@ -1680,9 +1842,11 @@ async fn a_promoted_gtd_attempt_with_no_matching_history_reports_not_found_via_t
     .execute(&*db)
     .await
     .unwrap();
-    assert!(mark_attempt_gtd_lookup_failed(&db, intent_id, attempt_id, "404")
-        .await
-        .unwrap());
+    assert!(
+        mark_attempt_gtd_lookup_failed(&db, intent_id, attempt_id, "404")
+            .await
+            .unwrap()
+    );
     let reader = FakeTradeHistoryReader {
         reply: FakeTradeHistoryReply::Trades(vec![]),
     };
@@ -1704,25 +1868,53 @@ async fn gtd_settlement_operator_recovery_keeps_failed_and_pending_cases_open() 
         let db = TestDb::new().await;
         let intent_id = seed_intent(&db).await;
         let gtd = gtd_envelope(42);
-        load_or_prepare_attempt(&db, intent_id, 1, &gtd).await.unwrap();
+        load_or_prepare_attempt(&db, intent_id, 1, &gtd)
+            .await
+            .unwrap();
         let attempt_id: i64 = sqlx::query_scalar("SELECT id FROM order_attempts WHERE intent_id=?")
-            .bind(intent_id).fetch_one(&*db).await.unwrap();
+            .bind(intent_id)
+            .fetch_one(&*db)
+            .await
+            .unwrap();
         sqlx::query("UPDATE order_attempts SET status='accepted',submission_started_at=?,venue_order_id=? WHERE id=?")
             .bind(trade_history_window().after().to_rfc3339()).bind(&gtd.expected_taker_order_id)
             .bind(attempt_id).execute(&*db).await.unwrap();
-        mark_attempt_gtd_lookup_failed(&db,intent_id,attempt_id,"synthetic settlement gap").await.unwrap();
-        let mut trade=maker_role_trade("member",AccountTradeSide::Buy,
-            vec![maker_fill(&gtd.expected_taker_order_id,Decimal::from(2),Decimal::new(49,2))],1);
-        trade.status=status;
-        let reader=FakeTradeHistoryReader {reply:FakeTradeHistoryReply::Trades(vec![trade])};
-        assert!(inspect_uncertain_attempt_for_operator(&db,&reader,1,attempt_id,
-            trade_history_window().before()).await.is_err());
-        let state:(String,String)=sqlx::query_as("SELECT status,accounted_filled_qty FROM order_attempts WHERE id=?")
-            .bind(attempt_id).fetch_one(&*db).await.unwrap();
-        assert_eq!(state,("uncertain".into(),"0".into()));
+        mark_attempt_gtd_lookup_failed(&db, intent_id, attempt_id, "synthetic settlement gap")
+            .await
+            .unwrap();
+        let mut trade = maker_role_trade(
+            "member",
+            AccountTradeSide::Buy,
+            vec![maker_fill(
+                &gtd.expected_taker_order_id,
+                Decimal::from(2),
+                Decimal::new(49, 2),
+            )],
+            1,
+        );
+        trade.status = status;
+        let reader = FakeTradeHistoryReader {
+            reply: FakeTradeHistoryReply::Trades(vec![trade]),
+        };
+        assert!(inspect_uncertain_attempt_for_operator(
+            &db,
+            &reader,
+            1,
+            attempt_id,
+            trade_history_window().before()
+        )
+        .await
+        .is_err());
+        let state: (String, String) =
+            sqlx::query_as("SELECT status,accounted_filled_qty FROM order_attempts WHERE id=?")
+                .bind(attempt_id)
+                .fetch_one(&*db)
+                .await
+                .unwrap();
+        assert_eq!(state, ("uncertain".into(), "0".into()));
         let cases:i64=sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE order_attempt_id=? AND resolved_at IS NULL")
             .bind(attempt_id).fetch_one(&*db).await.unwrap();
-        assert_eq!(cases,1);
+        assert_eq!(cases, 1);
     }
 }
 
@@ -1731,7 +1923,9 @@ async fn a_promoted_gtd_attempt_with_a_matching_maker_fill_is_recovered() {
     let db = TestDb::new().await;
     let intent_id = seed_intent(&db).await;
     let gtd = gtd_envelope(42);
-    load_or_prepare_attempt(&db, intent_id, 1, &gtd).await.unwrap();
+    load_or_prepare_attempt(&db, intent_id, 1, &gtd)
+        .await
+        .unwrap();
     let attempt_id: i64 = sqlx::query_scalar("SELECT id FROM order_attempts WHERE intent_id = ?")
         .bind(intent_id)
         .fetch_one(&*db)
@@ -1748,9 +1942,11 @@ async fn a_promoted_gtd_attempt_with_a_matching_maker_fill_is_recovered() {
     .execute(&*db)
     .await
     .unwrap();
-    assert!(mark_attempt_gtd_lookup_failed(&db, intent_id, attempt_id, "404")
-        .await
-        .unwrap());
+    assert!(
+        mark_attempt_gtd_lookup_failed(&db, intent_id, attempt_id, "404")
+            .await
+            .unwrap()
+    );
     let reader = FakeTradeHistoryReader {
         reply: FakeTradeHistoryReply::Trades(vec![maker_role_trade(
             "trade-a",
@@ -1794,7 +1990,9 @@ async fn a_promoted_gtd_attempt_with_no_recorded_venue_order_id_fails_closed() {
     let db = TestDb::new().await;
     let intent_id = seed_intent(&db).await;
     let gtd = gtd_envelope(42);
-    load_or_prepare_attempt(&db, intent_id, 1, &gtd).await.unwrap();
+    load_or_prepare_attempt(&db, intent_id, 1, &gtd)
+        .await
+        .unwrap();
     let attempt_id: i64 = sqlx::query_scalar("SELECT id FROM order_attempts WHERE intent_id = ?")
         .bind(intent_id)
         .fetch_one(&*db)
@@ -1810,9 +2008,11 @@ async fn a_promoted_gtd_attempt_with_no_recorded_venue_order_id_fails_closed() {
     .execute(&*db)
     .await
     .unwrap();
-    assert!(mark_attempt_gtd_lookup_failed(&db, intent_id, attempt_id, "404")
-        .await
-        .unwrap());
+    assert!(
+        mark_attempt_gtd_lookup_failed(&db, intent_id, attempt_id, "404")
+            .await
+            .unwrap()
+    );
     let reader = FakeTradeHistoryReader {
         reply: FakeTradeHistoryReply::Trades(vec![]),
     };
@@ -1864,13 +2064,12 @@ async fn mark_attempt_gtd_lookup_failed_backfills_submission_started_at_when_nul
     .expect("a NULL submission_started_at must not break the helper");
     assert!(transitioned);
 
-    let (status, started): (String, Option<String>) = sqlx::query_as(
-        "SELECT status, submission_started_at FROM order_attempts WHERE id = ?",
-    )
-    .bind(attempt_id)
-    .fetch_one(&*db)
-    .await
-    .unwrap();
+    let (status, started): (String, Option<String>) =
+        sqlx::query_as("SELECT status, submission_started_at FROM order_attempts WHERE id = ?")
+            .bind(attempt_id)
+            .fetch_one(&*db)
+            .await
+            .unwrap();
     assert_eq!(status, "uncertain");
     assert!(
         started.is_some(),
@@ -1931,13 +2130,11 @@ async fn mark_attempt_gtd_lookup_failed_refuses_to_move_a_non_accepted_attempt()
             "the helper must NOT move an attempt whose status is {status:?}; \
              only `'accepted'` is the supported from-state"
         );
-        let still: String = sqlx::query_scalar(
-            "SELECT status FROM order_attempts WHERE id = ?",
-        )
-        .bind(attempt_id)
-        .fetch_one(&*db)
-        .await
-        .unwrap();
+        let still: String = sqlx::query_scalar("SELECT status FROM order_attempts WHERE id = ?")
+            .bind(attempt_id)
+            .fetch_one(&*db)
+            .await
+            .unwrap();
         assert_eq!(
             still, status,
             "the helper must leave status={status:?} rows untouched"
@@ -2063,11 +2260,12 @@ async fn a_crash_between_dispatch_and_receipt_recovers_to_exactly_one_lot_no_res
 
     // The finalized attempt is terminal; replay only the confirmed
     // receipt transaction, which must not apply a second lot delta.
-    let attempt_status: String = sqlx::query_scalar("SELECT status FROM order_attempts WHERE id = ?")
-        .bind(attempt_id)
-        .fetch_one(&*db)
-        .await
-        .unwrap();
+    let attempt_status: String =
+        sqlx::query_scalar("SELECT status FROM order_attempts WHERE id = ?")
+            .bind(attempt_id)
+            .fetch_one(&*db)
+            .await
+            .unwrap();
     assert_eq!(attempt_status, "finalized");
     assert_eq!(
         permitted_recovery_action(&attempt_status, true, 1),
@@ -2154,12 +2352,11 @@ async fn open_local_submission_failure_case_releases_reservation_and_opens_case_
     // satisfy these same assertions on the happy path, but the
     // rollback-on-error test below exercises the failure mode that
     // distinguishes the two.
-    let intent_status: String =
-        sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ?")
-            .bind(intent_id)
-            .fetch_one(&db.pool)
-            .await
-            .expect("intent status");
+    let intent_status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ?")
+        .bind(intent_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("intent status");
     assert_eq!(intent_status, "needs_reconcile");
 
     let (state_after, reason_after): (String, Option<String>) = sqlx::query_as(

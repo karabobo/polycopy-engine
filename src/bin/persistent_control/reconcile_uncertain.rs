@@ -21,7 +21,9 @@ pub async fn run(pool: &SqlitePool) -> Result<(), polycopy_engine::copytrading::
         .bind(account_id)
         .fetch_optional(pool)
         .await
-        .map_err(|error| polycopy_engine::copytrading::PersistentError::Database(error.to_string()))?;
+        .map_err(|error| {
+            polycopy_engine::copytrading::PersistentError::Database(error.to_string())
+        })?;
         if order_type.as_deref() == Some("GTD") {
             return Err(polycopy_engine::copytrading::PersistentError::Config(
                 "GTD 不支持人工确认无成交,请使用链上证据命令".to_owned(),
@@ -58,7 +60,9 @@ pub async fn run(pool: &SqlitePool) -> Result<(), polycopy_engine::copytrading::
             .bind(account_id)
             .fetch_optional(pool)
             .await
-            .map_err(|error| polycopy_engine::copytrading::PersistentError::Database(error.to_string()))?
+            .map_err(|error| {
+                polycopy_engine::copytrading::PersistentError::Database(error.to_string())
+            })?
             .ok_or(polycopy_engine::copytrading::PersistentError::UnresolvedRecovery)?;
             open_reconciliation_case(
                 pool,
@@ -68,18 +72,16 @@ pub async fn run(pool: &SqlitePool) -> Result<(), polycopy_engine::copytrading::
                 "operator strict trade-history lookup contained no exact prepared-order identifier",
             )
             .await
-            .map_err(|error| polycopy_engine::copytrading::PersistentError::Config(format!(
-                "could not record no-match reconciliation state: {error}"
-            )))?;
+            .map_err(|error| {
+                polycopy_engine::copytrading::PersistentError::Config(format!(
+                    "could not record no-match reconciliation state: {error}"
+                ))
+            })?;
             if let Some(reason) = confirmation {
-            let case_id = resolve_operator_confirmed_no_fill(
-                pool,
-                account_id,
-                attempt_id,
-                &reason,
-            )
-            .await?;
-            println!(
+                let case_id =
+                    resolve_operator_confirmed_no_fill(pool, account_id, attempt_id, &reason)
+                        .await?;
+                println!(
                 "uncertain attempt resolved as operator-confirmed no-fill: account_id={account_id} attempt_id={attempt_id} case_id={case_id}; the reservation was released with an auditable operator-no-fill state. Run persistent_control resume <reason> separately after reviewing all remaining recovery state."
             );
             } else {

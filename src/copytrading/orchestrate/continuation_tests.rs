@@ -1,5 +1,5 @@
-use crate::copytrading::attempt_eligibility;
 use super::*;
+use crate::copytrading::attempt_eligibility;
 
 async fn delayed_zero_fixture() -> (TestDb, i64, FakeVenue) {
     delayed_zero_fixture_mode(false).await
@@ -246,8 +246,13 @@ async fn zero_continuation_transfers_one_hold_and_one_rolling_budget_in_both_fun
                 .with_executed_principal(Decimal::ZERO)
                 .unwrap();
         *venue.query_receipt_result.lock().unwrap() = Some(Ok(Some(receipt.clone())));
-        sqlx::query("UPDATE copy_intents SET decision_deadline_at='2000-01-01T00:00:00Z' WHERE id=?")
-            .bind(id).execute(&db.pool).await.unwrap();
+        sqlx::query(
+            "UPDATE copy_intents SET decision_deadline_at='2000-01-01T00:00:00Z' WHERE id=?",
+        )
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
         let fetched = delayed_fak::fetch(&db, &venue, id).await.unwrap().unwrap();
         delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap();
         if enrolled {
@@ -395,7 +400,12 @@ async fn expired_continuation_releases_shared_hold_before_or_after_zero_commit()
                 delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(),
                 OrchestrateOutcome::Resting
             );
-            assert_eq!(crate::copytrading::execute::sweep_expired_never_submitted_intents(&db,1).await.unwrap(),1);
+            assert_eq!(
+                crate::copytrading::execute::sweep_expired_never_submitted_intents(&db, 1)
+                    .await
+                    .unwrap(),
+                1
+            );
         } else {
             assert_eq!(
                 crate::copytrading::execute::sweep_expired_never_submitted_intents(&db, 1)
@@ -718,14 +728,16 @@ async fn history_only_zero_is_refused_while_the_user_channel_reports_a_match() {
     let fetched = delayed_fak::fetch(&db, &venue, id).await.unwrap().unwrap();
     let outcome = delayed_fak::apply(&db, fetched, Utc::now()).await;
     assert!(!matches!(outcome, Ok(OrchestrateOutcome::Filled { .. })));
-    let continued: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM fak_gtd_continuations WHERE intent_id=?)",
-    )
-    .bind(id)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert!(!continued, "a reported match must block the zero continuation");
+    let continued: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM fak_gtd_continuations WHERE intent_id=?)")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(
+        !continued,
+        "a reported match must block the zero continuation"
+    );
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
 }
 
@@ -764,9 +776,13 @@ impl CopyExecution for CancellationGated {
     ) -> Result<Option<OrderReceipt>, String> {
         self.gates.lock().unwrap().push(zero_from);
         if zero_from.is_some_and(|gate| now >= gate) {
-            return OrderReceipt::from_fak_buy_shares(Decimal::from(5), Decimal::from(5), Decimal::ZERO)
-                .map(Some)
-                .map_err(|e| e.to_string());
+            return OrderReceipt::from_fak_buy_shares(
+                Decimal::from(5),
+                Decimal::from(5),
+                Decimal::ZERO,
+            )
+            .map(Some)
+            .map_err(|e| e.to_string());
         }
         Ok(None)
     }
@@ -789,8 +805,12 @@ async fn enqueue_fak_event(db: &TestDb, id: i64, event: crate::venue::user_strea
         price: attempt.envelope.price.parse().unwrap(),
         event,
     };
-    crate::copytrading::user_feedback::enqueue(db, 1, &[event]).await.unwrap();
-    crate::copytrading::user_feedback::apply_pending(db, 1).await.unwrap();
+    crate::copytrading::user_feedback::enqueue(db, 1, &[event])
+        .await
+        .unwrap();
+    crate::copytrading::user_feedback::apply_pending(db, 1)
+        .await
+        .unwrap();
 }
 
 fn cancellation_without_quantity() -> crate::venue::user_stream::EventKind {
@@ -802,11 +822,13 @@ fn cancellation_without_quantity() -> crate::venue::user_stream::EventKind {
 }
 
 async fn backdate_inbox(db: &TestDb, seconds: i64) {
-    sqlx::query("UPDATE user_feedback_inbox SET received_at=strftime('%Y-%m-%dT%H:%M:%fZ','now',?)")
-        .bind(format!("-{seconds} seconds"))
-        .execute(&db.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE user_feedback_inbox SET received_at=strftime('%Y-%m-%dT%H:%M:%fZ','now',?)",
+    )
+    .bind(format!("-{seconds} seconds"))
+    .execute(&db.pool)
+    .await
+    .unwrap();
 }
 
 /// EXEC-26, 9807 production 2026-11-18..20: DELAYED FAKs got a CANCELLATION
@@ -817,19 +839,34 @@ async fn backdate_inbox(db: &TestDb, seconds: i64) {
 #[tokio::test]
 async fn delayed_fak_cancellation_without_quantity_closes_zero_after_five_second_grace() {
     let (db, id, venue) = delayed_zero_fixture().await;
-    let gated = CancellationGated { venue, gates: Default::default() };
+    let gated = CancellationGated {
+        venue,
+        gates: Default::default(),
+    };
     // No cancellation yet: the 30-minute point still governs.
     let fetched = delayed_fak::fetch(&db, &gated, id).await.unwrap().unwrap();
-    assert_eq!(delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(), OrchestrateOutcome::Resting);
+    assert_eq!(
+        delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(),
+        OrchestrateOutcome::Resting
+    );
     enqueue_fak_event(&db, id, cancellation_without_quantity()).await;
     // Inside the grace nothing settles.
     let fetched = delayed_fak::fetch(&db, &gated, id).await.unwrap().unwrap();
-    assert_eq!(delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(), OrchestrateOutcome::Resting);
+    assert_eq!(
+        delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(),
+        OrchestrateOutcome::Resting
+    );
     assert_eq!(attempt_status(&db, id).await, "accepted");
     backdate_inbox(&db, 6).await;
     let fetched = delayed_fak::fetch(&db, &gated, id).await.unwrap().unwrap();
-    assert_eq!(delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(), OrchestrateOutcome::Resting);
-    assert!(continuation::scheduled(&db, id).await.unwrap(), "zero recorded as a continuation");
+    assert_eq!(
+        delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(),
+        OrchestrateOutcome::Resting
+    );
+    assert!(
+        continuation::scheduled(&db, id).await.unwrap(),
+        "zero recorded as a continuation"
+    );
     {
         let gates = gated.gates.lock().unwrap();
         assert_eq!(gates[0], None);
@@ -838,16 +875,34 @@ async fn delayed_fak_cancellation_without_quantity_closes_zero_after_five_second
         let lag = Utc::now() - after;
         assert!(lag >= chrono::Duration::milliseconds(500) && lag < chrono::Duration::seconds(5));
     }
-    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL")
-        .fetch_one(&db.pool).await.unwrap();
+    let open: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(open, 0, "no token isolation");
     // The continuation rests one GTD one tick under the fresh best ask (0.40).
     *gated.venue.submit_result.lock().unwrap() =
-        Ok(OrderReceipt::from_fak_buy_shares(Decimal::from(5), Decimal::from(5), Decimal::ZERO).unwrap());
-    execute_one_intent(&db, &FixedBalance(Decimal::from(100)), &gated, &gated.venue, &EmptyHistory, id, Utc::now())
+        Ok(
+            OrderReceipt::from_fak_buy_shares(Decimal::from(5), Decimal::from(5), Decimal::ZERO)
+                .unwrap(),
+        );
+    execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::from(100)),
+        &gated,
+        &gated.venue,
+        &EmptyHistory,
+        id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let gtd = load_latest_attempt(&db, id)
         .await
-        .unwrap();
-    let gtd = load_latest_attempt(&db, id).await.unwrap().unwrap().envelope;
+        .unwrap()
+        .unwrap()
+        .envelope;
     assert_eq!(gtd.order_type, "GTD");
     assert_eq!(gtd.price.parse::<Decimal>().unwrap(), Decimal::new(39, 2));
     assert_eq!(gated.venue.submit_count.load(Ordering::SeqCst), 2);
@@ -858,31 +913,47 @@ async fn delayed_fak_cancellation_gate_stays_closed_with_any_trade_or_positive_q
     use crate::venue::user_stream::{EventKind, TradeState};
     for case in ["trade", "positive"] {
         let (db, id, venue) = delayed_zero_fixture().await;
-        let gated = CancellationGated { venue, gates: Default::default() };
+        let gated = CancellationGated {
+            venue,
+            gates: Default::default(),
+        };
         if case == "trade" {
-            enqueue_fak_event(&db, id, EventKind::Trade {
-                trade_id: "synthetic-delayed-trade".into(),
-                state: TradeState::Matched,
-                quantity: Decimal::from(2),
-            }).await;
+            enqueue_fak_event(
+                &db,
+                id,
+                EventKind::Trade {
+                    trade_id: "synthetic-delayed-trade".into(),
+                    state: TradeState::Matched,
+                    quantity: Decimal::from(2),
+                },
+            )
+            .await;
             enqueue_fak_event(&db, id, cancellation_without_quantity()).await;
         } else {
             enqueue_fak_event(&db, id, cancellation_without_quantity()).await;
-            enqueue_fak_event(&db, id, EventKind::Order {
-                state: "update".into(),
-                matched: Some(Decimal::ONE),
-                original: Some(Decimal::from(5)),
-            }).await;
+            enqueue_fak_event(
+                &db,
+                id,
+                EventKind::Order {
+                    state: "update".into(),
+                    matched: Some(Decimal::ONE),
+                    original: Some(Decimal::from(5)),
+                },
+            )
+            .await;
         }
         backdate_inbox(&db, 60).await;
         let fetched = delayed_fak::fetch(&db, &gated, id).await.unwrap().unwrap();
-        assert_eq!(delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(), OrchestrateOutcome::Resting, "{case}");
+        assert_eq!(
+            delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap(),
+            OrchestrateOutcome::Resting,
+            "{case}"
+        );
         assert_eq!(gated.gates.lock().unwrap().as_slice(), &[None], "{case}");
         assert!(!continuation::scheduled(&db, id).await.unwrap(), "{case}");
         assert_eq!(gated.venue.submit_count.load(Ordering::SeqCst), 1, "{case}");
     }
 }
-
 
 struct ExpiringBalanceReader {
     pool: SqlitePool,
@@ -954,17 +1025,9 @@ async fn prepare_fallback_gtd_deadline_expiry_cancels_atomically_and_replay_is_i
         late_conflict_event: None,
         fired: std::sync::atomic::AtomicBool::new(false),
     };
-    let outcome = execute_one_intent(
-        &db,
-        &balance,
-        &venue,
-        &venue,
-        &EmptyHistory,
-        id,
-        Utc::now(),
-    )
-    .await
-    .unwrap();
+    let outcome = execute_one_intent(&db, &balance, &venue, &venue, &EmptyHistory, id, Utc::now())
+        .await
+        .unwrap();
     assert_eq!(outcome, OrchestrateOutcome::Expired);
     assert!(balance.fired.load(Ordering::SeqCst));
 
@@ -986,7 +1049,10 @@ async fn prepare_fallback_gtd_deadline_expiry_cancels_atomically_and_replay_is_i
         .fetch_one(&db.pool)
         .await
         .unwrap();
-    assert_eq!(attempts, 1, "expired fallback must not prepare a GTD attempt");
+    assert_eq!(
+        attempts, 1,
+        "expired fallback must not prepare a GTD attempt"
+    );
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
 
     // Replay must be a clean no-op and never create or submit a GTD attempt.
@@ -1018,7 +1084,8 @@ async fn prepare_fallback_gtd_deadline_expiry_cancels_atomically_and_replay_is_i
 }
 
 #[tokio::test]
-async fn prepare_fallback_gtd_expiry_cancel_rolls_back_on_late_fak_conflict_without_releasing_hold() {
+async fn prepare_fallback_gtd_expiry_cancel_rolls_back_on_late_fak_conflict_without_releasing_hold()
+{
     let (db, id, venue) = delayed_zero_fixture().await;
     let fak = load_latest_attempt(&db, id).await.unwrap().unwrap();
     let fetched = delayed_fak::fetch(&db, &venue, id).await.unwrap().unwrap();
@@ -1042,19 +1109,12 @@ async fn prepare_fallback_gtd_expiry_cancel_rolls_back_on_late_fak_conflict_with
         late_conflict_event: Some(conflict_event),
         fired: std::sync::atomic::AtomicBool::new(false),
     };
-    let err = execute_one_intent(
-        &db,
-        &balance,
-        &venue,
-        &venue,
-        &EmptyHistory,
-        id,
-        Utc::now(),
-    )
-    .await
-    .expect_err("late FAK conflict must abort atomic expiry cancellation");
+    let err = execute_one_intent(&db, &balance, &venue, &venue, &EmptyHistory, id, Utc::now())
+        .await
+        .expect_err("late FAK conflict must abort atomic expiry cancellation");
     assert!(
-        err.to_string().contains(attempt_eligibility::CONTINUATION_CONFLICT),
+        err.to_string()
+            .contains(attempt_eligibility::CONTINUATION_CONFLICT),
         "unexpected error: {err}"
     );
 
@@ -1064,7 +1124,10 @@ async fn prepare_fallback_gtd_expiry_cancel_rolls_back_on_late_fak_conflict_with
             .fetch_one(&db.pool)
             .await
             .unwrap();
-    assert_eq!(row.0, "in_progress", "rollback must preserve in_progress status");
+    assert_eq!(
+        row.0, "in_progress",
+        "rollback must preserve in_progress status"
+    );
     assert!(
         row.1.parse::<Decimal>().unwrap() > Decimal::ZERO,
         "rollback must preserve reserved_qty when zero_still_valid fails"

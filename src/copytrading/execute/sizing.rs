@@ -1,5 +1,5 @@
-use crate::copytrading::attempt_eligibility;
 use super::*;
+use crate::copytrading::attempt_eligibility;
 
 /// One sizing phase's result: the value sizing continues with, or the
 /// outcome sizing stops at. A database fault stays the outer error.
@@ -77,7 +77,14 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     }
 
     let policy = load_policy_snapshot(pool, claimed.intent_id).await?;
-    if claimed.side == Side::Buy && policy.selected_buy_tier.as_ref().is_some_and(|tier| matches!(tier.sizing, crate::copytrading::notional_tiers::TierSizing::Skip)) {
+    if claimed.side == Side::Buy
+        && policy.selected_buy_tier.as_ref().is_some_and(|tier| {
+            matches!(
+                tier.sizing,
+                crate::copytrading::notional_tiers::TierSizing::Skip
+            )
+        })
+    {
         return Ok(SizingOutcome::Rejected("leader notional tier skips BUY"));
     }
 
@@ -91,14 +98,21 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         )?));
     }
 
-    let ratio_fak_buy = claimed.side == Side::Buy && policy.size_ratio.is_some() && !policy.maker_only;
+    let ratio_fak_buy =
+        claimed.side == Side::Buy && policy.size_ratio.is_some() && !policy.maker_only;
     let tick_size: Decimal = if ratio_fak_buy {
         match market_tick(balance_reader, &claimed.token_id).await {
             Some(tick) => tick,
-            None => return Ok(SizingOutcome::Rejected("size_ratio FAK market tick metadata unavailable")),
+            None => {
+                return Ok(SizingOutcome::Rejected(
+                    "size_ratio FAK market tick metadata unavailable",
+                ))
+            }
         }
     } else {
-        policy.tick_size.parse()
+        policy
+            .tick_size
+            .parse()
             .map_err(|_| ExecuteError::InvalidDecimal("leader_policy.tick_size"))?
     };
     let bounds = price_bounds(&policy)?;
@@ -122,17 +136,36 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             .await?
         ),
     };
-    let SideSizing { qty, limit_price, buy_budget, .. } = sizing;
+    let SideSizing {
+        qty,
+        limit_price,
+        buy_budget,
+        ..
+    } = sizing;
 
-    let qty=if policy.uses_direct_post_only() {round_order_qty_down(qty)} else {qty};
-    if qty<=Decimal::ZERO {return Ok(SizingOutcome::Rejected("post-only quantity is below the share increment"));}
+    let qty = if policy.uses_direct_post_only() {
+        round_order_qty_down(qty)
+    } else {
+        qty
+    };
+    if qty <= Decimal::ZERO {
+        return Ok(SizingOutcome::Rejected(
+            "post-only quantity is below the share increment",
+        ));
+    }
     let planned_notional = buy_budget.unwrap_or(qty * limit_price);
     let fees = if claimed.side == Side::Buy && !policy.maker_only {
         match balance_reader.taker_fees(&claimed.token_id).await {
             Ok(fees) => Some(fees),
-            Err(detail) => return Ok(SizingOutcome::RejectedDetail(format!("taker fee parameters unavailable: {detail}"))),
+            Err(detail) => {
+                return Ok(SizingOutcome::RejectedDetail(format!(
+                    "taker fee parameters unavailable: {detail}"
+                )))
+            }
         }
-    } else { None };
+    } else {
+        None
+    };
     let planned_fee = match fees {
         Some(fees) => match fees.maximum_for_budget(planned_notional, tick_size) {
             // Collateral has six decimals. Persist the same conservative amount
@@ -143,10 +176,19 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         None => Decimal::ZERO,
     };
     if fees.is_some() && planned_notional + planned_fee > sizing.available_for_fees {
-        if policy.selected_buy_tier.as_ref().and_then(|tier| tier.fixed_usdc()).is_some() {
-            return Ok(SizingOutcome::Rejected("fixed tier buy principal plus fee exceeds available collateral"));
+        if policy
+            .selected_buy_tier
+            .as_ref()
+            .and_then(|tier| tier.fixed_usdc())
+            .is_some()
+        {
+            return Ok(SizingOutcome::Rejected(
+                "fixed tier buy principal plus fee exceeds available collateral",
+            ));
         }
-        return Ok(SizingOutcome::Rejected("size_ratio buy budget exceeds available collateral"));
+        return Ok(SizingOutcome::Rejected(
+            "size_ratio buy budget exceeds available collateral",
+        ));
     }
     // The CLOB refuses a marketable BUY below one USDC. This check is against
     // the exact cent-denominated maker budget that will be signed, never an
@@ -170,7 +212,13 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         .await?
     );
 
-    Ok(SizingOutcome::Decision(sized_decision(claimed, &policy, qty, limit_price, buy_budget)?))
+    Ok(SizingOutcome::Decision(sized_decision(
+        claimed,
+        &policy,
+        qty,
+        limit_price,
+        buy_budget,
+    )?))
 }
 
 /// False when the decision deadline is missing, unparseable or past: an
@@ -200,10 +248,22 @@ fn sized_decision(
         limit_price,
         buy_budget,
         buy_shares_exact: claimed.side == Side::Buy
-            && (policy.uses_direct_post_only() ||
-                ((policy.max_order_shares.is_some() || policy.size_ratio.is_some() || (policy.maker_only && policy.selected_buy_tier.as_ref().and_then(|tier| tier.fixed_usdc()).is_some()))
-                && (policy.maker_only || policy.size_ratio.is_none()))),
-        maker_only: crate::copytrading::strategy::post_only(policy.execution_strategy.as_deref(),policy.maker_only,claimed.side).map_err(ExecuteError::Database)?,
+            && (policy.uses_direct_post_only()
+                || ((policy.max_order_shares.is_some()
+                    || policy.size_ratio.is_some()
+                    || (policy.maker_only
+                        && policy
+                            .selected_buy_tier
+                            .as_ref()
+                            .and_then(|tier| tier.fixed_usdc())
+                            .is_some()))
+                    && (policy.maker_only || policy.size_ratio.is_none()))),
+        maker_only: crate::copytrading::strategy::post_only(
+            policy.execution_strategy.as_deref(),
+            policy.maker_only,
+            claimed.side,
+        )
+        .map_err(ExecuteError::Database)?,
     })
 }
 
@@ -211,22 +271,29 @@ fn sized_decision(
 /// `None` means no usable tick: a cached value outside (0, 1) is never
 /// refetched, and a cold fetch that fails, times out or returns a value
 /// outside (0, 1) is unavailable.
-async fn market_tick<B: StrictAccountBalanceReader>(balance_reader: &B, token_id: &str) -> Option<Decimal> {
+async fn market_tick<B: StrictAccountBalanceReader>(
+    balance_reader: &B,
+    token_id: &str,
+) -> Option<Decimal> {
     match balance_reader.cached_market_tick(token_id) {
         Some(tick) if tick > Decimal::ZERO && tick < Decimal::ONE => Some(tick),
         Some(_) => None,
-        None => match tokio::time::timeout(std::time::Duration::from_millis(500),
-            async {
-                let _span = crate::copytrading::timing::span(crate::copytrading::timing::Stage::ColdTick);
-                balance_reader.fetch_market_tick(token_id).await
-            }).await {
+        None => match tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            let _span =
+                crate::copytrading::timing::span(crate::copytrading::timing::Stage::ColdTick);
+            balance_reader.fetch_market_tick(token_id).await
+        })
+        .await
+        {
             Ok(Ok(tick)) if tick > Decimal::ZERO && tick < Decimal::ONE => Some(tick),
             _ => None,
         },
     }
 }
 
-fn price_bounds(policy: &crate::copytrading::plan::PolicySnapshot) -> Result<PriceBounds, ExecuteError> {
+fn price_bounds(
+    policy: &crate::copytrading::plan::PolicySnapshot,
+) -> Result<PriceBounds, ExecuteError> {
     // Absent in a snapshot written before the field existed, and zero in a
     // config that sets only bps. Both mean "no flat tolerance", which leaves
     // the proportional one governing exactly as it did before.
@@ -247,7 +314,11 @@ fn price_bounds(policy: &crate::copytrading::plan::PolicySnapshot) -> Result<Pri
         .max_price
         .parse()
         .map_err(|_| ExecuteError::InvalidDecimal("leader_policy.max_price"))?;
-    Ok(PriceBounds { tolerance_abs, min, max })
+    Ok(PriceBounds {
+        tolerance_abs,
+        min,
+        max,
+    })
 }
 
 async fn size_sell<B: StrictAccountBalanceReader>(
@@ -282,8 +353,8 @@ async fn size_sell<B: StrictAccountBalanceReader>(
             "tracked lot is below the minimum order quantity",
         )));
     }
-    let token = OutcomeTokenId::from_str(&claimed.token_id)
-        .map_err(|_| ExecuteError::InvalidTokenId)?;
+    let token =
+        OutcomeTokenId::from_str(&claimed.token_id).map_err(|_| ExecuteError::InvalidTokenId)?;
     let strict_available = match balance_reader.position_for_token_strict(&token).await {
         Ok(balance) => balance,
         Err(_) => {
@@ -304,26 +375,36 @@ async fn size_sell<B: StrictAccountBalanceReader>(
     // Legacy fixed-share/notional policies retain full-lot exits.
     let target_sell = match policy.size_ratio.as_deref() {
         Some(raw_ratio) => {
-            let ratio: Decimal = raw_ratio.parse().map_err(|_| {
-                ExecuteError::InvalidDecimal("leader_policy.size_ratio")
-            })?;
+            let ratio: Decimal = raw_ratio
+                .parse()
+                .map_err(|_| ExecuteError::InvalidDecimal("leader_policy.size_ratio"))?;
             if ratio <= Decimal::ZERO || ratio > Decimal::ONE {
-                return Ok(Err(SizingOutcome::Rejected("SELL size_ratio must be in (0, 1]")));
+                return Ok(Err(SizingOutcome::Rejected(
+                    "SELL size_ratio must be in (0, 1]",
+                )));
             }
-            let target = round_order_qty_down(load_event_size(pool, claimed.intent_id).await? * ratio);
+            let target =
+                round_order_qty_down(load_event_size(pool, claimed.intent_id).await? * ratio);
             if target <= Decimal::ZERO {
-                return Ok(Err(SizingOutcome::Rejected("size_ratio produced a non-positive sell target")));
+                return Ok(Err(SizingOutcome::Rejected(
+                    "size_ratio produced a non-positive sell target",
+                )));
             }
             target
         }
         None => leader_lot,
     };
     let sell_qty = round_order_qty_down(
-        target_sell.min(leader_lot).min(account_sellable).max(Decimal::ZERO),
+        target_sell
+            .min(leader_lot)
+            .min(account_sellable)
+            .max(Decimal::ZERO),
     );
     if sell_qty <= Decimal::ZERO {
         if other_reservations > Decimal::ZERO {
-            return Ok(Err(SizingOutcome::Rejected("sell position is already reserved by an earlier order")));
+            return Ok(Err(SizingOutcome::Rejected(
+                "sell position is already reserved by an earlier order",
+            )));
         }
         // A lot this account filled moments ago is not drift: the
         // venue's balance view simply trails its own matching engine.
@@ -362,7 +443,9 @@ async fn size_sell<B: StrictAccountBalanceReader>(
     // error is never a zero position). The strict balance read already
     // succeeded; now require the market tick before pricing on it.
     let Some(sell_tick) = market_tick(balance_reader, &claimed.token_id).await else {
-        return Ok(Err(SizingOutcome::Rejected("sell market tick metadata unavailable")));
+        return Ok(Err(SizingOutcome::Rejected(
+            "sell market tick metadata unavailable",
+        )));
     };
     let mut price = round_price(
         apply_tolerance(
@@ -431,8 +514,9 @@ async fn size_buy<B: StrictAccountBalanceReader>(
         Ok(price) => price,
         Err(reason) => return Ok(Err(SizingOutcome::Rejected(reason))),
     };
-    let (available_collateral, collateral_read) =
-        propagate!(available_collateral(pool, balance_reader, claimed, collateral_read_sequence).await?);
+    let (available_collateral, collateral_read) = propagate!(
+        available_collateral(pool, balance_reader, claimed, collateral_read_sequence).await?
+    );
     // A marketable BUY is denominated by the CLOB maker-side USDC
     // amount. Round that budget down to cents *before* signing;
     // rounding shares and price independently leaves a maker amount
@@ -465,11 +549,18 @@ async fn size_buy<B: StrictAccountBalanceReader>(
             }
             (budget, None)
         }
-        _ => propagate!(
-            policy_buy_budget(claimed, policy, event_size, event_price, limit_price, tick_size, available_collateral)?
-        ),
+        _ => propagate!(policy_buy_budget(
+            claimed,
+            policy,
+            event_size,
+            event_price,
+            limit_price,
+            tick_size,
+            available_collateral
+        )?),
     };
-    let qty = pinned_shares.unwrap_or_else(|| market_buy_shares_for_budget(buy_budget, limit_price, tick_size));
+    let qty = pinned_shares
+        .unwrap_or_else(|| market_buy_shares_for_budget(buy_budget, limit_price, tick_size));
     if qty <= Decimal::ZERO {
         // Another intent can exhaust available cash before this one
         // sizes; cent rounding can also leave no executable quantity.
@@ -534,9 +625,16 @@ async fn available_collateral<B: StrictAccountBalanceReader>(
     collateral_read_sequence: i64,
 ) -> Step<(Decimal, Option<(Decimal, Decimal, i64)>)> {
     let local_funds = match crate::copytrading::shared_funding::available_with_conn(
-        &mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?,
-        claimed.account_id,Some(claimed.intent_id),chrono::Utc::now().timestamp_millis(),
-    ).await {
+        &mut *pool
+            .acquire()
+            .await
+            .map_err(|e| ExecuteError::Database(e.to_string()))?,
+        claimed.account_id,
+        Some(claimed.intent_id),
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    {
         Ok(view) => view,
         // A closed gate is a refusal to act now, not a database fault:
         // the caller must skip this signal without latching the fuse.
@@ -552,7 +650,10 @@ async fn available_collateral<B: StrictAccountBalanceReader>(
     // collateral read. A cold, stale or errored cache is a
     // recoverable not-admitted outcome: the executor never falls
     // back to a venue request on this path.
-    let mut cash_conn = pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?;
+    let mut cash_conn = pool
+        .acquire()
+        .await
+        .map_err(|e| ExecuteError::Database(e.to_string()))?;
     let cash_admission = crate::copytrading::venue_cash_cache::admission_with_conn(
         &mut cash_conn,
         claimed.account_id,
@@ -607,7 +708,11 @@ async fn available_collateral<B: StrictAccountBalanceReader>(
     .await?;
     Ok(Ok((
         candidate_collateral.available,
-        Some((strict_collateral, strict_allowance, collateral_read_sequence)),
+        Some((
+            strict_collateral,
+            strict_allowance,
+            collateral_read_sequence,
+        )),
     )))
 }
 
@@ -632,26 +737,50 @@ fn policy_buy_budget(
     // conviction between legs. The target stays in shares
     // for attribution and fallback; ratio FAK execution uses
     // a cent-rounded USDC budget, never an exact-share form.
-    if let Some(raw_budget) = policy.selected_buy_tier.as_ref().and_then(|tier| tier.fixed_usdc()) {
-        let budget: Decimal = raw_budget.parse().map_err(|_| ExecuteError::InvalidDecimal("selected_buy_tier.amount_usdc"))?;
-        let cap: Decimal = policy.max_order_notional.parse().map_err(|_| ExecuteError::InvalidDecimal("leader_policy.max_order_notional"))?;
+    if let Some(raw_budget) = policy
+        .selected_buy_tier
+        .as_ref()
+        .and_then(|tier| tier.fixed_usdc())
+    {
+        let budget: Decimal = raw_budget
+            .parse()
+            .map_err(|_| ExecuteError::InvalidDecimal("selected_buy_tier.amount_usdc"))?;
+        let cap: Decimal = policy
+            .max_order_notional
+            .parse()
+            .map_err(|_| ExecuteError::InvalidDecimal("leader_policy.max_order_notional"))?;
         if budget < Decimal::ONE || round_usdc_down(budget) != budget || budget > cap {
-            return Ok(Err(SizingOutcome::Rejected("fixed tier amount is outside its configured principal limits")));
+            return Ok(Err(SizingOutcome::Rejected(
+                "fixed tier amount is outside its configured principal limits",
+            )));
         }
         if budget > available_collateral {
-            return Ok(Err(SizingOutcome::Rejected("fixed tier buy budget exceeds available collateral")));
+            return Ok(Err(SizingOutcome::Rejected(
+                "fixed tier buy budget exceeds available collateral",
+            )));
         }
-        let pinned_shares = policy.maker_only.then(|| round_order_qty_down(budget / limit_price));
+        let pinned_shares = policy
+            .maker_only
+            .then(|| round_order_qty_down(budget / limit_price));
         return Ok(Ok((budget, pinned_shares)));
     }
     if let Some(raw_ratio) = policy.size_ratio.as_deref() {
-        return ratio_buy_budget_for_event(claimed, policy, raw_ratio, event_size, event_price, limit_price, tick_size, available_collateral);
+        return ratio_buy_budget_for_event(
+            claimed,
+            policy,
+            raw_ratio,
+            event_size,
+            event_price,
+            limit_price,
+            tick_size,
+            available_collateral,
+        );
     }
     match policy.max_order_shares.as_deref() {
         Some(raw) => {
-            let target_qty: Decimal = raw.parse().map_err(|_| {
-                ExecuteError::InvalidDecimal("leader_policy.max_order_shares")
-            })?;
+            let target_qty: Decimal = raw
+                .parse()
+                .map_err(|_| ExecuteError::InvalidDecimal("leader_policy.max_order_shares"))?;
             let exact_cost = target_qty * limit_price;
             let budget = if policy.maker_only {
                 (exact_cost * Decimal::new(100, 0)).ceil() / Decimal::new(100, 0)
@@ -671,12 +800,15 @@ fn policy_buy_budget(
             Ok(Ok((budget, pinned_shares)))
         }
         None => {
-            let max_notional: Decimal =
-                policy.max_order_notional.parse().map_err(|_| {
-                    ExecuteError::InvalidDecimal("leader_policy.max_order_notional")
-                })?;
+            let max_notional: Decimal = policy
+                .max_order_notional
+                .parse()
+                .map_err(|_| ExecuteError::InvalidDecimal("leader_policy.max_order_notional"))?;
             let order_notional = max_notional.min(available_collateral);
-            Ok(Ok((round_usdc_down((event_size * limit_price).min(order_notional)), None)))
+            Ok(Ok((
+                round_usdc_down((event_size * limit_price).min(order_notional)),
+                None,
+            )))
         }
     }
 }
@@ -694,19 +826,19 @@ fn ratio_buy_budget_for_event(
     tick_size: Decimal,
     available_collateral: Decimal,
 ) -> Step<(Decimal, Option<Decimal>)> {
-    let ratio: Decimal = raw_ratio.parse().map_err(|_| {
-        ExecuteError::InvalidDecimal("leader_policy.size_ratio")
-    })?;
+    let ratio: Decimal = raw_ratio
+        .parse()
+        .map_err(|_| ExecuteError::InvalidDecimal("leader_policy.size_ratio"))?;
     let original_target_qty = round_order_qty_down(event_size * ratio);
     if policy.maker_only && original_target_qty <= Decimal::ZERO {
         return Ok(Err(SizingOutcome::Rejected(
             "size_ratio produced a non-positive target",
         )));
     }
-    let max_notional: Decimal =
-        policy.max_order_notional.parse().map_err(|_| {
-            ExecuteError::InvalidDecimal("leader_policy.max_order_notional")
-        })?;
+    let max_notional: Decimal = policy
+        .max_order_notional
+        .parse()
+        .map_err(|_| ExecuteError::InvalidDecimal("leader_policy.max_order_notional"))?;
     // Tolerance is an execution ceiling, not permission to
     // multiply the leader-relative principal at penny prices.
     let reference_price = if policy.maker_only {
@@ -714,17 +846,9 @@ fn ratio_buy_budget_for_event(
     } else {
         round_price(event_price, tick_size, Side::Buy).min(limit_price)
     };
-    let original_budget = ratio_buy_budget(
-        original_target_qty,
-        reference_price,
-        policy.maker_only,
-    );
+    let original_budget = ratio_buy_budget(original_target_qty, reference_price, policy.maker_only);
     let target_qty = if original_budget > max_notional {
-        let capped = max_ratio_qty_for_notional(
-            max_notional,
-            reference_price,
-            policy.maker_only,
-        );
+        let capped = max_ratio_qty_for_notional(max_notional, reference_price, policy.maker_only);
         eprintln!(
             "intent {}: size_ratio capped from {} shares to {} shares at leader max_order_notional {} USDC",
             claimed.intent_id, original_target_qty, capped, max_notional,
@@ -759,7 +883,10 @@ fn ratio_buy_budget_for_event(
         )));
     }
     if !policy.maker_only && budget > max_notional {
-        return Ok(Err(SizingOutcome::RejectedDetail(format!("account per-order notional exceeded: requested={} cap={max_notional}", budget))));
+        return Ok(Err(SizingOutcome::RejectedDetail(format!(
+            "account per-order notional exceeded: requested={} cap={max_notional}",
+            budget
+        ))));
     }
     Ok(Ok((budget, Some(target_qty))))
 }
@@ -775,12 +902,20 @@ async fn persist_decision(
     fees: Option<crate::venue::fees::TakerFees>,
     planned_fee: Decimal,
 ) -> Step<()> {
-    let SideSizing { qty, limit_price, collateral_read, balancing_applied, sellable_basis, .. } = *sizing;
+    let SideSizing {
+        qty,
+        limit_price,
+        collateral_read,
+        balancing_applied,
+        sellable_basis,
+        ..
+    } = *sizing;
     // `pool.begin()` issues a deferred `BEGIN`, whose read snapshot is taken
     // lazily; a read-modify-write under it could read state, lose the race,
     // and write on top of the winner. `BEGIN IMMEDIATE` takes the write lock
     // up front, matching the submit gate in `persistent.rs`.
-    let admission_span = crate::copytrading::timing::span(crate::copytrading::timing::Stage::Admission);
+    let admission_span =
+        crate::copytrading::timing::span(crate::copytrading::timing::Stage::Admission);
     // `begin_with` gives a real SQLx transaction, so every early return and
     // every cancellation after this line rolls back and returns the connection
     // clean. Hand-rolled `BEGIN IMMEDIATE` + `?` did not: an error between the
@@ -811,7 +946,9 @@ async fn persist_decision(
     {
         AdmissionReverification::Admitted => None,
         AdmissionReverification::AdmissionClosed => Some(SizingOutcome::AdmissionClosed),
-        AdmissionReverification::CashCacheNotReady(reason) => Some(SizingOutcome::CashCacheNotReady(reason)),
+        AdmissionReverification::CashCacheNotReady(reason) => {
+            Some(SizingOutcome::CashCacheNotReady(reason))
+        }
         AdmissionReverification::Refused(reason) => Some(SizingOutcome::Rejected(reason)),
     };
     if let Some(outcome) = refused {
@@ -842,10 +979,17 @@ async fn persist_decision(
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
     if updated.rows_affected() == 1 {
         if let Err(message) = crate::copytrading::shared_funding::reserve_decision_with_conn(
-            &mut tx, claimed.intent_id,
-            if claimed.side==Side::Buy {planned_notional+planned_fee} else {Decimal::ZERO},
+            &mut tx,
+            claimed.intent_id,
+            if claimed.side == Side::Buy {
+                planned_notional + planned_fee
+            } else {
+                Decimal::ZERO
+            },
             chrono::Utc::now().timestamp_millis(),
-        ).await {
+        )
+        .await
+        {
             tx.rollback()
                 .await
                 .map_err(|error| ExecuteError::Database(error.to_string()))?;
@@ -897,14 +1041,28 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
     claimed: &ClaimedIntent,
     sweep_limit_price: Decimal,
 ) -> Result<SizingOutcome, ExecuteError> {
-    if !attempt_eligibility::deadline_open(&mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?, claimed.intent_id, chrono::Utc::now()).await.map_err(ExecuteError::Database)? {
+    if !attempt_eligibility::deadline_open(
+        &mut *pool
+            .acquire()
+            .await
+            .map_err(|e| ExecuteError::Database(e.to_string()))?,
+        claimed.intent_id,
+        chrono::Utc::now(),
+    )
+    .await
+    .map_err(ExecuteError::Database)?
+    {
         return Ok(SizingOutcome::Expired);
     }
     if claimed.side != Side::Buy {
         return Ok(SizingOutcome::Rejected("no-FAK best-ask retry is BUY-only"));
     }
     let policy = load_policy_snapshot(pool, claimed.intent_id).await?;
-    let tier_fixed = policy.selected_buy_tier.as_ref().and_then(|tier| tier.fixed_usdc()).is_some();
+    let tier_fixed = policy
+        .selected_buy_tier
+        .as_ref()
+        .and_then(|tier| tier.fixed_usdc())
+        .is_some();
     if policy.size_ratio.is_none() && policy.max_order_shares.is_none() && !tier_fixed {
         return Ok(SizingOutcome::Rejected(
             "no-FAK maker fallback requires a shares-pinned policy",
@@ -950,13 +1108,17 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
     ).bind(claimed.intent_id).fetch_optional(pool).await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
     if let Some((shares, budget)) = original {
-        let original_qty = shares.parse::<Decimal>()
+        let original_qty = shares
+            .parse::<Decimal>()
             .map_err(|_| ExecuteError::InvalidDecimal("FAK envelope.size"))?;
         if policy.size_ratio.is_none() && !tier_fixed && original_qty != qty {
-            return Ok(SizingOutcome::NeedsReconcile("fixed-share target differs from original FAK"));
+            return Ok(SizingOutcome::NeedsReconcile(
+                "fixed-share target differs from original FAK",
+            ));
         }
         qty = original_qty;
-        original_fak_budget = budget.parse()
+        original_fak_budget = budget
+            .parse()
             .map_err(|_| ExecuteError::InvalidDecimal("FAK envelope.buy_budget_usdc"))?;
     }
     if tier_fixed {
@@ -967,7 +1129,9 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
     if policy.size_ratio.is_some() {
         // Preserve the existing ratio-budget affordability rule. Fixed-share
         // policies never shrink their target to obtain a higher maker price.
-        qty = qty.min(round_order_qty_down(original_fak_budget / sweep_limit_price));
+        qty = qty.min(round_order_qty_down(
+            original_fak_budget / sweep_limit_price,
+        ));
     }
     // This path prepares a GTD limit order, not an FAK market order.
     // Tick-aligned price times two-decimal shares may cost fractional cents.
@@ -981,62 +1145,79 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
             "GTD maker cost exceeds original FAK reservation",
         ));
     }
-    let local_funds=match crate::copytrading::shared_funding::available_with_conn(&mut *pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?,
-        claimed.account_id,Some(claimed.intent_id),chrono::Utc::now().timestamp_millis()).await {
+    let local_funds = match crate::copytrading::shared_funding::available_with_conn(
+        &mut *pool
+            .acquire()
+            .await
+            .map_err(|e| ExecuteError::Database(e.to_string()))?,
+        claimed.account_id,
+        Some(claimed.intent_id),
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    {
         Ok(view) => view,
         Err(message) if message == crate::copytrading::shared_funding::ADMISSION_CLOSED => {
             return Ok(SizingOutcome::AdmissionClosed);
         }
         Err(message) => return Err(ExecuteError::Database(message)),
     };
-    let available = if let Some(view)=local_funds {view.available} else {
-    // FUND-10: the no-FAK maker fallback uses the same venue cash cache as
-    // the first sizing pass, so it also makes no collateral request. A cold
-    // or stale cache refuses the fallback instead of falling back to a
-    // synchronous venue read.
-    let mut cash_conn = pool.acquire().await.map_err(|e|ExecuteError::Database(e.to_string()))?;
-    let cash_admission = crate::copytrading::venue_cash_cache::admission_with_conn(
-        &mut cash_conn,
-        claimed.account_id,
-        Some(claimed.intent_id),
-        chrono::Utc::now().timestamp_millis(),
-    )
-    .await
-    .map_err(ExecuteError::Database)?;
-    drop(cash_conn);
-    match cash_admission {
-        Some(crate::copytrading::venue_cash_cache::CacheAdmission::Ready(view)) => view.available,
-        Some(crate::copytrading::venue_cash_cache::CacheAdmission::NotReady(reason)) => {
-            return Ok(SizingOutcome::CashCacheNotReady(reason.as_str()));
+    let available = if let Some(view) = local_funds {
+        view.available
+    } else {
+        // FUND-10: the no-FAK maker fallback uses the same venue cash cache as
+        // the first sizing pass, so it also makes no collateral request. A cold
+        // or stale cache refuses the fallback instead of falling back to a
+        // synchronous venue read.
+        let mut cash_conn = pool
+            .acquire()
+            .await
+            .map_err(|e| ExecuteError::Database(e.to_string()))?;
+        let cash_admission = crate::copytrading::venue_cash_cache::admission_with_conn(
+            &mut cash_conn,
+            claimed.account_id,
+            Some(claimed.intent_id),
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await
+        .map_err(ExecuteError::Database)?;
+        drop(cash_conn);
+        match cash_admission {
+            Some(crate::copytrading::venue_cash_cache::CacheAdmission::Ready(view)) => {
+                view.available
+            }
+            Some(crate::copytrading::venue_cash_cache::CacheAdmission::NotReady(reason)) => {
+                return Ok(SizingOutcome::CashCacheNotReady(reason.as_str()));
+            }
+            None => {
+                let balance_span =
+                    crate::copytrading::timing::span(crate::copytrading::timing::Stage::Balance);
+                let collateral = match balance_reader.collateral_balance_strict().await {
+                    Ok(value) => value,
+                    Err(_) => {
+                        return Ok(SizingOutcome::NeedsReconcile(
+                            "strict collateral balance query failed",
+                        ))
+                    }
+                };
+                let allowance = match balance_reader.collateral_allowance_strict().await {
+                    Ok(value) => value,
+                    Err(_) => {
+                        return Ok(SizingOutcome::NeedsReconcile(
+                            "strict collateral allowance query failed",
+                        ))
+                    }
+                };
+                drop(balance_span);
+                let other_reserved = sum_other_active_buy_reservation_notional(
+                    pool,
+                    claimed.account_id,
+                    claimed.intent_id,
+                )
+                .await?;
+                (collateral.min(allowance) - other_reserved).max(Decimal::ZERO)
+            }
         }
-        None => {
-    let balance_span = crate::copytrading::timing::span(crate::copytrading::timing::Stage::Balance);
-    let collateral = match balance_reader.collateral_balance_strict().await {
-        Ok(value) => value,
-        Err(_) => {
-            return Ok(SizingOutcome::NeedsReconcile(
-                "strict collateral balance query failed",
-            ))
-        }
-    };
-    let allowance = match balance_reader.collateral_allowance_strict().await {
-        Ok(value) => value,
-        Err(_) => {
-            return Ok(SizingOutcome::NeedsReconcile(
-                "strict collateral allowance query failed",
-            ))
-        }
-    };
-    drop(balance_span);
-    let other_reserved = sum_other_active_buy_reservation_notional(
-        pool,
-        claimed.account_id,
-        claimed.intent_id,
-    )
-    .await?;
-    (collateral.min(allowance) - other_reserved).max(Decimal::ZERO)
-        }
-    }
     };
     if budget > available {
         return Ok(SizingOutcome::Rejected(
@@ -1044,23 +1225,50 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
         ));
     }
 
-    let mut tx=pool.begin_with("BEGIN IMMEDIATE").await.map_err(|e|ExecuteError::Database(e.to_string()))?;
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| ExecuteError::Database(e.to_string()))?;
     // Preflight may predate another reservation, withdrawal or cache expiry.
     // Re-read under the writer lock before changing this fixed-share budget.
-    match crate::copytrading::venue_cash_cache::admission_with_conn(&mut tx, claimed.account_id,
-        Some(claimed.intent_id), chrono::Utc::now().timestamp_millis()).await.map_err(ExecuteError::Database)? {
+    match crate::copytrading::venue_cash_cache::admission_with_conn(
+        &mut tx,
+        claimed.account_id,
+        Some(claimed.intent_id),
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    .map_err(ExecuteError::Database)?
+    {
         Some(crate::copytrading::venue_cash_cache::CacheAdmission::NotReady(reason)) => {
-            tx.rollback().await.map_err(|e|ExecuteError::Database(e.to_string()))?;
+            tx.rollback()
+                .await
+                .map_err(|e| ExecuteError::Database(e.to_string()))?;
             return Ok(SizingOutcome::CashCacheNotReady(reason.as_str()));
         }
-        Some(crate::copytrading::venue_cash_cache::CacheAdmission::Ready(view)) if budget > view.available => {
-            tx.rollback().await.map_err(|e|ExecuteError::Database(e.to_string()))?;
-            return Ok(SizingOutcome::Rejected("fresh-book sweep fixed-share buy exceeds available collateral"));
+        Some(crate::copytrading::venue_cash_cache::CacheAdmission::Ready(view))
+            if budget > view.available =>
+        {
+            tx.rollback()
+                .await
+                .map_err(|e| ExecuteError::Database(e.to_string()))?;
+            return Ok(SizingOutcome::Rejected(
+                "fresh-book sweep fixed-share buy exceeds available collateral",
+            ));
         }
         _ => {}
     }
-    if let Err(message) = crate::copytrading::shared_funding::reserve_decision_with_conn(&mut tx,claimed.intent_id,budget,chrono::Utc::now().timestamp_millis()).await {
-        tx.rollback().await.map_err(|e|ExecuteError::Database(e.to_string()))?;
+    if let Err(message) = crate::copytrading::shared_funding::reserve_decision_with_conn(
+        &mut tx,
+        claimed.intent_id,
+        budget,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    {
+        tx.rollback()
+            .await
+            .map_err(|e| ExecuteError::Database(e.to_string()))?;
         if message == crate::copytrading::shared_funding::ADMISSION_CLOSED {
             return Ok(SizingOutcome::AdmissionClosed);
         }
@@ -1084,7 +1292,9 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
             "intent state changed during no-FAK fresh-book sweep repricing",
         ));
     }
-    tx.commit().await.map_err(|e|ExecuteError::Database(e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| ExecuteError::Database(e.to_string()))?;
     Ok(SizingOutcome::Decision(SizedDecision {
         intent_id: claimed.intent_id,
         token_id: claimed.token_id.clone(),

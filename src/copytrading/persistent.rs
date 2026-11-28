@@ -48,16 +48,16 @@ pub const BACKFILL_SECONDS_ENV: &str = "POLYCOPY_PERSISTENT_BACKFILL_EVERY_SECON
 pub use super::setup::{MAX_BUDGET_WINDOW_SECONDS, MIN_BUDGET_WINDOW_SECONDS};
 
 pub mod cash_startup;
-mod submit_budget;
 mod fuse;
 mod operator_cases;
 mod recovered_fill;
 mod stranded_cases;
-pub use submit_budget::*;
+mod submit_budget;
 pub use fuse::*;
 pub use operator_cases::*;
 pub use recovered_fill::*;
 pub use stranded_cases::*;
+pub use submit_budget::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistentRuntimeConfig {
@@ -146,8 +146,7 @@ impl PersistentRuntimeConfig {
         // window makes it an account-level burst circuit breaker; 86,400
         // seconds makes it the account's 24-hour cumulative-turnover circuit
         // breaker. Per-leader policies normally carry the tighter rate limits.
-        if !(MIN_BUDGET_WINDOW_SECONDS..=MAX_BUDGET_WINDOW_SECONDS)
-            .contains(&budget_window_seconds)
+        if !(MIN_BUDGET_WINDOW_SECONDS..=MAX_BUDGET_WINDOW_SECONDS).contains(&budget_window_seconds)
         {
             return Err(PersistentError::Config(format!(
                 "persistent budget window must be between {MIN_BUDGET_WINDOW_SECONDS} \

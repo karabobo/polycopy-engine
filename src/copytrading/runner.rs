@@ -37,7 +37,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fmt, future::Future,
+    fmt,
+    future::Future,
     pin::Pin,
     sync::Arc,
     time::Duration,
@@ -50,26 +51,23 @@ use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
 use super::{
     db::{is_sqlite_busy, BUSY_RETRY_DELAYS},
+    execute::ExecuteError,
     orchestrate::{
         execute_one_intent_with_marker, list_runnable_intents_by_phase, OrchestrateError,
         OrchestrateOutcome,
     },
-    execute::ExecuteError,
     persistent::{pause_fuse, PersistentError, EXIT_CONFIG, EXIT_LOCK_COLLISION},
     plan::PolicySnapshot,
     registry::{ExecutionRegistry, IntentOwner},
-    runner_batch::{
-        polls_due, should_skip_wait_by_count, wait_unless_retry,
-    },
-};
-use crate::venue::intl_clob::{
-    StrictAccountBalanceReader,
-    StrictTradeHistoryReader, TickCollateralCache,
+    runner_batch::{polls_due, should_skip_wait_by_count, wait_unless_retry},
 };
 use super::{
     orchestrate::{EnvelopeFactory, SubmitAttemptMarker},
     persistent::ensure_fuse_clear,
     reconcile::CopyExecution,
+};
+use crate::venue::intl_clob::{
+    StrictAccountBalanceReader, StrictTradeHistoryReader, TickCollateralCache,
 };
 
 /// The ingestion hint and health source used for planning and lane dispatch.
@@ -83,10 +81,7 @@ pub trait RunnerWakeup: Send + Sync {
     fn ingestion_finished(&self) -> bool;
     /// Cancellation-safe wait for a coalesced work hint or the supplied timeout.
     /// Without a hint, implementations must wait rather than immediately return.
-    fn wait_for_work(
-        &self,
-        tick: Duration,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+    fn wait_for_work(&self, tick: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
 pub use super::gate::SupervisorGate;
@@ -211,20 +206,39 @@ impl SelectedHead {
 /// covered by tests rather than by the binary's formatting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunnerEvent {
-    Filled { intent_id: i64, filled_qty: String },
-    Resting { intent_id: i64 },
+    Filled {
+        intent_id: i64,
+        filled_qty: String,
+    },
+    Resting {
+        intent_id: i64,
+    },
     GtdLookupRetry {
         intent_id: i64,
         detail: String,
         remaining_seconds: i64,
     },
-    Rejected { intent_id: i64, reason: String },
-    NonSubmitted { intent_id: i64 },
-    Blocked { intent_id: i64, reason: String },
+    Rejected {
+        intent_id: i64,
+        reason: String,
+    },
+    NonSubmitted {
+        intent_id: i64,
+    },
+    Blocked {
+        intent_id: i64,
+        reason: String,
+    },
     /// The runner latched the fuse. `intent_id` is absent when no single
     /// intent is responsible (supervisor-level stop).
-    FuseLatched { intent_id: Option<i64>, reason: String },
-    Busy { operation: &'static str, detail: String },
+    FuseLatched {
+        intent_id: Option<i64>,
+        reason: String,
+    },
+    Busy {
+        operation: &'static str,
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,19 +289,15 @@ type HotCompletion = Pin<
                 Output = (
                     i64,
                     i64,
-                    Result<
-                        Result<OrchestrateOutcome, OrchestrateError>,
-                        tokio::task::JoinError,
-                    >,
+                    Result<Result<OrchestrateOutcome, OrchestrateError>, tokio::task::JoinError>,
                 ),
             > + Send,
     >,
 >;
 type PollCompletion = Pin<
     Box<
-        dyn std::future::Future<
-                Output = (i64, Result<OrchestrateOutcome, OrchestrateError>),
-            > + Send,
+        dyn std::future::Future<Output = (i64, Result<OrchestrateOutcome, OrchestrateError>)>
+            + Send,
     >,
 >;
 
@@ -361,8 +371,6 @@ impl Scheduler {
     fn poll_count(&self) -> usize {
         self.polls.len()
     }
-
-
 
     fn into_report(mut self, stop: Option<StopReason>) -> RoundReport {
         self.stop = stop;
@@ -449,7 +457,9 @@ where
         wakeup: Arc<dyn RunnerWakeup>,
         gate: Arc<SupervisorGate>,
     ) -> Self {
-        let registry = Arc::new(ExecutionRegistry::with_query_limit(settings.max_gtd_queries));
+        let registry = Arc::new(ExecutionRegistry::with_query_limit(
+            settings.max_gtd_queries,
+        ));
         Self {
             deps: Arc::new(LaneDeps {
                 pool,
@@ -652,21 +662,13 @@ where
             state.planning_pending = true;
             match schedule {
                 Schedule::Rounds(limit) => {
-                    wait_unless_retry(
-                        report.skip_wait,
-                        self.wait_for_work(),
-                    )
-                    .await;
+                    wait_unless_retry(report.skip_wait, self.wait_for_work()).await;
                     if cycles >= limit {
                         return Ok(());
                     }
                 }
                 Schedule::UntilStop => {
-                    wait_unless_retry(
-                        report.skip_wait,
-                        self.wait_for_work(),
-                    )
-                    .await;
+                    wait_unless_retry(report.skip_wait, self.wait_for_work()).await;
                 }
             }
         }
@@ -691,10 +693,7 @@ where
     /// True iff the runner has been stopped for longer than the configured
     /// finalization deadline and there is still in-flight work. A submit
     /// that never returns cannot pin the process past this bound.
-    fn finalization_deadline_exceeded(
-        state: &Scheduler,
-        settings: &RunnerSettings,
-    ) -> bool {
+    fn finalization_deadline_exceeded(state: &Scheduler, settings: &RunnerSettings) -> bool {
         let Some(started_at) = state.finalization_started_at else {
             return false;
         };
@@ -872,12 +871,10 @@ where
             return Ok(false);
         }
 
-        let recovery_only = !super::shared_funding::admission_open(
-            &self.deps.pool,
-            self.deps.settings.account_id,
-        )
-        .await
-        .map_err(RunnerError::Other)?;
+        let recovery_only =
+            !super::shared_funding::admission_open(&self.deps.pool, self.deps.settings.account_id)
+                .await
+                .map_err(RunnerError::Other)?;
         // A closed admission only reopens after the ledger becomes quiescent,
         // and quiescence refuses to proceed while any intent is in_progress.
         // Sweep intents whose decision expired before any attempt could have
@@ -895,9 +892,7 @@ where
         {
             Ok(0) => {}
             Ok(cancelled) => {
-                eprintln!(
-                    "admission recovery: cancelled {cancelled} expired pre-submit intent(s)"
-                );
+                eprintln!("admission recovery: cancelled {cancelled} expired pre-submit intent(s)");
             }
             Err(error) => {
                 if is_sqlite_busy(&error.to_string()) {
@@ -972,7 +967,9 @@ where
                     let collateral = TickCollateralCache::new(balance.as_ref());
                     execute_owned(deps, &collateral, owner, dispatched_at, None).await
                 });
-                state.hot.push(Box::pin(async move { (shard, intent_id, task.await) }));
+                state
+                    .hot
+                    .push(Box::pin(async move { (shard, intent_id, task.await) }));
                 dispatched = true;
             }
         }
@@ -987,7 +984,9 @@ where
             if budget > 0 {
                 state.last_polls = Some(now);
                 for intent_id in selection.polls.iter().copied().take(budget) {
-                    let Some(permit) = self.deps.registry.try_claim_query() else { break; };
+                    let Some(permit) = self.deps.registry.try_claim_query() else {
+                        break;
+                    };
                     let deps = Arc::clone(&self.deps);
                     // A poll can own the sole SQLite connection while an
                     // async query is pending. It must keep running when the
@@ -998,12 +997,10 @@ where
                         poll_owned(deps, intent_id).await
                     });
                     let abort_on_drop = AbortPollOnDrop(task.abort_handle());
-                    state
-                        .polls
-                        .push(Box::pin(async move {
-                            let _abort_on_drop = abort_on_drop;
-                            (intent_id, unwrap_join(task.await, "GTD poll task"))
-                        }));
+                    state.polls.push(Box::pin(async move {
+                        let _abort_on_drop = abort_on_drop;
+                        (intent_id, unwrap_join(task.await, "GTD poll task"))
+                    }));
                 }
                 dispatched = true;
             }
@@ -1021,11 +1018,7 @@ where
     /// holds more than one request open at a time.
     fn hot_capacity(&self, state: &Scheduler) -> usize {
         if state.enhanced {
-            self.deps
-                .settings
-                .max_inflight_orders
-                .unwrap_or(1)
-                .max(1) as usize
+            self.deps.settings.max_inflight_orders.unwrap_or(1).max(1) as usize
         } else {
             self.deps.settings.lane_count.max(1) as usize
         }
@@ -1044,7 +1037,10 @@ where
             return Ok(false);
         }
         if super::venue_cash_cache::load_settings(&self.deps.pool, self.deps.settings.account_id)
-            .await.map_err(RunnerError::Other)?.is_some() {
+            .await
+            .map_err(RunnerError::Other)?
+            .is_some()
+        {
             return Ok(true);
         }
         super::shared_funding::is_enrolled(&self.deps.pool, self.deps.settings.account_id)
@@ -1091,7 +1087,8 @@ where
             };
             let token_acquired = tokio::time::Instant::now();
             let market_guard =
-                deps.registry.market_guard(account_id, head.leader_id, &head.condition_id);
+                deps.registry
+                    .market_guard(account_id, head.leader_id, &head.condition_id);
             let Ok(market) = market_guard.clone().try_lock_owned() else {
                 continue;
             };
@@ -1125,7 +1122,9 @@ where
                 )
                 .await
             });
-            state.hot.push(Box::pin(async move { (shard, intent_id, task.await) }));
+            state
+                .hot
+                .push(Box::pin(async move { (shard, intent_id, task.await) }));
             dispatched = true;
         }
         Ok(dispatched)
@@ -1234,10 +1233,7 @@ where
                 self.handle_outcome(state, intent_id, unwrap_join(result, "lane task"), false)
                     .await?;
             }
-            Step::Poll {
-                intent_id,
-                result,
-            } => {
+            Step::Poll { intent_id, result } => {
                 self.handle_outcome(state, intent_id, result, true).await?;
             }
             Step::Redispatch => {
@@ -1280,13 +1276,12 @@ where
                 });
             }
             Ok(OrchestrateOutcome::Rejected) => {
-                let reason: Option<String> = sqlx::query_scalar(
-                    "SELECT rejection_reason FROM copy_intents WHERE id = ?",
-                )
-                .bind(intent_id)
-                .fetch_one(&self.deps.pool)
-                .await
-                .unwrap_or(None);
+                let reason: Option<String> =
+                    sqlx::query_scalar("SELECT rejection_reason FROM copy_intents WHERE id = ?")
+                        .bind(intent_id)
+                        .fetch_one(&self.deps.pool)
+                        .await
+                        .unwrap_or(None);
                 state.events.push(RunnerEvent::Rejected {
                     intent_id,
                     reason: reason.unwrap_or_default(),
@@ -1331,9 +1326,7 @@ where
                 self.deps.gate.latch_breaker();
                 state.stop = Some(StopReason::FuseOpen);
             }
-            Err(OrchestrateError::Persistent(PersistentError::DecisionExpired))
-                if !is_poll =>
-            {
+            Err(OrchestrateError::Persistent(PersistentError::DecisionExpired)) if !is_poll => {
                 state.events.push(RunnerEvent::NonSubmitted { intent_id });
             }
             Err(OrchestrateError::Persistent(PersistentError::FuseOpen)) => {
@@ -1447,7 +1440,6 @@ where
             stop: state.stop,
         })
     }
-
 }
 
 /// What one `complete_next` pass resolved to.
@@ -1533,7 +1525,9 @@ where
         // thing from any stage inside the order's own work, and conflating the
         // two is how a queueing regression hides inside a latency number.
         let queued_at = tokio::time::Instant::now();
-        let token_guard = deps.registry.token_guard(identity.account_id, &identity.token_id);
+        let token_guard = deps
+            .registry
+            .token_guard(identity.account_id, &identity.token_id);
         let token = token_guard.clone().lock_owned().await;
         let token_acquired = tokio::time::Instant::now();
 
@@ -1544,9 +1538,11 @@ where
         // while a new balancing intent held it and was sizing from the same
         // rows. The resource is the confirmed-lot group, so every writer of
         // that group takes it, whatever its own policy says.
-        let market_guard = deps
-            .registry
-            .market_guard(identity.account_id, identity.leader_id, &identity.condition_id);
+        let market_guard = deps.registry.market_guard(
+            identity.account_id,
+            identity.leader_id,
+            &identity.condition_id,
+        );
         let market = market_guard.clone().lock_owned().await;
 
         held = Some(HeldGuards {
@@ -1571,16 +1567,19 @@ where
         marks,
     } = held;
 
-    super::timing::with_dispatch(marks, execute_one_intent_with_marker(
-        &deps.pool,
-        collateral,
-        deps.execution.as_ref(),
-        deps.envelopes.as_ref(),
-        deps.history.as_ref(),
-        deps.marker.as_ref(),
-        intent_id,
-        Utc::now(),
-    ))
+    super::timing::with_dispatch(
+        marks,
+        execute_one_intent_with_marker(
+            &deps.pool,
+            collateral,
+            deps.execution.as_ref(),
+            deps.envelopes.as_ref(),
+            deps.history.as_ref(),
+            deps.marker.as_ref(),
+            intent_id,
+            Utc::now(),
+        ),
+    )
     .await
 }
 
@@ -1797,7 +1796,10 @@ async fn select_work(
     };
     Ok(WorkSelection {
         hot_work,
-        polls: polls.into_iter().map(|candidate| candidate.intent_id).collect(),
+        polls: polls
+            .into_iter()
+            .map(|candidate| candidate.intent_id)
+            .collect(),
     })
 }
 
@@ -1817,7 +1819,16 @@ async fn hydrate(
     // below SQLite's default bind-parameter limit and also keeps the SQL
     // statement small for recovery scans.
     const MAX_BIND_IDS: usize = 500;
-    type CandidateRow = (i64, i64, i64, String, String, String, Option<String>, String);
+    type CandidateRow = (
+        i64,
+        i64,
+        i64,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+    );
     let mut by_id = HashMap::with_capacity(ids.len());
     for chunk in ids.chunks(MAX_BIND_IDS) {
         let mut query = QueryBuilder::<Sqlite>::new(
@@ -1837,10 +1848,19 @@ async fn hydrate(
             .await
             .map_err(|error| PersistentError::Database(error.to_string()))?;
 
-        for (id, leader_id, shard_id, token_id, side, condition_id, deadline, snapshot_json) in rows {
+        for (id, leader_id, shard_id, token_id, side, condition_id, deadline, snapshot_json) in rows
+        {
             by_id.insert(
                 id,
-                (leader_id, shard_id, token_id, side, condition_id, deadline, snapshot_json),
+                (
+                    leader_id,
+                    shard_id,
+                    token_id,
+                    side,
+                    condition_id,
+                    deadline,
+                    snapshot_json,
+                ),
             );
         }
     }
@@ -1967,7 +1987,9 @@ fn pick_expanded_heads(work: Vec<Candidate>, lane_count: u32) -> Vec<SelectedHea
         if candidate.shard_id < 0 || candidate.shard_id >= lanes {
             continue;
         }
-        let head = token_heads.entry(candidate.token_id.clone()).or_insert_with(|| candidate.clone());
+        let head = token_heads
+            .entry(candidate.token_id.clone())
+            .or_insert_with(|| candidate.clone());
         if candidate.intent_id < head.intent_id {
             *head = candidate;
         }
@@ -2176,23 +2198,28 @@ mod scheduling_tests {
             condition_id: "synthetic-condition".to_owned(),
             token_id: token_id.to_owned(),
             side: "BUY".to_owned(),
-            deadline: deadline
-                .map(|value| {
-                    DateTime::parse_from_rfc3339(value)
-                        .expect("deadline literal")
-                        .with_timezone(&Utc)
-                }),
+            deadline: deadline.map(|value| {
+                DateTime::parse_from_rfc3339(value)
+                    .expect("deadline literal")
+                    .with_timezone(&Utc)
+            }),
         }
     }
 
     #[test]
     fn enhanced_heads_choose_oldest_token_id_despite_reversed_deadlines() {
-        let heads = pick_expanded_heads(vec![
-            candidate(2,0,"900001",Some("2030-01-01T00:00:05Z")),
-            candidate(1,0,"900001",Some("2030-01-01T00:00:30Z")),
-            candidate(3,0,"900002",Some("2030-01-01T00:00:20Z")),
-        ],1);
-        assert_eq!(heads.iter().map(|h| h.intent_id).collect::<Vec<_>>(), vec![3,1]);
+        let heads = pick_expanded_heads(
+            vec![
+                candidate(2, 0, "900001", Some("2030-01-01T00:00:05Z")),
+                candidate(1, 0, "900001", Some("2030-01-01T00:00:30Z")),
+                candidate(3, 0, "900002", Some("2030-01-01T00:00:20Z")),
+            ],
+            1,
+        );
+        assert_eq!(
+            heads.iter().map(|h| h.intent_id).collect::<Vec<_>>(),
+            vec![3, 1]
+        );
     }
 
     #[test]
@@ -2207,7 +2234,13 @@ mod scheduling_tests {
         );
         // Lane 0 takes intent 1: it is token 900001's persisted head, even
         // though intent 2 has the earlier deadline.
-        assert_eq!(heads.iter().map(|h| (h.shard_id, h.intent_id)).collect::<Vec<_>>(), vec![(0, 1), (1, 3)]);
+        assert_eq!(
+            heads
+                .iter()
+                .map(|h| (h.shard_id, h.intent_id))
+                .collect::<Vec<_>>(),
+            vec![(0, 1), (1, 3)]
+        );
     }
 
     #[test]
@@ -2219,7 +2252,13 @@ mod scheduling_tests {
             ],
             1,
         );
-        assert_eq!(heads.iter().map(|h| (h.shard_id, h.intent_id)).collect::<Vec<_>>(), vec![(0, 2)]);
+        assert_eq!(
+            heads
+                .iter()
+                .map(|h| (h.shard_id, h.intent_id))
+                .collect::<Vec<_>>(),
+            vec![(0, 2)]
+        );
     }
 
     #[test]
@@ -2231,7 +2270,13 @@ mod scheduling_tests {
             ],
             1,
         );
-        assert_eq!(heads.iter().map(|h| (h.shard_id, h.intent_id)).collect::<Vec<_>>(), vec![(0, 2)]);
+        assert_eq!(
+            heads
+                .iter()
+                .map(|h| (h.shard_id, h.intent_id))
+                .collect::<Vec<_>>(),
+            vec![(0, 2)]
+        );
     }
 
     #[test]
@@ -2243,7 +2288,14 @@ mod scheduling_tests {
             ],
             2,
         );
-        assert_eq!(heads.iter().map(|h| (h.shard_id, h.intent_id)).collect::<Vec<_>>(), vec![(0, 2)], "shard 7 is refused, not folded into lane 0");
+        assert_eq!(
+            heads
+                .iter()
+                .map(|h| (h.shard_id, h.intent_id))
+                .collect::<Vec<_>>(),
+            vec![(0, 2)],
+            "shard 7 is refused, not folded into lane 0"
+        );
     }
 
     #[tokio::test]
@@ -2255,6 +2307,12 @@ mod scheduling_tests {
             ],
             1,
         );
-        assert_eq!(heads.iter().map(|h| (h.shard_id, h.intent_id)).collect::<Vec<_>>(), vec![(0, 4)]);
+        assert_eq!(
+            heads
+                .iter()
+                .map(|h| (h.shard_id, h.intent_id))
+                .collect::<Vec<_>>(),
+            vec![(0, 4)]
+        );
     }
 }

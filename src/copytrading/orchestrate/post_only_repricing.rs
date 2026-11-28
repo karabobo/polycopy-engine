@@ -212,7 +212,9 @@ pub async fn apply_with_repricing<
                     .is_some_and(|ack| fetched.observed_at.timestamp_millis() > ack)
             {
                 super::record_gtd_poll(pool, attempt.id, now).await?;
-                if let Some(outcome) = defer_unsettled_gtd(pool, id, &attempt, &observation, now).await? {
+                if let Some(outcome) =
+                    defer_unsettled_gtd(pool, id, &attempt, &observation, now).await?
+                {
                     return Ok(outcome);
                 }
                 match confirm_cancel(pool, &claimed, &attempt, &s, &observation).await {
@@ -286,7 +288,10 @@ pub async fn apply_with_repricing<
     }
     let Some((candidate, quantity, _)) = quote(pool, envelopes, &claimed, &s, &mut trace).await?
     else {
-        log(&trace, &format!("skip:{}", trace.skip.unwrap_or("no quote")));
+        log(
+            &trace,
+            &format!("skip:{}", trace.skip.unwrap_or("no quote")),
+        );
         return Ok(result);
     };
     let old = dec(&attempt.envelope.price)?;
@@ -375,7 +380,11 @@ async fn confirm_cancel(
     }
     // The current order is terminal even though the intent will continue.
     super::super::execute::finalize_gtd_receipt_with_conn(
-        &mut tx, id, attempt.id, &receipt, &observed.gtd_settlement,
+        &mut tx,
+        id,
+        attempt.id,
+        &receipt,
+        &observed.gtd_settlement,
     )
     .await?;
     sqlx::query("UPDATE order_attempts SET status='finalized',filled_qty=?,venue_status=? WHERE id=? AND status='accepted'")

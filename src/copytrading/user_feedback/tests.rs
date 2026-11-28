@@ -1,6 +1,6 @@
 use super::*;
-use crate::copytrading::feedback::confirmed_members::{fak_history_terminal, fak_ws_terminal};
 use crate::copytrading::db::open_and_migrate;
+use crate::copytrading::feedback::confirmed_members::{fak_history_terminal, fak_ws_terminal};
 use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Fixture {
@@ -404,16 +404,21 @@ async fn pr43_rejection_preserves_obligation_with_durable_ws_execution() {
                 .unwrap();
             apply_pending(&f.pool, 1).await.unwrap();
         }
-        assert!(!mark_attempt_rejected(&f.pool, 1, 1, "synthetic HTTP rejection")
-            .await
-            .unwrap());
+        assert!(
+            !mark_attempt_rejected(&f.pool, 1, 1, "synthetic HTTP rejection")
+                .await
+                .unwrap()
+        );
         let state: (String, String, String) = sqlx::query_as(
             "SELECT a.status,i.status,i.reserved_qty FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id",
         )
         .fetch_one(&f.pool)
         .await
         .unwrap();
-        assert_eq!(state, ("uncertain".into(), "needs_reconcile".into(), "10".into()));
+        assert_eq!(
+            state,
+            ("uncertain".into(), "needs_reconcile".into(), "10".into())
+        );
         let cases: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM reconciliation_cases WHERE order_attempt_id=1 AND resolved_at IS NULL",
         )
@@ -690,9 +695,16 @@ async fn confirmed_stream_cash_tracks_actual_principal_once_and_keeps_budget() {
             .sum::<Decimal>(),
         Decimal::new(18, 1)
     );
-    let requested: String = sqlx::query_scalar("SELECT json_extract(receipt_json,'$.requested') FROM order_attempts WHERE id=1")
-        .fetch_one(&f.pool).await.unwrap();
-    assert_eq!(requested,"5", "budget-sized FAK receipts retain their request unit");
+    let requested: String = sqlx::query_scalar(
+        "SELECT json_extract(receipt_json,'$.requested') FROM order_attempts WHERE id=1",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        requested, "5",
+        "budget-sized FAK receipts retain their request unit"
+    );
     let reserved: String = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id=1")
         .fetch_one(&f.pool)
         .await
@@ -717,8 +729,13 @@ async fn budget_fak_fixture(limit: &str) -> Fixture {
 
 async fn budget_fak_fixture_with(limit: &str, budget: &str) -> Fixture {
     let f = fixture().await;
-    sqlx::query("UPDATE order_attempts SET envelope_json=json_set(envelope_json,'$.buy_budget_usdc',?)")
-        .bind(budget).execute(&f.pool).await.unwrap();
+    sqlx::query(
+        "UPDATE order_attempts SET envelope_json=json_set(envelope_json,'$.buy_budget_usdc',?)",
+    )
+    .bind(budget)
+    .execute(&f.pool)
+    .await
+    .unwrap();
     sqlx::query("UPDATE order_attempts SET envelope_json=json_set(envelope_json,'$.buy_shares_exact',json('false'),'$.price',?)")
         .bind(limit).execute(&f.pool).await.unwrap();
     sqlx::query("UPDATE accounts SET venue_cash_cache_enabled=1")
@@ -781,13 +798,9 @@ async fn confirmed_budget_fak_principal_beyond_the_member_residue_still_fails() 
     // venue would report as 0.72, never 0.73: this is a real conflict, outside
     // both the member micro-unit residue and the cent rounding of the
     // reported taker price (EXEC-29).
-    enqueue(
-        &f.pool,
-        1,
-        &[budget_fak_trade("excess", "0.73", "6.95")],
-    )
-    .await
-    .unwrap();
+    enqueue(&f.pool, 1, &[budget_fak_trade("excess", "0.73", "6.95")])
+        .await
+        .unwrap();
     apply_pending(&f.pool, 1).await.unwrap();
     assert!(apply_confirmed(&f.pool, 1, &registry).await.is_err());
     let filled: String =
@@ -825,7 +838,10 @@ async fn confirmed_budget_fak_principal_within_taker_price_cent_rounding_is_the_
     .await
     .unwrap();
     assert_eq!(filled, "13.846154");
-    assert_eq!(principal.parse::<Decimal>().unwrap(), "5.25".parse::<Decimal>().unwrap());
+    assert_eq!(
+        principal.parse::<Decimal>().unwrap(),
+        "5.25".parse::<Decimal>().unwrap()
+    );
     let spend: Vec<String> = sqlx::query_scalar(
         "SELECT principal_usdc FROM venue_cash_pending_spends WHERE attempt_id=1",
     )
@@ -833,7 +849,10 @@ async fn confirmed_budget_fak_principal_within_taker_price_cent_rounding_is_the_
     .await
     .unwrap();
     assert_eq!(
-        spend.iter().map(|x| x.parse::<Decimal>().unwrap()).sum::<Decimal>(),
+        spend
+            .iter()
+            .map(|x| x.parse::<Decimal>().unwrap())
+            .sum::<Decimal>(),
         "5.25".parse::<Decimal>().unwrap(),
         "cash spend never exceeds the signed maker budget"
     );
@@ -1061,13 +1080,9 @@ async fn fak_terminal_receipts_book_member_rounding_residue_as_the_signed_budget
 #[tokio::test]
 async fn fak_terminal_receipt_beyond_the_member_residue_still_fails() {
     let f = budget_fak_fixture("0.734").await;
-    enqueue(
-        &f.pool,
-        1,
-        &[budget_fak_trade("excess", "0.73", "6.95")],
-    )
-    .await
-    .unwrap();
+    enqueue(&f.pool, 1, &[budget_fak_trade("excess", "0.73", "6.95")])
+        .await
+        .unwrap();
     apply_pending(&f.pool, 1).await.unwrap();
     let history = [(
         "excess".to_owned(),
@@ -1340,49 +1355,87 @@ fn order_status_canceled_is_terminal_but_unmatched_alone_is_not() {
 
 #[tokio::test]
 async fn cancellation_missing_cumulative_quantity_is_not_zero_evidence() {
-    let f=fixture().await;
-    let mut event=order_event("cancellation","0");
-    event.event=EventKind::Order {state:"cancellation".into(),matched:None,original:Some(Decimal::from(10))};
-    enqueue(&f.pool,1,&[event]).await.unwrap();
-    assert!(fak_ws_terminal(&f.pool,1).await.unwrap().is_none());
+    let f = fixture().await;
+    let mut event = order_event("cancellation", "0");
+    event.event = EventKind::Order {
+        state: "cancellation".into(),
+        matched: None,
+        original: Some(Decimal::from(10)),
+    };
+    enqueue(&f.pool, 1, &[event]).await.unwrap();
+    assert!(fak_ws_terminal(&f.pool, 1).await.unwrap().is_none());
 }
 
 #[tokio::test]
 async fn authenticated_confirmed_rest_can_complete_a_ws_member_left_matched_by_shutdown() {
-    let f=fixture().await;
-    enqueue(&f.pool,1,&[trade(TradeState::Matched)]).await.unwrap();
-    apply_pending(&f.pool,1).await.unwrap();
-    assert!(fak_ws_terminal(&f.pool,1).await.unwrap().is_none());
-    let members=vec![("trade-1".into(),Decimal::new(5,1),Decimal::from(2))];
-    assert!(fak_history_terminal(&f.pool,1,&[]).await.unwrap().is_none());
-    let receipt=fak_history_terminal(&f.pool,1,&members).await.unwrap().expect("confirmed REST fills can establish confirmation after a stream gap");
-    assert_eq!(receipt.filled_qty(),Decimal::from(2));
-    enqueue(&f.pool,1,&[trade(TradeState::Failed)]).await.unwrap();
-    assert!(fak_history_terminal(&f.pool,1,&members).await.unwrap().is_none());
-    apply_pending(&f.pool,1).await.unwrap();
-    assert!(fak_history_terminal(&f.pool,1,&members).await.unwrap().is_none());
+    let f = fixture().await;
+    enqueue(&f.pool, 1, &[trade(TradeState::Matched)])
+        .await
+        .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    assert!(fak_ws_terminal(&f.pool, 1).await.unwrap().is_none());
+    let members = vec![("trade-1".into(), Decimal::new(5, 1), Decimal::from(2))];
+    assert!(fak_history_terminal(&f.pool, 1, &[])
+        .await
+        .unwrap()
+        .is_none());
+    let receipt = fak_history_terminal(&f.pool, 1, &members)
+        .await
+        .unwrap()
+        .expect("confirmed REST fills can establish confirmation after a stream gap");
+    assert_eq!(receipt.filled_qty(), Decimal::from(2));
+    enqueue(&f.pool, 1, &[trade(TradeState::Failed)])
+        .await
+        .unwrap();
+    assert!(fak_history_terminal(&f.pool, 1, &members)
+        .await
+        .unwrap()
+        .is_none());
+    apply_pending(&f.pool, 1).await.unwrap();
+    assert!(fak_history_terminal(&f.pool, 1, &members)
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
 async fn raw_cancellations_survive_rejected_batch_and_preserve_wire_quantities() {
     let f = fixture().await;
-    let sink = DurableSink { pool: f.pool.clone(), account: 1, notify: Default::default() };
+    let sink = DurableSink {
+        pool: f.pool.clone(),
+        account: 1,
+        notify: Default::default(),
+    };
     let mut expected = Vec::new();
-    for qty in ["", r#","size_matched":null"#, r#","size_matched":"" "#, r#","size_matched":0.000"#] {
-        let raw = format!(r#"{{"event_type":"order", "id":"synthetic-order","type":"UPDATE","status":"CANCELED"{qty}}}"#);
+    for qty in [
+        "",
+        r#","size_matched":null"#,
+        r#","size_matched":"" "#,
+        r#","size_matched":0.000"#,
+    ] {
+        let raw = format!(
+            r#"{{"event_type":"order", "id":"synthetic-order","type":"UPDATE","status":"CANCELED"{qty}}}"#
+        );
         let unknown = raw.replace("synthetic-order", "manual-order");
         let frame = format!("[{unknown},{raw}]");
         // Missing market rejects financial feedback. The received cancellation still exists.
         for _ in 0..2 {
-            assert!(crate::venue::user_stream::receive_message(&frame, &sink).await.is_err());
+            assert!(crate::venue::user_stream::receive_message(&frame, &sink)
+                .await
+                .is_err());
         }
         expected.push(raw);
     }
     let stored: Vec<String> = sqlx::query_scalar(
-        "SELECT raw_json FROM user_order_cancellations WHERE attempt_id=1 ORDER BY id"
-    ).fetch_all(&f.pool).await.unwrap();
+        "SELECT raw_json FROM user_order_cancellations WHERE attempt_id=1 ORDER BY id",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
     assert_eq!(stored, expected);
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM user_feedback_inbox")
-        .fetch_one(&f.pool).await.unwrap();
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
     assert_eq!(rows, 0);
 }

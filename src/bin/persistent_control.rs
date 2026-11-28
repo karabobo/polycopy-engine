@@ -34,7 +34,6 @@ mod reconcile_preflight;
 #[path = "persistent_control/mark_attempt_gtd_uncertain.rs"]
 mod mark_attempt_gtd_uncertain;
 
-
 const USAGE: &str = "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|resolve-reserved-sell <intent-id>|resolve-expired-sizing-race <intent-id>|requeue-gtd-ws-terminal <attempt-id>|resolve-isolated-fak <attempt-id> [--apply]|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]";
 
 #[tokio::main(flavor = "current_thread")]
@@ -44,8 +43,8 @@ async fn main() {
     use polycopy_engine::copytrading::{
         cancel_overdue_pre_submit_intent, init_persistent_config, open_and_migrate,
         pause_persistent_fuse, persistent_fuse_status, reconfigure_persistent_config,
-        release_definitive_rejection, resolve_dust_lot_sell_case, resolve_exhausted_fak_no_match,
-        resolve_exhausted_maker_only_crossing, requeue_gtd_ws_terminal,
+        release_definitive_rejection, requeue_gtd_ws_terminal, resolve_dust_lot_sell_case,
+        resolve_exhausted_fak_no_match, resolve_exhausted_maker_only_crossing,
         resolve_expired_sizing_race_case, resolve_isolated_fak, resolve_no_virtual_lot_sell_case,
         resume_persistent_fuse, PersistentRuntimeConfig,
     };

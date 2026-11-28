@@ -29,8 +29,8 @@ async fn main() {
 
     use polycopy_engine::copytrading::{
         ingest::{
-            build_connection_health_report, build_ws_pool_report, build_report, parse_observe_window,
-            query_observation_rows,
+            build_connection_health_report, build_report, build_ws_pool_report,
+            parse_observe_window, query_observation_rows,
         },
         open_read_only,
     };

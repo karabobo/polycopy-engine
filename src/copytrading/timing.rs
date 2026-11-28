@@ -1,5 +1,11 @@
 //! Advisory monotonic intent timing. Never used for execution decisions.
-use std::{cell::RefCell, collections::HashMap, future::Future, sync::{Mutex, OnceLock}, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    future::Future,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 
 // Advisory, bounded process-local observations. Missing, evicted or restarted
 // events report unavailable; wall-clock ledger timestamps are never subtracted.
@@ -21,25 +27,44 @@ struct PlanMarks {
 #[cfg(any(test, feature = "ingest"))]
 pub(crate) fn observe_ingested(key: &str, apply_started: Instant) {
     let committed = Instant::now();
-    let mut observations = OBSERVED.get_or_init(Default::default)
-        .lock().unwrap_or_else(|e| e.into_inner());
+    let mut observations = OBSERVED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     // A repeated WS/REST delivery must not reset the event's clock.
-    if observations.contains_key(key) { return; }
+    if observations.contains_key(key) {
+        return;
+    }
     if observations.len() >= 4096 {
-        if let Some(oldest) = observations.iter().min_by_key(|(_, marks)| marks.committed)
-            .map(|(key, _)| key.clone()) {
+        if let Some(oldest) = observations
+            .iter()
+            .min_by_key(|(_, marks)| marks.committed)
+            .map(|(key, _)| key.clone())
+        {
             observations.remove(&oldest);
         }
     }
-    observations.insert(key.to_owned(), EventMarks {
-        committed, ingest_apply: committed.duration_since(apply_started), plans: HashMap::new(),
-    });
+    observations.insert(
+        key.to_owned(),
+        EventMarks {
+            committed,
+            ingest_apply: committed.duration_since(apply_started),
+            plans: HashMap::new(),
+        },
+    );
 }
 
 pub(crate) fn observe_planned(key: &str, account_id: i64, started: Instant) {
     if let Some(observations) = OBSERVED.get() {
-        if let Some(event) = observations.lock().unwrap_or_else(|e| e.into_inner()).get_mut(key) {
-            event.plans.entry(account_id).or_insert(PlanMarks { started, committed: Instant::now() });
+        if let Some(event) = observations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(key)
+        {
+            event.plans.entry(account_id).or_insert(PlanMarks {
+                started,
+                committed: Instant::now(),
+            });
         }
     }
 }
@@ -72,14 +97,19 @@ struct ExecutionWaits {
 }
 
 impl ExecutionWaits {
-    fn measured(event: Option<&EventMarks>, account_id: i64, dispatch: Option<DispatchMarks>) -> Self {
+    fn measured(
+        event: Option<&EventMarks>,
+        account_id: i64,
+        dispatch: Option<DispatchMarks>,
+    ) -> Self {
         let mut waits = Self::default();
         if let Some(event) = event {
             waits.ingest_apply = Some(event.ingest_apply);
             if let Some(plan) = event.plans.get(&account_id) {
                 waits.plan_wait = plan.started.checked_duration_since(event.committed);
                 waits.plan = plan.committed.checked_duration_since(plan.started);
-                waits.ready_wait = dispatch.and_then(|d| d.dispatched.checked_duration_since(plan.committed));
+                waits.ready_wait =
+                    dispatch.and_then(|d| d.dispatched.checked_duration_since(plan.committed));
             }
         }
         if let Some(d) = dispatch {
@@ -159,10 +189,16 @@ pub(crate) enum Stage {
     FallbackBuild,
 }
 
-pub(crate) struct Span { stage: Stage, start: Instant }
+pub(crate) struct Span {
+    stage: Stage,
+    start: Instant,
+}
 
 pub(crate) fn span(stage: Stage) -> Span {
-    Span { stage, start: Instant::now() }
+    Span {
+        stage,
+        start: Instant::now(),
+    }
 }
 
 impl Drop for Span {
@@ -171,8 +207,14 @@ impl Drop for Span {
         let _ = CURRENT.try_with(|cell| {
             let mut timing = cell.borrow_mut();
             match self.stage {
-                Stage::Sizing | Stage::MetadataWarm | Stage::ColdTick | Stage::FallbackBookWait
-                | Stage::FallbackMarket | Stage::FallbackReprice | Stage::FallbackPrepare | Stage::FallbackBuild => {
+                Stage::Sizing
+                | Stage::MetadataWarm
+                | Stage::ColdTick
+                | Stage::FallbackBookWait
+                | Stage::FallbackMarket
+                | Stage::FallbackReprice
+                | Stage::FallbackPrepare
+                | Stage::FallbackBuild => {
                     let name = match self.stage {
                         Stage::Sizing => "sizing",
                         Stage::MetadataWarm => "metadata_warm",
@@ -247,9 +289,11 @@ impl IntentTiming {
                 .map(|d| d.as_millis().to_string())
                 .unwrap_or_else(|| "unavailable".to_owned())
         };
-        let wall = |value: Option<DateTime<Utc>>| value
-            .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-            .unwrap_or_else(|| "none".to_owned());
+        let wall = |value: Option<DateTime<Utc>>| {
+            value
+                .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                .unwrap_or_else(|| "none".to_owned())
+        };
         format!(
             "intent {intent_id} timing: side={} tick_wait={} queue={} admission={} balance={} \
              market={} book={} build={} sign={} negrisk={} submit_attempts={} \
@@ -363,21 +407,23 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn market_and_book_delays_are_named_in_the_timing_line() {
-        CURRENT.scope(RefCell::new(IntentTiming::default()), async {
-            let start = Instant::now();
-            for stage in [Stage::Market, Stage::Book] {
-                let guard = span(stage);
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                drop(guard);
-            }
-            CURRENT.with(|cell| {
-                let timing = cell.borrow();
-                assert_eq!(timing.market + timing.book, start.elapsed());
-                let line = timing.line(1, start.elapsed(), None);
-                assert!(line.contains("market=200 book=200"));
-                assert!(line.contains("total=400"));
-            });
-        }).await;
+        CURRENT
+            .scope(RefCell::new(IntentTiming::default()), async {
+                let start = Instant::now();
+                for stage in [Stage::Market, Stage::Book] {
+                    let guard = span(stage);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    drop(guard);
+                }
+                CURRENT.with(|cell| {
+                    let timing = cell.borrow();
+                    assert_eq!(timing.market + timing.book, start.elapsed());
+                    let line = timing.line(1, start.elapsed(), None);
+                    assert!(line.contains("market=200 book=200"));
+                    assert!(line.contains("total=400"));
+                });
+            })
+            .await;
     }
 
     #[test]
@@ -390,7 +436,11 @@ mod tests {
             submit_attempts: vec![Duration::from_millis(4), Duration::from_millis(5)],
             ..IntentTiming::default()
         };
-        let line = timing.line(7, Duration::from_millis(23), Some(Duration::from_millis(12)));
+        let line = timing.line(
+            7,
+            Duration::from_millis(23),
+            Some(Duration::from_millis(12)),
+        );
         for field in [
             "intent 7 timing:",
             "side=SELL",
@@ -426,10 +476,19 @@ mod tests {
     #[test]
     fn restarted_intents_do_not_fabricate_pre_execution_stage_measurements() {
         let line = line_without_observations(900_101);
-        for field in ["ingest_apply", "plan_wait", "plan", "ready_wait",
-                      "dispatch_setup", "token_wait", "market_wait"] {
-            assert!(line.contains(&format!("{field}=unavailable")),
-                "missing process-local evidence must be explicit: {field}: {line}");
+        for field in [
+            "ingest_apply",
+            "plan_wait",
+            "plan",
+            "ready_wait",
+            "dispatch_setup",
+            "token_wait",
+            "market_wait",
+        ] {
+            assert!(
+                line.contains(&format!("{field}=unavailable")),
+                "missing process-local evidence must be explicit: {field}: {line}"
+            );
         }
     }
 
@@ -453,17 +512,53 @@ mod tests {
         let market_acquired = Instant::now();
         observe_ingested(key, Instant::now());
         observe_planned(key, 900_201, Instant::now());
-        let event = OBSERVED.get().unwrap().lock().unwrap().get(key).unwrap().clone();
-        let dispatch = DispatchMarks { dispatched, guards_started, token_acquired, market_acquired };
+        let event = OBSERVED
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .get(key)
+            .unwrap()
+            .clone();
+        let dispatch = DispatchMarks {
+            dispatched,
+            guards_started,
+            token_acquired,
+            market_acquired,
+        };
         let waits = ExecutionWaits::measured(Some(&event), 900_201, Some(dispatch));
         let tick_wait = market_acquired.duration_since(event.committed);
-        assert_eq!(tick_wait, [waits.plan_wait, waits.plan, waits.ready_wait,
-            waits.dispatch_setup, waits.token_wait, waits.market_wait]
-            .into_iter().map(Option::unwrap).sum::<Duration>());
-        let line = IntentTiming { waits, queue: Some(market_acquired.duration_since(guards_started)),
-            ..Default::default() }.line(900_201, Duration::ZERO, Some(tick_wait));
-        for field in ["ingest_apply=11", "plan_wait=13", "plan=17", "ready_wait=19",
-            "dispatch_setup=23", "token_wait=29", "market_wait=31", "queue=60", "tick_wait=132"] {
+        assert_eq!(
+            tick_wait,
+            [
+                waits.plan_wait,
+                waits.plan,
+                waits.ready_wait,
+                waits.dispatch_setup,
+                waits.token_wait,
+                waits.market_wait
+            ]
+            .into_iter()
+            .map(Option::unwrap)
+            .sum::<Duration>()
+        );
+        let line = IntentTiming {
+            waits,
+            queue: Some(market_acquired.duration_since(guards_started)),
+            ..Default::default()
+        }
+        .line(900_201, Duration::ZERO, Some(tick_wait));
+        for field in [
+            "ingest_apply=11",
+            "plan_wait=13",
+            "plan=17",
+            "ready_wait=19",
+            "dispatch_setup=23",
+            "token_wait=29",
+            "market_wait=31",
+            "queue=60",
+            "tick_wait=132",
+        ] {
             assert!(line.contains(field), "{field}: {line}");
         }
         let other_account = ExecutionWaits::measured(Some(&event), 900_202, Some(dispatch));
@@ -474,81 +569,150 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn dispatch_measurements_are_task_local_and_expire_with_the_operation() {
         let now = Instant::now();
-        let first = DispatchMarks { dispatched: now, guards_started: now,
-            token_acquired: now + Duration::from_millis(7), market_acquired: now + Duration::from_millis(9) };
-        let second = DispatchMarks { token_acquired: now + Duration::from_millis(70),
-            market_acquired: now + Duration::from_millis(90), ..first };
+        let first = DispatchMarks {
+            dispatched: now,
+            guards_started: now,
+            token_acquired: now + Duration::from_millis(7),
+            market_acquired: now + Duration::from_millis(9),
+        };
+        let second = DispatchMarks {
+            token_acquired: now + Duration::from_millis(70),
+            market_acquired: now + Duration::from_millis(90),
+            ..first
+        };
         let (one, two) = tokio::join!(
-            with_dispatch(first, async { tokio::task::yield_now().await; DISPATCH.with(|d| *d) }),
-            with_dispatch(second, async { tokio::task::yield_now().await; DISPATCH.with(|d| *d) }),
+            with_dispatch(first, async {
+                tokio::task::yield_now().await;
+                DISPATCH.with(|d| *d)
+            }),
+            with_dispatch(second, async {
+                tokio::task::yield_now().await;
+                DISPATCH.with(|d| *d)
+            }),
         );
-        assert_eq!(ExecutionWaits::measured(None, 1, Some(one)).token_wait, Some(Duration::from_millis(7)));
-        assert_eq!(ExecutionWaits::measured(None, 1, Some(two)).token_wait, Some(Duration::from_millis(70)));
-        assert!(DISPATCH.try_with(|d| *d).is_err(), "a later recovery cannot inherit old guards");
-        assert!(ExecutionWaits::measured(None, 1, Some(one)).ready_wait.is_none());
+        assert_eq!(
+            ExecutionWaits::measured(None, 1, Some(one)).token_wait,
+            Some(Duration::from_millis(7))
+        );
+        assert_eq!(
+            ExecutionWaits::measured(None, 1, Some(two)).token_wait,
+            Some(Duration::from_millis(70))
+        );
+        assert!(
+            DISPATCH.try_with(|d| *d).is_err(),
+            "a later recovery cannot inherit old guards"
+        );
+        assert!(ExecutionWaits::measured(None, 1, Some(one))
+            .ready_wait
+            .is_none());
     }
 
     #[tokio::test]
     async fn retry_does_not_label_prior_execution_as_initial_ready_wait() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
-            .connect("sqlite::memory:").await.unwrap();
-        sqlx::raw_sql("CREATE TABLE leader_events(id INTEGER, canonical_event_key TEXT);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE leader_events(id INTEGER, canonical_event_key TEXT);
             CREATE TABLE copy_intents(id INTEGER, event_id INTEGER, account_id INTEGER);
             INSERT INTO leader_events VALUES(1, 'synthetic-first-dispatch');
-            INSERT INTO copy_intents VALUES(1, 1, 900301);").execute(&pool).await.unwrap();
+            INSERT INTO copy_intents VALUES(1, 1, 900301);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let key = "synthetic-first-dispatch";
         observe_ingested(key, Instant::now());
         observe_planned(key, 900_301, Instant::now());
         let now = Instant::now();
-        let dispatch = DispatchMarks { dispatched: now, guards_started: now,
-            token_acquired: now, market_acquired: now };
-        let value = with_dispatch(dispatch, instrument(&pool, 1, async {
-            mark_buy(); 17
-        })).await;
+        let dispatch = DispatchMarks {
+            dispatched: now,
+            guards_started: now,
+            token_acquired: now,
+            market_acquired: now,
+        };
+        let value = with_dispatch(
+            dispatch,
+            instrument(&pool, 1, async {
+                mark_buy();
+                17
+            }),
+        )
+        .await;
         assert_eq!(value, 17, "diagnostics preserve execution outcomes");
-        let event = OBSERVED.get().unwrap().lock().unwrap().get(key).unwrap().clone();
-        assert!(!event.plans.contains_key(&900_301),
-            "initial plan/ready timestamps must be consumed after the first measured execution");
+        let event = OBSERVED
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .get(key)
+            .unwrap()
+            .clone();
+        assert!(
+            !event.plans.contains_key(&900_301),
+            "initial plan/ready timestamps must be consumed after the first measured execution"
+        );
         let retry = ExecutionWaits::measured(Some(&event), 900_301, Some(dispatch));
-        assert!(retry.ready_wait.is_none(), "a recovery/retry must not count earlier execution as queueing");
-        assert!(retry.token_wait.is_some(), "current dispatch guards are still measurable");
+        assert!(
+            retry.ready_wait.is_none(),
+            "a recovery/retry must not count earlier execution as queueing"
+        );
+        assert!(
+            retry.token_wait.is_some(),
+            "current dispatch guards are still measurable"
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn each_submit_attempt_is_timed_separately() {
-        CURRENT.scope(RefCell::new(IntentTiming::default()), async {
-            for expected in [200u64, 500] {
-                submit_started();
-                let guard = span(Stage::Submit);
-                tokio::time::sleep(Duration::from_millis(expected)).await;
-                drop(guard);
-            }
-            CURRENT.with(|cell| {
-                let timing = cell.borrow();
-                assert_eq!(timing.submit_attempts.len(), 2);
-                let line = timing.line(3, Duration::ZERO, None);
-                assert!(line.contains("submit_attempts=2"), "{line}");
-                assert!(line.contains("submit_rtt_first=200"), "{line}");
-                assert!(line.contains("submit_rtt_total=700"), "{line}");
-            });
-        })
-        .await;
+        CURRENT
+            .scope(RefCell::new(IntentTiming::default()), async {
+                for expected in [200u64, 500] {
+                    submit_started();
+                    let guard = span(Stage::Submit);
+                    tokio::time::sleep(Duration::from_millis(expected)).await;
+                    drop(guard);
+                }
+                CURRENT.with(|cell| {
+                    let timing = cell.borrow();
+                    assert_eq!(timing.submit_attempts.len(), 2);
+                    let line = timing.line(3, Duration::ZERO, None);
+                    assert!(line.contains("submit_attempts=2"), "{line}");
+                    assert!(line.contains("submit_rtt_first=200"), "{line}");
+                    assert!(line.contains("submit_rtt_total=700"), "{line}");
+                });
+            })
+            .await;
     }
     #[tokio::test(start_paused = true)]
     async fn overlapping_preparation_stages_remain_separate() {
-        CURRENT.scope(RefCell::new(IntentTiming::default()), async {
-            let (one, two) = tokio::join!(
-                async { let _span = span(Stage::Sizing); tokio::time::sleep(Duration::from_millis(10)).await; 7 },
-                async { let _span = span(Stage::MetadataWarm); tokio::time::sleep(Duration::from_millis(30)).await; 11 },
-            );
-            assert_eq!((one, two), (7, 11));
-            CURRENT.with(|cell| {
-                let timing = cell.borrow();
-                assert_eq!(timing.stages["sizing"], (Duration::from_millis(10), 1));
-                assert_eq!(timing.stages["metadata_warm"], (Duration::from_millis(30), 1));
-                assert!(timing.submit_attempts.is_empty());
-            });
-        }).await;
+        CURRENT
+            .scope(RefCell::new(IntentTiming::default()), async {
+                let (one, two) = tokio::join!(
+                    async {
+                        let _span = span(Stage::Sizing);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        7
+                    },
+                    async {
+                        let _span = span(Stage::MetadataWarm);
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        11
+                    },
+                );
+                assert_eq!((one, two), (7, 11));
+                CURRENT.with(|cell| {
+                    let timing = cell.borrow();
+                    assert_eq!(timing.stages["sizing"], (Duration::from_millis(10), 1));
+                    assert_eq!(
+                        timing.stages["metadata_warm"],
+                        (Duration::from_millis(30), 1)
+                    );
+                    assert!(timing.submit_attempts.is_empty());
+                });
+            })
+            .await;
     }
-
 }

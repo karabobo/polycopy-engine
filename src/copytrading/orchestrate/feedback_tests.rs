@@ -678,25 +678,38 @@ async fn late_fak_report_after_newer_gtd_keeps_the_gtd_in_normal_reconciliation(
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    assert_eq!(case_attempt, fak.id, "the contradiction stays visible on the old FAK");
+    assert_eq!(
+        case_attempt, fak.id,
+        "the contradiction stays visible on the old FAK"
+    );
     let intent_status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id=?")
         .bind(id)
         .fetch_one(&db.pool)
         .await
         .unwrap();
-    assert_eq!(intent_status, "in_progress", "the intent must not be stranded");
-    let statuses: Vec<String> =
-        sqlx::query_scalar("SELECT status FROM order_attempts WHERE intent_id=? ORDER BY attempt_number")
-            .bind(id)
-            .fetch_all(&db.pool)
-            .await
-            .unwrap();
-    assert_eq!(statuses, vec!["finalized".to_owned(), "accepted".to_owned()]);
+    assert_eq!(
+        intent_status, "in_progress",
+        "the intent must not be stranded"
+    );
+    let statuses: Vec<String> = sqlx::query_scalar(
+        "SELECT status FROM order_attempts WHERE intent_id=? ORDER BY attempt_number",
+    )
+    .bind(id)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        statuses,
+        vec!["finalized".to_owned(), "accepted".to_owned()]
+    );
     // The GTD is still served by the regular poll and by WS repair.
     let fetched = fetch_accepted_gtd_status(&db, &venue, id).await.unwrap();
     assert_eq!(fetched.map(|f| f.attempt_id), Some(gtd_attempt));
     let (polls, _) = list_runnable_intents_by_phase(&db, 1).await.unwrap();
-    assert!(polls.contains(&id), "the accepted GTD stays in the poll set");
+    assert!(
+        polls.contains(&id),
+        "the accepted GTD stays in the poll set"
+    );
     assert!(
         !token_has_open_reconciliation_lock(&db, id).await.unwrap(),
         "a case on the intent itself does not block its own GTD poll"
@@ -809,7 +822,6 @@ async fn user_feedback_before_http_ack_is_durable_but_does_not_double_settle() {
     assert_eq!(venue.venue.submit_count.load(Ordering::SeqCst), 1);
 }
 
-
 struct RecoveredSellHistory;
 #[async_trait]
 impl StrictTradeHistoryReader for RecoveredSellHistory {
@@ -910,12 +922,24 @@ async fn pr43_recovered_sell_without_confirmed_receipt_keeps_inventory_and_reser
     for missing in [
         Ok(None),
         Err("synthetic query failure".to_owned()),
-        Ok(Some(OrderReceipt::new(
-            Decimal::from(5), Decimal::from(5), Decimal::ZERO, Decimal::ZERO,
-        ).unwrap())),
-        Ok(Some(OrderReceipt::new(
-            Decimal::from(5), Decimal::from(5), Decimal::ONE, Decimal::ZERO,
-        ).unwrap())),
+        Ok(Some(
+            OrderReceipt::new(
+                Decimal::from(5),
+                Decimal::from(5),
+                Decimal::ZERO,
+                Decimal::ZERO,
+            )
+            .unwrap(),
+        )),
+        Ok(Some(
+            OrderReceipt::new(
+                Decimal::from(5),
+                Decimal::from(5),
+                Decimal::ONE,
+                Decimal::ZERO,
+            )
+            .unwrap(),
+        )),
     ] {
         let db = TestDb::new().await;
         seed_account_and_schedule(&db).await;
@@ -987,9 +1011,13 @@ async fn pr43_conflicting_fak_receipt_has_a_finite_settlement_wait() {
         .unwrap();
         let a = load_latest_attempt(&db, id).await.unwrap().unwrap();
         if websocket {
-            feed::enqueue(&db, 1, &[stream_event(&db, id, TradeState::Confirmed).await])
-                .await
-                .unwrap();
+            feed::enqueue(
+                &db,
+                1,
+                &[stream_event(&db, id, TradeState::Confirmed).await],
+            )
+            .await
+            .unwrap();
         } else {
             use crate::copytrading::feedback::{self, ExecutionState, Feedback};
             let mut tx = db.pool.begin().await.unwrap();
@@ -1009,8 +1037,9 @@ async fn pr43_conflicting_fak_receipt_has_a_finite_settlement_wait() {
             .unwrap();
             tx.commit().await.unwrap();
         }
-        let zero = OrderReceipt::from_fak_buy_shares(Decimal::from(5), Decimal::from(5), Decimal::ZERO)
-            .unwrap();
+        let zero =
+            OrderReceipt::from_fak_buy_shares(Decimal::from(5), Decimal::from(5), Decimal::ZERO)
+                .unwrap();
         let fetched = || delayed_fak::FakFetch {
             intent_id: id,
             attempt_id: a.id,
@@ -1398,7 +1427,11 @@ async fn operator_closes_an_isolated_zero_fak_only_from_empty_exact_order_histor
     .await
     .unwrap();
     assert_eq!((dry.filled_qty, dry.outcome), (Decimal::ZERO, None));
-    assert_eq!(attempt_status(&db, id).await, "accepted", "a dry run writes nothing");
+    assert_eq!(
+        attempt_status(&db, id).await,
+        "accepted",
+        "a dry run writes nothing"
+    );
     let done = delayed_fak::resolve_isolated_fak(
         &db,
         &UnfilteredHistory(Vec::new()),
@@ -1417,22 +1450,21 @@ async fn operator_closes_an_isolated_zero_fak_only_from_empty_exact_order_histor
             .fetch_one(&db.pool)
             .await
             .unwrap();
-    assert_eq!(status,"in_progress");
-    assert!(reserved.parse::<Decimal>().unwrap()>Decimal::ZERO);
-    assert!(continuation::scheduled(&db,id).await.unwrap());
+    assert_eq!(status, "in_progress");
+    assert!(reserved.parse::<Decimal>().unwrap() > Decimal::ZERO);
+    assert!(continuation::scheduled(&db, id).await.unwrap());
     let open: i64 =
         sqlx::query_scalar("SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL")
             .fetch_one(&db.pool)
             .await
             .unwrap();
     assert_eq!(open, 0);
-    let resolution: String = sqlx::query_scalar(
-        "SELECT resolution FROM reconciliation_cases WHERE order_attempt_id=?",
-    )
-    .bind(attempt)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
+    let resolution: String =
+        sqlx::query_scalar("SELECT resolution FROM reconciliation_cases WHERE order_attempt_id=?")
+            .bind(attempt)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert!(resolution.starts_with("operator: authenticated trade history"));
 }
 
@@ -1460,7 +1492,9 @@ async fn operator_closes_an_isolated_filled_fak_only_when_history_equals_ws_memb
     }
     let done = delayed_fak::resolve_isolated_fak(
         &db,
-        &UnfilteredHistory(vec![exact_taker_trade(&db, attempt, Decimal::from(2)).await]),
+        &UnfilteredHistory(vec![
+            exact_taker_trade(&db, attempt, Decimal::from(2)).await,
+        ]),
         1,
         attempt,
         Utc::now(),
@@ -1628,12 +1662,9 @@ async fn terminal_recheck_conflict_waits_for_intent_ownership_and_retries_withou
     use crate::copytrading::user_feedback as feed;
     let (db, id, fak_attempt, _) = superseded_fak_with_live_gtd_fixture().await;
     let registry = std::sync::Arc::new(crate::copytrading::registry::ExecutionRegistry::new());
-    let conflict = OrderReceipt::from_fak_buy_shares(
-        Decimal::from(5),
-        Decimal::from(5),
-        Decimal::from(2),
-    )
-    .unwrap();
+    let conflict =
+        OrderReceipt::from_fak_buy_shares(Decimal::from(5), Decimal::from(5), Decimal::from(2))
+            .unwrap();
     let venue = GatedEnvelopeVenue::new(Some(conflict));
     let repair = feed::repair_one(&db, 1, &registry, &venue);
     tokio::pin!(repair);
@@ -1659,13 +1690,19 @@ async fn terminal_recheck_conflict_waits_for_intent_ownership_and_retries_withou
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    assert!(pending, "deferred conflict must keep recheck generation pending");
+    assert!(
+        pending,
+        "deferred conflict must keep recheck generation pending"
+    );
     let cases: i64 =
         sqlx::query_scalar("SELECT count(*) FROM reconciliation_cases WHERE resolved_at IS NULL")
             .fetch_one(&db.pool)
             .await
             .unwrap();
-    assert_eq!(cases, 0, "must not write reconciliation case without IntentOwner");
+    assert_eq!(
+        cases, 0,
+        "must not write reconciliation case without IntentOwner"
+    );
 
     // Once the live owner finishes, the retry records the superseded-attempt case.
     drop(live_owner);
