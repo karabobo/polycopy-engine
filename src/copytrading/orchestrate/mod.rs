@@ -27,6 +27,7 @@ pub use fallback::*;
 use submit::*;
 pub(crate) use settle::*;
 
+use crate::copytrading::gate::submission_admitted;
 use crate::copytrading::book_observation::{observe_book, BookObservation};
 use chrono::{DateTime, Utc};
 use std::{collections::HashSet, future::Future, pin::Pin, sync::Arc};
@@ -185,7 +186,7 @@ pub struct StandardSubmitAttemptMarker {
 
 impl SubmitAttemptMarker for StandardSubmitAttemptMarker {
     fn allows_repricing(&self) -> bool {
-        self.gate.as_ref().is_none_or(|gate| gate.admission_is_open())
+        submission_admitted(self.gate.as_deref())
     }
 
     fn mark_submitting<'a>(
@@ -196,7 +197,7 @@ impl SubmitAttemptMarker for StandardSubmitAttemptMarker {
         now: DateTime<Utc>,
     ) -> Pin<Box<dyn Future<Output = Result<(), OrchestrateError>> + Send + 'a>> {
         Box::pin(async move {
-            if self.gate.as_ref().is_some_and(|gate| !gate.admission_is_open()) {
+            if !submission_admitted(self.gate.as_deref()) {
                 return Err(OrchestrateError::Persistent(
                     crate::copytrading::persistent::PersistentError::AdmissionClosed,
                 ));

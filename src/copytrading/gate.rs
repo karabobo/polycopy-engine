@@ -43,6 +43,11 @@ impl Default for SupervisorGate {
     }
 }
 
+/// Marker callers without a supervisor drive admission themselves.
+pub(crate) fn submission_admitted(gate: Option<&SupervisorGate>) -> bool {
+    gate.is_none_or(SupervisorGate::admission_is_open)
+}
+
 impl SupervisorGate {
     pub fn new() -> Self {
         Self {

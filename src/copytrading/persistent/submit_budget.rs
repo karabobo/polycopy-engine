@@ -1,4 +1,5 @@
 use super::*;
+use crate::copytrading::gate::submission_admitted;
 
 /// A submit marker that also honours the shared admission gate.
 ///
@@ -7,68 +8,22 @@ use super::*;
 /// waiting on a token lock, a same-market lock or a collateral read has been
 /// past the runner's decision point for an unbounded time; the only place that
 /// still knows whether it may cross the boundary is here.
-pub struct PersistentSubmitMarker<'a> {
-    pub config: &'a PersistentRuntimeConfig,
-    /// `None` only where there is no supervisor to report to (unit tests and
-    /// operator tools that drive one deterministic submission).
+pub struct BudgetedSubmitMarker<C> {
+    pub config: C,
+    /// Absent for deterministic callers without a supervisor.
     pub gate: Option<Arc<SupervisorGate>>,
 }
 
-/// Owned form of [`PersistentSubmitMarker`].
-///
-/// A lane task outlives the stack frame that started it, so the production
-/// runner cannot borrow the runtime config out of `main`. Holding the same
-/// validated values keeps the submit gate identical -- this is a lifetime
-/// change only, never a second configuration source.
-pub struct OwnedPersistentSubmitMarker {
-    pub config: PersistentRuntimeConfig,
-    pub gate: Option<Arc<SupervisorGate>>,
-}
+/// Borrowed config for callers that drive a submission in their own scope.
+pub type PersistentSubmitMarker<'a> = BudgetedSubmitMarker<&'a PersistentRuntimeConfig>;
 
-/// Refuses a submission whose supervisor has closed admission.
-///
-/// This is deliberately not an error the runner treats as a fault: nothing
-/// crossed the network boundary and no budget reservation was taken, so the
-/// attempt closes out and the intent stays runnable for the next cycle.
-pub(super) fn admission_is_closed(gate: Option<&Arc<SupervisorGate>>) -> bool {
-    gate.is_some_and(|gate| !gate.admission_is_open())
-}
+/// The runner owns its config so a lane can outlive its spawning stack frame.
+pub type OwnedPersistentSubmitMarker = BudgetedSubmitMarker<PersistentRuntimeConfig>;
 
-impl SubmitAttemptMarker for OwnedPersistentSubmitMarker {
-    fn allows_repricing(&self) -> bool { !admission_is_closed(self.gate.as_ref()) }
-
-    fn mark_submitting<'a>(
-        &'a self,
-        pool: &'a SqlitePool,
-        intent_id: i64,
-        attempt_id: i64,
-        now: DateTime<Utc>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(), OrchestrateError>> + Send + 'a>,
-    > {
-        Box::pin(async move {
-            if admission_is_closed(self.gate.as_ref()) {
-                return Err(OrchestrateError::Persistent(PersistentError::AdmissionClosed));
-            }
-            reserve_budget_and_mark_submitting(pool, &self.config, intent_id, attempt_id, now)
-                .await
-                .map_err(|error| match error {
-                    PersistentError::BudgetExceeded { requested, .. }
-                        if requested > self.config.max_order_notional =>
-                    {
-                        OrchestrateError::Persistent(PersistentError::OrderNotionalExceeded {
-                            requested,
-                            cap: self.config.max_order_notional,
-                        })
-                    }
-                    error => OrchestrateError::Persistent(error),
-                })
-        })
+impl<C: std::borrow::Borrow<PersistentRuntimeConfig> + Sync> SubmitAttemptMarker for BudgetedSubmitMarker<C> {
+    fn allows_repricing(&self) -> bool {
+        submission_admitted(self.gate.as_deref())
     }
-}
-
-impl SubmitAttemptMarker for PersistentSubmitMarker<'_> {
-    fn allows_repricing(&self) -> bool { !admission_is_closed(self.gate.as_ref()) }
 
     fn mark_submitting<'a>(
         &'a self,
@@ -80,18 +35,19 @@ impl SubmitAttemptMarker for PersistentSubmitMarker<'_> {
         Box<dyn std::future::Future<Output = Result<(), OrchestrateError>> + Send + 'a>,
     > {
         Box::pin(async move {
-            if admission_is_closed(self.gate.as_ref()) {
+            if !submission_admitted(self.gate.as_deref()) {
                 return Err(OrchestrateError::Persistent(PersistentError::AdmissionClosed));
             }
-            reserve_budget_and_mark_submitting(pool, self.config, intent_id, attempt_id, now)
+            let config = self.config.borrow();
+            reserve_budget_and_mark_submitting(pool, config, intent_id, attempt_id, now)
                 .await
                 .map_err(|error| match error {
                     PersistentError::BudgetExceeded { requested, .. }
-                        if requested > self.config.max_order_notional =>
+                        if requested > config.max_order_notional =>
                     {
                         OrchestrateError::Persistent(PersistentError::OrderNotionalExceeded {
                             requested,
-                            cap: self.config.max_order_notional,
+                            cap: config.max_order_notional,
                         })
                     }
                     error => OrchestrateError::Persistent(error),
