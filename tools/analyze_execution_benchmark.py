@@ -5,7 +5,7 @@ import json
 import math
 import re
 from collections import defaultdict
-from analyze_execution_pair import PAIR, analyze
+from analyze_execution_pair import PAIR, analyze_scopes
 
 
 def distribution(values):
@@ -48,7 +48,7 @@ def summarize(begin, end, lines):
         fields = dict(PAIR.findall(line))
         if not match or 'scope' not in fields:
             continue
-        scopes[fields['scope']].append(line)
+        scopes[fields['scope']].append(fields)
         intents[int(match[1])].add(fields['scope'])
         if fields.get('stage') in ('bench_network', 'bench_metadata', 'execution_commit', 'settlement_commit'):
             if 'elapsed_us' in fields:
@@ -59,8 +59,8 @@ def summarize(begin, end, lines):
     def sending_scope(intent):
         candidates = []
         for scope in intents[intent]:
-            sends = [int(dict(PAIR.findall(line))['monotonic_ns']) for line in scopes[scope]
-                     if 'stage=http_transport_start ' in line]
+            sends = [int(record['monotonic_ns']) for record in scopes[scope]
+                     if record.get('stage') == 'http_transport_start']
             if sends:
                 candidates.append((min(sends), scope))
         return min(candidates)[1] if candidates else None
@@ -70,7 +70,7 @@ def summarize(begin, end, lines):
     burst_sends = []
     for intent in range(1, config['count']+1):
         scope = sending_scope(intent)
-        records = [dict(PAIR.findall(line)) for line in scopes[scope]] if scope else []
+        records = scopes[scope] if scope else []
         for stage, target in [('execution_start',queues),('http_transport_start',burst_sends)]:
             points = [int(r['monotonic_ns']) for r in records if r['stage']==stage and burst and r.get('process_epoch_ns')==burst.get('process_epoch_ns')]
             target.append((min(points)-int(burst['monotonic_ns']))/1e6 if points else None)
@@ -81,20 +81,20 @@ def summarize(begin, end, lines):
         if a is None or b is None:
             item.update(status='unavailable', reason='one or both signals did not submit')
         else:
-            measured = analyze(scopes[a]+scopes[b], a, b)
+            measured = analyze_scopes(scopes[a], scopes[b])
             item.update(measured)
             item.pop('eligibility', None)
             item['boundary'] = 'synthetic venue invocation'
-            network = [int(dict(PAIR.findall(line))['elapsed_us'])/1000 for line in scopes[a]
-                       if 'stage=bench_network ' in line]
+            network = [int(record['elapsed_us'])/1000 for record in scopes[a]
+                       if record.get('stage') == 'bench_network']
             eligible = config['path'] == 'matched'
             if not eligible:
                 item['serial_under_300ms'] = None
             elapsed = item.get('first_start_to_second_transport_ms')
             local = None
             if eligible and item.get('path')=='serial' and elapsed is not None and network:
-                first_records=[dict(PAIR.findall(line)) for line in scopes[a]]
-                second_records=[dict(PAIR.findall(line)) for line in scopes[b]]
+                first_records = scopes[a]
+                second_records = scopes[b]
                 start=min(int(r['monotonic_ns']) for r in first_records if r['stage']=='execution_start')
                 second_send=min(int(r['monotonic_ns']) for r in second_records if r['stage']=='http_transport_start')
                 waits=first_records+[r for r in second_records if r['stage']=='bench_metadata']
@@ -110,7 +110,7 @@ def summarize(begin, end, lines):
     transitions = []
     if config['path']=='fak_gtd':
         for intent in range(1, config['count']+1):
-            records = [dict(PAIR.findall(line)) for scope in intents[intent] for line in scopes[scope]]
+            records = [record for scope in intents[intent] for record in scopes[scope]]
             starts = [int(r['monotonic_ns']) for r in records if r['stage']=='execution_start']
             sends = sorted(int(r['monotonic_ns']) for r in records if r['stage']=='http_transport_start')
             transitions.append((sends[1]-min(starts))/1e6 if len(sends)==2 and starts else None)

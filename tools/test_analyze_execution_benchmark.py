@@ -24,6 +24,17 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(case['serial_local']['max_ms'],25)
         self.assertIsNone(case['pairs'][1]['serial_under_300ms'])
 
+    def test_boundary_fields_can_end_with_the_stage(self):
+        lines = fixture()
+        reordered = []
+        for line in lines:
+            if ' execution_boundary: ' in line:
+                prefix, fields = line.split(' execution_boundary: ')
+                words = sorted(fields.split(), key=lambda word: word.startswith('stage='))
+                line = prefix + ' execution_boundary: ' + ' '.join(words)
+            reordered.append(line)
+        self.assertEqual(parse(reordered), parse(lines))
+
     def test_unknown_path_cannot_count_as_a_serial_pass(self):
         case=parse(fixture('unknown'))['cases'][0]
         self.assertEqual(case['serial_pairs'],0)
