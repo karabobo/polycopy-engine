@@ -18,6 +18,7 @@ struct PlanMarks {
     committed: Instant,
 }
 
+#[cfg(any(test, feature = "ingest"))]
 pub(crate) fn observe_ingested(key: &str, apply_started: Instant) {
     let committed = Instant::now();
     let mut observations = OBSERVED.get_or_init(Default::default)

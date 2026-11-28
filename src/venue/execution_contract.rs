@@ -59,6 +59,7 @@ pub enum ClobOrderAmount {
     SellMakerShares(Decimal),
 }
 
+#[cfg(feature = "execute")]
 impl Side {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
@@ -148,6 +149,7 @@ pub struct PreparedOrderEnvelope {
     pub signed_order_json: String,
 }
 
+#[cfg(feature = "execute")]
 impl PreparedOrderEnvelope {
     /// Build a matched-amount receipt from shares and USDC principal.
     /// Its caller decides whether the evidence qualifies for settlement.
