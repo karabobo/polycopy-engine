@@ -80,7 +80,7 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
 
 沿用现有模块、错误类型与测试组织，格式由 rustfmt 处理。金额、价格、数量沿用 `rust_decimal::Decimal` 或已有精确表示；不要引入浮点资金计算。依赖变更审查 `Cargo.toml` 与 `Cargo.lock`，常规构建和测试使用 `--locked`。
 
-持续集成目前检查 Rust 构建、测试和 Clippy 静态分析，运行通知及执行通道数量调整的 Python 测试，并检查凭证泄露、systemd 单元语法、服务凭证策略、蓝图文件及文档链接与引用；具体命令见 `@.github/workflows/ci.yml`。
+持续集成目前检查 Rust 格式、独立功能组合、库组件调用环、全功能构建、测试和 Clippy 静态分析，运行通知及执行通道数量调整的 Python 测试，并检查凭证泄露、systemd 单元语法、服务凭证策略、蓝图文件及文档链接与引用；具体命令见 `@.github/workflows/ci.yml`。
 
 ## 资金正确性约束
 
