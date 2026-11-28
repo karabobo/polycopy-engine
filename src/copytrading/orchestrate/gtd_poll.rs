@@ -217,7 +217,7 @@ pub(super) async fn poll_resting_gtd_inner(
     // Only after expiry plus settlement margin may a persistent lookup error
     // escalate to operator reconciliation.
     let ws = if observation.is_err() {
-        crate::copytrading::user_feedback::gtd_ws_terminal(pool, attempt.id, &["accepted"])
+        crate::copytrading::feedback::confirmed_members::gtd_ws_terminal(pool, attempt.id, &["accepted"])
             .await
             .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?
     } else {

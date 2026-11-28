@@ -63,7 +63,7 @@ pub(crate) async fn fetch<E: CopyExecution>(
         .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
         .map(|s| s.with_timezone(&Utc));
     // Authenticated user-channel terminal first: it needs no venue request.
-    if let Some(receipt) = super::super::user_feedback::fak_ws_terminal(pool, attempt.id)
+    if let Some(receipt) = super::super::feedback::confirmed_members::fak_ws_terminal(pool, attempt.id)
         .await
         .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?
     {
@@ -75,7 +75,7 @@ pub(crate) async fn fetch<E: CopyExecution>(
     }
     // EXEC-26: an authenticated CANCELLATION with no trade lets the complete
     // history decide a zero seconds after it, not 30 minutes after submit.
-    let zero_from = super::super::user_feedback::fak_cancellation_zero_from(pool, attempt.id)
+    let zero_from = super::super::feedback::confirmed_members::fak_cancellation_zero_from(pool, attempt.id)
         .await
         .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?;
     let observation = match submitted {
@@ -337,7 +337,7 @@ where
             None => members.push(member),
         }
     }
-    let receipt = super::super::user_feedback::fak_history_terminal(pool, attempt_id, &members)
+    let receipt = super::super::feedback::confirmed_members::fak_history_terminal(pool, attempt_id, &members)
         .await?
         .ok_or(
             "authenticated confirmed history does not match the durable WS members for this order; refusing",

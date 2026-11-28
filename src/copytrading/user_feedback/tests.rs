@@ -1,4 +1,5 @@
 use super::*;
+use crate::copytrading::feedback::confirmed_members::{fak_history_terminal, fak_ws_terminal};
 use crate::copytrading::db::open_and_migrate;
 use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT: AtomicU64 = AtomicU64::new(0);

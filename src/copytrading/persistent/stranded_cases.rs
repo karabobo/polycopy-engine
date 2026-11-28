@@ -330,7 +330,7 @@ pub async fn requeue_gtd_ws_terminal(
     account_id: i64,
     attempt_id: i64,
 ) -> Result<i64, PersistentError> {
-    if crate::copytrading::user_feedback::gtd_ws_terminal(pool, attempt_id, &["uncertain"])
+    if crate::copytrading::feedback::confirmed_members::gtd_ws_terminal(pool, attempt_id, &["uncertain"])
         .await
         .map_err(PersistentError::Database)?
         .is_none()

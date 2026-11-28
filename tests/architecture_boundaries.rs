@@ -1,14 +1,15 @@
-//! Structural guard for the existing venue -> application dependency boundary.
+//! Structural guards for ledger ownership and production module dependencies.
 use std::{fs, path::Path};
 use syn::visit::Visit;
 
 #[derive(Default)]
-struct VenueDependencies {
+struct Dependencies {
+    forbidden: &'static [&'static str],
     violations: Vec<String>,
     children: Vec<String>,
 }
 
-impl<'ast> Visit<'ast> for VenueDependencies {
+impl<'ast> Visit<'ast> for Dependencies {
     fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
         if module.attrs.iter().any(|attr| {
             attr.path().is_ident("cfg")
@@ -25,22 +26,25 @@ impl<'ast> Visit<'ast> for VenueDependencies {
     }
 
     fn visit_ident(&mut self, ident: &'ast syn::Ident) {
-        if ident == "copytrading" || ident == "sqlx" {
+        if self.forbidden.iter().any(|name| ident == name) {
             self.violations.push(ident.to_string());
         }
     }
 }
 
-fn inspect(source: &str) -> VenueDependencies {
+fn inspect(source: &str, forbidden: &'static [&'static str]) -> Dependencies {
     let parsed = syn::parse_file(source).expect("valid Rust source");
-    let mut dependencies = VenueDependencies::default();
+    let mut dependencies = Dependencies {
+        forbidden,
+        ..Default::default()
+    };
     dependencies.visit_file(&parsed);
     dependencies
 }
 
-fn inspect_modules(file: &Path, errors: &mut Vec<String>) {
+fn inspect_modules(file: &Path, forbidden: &'static [&'static str], errors: &mut Vec<String>) {
     let source = fs::read_to_string(file).unwrap();
-    let result = inspect(&source);
+    let result = inspect(&source, forbidden);
     if !result.violations.is_empty() {
         errors.push(format!("{}: {:?}", file.display(), result.violations));
     }
@@ -52,7 +56,11 @@ fn inspect_modules(file: &Path, errors: &mut Vec<String>) {
     for child in result.children {
         let flat = directory.join(format!("{child}.rs"));
         let nested = directory.join(child).join("mod.rs");
-        inspect_modules(if flat.exists() { &flat } else { &nested }, errors);
+        inspect_modules(
+            if flat.exists() { &flat } else { &nested },
+            forbidden,
+            errors,
+        );
     }
 }
 
@@ -60,12 +68,34 @@ fn inspect_modules(file: &Path, errors: &mut Vec<String>) {
 fn venue_production_modules_do_not_depend_on_application_or_database() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut errors = Vec::new();
-    inspect_modules(&root.join("src/venue/mod.rs"), &mut errors);
+    inspect_modules(
+        &root.join("src/venue/mod.rs"),
+        &["copytrading", "sqlx"],
+        &mut errors,
+    );
     assert!(
         errors.is_empty(),
         "venue boundary violations:\n{}",
         errors.join("\n")
     );
+}
+
+#[test]
+fn ledger_evidence_and_eligibility_do_not_call_workers_or_order_orchestration() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/copytrading");
+    let mut errors = Vec::new();
+    for module in [
+        "feedback.rs",
+        "attempt_eligibility.rs",
+        "book_observation.rs",
+    ] {
+        inspect_modules(
+            &root.join(module),
+            &["runner", "user_feedback", "orchestrate"],
+            &mut errors,
+        );
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 
 #[test]
@@ -78,6 +108,7 @@ fn boundary_check_detects_grouped_aliases_and_ignores_docs_and_test_modules() {
         #[cfg(test)] mod tests { use crate::copytrading::TestFixture; }
         const TEXT: &str = "copytrading sqlx";
     "#,
+        &["copytrading", "sqlx"],
     );
     assert_eq!(result.violations, ["copytrading", "sqlx"]);
 }
