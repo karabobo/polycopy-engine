@@ -8,6 +8,7 @@
 use std::process::Command;
 
 use super::checks::Level;
+use crate::copytrading::persistent;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unit {
@@ -78,12 +79,12 @@ pub fn parse_systemctl_show(text: &str) -> ServiceStatus {
 /// startup failure that systemd retries automatically (OPS-04).
 pub fn exit_code_meaning(code: i32) -> Option<&'static str> {
     match code {
-        20 => Some("已有另一个交易进程在用数据库"),
-        21 => Some("保险丝已打开,需要先处理异常再恢复"),
-        22 => Some("配置不一致或无效,见配置页的检查结果"),
-        23 => Some("有未处理完的异常单,需要先对账"),
-        24 => Some("触发了预算限制"),
-        25 => Some("启动时连不上交易所,稍后自动重试"),
+        persistent::EXIT_LOCK_COLLISION => Some("已有另一个交易进程在用数据库"),
+        persistent::EXIT_FUSE_OPEN => Some("保险丝已打开,需要先处理异常再恢复"),
+        persistent::EXIT_CONFIG => Some("配置不一致或无效,见配置页的检查结果"),
+        persistent::EXIT_UNRESOLVED_RECOVERY => Some("有未处理完的异常单,需要先对账"),
+        persistent::EXIT_BUDGET_STATE => Some("触发了预算限制"),
+        persistent::EXIT_TRANSIENT_STARTUP => Some("启动时连不上交易所,稍后自动重试"),
         _ => None,
     }
 }
