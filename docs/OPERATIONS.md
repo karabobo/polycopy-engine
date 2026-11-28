@@ -534,3 +534,29 @@ behavior; this change only handles a paused process startup.
 Release 834ae93 predates this startup fix. Release 9d39bc7 passed paused
 production warmup verification (see RELEASES); trading resume and measured
 latency improvement remain separate steps.
+
+## Read-only PnL and health audit
+
+`tools/audit_pnl_health.py` is a strictly read-only Python 3 diagnostic script
+(stdlib only, `Decimal` arithmetic, SQLite opened with `mode=ro`, no engine
+lock, no migrations, no credentials). It queries only public Polymarket read
+endpoints (`data-api.polymarket.com/v2/*` with cursor pagination and
+`clob.polymarket.com/markets/<condition_id>`). Failed market lookups stay
+explicitly marked as `unknown` rather than being priced at zero.
+
+```bash
+# 1. Full ledger PnL, price-bucket breakdown, adverse-selection and redeemable audit
+#    (reads POLYCOPY_DB_PATH from /etc/polycopy-engine/persistent-public.env by default)
+python3 tools/audit_pnl_health.py ledger
+
+# 2. Offline ledger-only check against a specific copy (zero HTTP requests)
+python3 tools/audit_pnl_health.py ledger --db /path/to/copy.sqlite --offline
+
+# 3. Time-bounded or JSON output
+python3 tools/audit_pnl_health.py ledger --since 2026-11-19T00:00:00Z --json
+
+# 4. Leader public first-BUY history backtest (fixed shares vs fixed USDC)
+python3 tools/audit_pnl_health.py leader-history --leader leader-new --thresholds 0,500,1000,2000,3000
+```
+
+Offline verification: `python3 -m unittest discover -s tools -p 'test_audit_pnl_health.py'`.
