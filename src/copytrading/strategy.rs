@@ -1,0 +1,138 @@
+//! Versioned order policies; both use the same account funding authority.
+use crate::venue::execution_contract::Side;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExecutionStrategy {
+    #[serde(rename = "post_only_gtd_v1")]
+    PostOnlyGtdV1,
+    #[serde(rename = "fak_first_v1")]
+    FakFirstV1,
+}
+impl ExecutionStrategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PostOnlyGtdV1 => "post_only_gtd_v1",
+            Self::FakFirstV1 => "fak_first_v1",
+        }
+    }
+    pub fn parse(value: &str) -> Result<Self, String> {
+        [Self::PostOnlyGtdV1, Self::FakFirstV1]
+            .into_iter()
+            .find(|strategy| strategy.as_str() == value)
+            .ok_or_else(|| "unknown execution strategy version".into())
+    }
+}
+pub fn post_only(
+    version: Option<&str>,
+    legacy_maker_only: bool,
+    side: Side,
+) -> Result<bool, String> {
+    match version {
+        Some(value) => Ok(ExecutionStrategy::parse(value)? == ExecutionStrategy::PostOnlyGtdV1),
+        None => Ok(legacy_maker_only && side == Side::Buy),
+    }
+}
+pub struct MakerPrice {
+    pub side: Side,
+    pub limit: Decimal,
+    pub opposite: Decimal,
+    pub tick: Decimal,
+    pub min: Decimal,
+    pub max: Decimal,
+}
+impl MakerPrice {
+    pub fn resolve(&self) -> Result<Decimal, String> {
+        if self.tick <= Decimal::ZERO
+            || self.tick >= Decimal::ONE
+            || self.opposite <= Decimal::ZERO
+            || self.opposite >= Decimal::ONE
+        {
+            return Err("invalid maker market tick/book".into());
+        }
+        let price = match self.side {
+            Side::Buy => {
+                (self.limit.min(self.opposite - self.tick) / self.tick).floor() * self.tick
+            }
+            Side::Sell => {
+                (self.limit.max(self.opposite + self.tick) / self.tick).ceil() * self.tick
+            }
+        };
+        if price <= Decimal::ZERO || price >= Decimal::ONE || price < self.min || price > self.max {
+            return Err("no post-only price inside policy band".into());
+        }
+        Ok(price)
+    }
+}
+
+/// Requested resting lifetime; CLOB expires GTD orders 60 seconds before the signed timestamp.
+pub(crate) fn fixed_gtd_expiration(
+    seconds: i64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<chrono::DateTime<chrono::Utc>, &'static str> {
+    // Retain the existing 20-second send margin above the exchange's 180-second floor.
+    if seconds < 140 {
+        return Err("GTD duration must be at least 140 seconds");
+    }
+    let signed_seconds = seconds.checked_add(60).ok_or("GTD duration overflow")?;
+    let duration = chrono::Duration::try_seconds(signed_seconds).ok_or("GTD duration overflow")?;
+    now.checked_add_signed(duration)
+        .ok_or("GTD expiration overflow")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn config_and_persisted_strategy_names_round_trip() {
+        for (strategy, name) in [
+            (ExecutionStrategy::PostOnlyGtdV1, "post_only_gtd_v1"),
+            (ExecutionStrategy::FakFirstV1, "fak_first_v1"),
+        ] {
+            let wire = serde_json::json!(name);
+            assert_eq!(serde_json::to_value(strategy).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<ExecutionStrategy>(wire).unwrap(),
+                strategy
+            );
+            assert_eq!(strategy.as_str(), name);
+            assert_eq!(ExecutionStrategy::parse(name), Ok(strategy));
+        }
+    }
+
+    #[test]
+    fn explicit_versions_override_legacy_policy_for_both_sides() {
+        for side in [Side::Buy, Side::Sell] {
+            assert!(post_only(Some("post_only_gtd_v1"), false, side).unwrap());
+            assert!(!post_only(Some("fak_first_v1"), true, side).unwrap());
+        }
+        assert!(post_only(None, true, Side::Buy).unwrap());
+        assert!(!post_only(None, true, Side::Sell).unwrap());
+        assert!(post_only(Some("post_only_gtd_v2"), false, Side::Buy).is_err());
+    }
+    #[test]
+    fn post_only_both_sides_respect_tick_and_policy_band() {
+        let buy = MakerPrice {
+            side: Side::Buy,
+            limit: Decimal::new(50, 2),
+            opposite: Decimal::new(49, 2),
+            tick: Decimal::new(1, 2),
+            min: Decimal::new(45, 2),
+            max: Decimal::new(55, 2),
+        };
+        assert_eq!(buy.resolve().unwrap(), Decimal::new(48, 2));
+        let sell = MakerPrice {
+            side: Side::Sell,
+            opposite: Decimal::new(52, 2),
+            ..buy
+        };
+        assert_eq!(sell.resolve().unwrap(), Decimal::new(53, 2));
+        assert!(MakerPrice {
+            opposite: Decimal::new(55, 2),
+            ..sell
+        }
+        .resolve()
+        .is_err());
+    }
+}

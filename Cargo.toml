@@ -1,0 +1,147 @@
+[package]
+name = "polycopy-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Safety-first Polymarket copy-execution engine"
+publish = false
+
+[features]
+default = []
+intl_clob = [
+    "dep:alloy",
+    "dep:async-trait",
+    "dep:futures-util",
+    "dep:polymarket_client_sdk_v2",
+    "dep:reqwest",
+    "polymarket_client_sdk_v2/clob",
+    "dep:tokio",
+]
+db = [
+    "dep:sqlx",
+    "dep:tokio",
+]
+ingest = [
+    "db",
+    "dep:arc-swap",
+    "dep:polymarket_client_sdk_v2",
+    "polymarket_client_sdk_v2/data",
+    "dep:tokio-tungstenite",
+    "dep:futures-util",
+    "dep:rustls",
+    "tokio/rt-multi-thread",
+    "tokio/time",
+    "tokio/net",
+]
+execute = [
+    "polymarket_client_sdk_v2/ws",
+    "dep:tokio-tungstenite",
+    "db",
+    "intl_clob",
+    "tokio/rt-multi-thread",
+    "tokio/time",
+]
+copy_run = [
+    "execute",
+    "ingest",
+    # copy_persistent turns SIGTERM/SIGINT into a graceful runner stop.
+    "tokio/signal",
+]
+# Chinese operator panel (`ops_panel`): service status/start/stop, journald
+# logs, and the full live configuration with consistency checks. Needs
+# `execute` only to reuse `persistent`'s runtime-config parser so its checks
+# match exactly what `copy_persistent` enforces at startup; it never imports
+# orchestrate/execute/reconcile and has no order capability.
+ops_panel = [
+    "execute",
+    "dep:ratatui",
+]
+
+# Cargo selects each binary through required-features. Library modules retain
+# their own feature gates because they can be built independently.
+[[bin]]
+name = "book_sampler"
+path = "src/bin/book_sampler.rs"
+required-features = ["execute"]
+
+[[bin]]
+name = "copy_config_apply"
+path = "src/bin/copy_config_apply.rs"
+required-features = ["execute"]
+
+[[bin]]
+name = "copy_persistent"
+path = "src/bin/copy_persistent.rs"
+required-features = ["copy_run"]
+
+[[bin]]
+name = "ingest_latency_report"
+path = "src/bin/ingest_latency_report.rs"
+required-features = ["ingest"]
+
+[[bin]]
+name = "ingest_observe"
+path = "src/bin/ingest_observe.rs"
+required-features = ["ingest"]
+
+[[bin]]
+name = "lock_probe"
+path = "src/bin/lock_probe.rs"
+
+[[bin]]
+name = "ops_panel"
+path = "src/bin/ops_panel.rs"
+required-features = ["ops_panel"]
+
+[[bin]]
+name = "funding_control"
+path = "src/bin/funding_control.rs"
+required-features = ["execute"]
+
+[[bin]]
+name = "persistent_control"
+path = "src/bin/persistent_control.rs"
+required-features = ["execute"]
+
+[dependencies]
+# Version pinned to the same requirement polymarket_client_sdk_v2 itself
+# uses, so Cargo unifies on the one already-resolved copy instead of a
+# second, possibly-incompatible one. Only `dyn-abi` and `sol-types` are
+# needed: `Eip712Domain` and `SolStruct::eip712_signing_hash` are what
+# `order_hash.rs` uses to compute an order ID offline, mirroring the exact
+# digest the SDK's own (private) `sign()` method already computes for
+# signing but never returns to the caller.
+alloy = { version = "1.6.3", default-features = false, features = ["dyn-abi", "sol-types"], optional = true }
+arc-swap = { version = "1", optional = true }
+async-trait = { version = "0.1", optional = true }
+# Needed by both intl_clob (timestamps) and ingest (normalize.rs's
+# occurred_at formatting), so not optional.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+fs2 = "0.4.3"
+futures-util = { version = "0.3", default-features = false, optional = true }
+# Fixed official 0.7.0 source (commit 222143d).  The local patch only makes
+# optional trade-fee metadata resilient to the venue's documented-in-practice
+# empty-string response; execution-critical fields remain strict.
+polymarket_client_sdk_v2 = { path = "vendor/polymarket_client_sdk_v2_source", default-features = false, optional = true }
+# "crossterm" is the terminal backend; ratatui re-exports the crate as
+# `ratatui::crossterm` so this project does not also declare crossterm
+# itself as a separate top-level dependency.
+ratatui = { version = "0.30", default-features = false, features = ["std", "crossterm"], optional = true }
+rust_decimal = { version = "1", default-features = false, features = ["std"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] , optional = true }
+# Only needed to call CryptoProvider::install_default() once at startup:
+# rustls 0.23+ no longer picks a default crypto backend on its own, and
+# without this every TLS connect (including tokio-tungstenite's) blocks/panics.
+# Version and backend (aws-lc-rs) pinned to match what tokio-tungstenite
+# already resolves transitively, so this doesn't pull in a second backend.
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "logging", "std", "tls12"], optional = true }
+# Used across venue, storage and configuration code regardless of which
+# feature is enabled, so they are not optional.
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sqlx = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio", "macros", "migrate"], optional = true }
+tokio = { version = "1", default-features = false, features = ["macros", "rt"], optional = true }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"], optional = true }
+
+[dev-dependencies]
+syn = { version = "2", features = ["full", "visit"] }
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "rt-multi-thread", "test-util"] }
