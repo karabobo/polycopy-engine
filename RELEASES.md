@@ -19,6 +19,38 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 结案 case 3、case 4：intent 87、88 的 FAK 吃单成交 — 2026-11-29 01:37 CST
+
+- 背景：2026-11-28 02:12 UTC，leader 1 同一代币上的 intent 87（attempt 66）和 intent 88（attempt 67）各下了一笔 FAK 买单，均以吃单方成交，价格 0.38。几秒后引擎因 EXEC-29 熔断停机，两笔都没有收到交易所终态。
+  - 14:54:29 CST 重启后，引擎给 attempt 66 开了 case 3（`unknown_submission`），并隔离了该代币。上一条记录写的“未结事项 0”核验时间早于这个事项，不准确。
+  - attempt 67 的用户频道成员是 72.807693 份，状态未确认，此后一直没有被轮询，账本里是 0；intent 88 的 50.72 份预留也一直占着。
+- 只读诊断：`persistent_control dump-trades 66`、`dump-trades 67` 显示，两个精确订单在认证成交历史中各有 1 笔 Confirmed 吃单。
+  - 66：13.846154 份 @0.38，账本已按 5.25 USDC 入账。
+  - 67：72.807693 份 @0.38。
+  - 先在服务器临时目录的账本副本上预演 `resolve-isolated-fak`：66 通过；67 因为没有隔离事项被拒绝。预演结束后已删除副本。
+- 按用户要求先处理 66：
+  - 01:33:03 停止引擎，退出码 0，fuse 不变。
+  - 备份 `deploy/backup-db.sh pre-resolve-fak66` → `backups/polycopy-33d0-fresh-20261128T173310Z-pre-resolve-fak66.sqlite`（schema 48、0600）。
+  - `persistent_control resolve-isolated-fak 66` 预演通过后加 `--apply`：attempt 66 变为 `finalized`，intent 87 变为 `completed`，预留释放，case 3 关闭。持仓批次仍为 40.849094 份。
+  - 01:34:06 启动。引擎轮询到 attempt 67 后，按设计开 case 4 并再次隔离该代币。
+- 按用户要求再处理 67：
+  - 01:36:40 停止引擎，退出码 0。
+  - 备份 `deploy/backup-db.sh pre-resolve-fak67` → `backups/polycopy-33d0-fresh-20261128T173646Z-pre-resolve-fak67.sqlite`（schema 48、0600）。
+  - `resolve-isolated-fak 67` 预演通过后加 `--apply`：认证历史 1 笔，与用户频道成员一致。attempt 67 变为 `finalized`，执行状态 `closed`/`confirmed` 72.807693 份；intent 88 变为 `completed`，预留清零；case 4 关闭。
+  - 本金约 27.667 USDC，签名预算 27.38，差额在 EXEC-29 的按分舍入容差内。
+- 核对：该代币 leader 1 持仓批次为 113.656787 份（27.00294 + 13.846154 + 72.807693）；未结事项 0，非终态意图 0。
+- 01:37:26 启动 PID 168702：`running-allowed`，三条 WS 连接正常，现金缓存确认了 1 笔待定支出，引擎及通知 active，重启 0。两次停机合计约 2 分钟。
+- 未改动版本、配置、迁移或 SDK。
+
+## 阿里云菲律宾部署 `b8801bf`（新仓库快照，代码同旧 main `965b197`）— 2026-11-29 00:54 CST（补记）
+
+- 本次部署在执行时没有写入仓库，以下内容按 2026-11-29 01:23 CST 在服务器上的只读核对补记。
+- `current` 指向 `/opt/polycopy-engine/releases/b8801bf8c0ee68294c588ce4682aca481e77a110`，即新仓库 `endriskolas96/polycopy-engine` 的 Initial commit。它与旧仓库 main `965b197`（PR #116 architecture-governance）的差别只有一个 `.gitleaks.toml`。
+  - 相对 `8c6d727` 主要是架构治理重构，以及 rustfmt 和依赖环检查门禁；没有新增迁移。
+  - 服务器上已没有 `previous` 链接；`8c6d727` 的发布目录仍保留。
+- 备份：`backups/polycopy-33d0-fresh-20261128T165309Z-pre-b8801bf.sqlite`；配置归档在 `backups/deploy-b8801bf-config-20261128T165315Z/`。
+- 00:54:25 旧进程收到 SIGTERM 后正常排空退出。新进程 PID 165679 以暂停状态启动，启动日志打印 `copy_persistent build commit b8801bf…`；随后恢复为 `running-allowed`，重启 0，部署后没有 warn/error 日志。
+
 ## 8.220.180.39 结案 case 1：补记 intent 86 后备 GTD 的已确认成交 — 2026-11-28 14:54 CST
 
 - 按用户要求补记。attempt 65（intent 86 的后备 GTD，限价 0.32，27.01 份，2026-11-28 02:15:26 UTC 到期）在 02:12:12 UTC 以挂单方成交 3 笔（4.65 + 15 + 7.35294 份），成交后 3 秒引擎因 EXEC-29 熔断停机，用户频道只收到成员的 matched/mined 状态、没有 confirmed；到期后无交易所终态，部署 `8c6d727` 后引擎开 `unknown_submission`（case 1）并隔离该代币。认证成交历史中三笔均为 Confirmed。
