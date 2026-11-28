@@ -12,6 +12,8 @@ SDK 新增只返回下单响应的入口，避免在 POST 已返回后同步补�
 
 ## 数据与事务
 
+修改结算规则时，事务内的数量与成员核对归 `src/copytrading/feedback/evidence.rs`，确认成员的本金还原、舍入和终态判定归 `src/copytrading/feedback/confirmed_members.rs`。实时回报 worker 与 GTD/FAK 轮询使用同一组证据规则。续单截止与提交前证据复核归 `src/copytrading/attempt_eligibility.rs`。[事务所有权决策](adr/0004-ledger-transaction-ownership.md#decision)
+
 迁移 0042 新增两个表：
 
 - `order_execution_state`：每次订单尝试的执行状态、结算状态、已匹配与已确认数量。

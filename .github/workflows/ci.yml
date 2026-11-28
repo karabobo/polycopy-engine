@@ -59,6 +59,22 @@ jobs:
       - name: Clippy (deny warnings)
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
 
+  module_dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # This report reads a compiler diagnostic format. Pin only this job.
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: 1.99.1
+      - name: Check first-party library dependency cycles
+        shell: bash
+        run: |
+          set -o pipefail
+          RUSTC_BOOTSTRAP=polycopy_engine cargo rustc --locked --all-features --lib -- -Zunpretty=thir-flat |
+            python3 tools/module_dependencies.py --check > "$RUNNER_TEMP/module-dependencies.dot"
+
   security_and_unit_policy:
     runs-on: ubuntu-latest
     timeout-minutes: 30

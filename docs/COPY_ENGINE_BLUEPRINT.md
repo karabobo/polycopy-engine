@@ -67,23 +67,53 @@ application, reservations and final state commit or roll back together. See
 | Operator presentation | `ops/` maps engine state into labels and service actions, `control_tower` builds ledger views | Terminal panel and notification worker have distinct output contracts |
 | Timing evidence | Engine emits process-scoped boundary records; offline tools select comparable scopes | Pair and benchmark reports; sampler writes a separate observation store |
 
-The following queue records decisions against concrete callers. Keep historical
-migrations and externally visible CLI, report and Rust API names stable.
+#### Dependency graph and review decisions
 
-* Centralize main-ledger pool settings in `db`. Emergency fuse commands open an
-  existing file without migrating it or changing journal mode. The sampler's
-  independent output database has its own durability contract.
-* Parse execution boundary fields once per benchmark record and use the same
-  pair calculation for live observations and synthetic waits. Journal stage
-  summaries retain their own numeric conversion and redaction policy.
-* Check supported standalone Cargo features against their actual targets.
-  All-features builds mask references to disabled modules.
-* Preserve the venue-neutral public re-exports until their compatibility contract
-  changes. Keep policy-specific decimal validation and RPC evidence checks with
-  their callers where acceptance rules or error semantics differ.
-* A split of the receipt transaction across crates would change ownership of
-  atomic writes. Defer that decision pending a demonstrated benefit and a
-  replay/fault-injection design that preserves single-transaction settlement.
+The [library graph](module-dependencies.dot) places an edge from the component
+that uses a function item to the component that defines it. It groups children
+under their first application or venue module. The `lib` node includes the
+build revision constant. The all-features macOS snapshot contains 54 nodes and
+137 edges. Function items include constructors and callbacks. SQL relationships,
+type-only imports, re-exports and dynamic dispatch require the runtime and state
+maps above. The graph covers the library; the process entry points are mapped
+below.
+
+The separate CI job checks for cycles on Linux. Its compiler is pinned because
+THIR is a diagnostic format. Regular builds and tests continue to use stable Rust.
+To reproduce with Rust 1.99.1, run the following from the repository root in
+a shell with pipeline failure propagation enabled.
+
+```sh
+set -o pipefail
+RUSTC_BOOTSTRAP=polycopy_engine cargo rustc --locked --all-features --lib -- -Zunpretty=thir-flat |
+  python3 tools/module_dependencies.py --check > module-dependencies.dot
+```
+
+| Change location | Decision and contract |
+|---|---|
+| `feedback/evidence.rs`, `feedback/confirmed_members.rs` | Validate durable execution facts, member identity, quantity floors and rounding here. The WS worker and order orchestrator both consume those reads. Only their accounting transactions can update lots. |
+| `attempt_eligibility.rs` | Sizing, budgeting and submission recheck the same deadline, zero-fill evidence and cancellation watermark through the caller's SQLite connection. Orchestration still owns network and lifecycle actions. |
+| `venue/execution_contract.rs` | The envelope maps shares and principal to a receipt. The CLOB response adapter alone translates its maker/taker units. Historical budget BUY and exact-share BUY retain distinct units. |
+| `book_observation.rs` | Maker and FAK retry callers share the first lowest ask, including ties and invalid size. The sampler owns its independent output database. |
+| `db.rs`, `persistent/cash_startup.rs` | Ledger connections share pool settings. Fuse controls preserve existing journal mode and schema. Process startup owns coordination of the fuse with the opt-in cash worker. |
+| `strategy.rs`, `plan::PolicySnapshot` | The versioned direct-maker predicate is shared by sizing and replacement. Panel labels read the same versions. An absent strategy retains the historical BUY-only rule. |
+| `venue/funding_evidence/` | Audit, cutover and adoptable proof share chain and hash-pinning checks. Each retains its own authority to release obligations or establish a baseline. |
+| `Cargo.toml`, CI | Required features own binary availability. CI builds each supported feature alone, runs offline execution report regressions and checks library component cycles. |
+| `tools/analyze_execution_pair.py` | Pair and benchmark reports share scope arithmetic on parsed records. The journal stage summary retains its numeric conversion and redaction contract. |
+
+#### Optimization queue
+
+* Preserve Rust API re-exports and the cache startup alias while callers can
+  use those paths. Database migrations, signed envelope versions, CLI and
+  report schemas retain their existing compatibility guarantees.
+* A crate split for execution, budgeting or settlement needs a decision about
+  shared transaction ownership and the public Rust surface. Defer it pending
+  a concrete independent build or release requirement. Existing behavioral
+  tests and ADR 0004 establish the contract for evaluating such a proposal.
+* Changes to funding authority, replacement evidence or retry decisions require
+  domain-specific evidence and operator policy. Their existing ADRs govern
+  those decisions. Similar names or SQL shapes alone do not justify merging
+  implementations.
 
 ### Archyl source mapping and interpretation
 
