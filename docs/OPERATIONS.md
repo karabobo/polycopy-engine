@@ -557,6 +557,18 @@ python3 tools/audit_pnl_health.py ledger --since 2026-11-19T00:00:00Z --json
 
 # 4. Leader public first-BUY history backtest (fixed shares vs fixed USDC)
 python3 tools/audit_pnl_health.py leader-history --leader leader-new --thresholds 0,500,1000,2000,3000
+# 5. Same for any public address; --max-markets 0 settles every market
+python3 tools/audit_pnl_health.py leader-history --address 0x... --fixed-usdc 5 --trade-pages 20 --max-markets 0
 ```
+
+`leader-history` settles each first BUY from `clob.polymarket.com/markets/<condition_id>`
+(winner flag), never from `/v2/positions`. The positions listing is ranked by
+PnL and truncated, so for high-frequency leaders the losing positions fall off
+the end and a positions-based backtest reports a near-100% win rate (OBS-02).
+The report header states how many markets were settled (`conditions sampled
+x/y`), unresolved markets and lookup errors; failed lookups are excluded, not
+counted as losses. `SAMPLED` means a deterministic SHA-256 subset was used
+(default 3000 markets); `TRUNCATED` means `--trade-pages` ran out, so older
+history and the true first BUY on a token may be missing.
 
 Offline verification: `python3 -m unittest discover -s tools -p 'test_audit_pnl_health.py'`.
