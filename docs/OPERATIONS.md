@@ -14,7 +14,7 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `b8801bf`（新仓库快照，代码同旧 main `965b197`）／schema 48；服务器上没有 `previous` 链接，`8c6d727` 发布目录保留。账本 `polycopy-33d0-fresh.sqlite`，`ALLOWED_LEADER_IDS=1,2`。2026-11-29 00:54 CST 部署（补记）。01:33–01:37 两次短暂停机，用 `resolve-isolated-fak` 结案 case 3（attempt 66）和 case 4（attempt 67），leader 1 该代币持仓批次 113.656787 份，未结事项 0、非终态意图 0。01:37:26 启动 PID 168702：`running-allowed`，引擎及通知 active、重启 0。needrestart 不自动重启引擎（OPS-08）。核验于 2026-11-29 01:38 CST |
+| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `b8801bf`（新仓库快照，代码同旧 main `965b197`）／schema 48；服务器上没有 `previous` 链接，`8c6d727` 发布目录保留。账本 `polycopy-33d0-fresh.sqlite`，`ALLOWED_LEADER_IDS=1,2`。2026-11-30 02:41 CST 经面板调整 leader 2 `address-01ced8`：Leader 单 ≥5 USDC 时固定 5 USDC（不到 5 USDC 不跟）、`size_ratio=0.5`、不允许同方向连续加仓；leader 1 不变。重启为 PID 198006：`running-allowed`，未结事项 0，引擎及通知 active、重启 0。needrestart 不自动重启引擎（OPS-08）。核验于 2026-11-30 02:42 CST |
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 
