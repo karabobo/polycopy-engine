@@ -19,6 +19,29 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 Address-01ced8 改为按金额分档固定 5 USDC、每个格子只建一次仓 — 2026-11-30 02:41 CST
+
+- 按用户要求，只改 leader 2 `address-01ced8` 的策略三项：
+  - `buy_notional_tiers`：未启用 → Leader 单笔金额不到 5 USDC 不跟，≥5 USDC 时固定 5 USDC。
+  - `size_ratio`：0.1 → 0.5。启用分档后，这一项只决定跟卖份数。
+  - `allow_repeated_market_direction`：true → false，同一市场同一方向只建一次仓。
+- 其余参数不变：`post_only_gtd_v1`、只挂 maker 单、单笔 10 USDC、GTD 900 秒、容差 0.005、Leader 滚动预算 50 USDC/10 分钟。leader 1 未改动。
+- 依据：
+  - 原来按 0.1 比例算出的挂单多数不到市场最小 5 份，被拒或发不出去。固定 5 USDC 在任何价格下都至少 5 份。
+  - Leader 公开历史 2026-03-23 至 11-29：只跟首笔、Leader 单 ≥5 USDC、固定 5 USDC 的回测 ROI +20.8%（1016 笔），跟全部加仓为 +15.5%。
+  - 实测天气盘口价差中位数 0.03，按 5 USDC 吃单比中间价贵约 2.5 美分，所以继续只挂 maker 单，不改 FAK。
+  - 回测假设全部成交、持有到结算，属于上限；10–11 月去掉盈利最大的 5 笔后为负。
+- 预演：先通过运维面板在数据库副本上试运行，结果为“试运行通过”，改动正好是上述三项，然后放弃。
+- 应用：随后通过面板按 y 应用。
+  - 配置备份到 `/etc/polycopy-engine/archive/20261130-024120/`，数据库备份到 `backups/polycopy-20261130-024120.sqlite`。
+  - 02:41:20 停止服务：SIGTERM 优雅排空，没有在途工作。`copy_config_apply` 只更新 leader 2（`policy_changed=true`），三处复查一致。
+  - 02:41:21 启动 PID 198006，交易中断约 1 秒。
+- 核对：
+  - 数据库 `leader_policy` 中 leader 2 为 `size_ratio=0.5`、`allow_repeated_market_direction=0`、分档如上；leader 1 不变。
+  - `trading-config.json` SHA256 `afa7fc4e…` → `f0b37f7f…`，`persistent-public.env` 不变（`646a541a…`）。
+  - `running-allowed`，三条 WS 连接正常，重启 0，未结事项 0，通知 active。
+- 建议两周后用 `tools/audit_pnl_health.py ledger --leader address-01ced8` 复核实际成交率和盈亏。
+
 ## 8.220.180.39 结案 case 3、case 4：intent 87、88 的 FAK 吃单成交 — 2026-11-29 01:37 CST
 
 - 背景：2026-11-28 02:12 UTC，leader 1 同一代币上的 intent 87（attempt 66）和 intent 88（attempt 67）各下了一笔 FAK 买单，均以吃单方成交，价格 0.38。几秒后引擎因 EXEC-29 熔断停机，两笔都没有收到交易所终态。
