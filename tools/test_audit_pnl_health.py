@@ -427,14 +427,14 @@ class AuditPnlHealthTests(unittest.TestCase):
             # SELL ignored
             {"side": "SELL", "token_id": "B", "price": "0.50", "size": "5000", "timestamp": 350},
         ]
-        positions = {
-            "A": {"token_id": "A", "current_price": "1"},
-            "B": {"token_id": "B", "current_price": "1"},
-            "C": {"token_id": "C", "current_price": "0"},
+        settlement = {
+            "A": {"resolved": True, "price": Decimal("1")},
+            "B": {"resolved": True, "price": Decimal("1")},
+            "C": {"resolved": True, "price": Decimal("0")},
         }
         bt = audit.backtest_first_buys(
             trades=trades,
-            positions_by_token=positions,
+            settlement_by_token=settlement,
             thresholds=[Decimal("0"), Decimal("2000")],
             fixed_shares=Decimal("100"),
             fixed_usdc=Decimal("50"),
@@ -452,6 +452,95 @@ class AuditPnlHealthTests(unittest.TestCase):
         # Fixed $50: B pays $50/0.25 = $200, C pays $0 -> spent=$100, pnl=+$100 (+100% ROI)
         self.assertEqual(th_2k["fixed_usdc_pnl_usdc"], Decimal("100"))
         self.assertEqual(th_2k["fixed_usdc_roi_pct"], Decimal("100"))
+
+    def test_leader_history_settles_from_clob_not_survivor_positions(self):
+        # Positions API only returns the winning token (losers are paged away);
+        # the backtest must still count the losing first BUY via CLOB settlement.
+        cid_w, cid_l, cid_o = "0x" + "1" * 64, "0x" + "2" * 64, "0x" + "3" * 64
+        trades = [
+            {"side": "BUY", "token_id": "W", "condition_id": cid_w, "price": "0.50", "size": "100", "timestamp": 1},
+            {"side": "BUY", "token_id": "L", "condition_id": cid_l, "price": "0.50", "size": "100", "timestamp": 2},
+            {"side": "BUY", "token_id": "O", "condition_id": cid_o, "price": "0.50", "size": "100", "timestamp": 3},
+        ]
+        markets = {
+            cid_w: {"closed": True, "tokens": [{"token_id": "W", "winner": True, "price": 1}, {"token_id": "W2", "winner": False, "price": 0}]},
+            cid_l: {"closed": True, "tokens": [{"token_id": "L", "winner": False, "price": 0}, {"token_id": "L2", "winner": True, "price": 1}]},
+            cid_o: {"closed": False, "tokens": [{"token_id": "O", "winner": False, "price": 0.5}, {"token_id": "O2", "winner": False, "price": 0.5}]},
+        }
+        calls = []
+
+        def fetcher(url: str):
+            calls.append(url)
+            if "/v2/trades" in url:
+                return {"data": trades, "pagination": {"has_more": False}}
+            if "/v2/positions" in url:
+                if "status=CLOSED" in url:
+                    return {"data": [{"token_id": "W", "current_price": 1.0}], "pagination": {"has_more": False}}
+                return {"data": [], "pagination": {"has_more": False}}
+            for cid, market in markets.items():
+                if url.endswith("/markets/" + cid):
+                    return market
+            raise AssertionError(f"unexpected url {url}")
+
+        report = audit.run_leader_history_audit(
+            address=SYNTH_LEADER_ADDR,
+            leader_label="synthetic",
+            thresholds=[Decimal("0")],
+            fixed_usdc=Decimal("5"),
+            fetcher=fetcher,
+        )
+        row = report["thresholds"][0]
+        self.assertEqual((row["wins"], row["losses"]), (1, 1))
+        self.assertEqual(row["fixed_usdc_pnl_usdc"], Decimal("0"))
+        self.assertEqual(report["resolved_first_buy_tokens"], 2)
+        self.assertEqual(report["settlement"]["unresolved"], 1)
+        self.assertEqual(report["settlement"]["lookup_errors"], 0)
+        self.assertFalse(any("/v2/positions" in u for u in calls))
+
+    def test_leader_history_market_sample_is_deterministic_and_reported(self):
+        trades = [
+            {"side": "BUY", "token_id": f"T{i}", "condition_id": f"0x{i:064x}", "price": "0.5", "size": "10", "timestamp": i}
+            for i in range(10)
+        ]
+
+        def fetcher(url: str):
+            if "/v2/trades" in url:
+                return {"data": trades, "pagination": {"has_more": False}}
+            cid = url.rsplit("/", 1)[1]
+            i = int(cid, 16)
+            win = i % 2 == 0
+            return {"closed": True, "tokens": [
+                {"token_id": f"T{i}", "winner": win, "price": 0},
+                {"token_id": f"U{i}", "winner": not win, "price": 0},
+            ]}
+
+        def run():
+            return audit.run_leader_history_audit(
+                address=SYNTH_LEADER_ADDR, leader_label="s", thresholds=[Decimal("0")],
+                max_markets=4, fetcher=fetcher,
+            )
+
+        a, b = run(), run()
+        self.assertEqual(a["settlement"]["conditions_total"], 10)
+        self.assertEqual(a["settlement"]["conditions_sampled"], 4)
+        self.assertEqual(a["resolved_first_buy_tokens"], 4)
+        self.assertEqual(a["settlement"]["sampled_condition_ids"], b["settlement"]["sampled_condition_ids"])
+        self.assertIn("SAMPLED", audit.format_history_report(a))
+
+    def test_leader_history_lookup_error_is_not_counted_as_loss(self):
+        trades = [{"side": "BUY", "token_id": "X", "condition_id": "0x" + "9" * 64, "price": "0.5", "size": "10", "timestamp": 1}]
+
+        def fetcher(url: str):
+            if "/v2/trades" in url:
+                return {"data": trades, "pagination": {"has_more": False}}
+            raise urllib.error.URLError("down")
+
+        report = audit.run_leader_history_audit(
+            address=SYNTH_LEADER_ADDR, leader_label="s", thresholds=[Decimal("0")], fetcher=fetcher,
+        )
+        self.assertEqual(report["resolved_first_buy_tokens"], 0)
+        self.assertEqual(report["settlement"]["lookup_errors"], 1)
+        self.assertIn("INCOMPLETE", audit.format_history_report(report))
 
     def test_cli_offline_json_roundtrip(self):
         buf = io.StringIO()

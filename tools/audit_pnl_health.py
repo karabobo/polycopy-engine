@@ -26,6 +26,8 @@ Examples:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
 import json
@@ -917,14 +919,8 @@ def audit_position_lots(
     }
 
 
-def backtest_first_buys(
-    trades: list[dict[str, Any]],
-    positions_by_token: dict[str, dict[str, Any]],
-    thresholds: list[Decimal],
-    fixed_shares: Decimal = Decimal("100"),
-    fixed_usdc: Decimal = Decimal("50"),
-) -> dict[str, Any]:
-    """Reconstruct chronological first BUY per token and compare sizing & thresholds."""
+def first_buys_by_token(trades: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Chronological first BUY trade per token."""
     def _ts_key(t: dict[str, Any]) -> tuple[int, str]:
         raw = t.get("timestamp") or t.get("match_time") or t.get("created_at") or 0
         try:
@@ -940,13 +936,40 @@ def backtest_first_buys(
         if not tid or tid in first_buy:
             continue
         first_buy[tid] = tr
+    return first_buy
+
+
+def sample_condition_ids(condition_ids: Iterable[str], max_markets: Optional[int]) -> list[str]:
+    """Deterministic, order-independent sample (by SHA-256 of the condition id)."""
+    unique = sorted({cid for cid in condition_ids if cid})
+    if max_markets is None or max_markets <= 0 or len(unique) <= max_markets:
+        return unique
+    ranked = sorted(unique, key=lambda cid: hashlib.sha256(cid.encode("utf-8")).hexdigest())
+    return sorted(ranked[:max_markets])
+
+
+def backtest_first_buys(
+    trades: list[dict[str, Any]],
+    settlement_by_token: dict[str, dict[str, Any]],
+    thresholds: list[Decimal],
+    fixed_shares: Decimal = Decimal("100"),
+    fixed_usdc: Decimal = Decimal("50"),
+) -> dict[str, Any]:
+    """Compare sizing & thresholds over chronological first BUYs.
+
+    Outcomes come only from authoritative market settlement (``fetch_clob_markets``
+    token info with ``resolved`` and a 0/1 ``price``). Positions are never used:
+    the Data API position listing is ranked by PnL and truncated, so losing
+    positions fall off the end and would bias the win rate upward.
+    """
+    first_buy = first_buys_by_token(trades)
 
     resolved_items: list[dict[str, Any]] = []
     for tid, tr in first_buy.items():
-        pos = positions_by_token.get(tid)
-        if not pos:
+        info = settlement_by_token.get(tid)
+        if not info or not info.get("resolved"):
             continue
-        cp = parse_optional_dec(pos.get("current_price"))
+        cp = info.get("price")
         if cp not in (ZERO, ONE):
             continue
         lp = dec(tr.get("price"))
@@ -1158,6 +1181,29 @@ def format_history_report(report: dict[str, Any], show_full_address: bool = Fals
         f"Trades: {report['trades_fetched']} | Unique First-BUYs: {report['unique_first_buy_tokens']} | "
         f"Settled Matched: {report['resolved_first_buy_tokens']}"
     )
+    st = report.get("settlement")
+    if st:
+        lines.append(
+            f"Settlement: CLOB markets | conditions sampled {st['conditions_sampled']}/{st['conditions_total']} "
+            f"| first-BUYs in sample {st['first_buys_in_sample']} | unresolved {st['unresolved']} "
+            f"| lookup errors {st['lookup_errors']}"
+        )
+        if st["trade_window"]:
+            lo, hi = st["trade_window"]
+            fmt = lambda ts: datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
+            lines.append(f"Trade window: {fmt(lo)} -> {fmt(hi)} UTC")
+        if st["conditions_sampled"] < st["conditions_total"]:
+            lines.append(
+                f"SAMPLED: deterministic subset of markets (raise --max-markets for full coverage)"
+            )
+        if st["lookup_errors"]:
+            lines.append(
+                f"INCOMPLETE: {st['lookup_errors']} market lookups failed and are excluded, not counted as losses"
+            )
+        if st["trade_pages_exhausted"]:
+            lines.append(
+                "TRUNCATED: trade pages exhausted; older history (and true first BUYs) may be missing"
+            )
     for row in report["thresholds"]:
         th = row["threshold_usdc"]
         n = row["markets"]
@@ -1304,28 +1350,53 @@ def run_leader_history_audit(
     fixed_shares: Decimal = Decimal("100"),
     fixed_usdc: Decimal = Decimal("50"),
     trade_pages: int = 8,
-    position_pages: int = 6,
+    max_markets: Optional[int] = 3000,
+    workers: int = 6,
     fetcher: Callable[[str], Any] = fetch_json_retry,
 ) -> dict[str, Any]:
     trades = fetch_v2_trades(address, max_pages=trade_pages, fetcher=fetcher)
-    pos_map: dict[str, dict[str, Any]] = {}
-    for status in ("CLOSED", "REDEEMABLE", "OPEN"):
-        for pos in fetch_v2_positions(address, status, max_pages=position_pages, fetcher=fetcher):
-            tid = str(pos.get("token_id") or "")
-            if tid and tid not in pos_map:
-                pos_map[tid] = pos
+    first_buy = first_buys_by_token(trades)
+    all_cids = {str(tr.get("condition_id") or "") for tr in first_buy.values()}
+    all_cids.discard("")
+    sampled = sample_condition_ids(all_cids, max_markets)
+    sampled_set = set(sampled)
+    token_info, errors = fetch_clob_markets(sampled, workers=workers, fetcher=fetcher)
+
+    in_sample = {
+        tid: tr for tid, tr in first_buy.items()
+        if str(tr.get("condition_id") or "") in sampled_set
+    }
+    unresolved = sum(
+        1 for tid, tr in in_sample.items()
+        if str(tr.get("condition_id") or "") not in errors
+        and not (token_info.get(tid) or {}).get("resolved")
+    )
+    timestamps = [int(t["timestamp"]) for t in trades if str(t.get("timestamp") or "").isdigit()]
 
     bt = backtest_first_buys(
-        trades=trades,
-        positions_by_token=pos_map,
+        trades=[tr for tr in trades if str(tr.get("condition_id") or "") in sampled_set],
+        settlement_by_token=token_info,
         thresholds=thresholds,
         fixed_shares=fixed_shares,
         fixed_usdc=fixed_usdc,
     )
+    bt["unique_first_buy_tokens"] = len(first_buy)
+    bt["trades_fetched"] = len(trades)
     return {
         "leader": leader_label,
         "address": address,
         **bt,
+        "settlement": {
+            "source": "clob_markets",
+            "conditions_total": len(all_cids),
+            "conditions_sampled": len(sampled),
+            "sampled_condition_ids": sampled,
+            "first_buys_in_sample": len(in_sample),
+            "unresolved": unresolved,
+            "lookup_errors": len(errors),
+            "trade_window": [min(timestamps), max(timestamps)] if timestamps else None,
+            "trade_pages_exhausted": len(trades) >= trade_pages * 1000,
+        },
     }
 
 
@@ -1386,7 +1457,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_hist.add_argument("--shares", default="100", help="Fixed share count to simulate (default: 100)")
     p_hist.add_argument("--fixed-usdc", default="50", help="Fixed USDC notional to compare (default: 50)")
     p_hist.add_argument("--trade-pages", type=int, default=8, help="Max v2/trades pages (1000/page)")
-    p_hist.add_argument("--position-pages", type=int, default=6, help="Max v2/positions pages/status")
+    p_hist.add_argument(
+        "--max-markets",
+        type=int,
+        default=3000,
+        help="Max markets to settle via CLOB (deterministic sample; 0 = all, default: 3000)",
+    )
+    p_hist.add_argument("--workers", type=int, default=6, help="Concurrent CLOB market fetchers")
     p_hist.add_argument("--json", action="store_true", help="Emit JSON instead of text")
     p_hist.add_argument("--show-full-address", action="store_true")
 
@@ -1441,7 +1518,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             fixed_shares=shares,
             fixed_usdc=fixed_usdc,
             trade_pages=args.trade_pages,
-            position_pages=args.position_pages,
+            max_markets=args.max_markets,
+            workers=args.workers,
         )
         if args.json:
             print(json.dumps(report, indent=2, default=_json_default))
