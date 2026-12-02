@@ -56,4 +56,4 @@
 
 服务器原始数据及统计：`/var/lib/polycopy-engine/diagnostics/leader2-frequency/`。
 本地匿名统计：`/Users/karabobo/Documents/server-observations/polycopy-engine/47.238.228.42/LEADER2-FREQUENCY/summary.json`。
-当前暂停与已发生跟单见 `@RELEASES.md` — “47.238.228.42 leader2 信号密集与主动暂停 — 2026-11-02 23:40 CST”。
+当前暂停与已发生跟单见 `@docs/releases/2026-11.md` — “47.238.228.42 leader2 信号密集与主动暂停 — 2026-11-02 23:40 CST”。

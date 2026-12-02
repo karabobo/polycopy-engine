@@ -5,7 +5,7 @@ collateral admission. Migrations 0027-0032 are additive; applying them alone
 neither enrolls an account nor selects a new strategy.
 
 `47.238.228.42` 的账本为 schema 39，账户未登记共享资金，FUND-06 现金切换未启用。
-详见 `@RELEASES.md` — “47.238.228.42 金额分档功能部署（配置未启用） — 2026-11-02 06:24 CST”。
+详见 `@docs/releases/2026-11.md` — “47.238.228.42 金额分档功能部署（配置未启用） — 2026-11-02 06:24 CST”。
 
 Migration 0029 adds `copy_intents.execution_price_usdc`. The maker-only GTD path
 persists its executed price there instead of overwriting `planned_price`:
@@ -774,7 +774,7 @@ FAK 可通过 `POLYCOPY_GTD_CHAIN_RPCS` 指定两个独立 RPC，检查提交后
 2026-11-03 12:35 CST，修复提交 `f5c14f8` 已部署至 8.220.180.39 并恢复跟单。
 首单认证历史无精确匹配，双 RPC 的提交后 30 分钟精确哈希缺席检查通过；原零支出行保留。
 过期未提交意图已由持锁运维工具关闭，配置及原旧账本不变。部署与验证见
-`@RELEASES.md` — “8.220.180.39 FUND-12 故障修复与恢复 — 2026-11-03 12:35 CST”。
+`@docs/releases/2026-11.md` — “8.220.180.39 FUND-12 故障修复与恢复 — 2026-11-03 12:35 CST”。
 
 合并审查补充：FAK 只读诊断的扫描终点按整秒向上取整，覆盖完整毫秒边界；
 精确查单出现非零撮合量或订单身份冲突时，拒绝输出缺席检查通过。新增离线回归覆盖这两项判断。
@@ -785,7 +785,7 @@ FAK 可通过 `POLYCOPY_GTD_CHAIN_RPCS` 指定两个独立 RPC，检查提交后
 完整诊断 CLI 的模拟网络及数据库不变端到端测试为非阻断后续，新增判断已有离线回归。
 诊断补充已随 main `8bee7c7` 于 2026-11-03 13:20 CST 本地构建部署到 8.220.180.39；
 配置及账本历史不变，缓存预热后恢复原运行状态。详见
-`@RELEASES.md` — “8.220.180.39 main 本地构建部署 — 2026-11-03 13:20 CST”。
+`@docs/releases/2026-11.md` — “8.220.180.39 main 本地构建部署 — 2026-11-03 13:20 CST”。
 
 
 ## FAK 延迟受理恢复（EXEC-05）
