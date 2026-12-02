@@ -1,5 +1,6 @@
-//! Read-only web panel (OPS-11 W1): the operator panel's ledger views in a
-//! browser.
+//! Web panel (OPS-11): the operator panel's ledger views in a browser (W1)
+//! and, after login, configuration changes and trading-service control
+//! through `ops_apply` (W2, see the `admin` module).
 //!
 //! ```sh
 //! # on the server (systemd unit runs it as a non-root user)
@@ -11,7 +12,9 @@
 //! Safety boundary: the database is opened read-only and the engine lock is
 //! never taken; the server binds loopback only and refuses non-loopback
 //! `Host` headers (DNS rebinding); pages carry no scripts. Nothing here
-//! prepares, signs, submits or cancels an order, or starts/stops a service.
+//! prepares, signs, submits or cancels an order. Configuration writes and
+//! service control are only requested from the root `ops_apply` through its
+//! systemd socket, with its fixed command lines.
 //!
 //! Environment:
 //! - `POLYCOPY_OPS_PUBLIC_ENV` (default `/etc/polycopy-engine/persistent-public.env`):
@@ -19,12 +22,19 @@
 //! - `POLYCOPY_OPS_TRADING_CONFIG` (default `/etc/polycopy-engine/trading-config.json`):
 //!   leader display names only; unreadable means labels are shown.
 //! - `POLYCOPY_WEB_PANEL_ADDR` (default `127.0.0.1:8787`): must be loopback.
+//! - `POLYCOPY_WEB_PANEL_TOKEN_FILE`: login token (16+ characters); missing
+//!   or short means configuration changes are disabled.
+//! - `POLYCOPY_OPS_APPLY_SOCKET` (default `/run/polycopy-engine-ops-apply.sock`)
+//! - `POLYCOPY_OPS_STAGING_DIR` (default `/var/lib/polycopy-engine-web/staged`)
+
+#[path = "web_panel/admin.rs"]
+mod admin;
 
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
-    path::{Path, PathBuf},
-    sync::Arc,
+    path::PathBuf,
+    sync::{Arc, RwLock},
 };
 
 use axum::{
@@ -43,6 +53,7 @@ use polycopy_engine::copytrading::{
         env_file::EnvFile,
         live_config::{display_names_from_json, load_live_config, LiveConfig},
         services::{systemctl_show, UNITS},
+        staging::ConfigMirror,
         stats::{account_budget, outcomes_last_24h, safety_state},
         tracking::{self, ChainFilter},
         web,
@@ -53,23 +64,30 @@ use sqlx::SqlitePool;
 
 const CHAIN_PAGE_SIZE: u32 = 50;
 
-struct AppState {
-    pool: SqlitePool,
-    public_env: PathBuf,
-    trading_config: PathBuf,
+pub(crate) struct AppState {
+    pub(crate) pool: SqlitePool,
+    /// The public env file and trading-config.json as last seen: the
+    /// service's start-time copies, refreshed through `ops_apply show-config`.
+    pub(crate) mirror: RwLock<ConfigMirror>,
+    pub(crate) admin: admin::Admin,
 }
 
-type Shared = Arc<AppState>;
+pub(crate) type Shared = Arc<AppState>;
 
 impl AppState {
-    fn names(&self) -> BTreeMap<String, String> {
-        std::fs::read_to_string(&self.trading_config)
-            .map(|text| display_names_from_json(&text))
+    pub(crate) fn names(&self) -> BTreeMap<String, String> {
+        self.mirror
+            .read()
+            .ok()
+            .and_then(|m| m.trading_config.as_deref().map(display_names_from_json))
             .unwrap_or_default()
     }
 
-    fn env(&self) -> Option<EnvFile> {
-        read_env(&self.public_env)
+    pub(crate) fn env(&self) -> Option<EnvFile> {
+        self.mirror
+            .read()
+            .ok()
+            .map(|m| EnvFile::parse(&m.public_env))
     }
 }
 
@@ -80,14 +98,8 @@ fn path_from_env(key: &str, default: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(default))
 }
 
-fn read_env(path: &Path) -> Option<EnvFile> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|text| EnvFile::parse(&text))
-}
-
 /// A page-level failure: logged on the server, shown escaped to the browser.
-struct PageError(String);
+pub(crate) struct PageError(String);
 
 impl<E: std::fmt::Display> From<E> for PageError {
     fn from(error: E) -> Self {
@@ -106,7 +118,7 @@ impl IntoResponse for PageError {
     }
 }
 
-type PageResult = Result<Response, PageError>;
+pub(crate) type PageResult = Result<Response, PageError>;
 
 fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, Html(web::not_found_page(what))).into_response()
@@ -254,7 +266,7 @@ async fn healthz(State(state): State<Shared>) -> PageResult {
 }
 
 /// `true` when the request's `Host` names a loopback address.
-fn loopback_host(host: &str) -> bool {
+pub(crate) fn loopback_host(host: &str) -> bool {
     let name = match host.strip_prefix('[') {
         Some(rest) => rest.split(']').next().unwrap_or_default(),
         None => host.split(':').next().unwrap_or_default(),
@@ -272,6 +284,9 @@ async fn guard(request: Request, next: Next) -> Response {
         .is_some_and(loopback_host);
     if !host_ok {
         return (StatusCode::MISDIRECTED_REQUEST, "loopback only").into_response();
+    }
+    if !admin::same_origin_write(request.method(), request.headers()) {
+        return (StatusCode::FORBIDDEN, "cross-origin request refused").into_response();
     }
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
@@ -299,6 +314,7 @@ fn router(state: Shared) -> Router {
         .route("/trace", get(trace))
         .route("/intents/{id}", get(intent))
         .route("/healthz", get(healthz))
+        .merge(admin::routes())
         .layer(middleware::from_fn(guard))
         .with_state(state)
 }
@@ -317,7 +333,9 @@ async fn run() -> Result<(), String> {
         "POLYCOPY_OPS_PUBLIC_ENV",
         "/etc/polycopy-engine/persistent-public.env",
     );
-    let env = read_env(&public_env).ok_or_else(|| format!("读不到 {}", public_env.display()))?;
+    let public_env_text = std::fs::read_to_string(&public_env)
+        .map_err(|error| format!("读不到 {}:{error}", public_env.display()))?;
+    let env = EnvFile::parse(&public_env_text);
     let db_path = env
         .get("POLYCOPY_DB_PATH")
         .map(PathBuf::from)
@@ -325,18 +343,32 @@ async fn run() -> Result<(), String> {
     let pool = open_read_only(&db_path)
         .await
         .map_err(|error| format!("无法只读打开数据库 {}:{error}", db_path.display()))?;
+    let trading_config = std::fs::read_to_string(path_from_env(
+        "POLYCOPY_OPS_TRADING_CONFIG",
+        "/etc/polycopy-engine/trading-config.json",
+    ))
+    .ok();
+    let admin = admin::Admin::from_env();
+    eprintln!(
+        "web_panel: 配置修改{}",
+        if admin.writes_enabled() {
+            "已启用(需登录)"
+        } else {
+            "未启用(没有有效的网页口令),只读"
+        }
+    );
     let state = Arc::new(AppState {
         pool,
-        public_env,
-        trading_config: path_from_env(
-            "POLYCOPY_OPS_TRADING_CONFIG",
-            "/etc/polycopy-engine/trading-config.json",
-        ),
+        mirror: RwLock::new(ConfigMirror {
+            public_env: public_env_text,
+            trading_config,
+        }),
+        admin,
     });
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|error| format!("无法监听 {addr}:{error}"))?;
-    eprintln!("web_panel: 只读面板监听 http://{addr}");
+    eprintln!("web_panel: 面板监听 http://{addr}");
     axum::serve(listener, router(state))
         .await
         .map_err(|error| error.to_string())
