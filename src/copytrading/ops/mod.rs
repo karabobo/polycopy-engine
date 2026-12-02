@@ -22,6 +22,7 @@ pub mod edit;
 pub mod env_file;
 pub mod labels;
 pub mod live_config;
+pub mod roster;
 pub mod services;
 pub mod staging;
 pub mod stats;

@@ -74,6 +74,124 @@ pub struct ConfigPage<'a> {
     pub safety_warning: bool,
     pub job_running: bool,
     pub can_rollback: bool,
+    /// CONFIG-02 roster with one-click actions; empty when showing a draft
+    /// being fixed (actions start from the database's configuration).
+    pub roster: &'a [RosterRow],
+}
+
+/// One leader in the roster table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterRow {
+    pub label: String,
+    pub name: String,
+    pub enabled: bool,
+    pub archived: bool,
+    pub open_tokens: i64,
+    pub open_intents: i64,
+    pub open_cases: i64,
+}
+
+fn roster_button(
+    csrf: &str,
+    base_export: &str,
+    label: &str,
+    action: &str,
+    text: &str,
+    disabled: bool,
+) -> String {
+    format!(
+        "<form method=\"post\" action=\"/config/roster\" class=\"inline\">{}\
+         <input type=\"hidden\" name=\"base_export\" value=\"{}\">\
+         <input type=\"hidden\" name=\"label\" value=\"{}\">\
+         <input type=\"hidden\" name=\"action\" value=\"{action}\">\
+         <button type=\"submit\"{}>{text}</button></form>",
+        csrf_field(csrf),
+        esc(base_export),
+        esc(label),
+        if disabled { " disabled" } else { "" },
+    )
+}
+
+fn roster_html(p: &ConfigPage<'_>) -> String {
+    let mut body = String::from(
+        "<section><h2>Leader 名单</h2><p class=\"muted\">每个操作都只生成一份草稿,\
+         照常试运行、确认后才会生效。停用后不再跟随买入和卖出,已有持仓保留;\
+         重新启用从当时开始跟随,不补跟停用期间的成交。归档需要先等未完成的意图和异常单结束。</p>\
+         <div class=\"scroll\"><table><tr><th>Leader</th><th>状态</th><th>持仓代币</th>\
+         <th>未完成意图</th><th>异常单</th><th>操作</th></tr>",
+    );
+    for row in p.roster {
+        let state = match (row.archived, row.enabled) {
+            (true, _) => "<span class=\"muted\">已归档</span>",
+            (false, true) => "<span class=\"ok\">跟随中</span>",
+            (false, false) => "<span class=\"warn\">已停用</span>",
+        };
+        let busy = row.open_intents > 0 || row.open_cases > 0;
+        let mut actions = String::new();
+        if row.archived {
+            actions.push_str(&roster_button(
+                p.csrf,
+                p.base_export,
+                &row.label,
+                "restore",
+                "取消归档",
+                p.job_running,
+            ));
+        } else {
+            if row.enabled {
+                actions.push_str(&roster_button(
+                    p.csrf,
+                    p.base_export,
+                    &row.label,
+                    "disable",
+                    "停用",
+                    p.job_running,
+                ));
+            } else {
+                actions.push_str(&roster_button(
+                    p.csrf,
+                    p.base_export,
+                    &row.label,
+                    "enable",
+                    "启用",
+                    p.job_running,
+                ));
+            }
+            actions.push_str(&roster_button(
+                p.csrf,
+                p.base_export,
+                &row.label,
+                "archive",
+                if busy { "归档(需等待)" } else { "归档" },
+                p.job_running || busy,
+            ));
+        }
+        let _ = write!(
+            body,
+            "<tr><td>{}<br><span class=\"muted\">{}</span></td><td>{state}</td>\
+             <td class=\"num{}\">{}</td><td class=\"num\">{}</td><td class=\"num{}\">{}</td><td>{actions}</td></tr>",
+            esc(&row.name),
+            esc(&row.label),
+            if row.open_tokens > 0 && row.enabled { " warn" } else { "" },
+            row.open_tokens,
+            row.open_intents,
+            if row.open_cases > 0 { " err" } else { "" },
+            row.open_cases,
+        );
+    }
+    let _ = write!(
+        body,
+        "</table></div><div class=\"actions\">{}</div></section>",
+        roster_button(
+            p.csrf,
+            p.base_export,
+            "",
+            "add",
+            "新增 Leader(从模板)",
+            p.job_running
+        )
+    );
+    body
 }
 
 const SAFETY_WARNING: &str =
@@ -97,6 +215,11 @@ pub fn config_page(p: &ConfigPage<'_>) -> String {
             "<p class=\"warn\">有一个配置操作正在进行,完成前不能再提交。<a href=\"/jobs\">查看进度</a></p>",
         );
     }
+    body.push_str("</section>");
+    if !p.roster.is_empty() {
+        body.push_str(&roster_html(p));
+    }
+    body.push_str("<section><h2>编辑配置文件</h2>");
     body.push_str(
         "<p class=\"muted\">内容就是 trading-config.json,按数据库当前实际配置生成。\
          改好后先“试运行”:在数据库副本上完整执行一遍并列出改动,此时服务和数据不会有任何变化。</p>",
@@ -154,6 +277,7 @@ pub fn preview_page(p: &PreviewPage<'_>) -> String {
             safety_warning: p.safety_warning,
             job_running: false,
             can_rollback: false,
+            roster: &[],
         }),
         Ok(lines) => {
             let mut body = String::from("<section><h1>试运行结果</h1>");
@@ -347,7 +471,18 @@ mod tests {
             safety_warning: true,
             job_running: false,
             can_rollback: true,
+            roster: &[RosterRow {
+                label: "x".into(),
+                name: "X".into(),
+                enabled: true,
+                archived: false,
+                open_tokens: 2,
+                open_intents: 1,
+                open_cases: 0,
+            }],
         });
+        assert!(html.contains("归档(需等待)"));
+        assert!(html.contains("value=\"disable\""));
         assert!(html.contains("value=\"tok&quot;en\""));
         assert!(html.contains("&lt;/textarea&gt;&lt;script&gt;"));
         assert!(!html.contains("</textarea><script>"));

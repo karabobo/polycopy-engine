@@ -50,6 +50,8 @@ ssh -t <服务器别名> /opt/polycopy-engine/current/target/release/ops_panel
 5. 复查三处是否一致。
 6. 问你是否启动交易服务:y 启动,n 暂不启动。
 
+重新启用一个停用的 leader 时,它的生效时间会重设为应用时刻:只跟随此后的成交,不会补进停用期间的历史成交。leader 也可以在配置里标记 `"archived": true` 归档(必须同时停用,且没有未完成的意图和异常单),详见 [`@docs/WEB_PANEL_DESIGN.md` · Leader 名单管理（CONFIG-02，已实现）](WEB_PANEL_DESIGN.md#leader-名单管理config-02已实现)。
+
 如果中途出错,交易服务会保持停止,这时可以按 r 回滚:恢复到修改前数据库里的真实配置,然后再决定是否启动。
 
 ## 飞书通知

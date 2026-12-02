@@ -29,9 +29,10 @@ use polycopy_engine::copytrading::ops::{
     apply,
     checks::Level,
     edit::write_atomically,
+    roster::{self, RosterAction},
     staging::{ConfigMirror, StagedMeta, CONFIG_LINE_TAG, DRAFT_FILE, MAX_DRAFT_BYTES, META_FILE},
     stats::safety_state,
-    web_config::{self, ConfigPage, Confirm, JobView, PreviewPage},
+    web_config::{self, ConfigPage, Confirm, JobView, PreviewPage, RosterRow},
 };
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -109,6 +110,7 @@ pub(crate) fn routes() -> Router<Shared> {
         .route("/logout", axum::routing::post(logout))
         .route("/config", get(config))
         .route("/config/preview", axum::routing::post(preview))
+        .route("/config/roster", axum::routing::post(roster_action))
         .route("/config/apply", axum::routing::post(apply_draft))
         .route("/config/rollback", get(confirm_rollback).post(rollback))
         .route("/service/{action}", get(confirm_service).post(service))
@@ -300,7 +302,28 @@ async fn config(State(state): State<Shared>, headers: HeaderMap) -> PageResult {
             format!("无法刷新服务器上的配置文件,显示的显示名可能不是最新:{error}"),
         )),
     };
-    let (_, base_export) = apply::base_export(&state.pool, &state.names()).await?;
+    let names = state.names();
+    let (live, base_export) = apply::base_export(&state.pool, &names).await?;
+    let work = roster::leader_work(&state.pool).await?;
+    let rows: Vec<RosterRow> = live
+        .leaders
+        .iter()
+        .map(|leader| {
+            let w = work.get(&leader.id).cloned().unwrap_or_default();
+            RosterRow {
+                name: names
+                    .get(&leader.label)
+                    .cloned()
+                    .unwrap_or_else(|| leader.label.clone()),
+                label: leader.label.clone(),
+                enabled: leader.enabled,
+                archived: leader.archived,
+                open_tokens: w.open_tokens,
+                open_intents: w.open_intents,
+                open_cases: w.open_cases,
+            }
+        })
+        .collect();
     page(web_config::config_page(&ConfigPage {
         csrf: &csrf,
         base_export: &base_export,
@@ -309,7 +332,80 @@ async fn config(State(state): State<Shared>, headers: HeaderMap) -> PageResult {
         safety_warning: !safety_warnings(&state).await.is_empty(),
         job_running: state.admin.job_running(),
         can_rollback: true,
+        roster: &rows,
     }))
+}
+
+#[derive(Deserialize)]
+struct RosterForm {
+    csrf: String,
+    base_export: String,
+    label: String,
+    action: String,
+}
+
+/// CONFIG-02 one-click roster actions: turn the configuration the page was
+/// rendered from into a draft and dry-run it like any edit.
+async fn roster_action(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Form(form): Form<RosterForm>,
+) -> PageResult {
+    let Some(id) = authorized(&state, &headers, &form.csrf) else {
+        return Ok(to_login());
+    };
+    if form.action == "add" {
+        return match roster::roster_add_template(&form.base_export) {
+            Ok((draft, label)) => page(web_config::config_page(&ConfigPage {
+                csrf: &form.csrf,
+                base_export: &form.base_export,
+                draft: &draft,
+                notice: Some((
+                    Level::Warn,
+                    format!(
+                        "已在名单末尾添加模板 {label}(停用状态,参数复制自第一个 leader)。\
+                         请修改 label、display_name 和 addresses,确认参数后再试运行。"
+                    ),
+                )),
+                safety_warning: false,
+                job_running: state.admin.job_running(),
+                can_rollback: false,
+                roster: &[],
+            })),
+            Err(error) => {
+                preview_with(
+                    &state,
+                    &id,
+                    &form.csrf,
+                    &form.base_export,
+                    &form.base_export,
+                    Some(error),
+                )
+                .await
+            }
+        };
+    }
+    let draft = RosterAction::from_key(&form.action)
+        .ok_or_else(|| format!("不认识的操作 {}", form.action))
+        .and_then(|action| roster::roster_edit(&form.base_export, &form.label, action));
+    audit(
+        &id,
+        &format!("roster-preview {} {}", form.action, form.label),
+    );
+    match draft {
+        Ok(draft) => preview_with(&state, &id, &form.csrf, &form.base_export, &draft, None).await,
+        Err(error) => {
+            preview_with(
+                &state,
+                &id,
+                &form.csrf,
+                &form.base_export,
+                &form.base_export,
+                Some(error),
+            )
+            .await
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -327,13 +423,35 @@ async fn preview(
     let Some(id) = authorized(&state, &headers, &form.csrf) else {
         return Ok(to_login());
     };
-    let safety_warning = !safety_warnings(&state).await.is_empty();
+    preview_with(
+        &state,
+        &id,
+        &form.csrf,
+        &form.base_export,
+        &form.draft,
+        None,
+    )
+    .await
+}
+
+/// Dry-runs `draft` (unless `refused` already explains why not) and shows
+/// the result; a passing draft becomes the session's pending apply.
+async fn preview_with(
+    state: &Shared,
+    id: &str,
+    csrf: &str,
+    base_export: &str,
+    draft: &str,
+    refused: Option<String>,
+) -> PageResult {
+    let safety_warning = !safety_warnings(state).await.is_empty();
     let names = state.names();
     let (_, current) = apply::base_export(&state.pool, &names).await?;
-    let result: Result<Vec<(Level, String)>, String> = if form.draft.len() as u64 > MAX_DRAFT_BYTES
-    {
+    let result: Result<Vec<(Level, String)>, String> = if let Some(reason) = refused {
+        Err(reason)
+    } else if draft.len() as u64 > MAX_DRAFT_BYTES {
         Err(format!("内容超过 {MAX_DRAFT_BYTES} 字节"))
-    } else if current != form.base_export {
+    } else if current != base_export {
         Err(
             "开始编辑之后配置已经被改过(可能是终端面板或另一个窗口)。请先复制你的改动,\
              点“放弃修改,重新载入”,在最新配置上重新修改。"
@@ -341,32 +459,28 @@ async fn preview(
         )
     } else {
         let env = state.env().unwrap_or_default();
-        match apply::prepare(
+        apply::prepare(
             &state.pool,
-            form.draft.clone(),
+            draft.to_owned(),
             &names,
             &env,
             &std::env::temp_dir(),
         )
         .await
-        {
-            Ok(prepared) => Ok(apply::preview_lines(&prepared)),
-            Err(error) => Err(error),
-        }
+        .map(|prepared| apply::preview_lines(&prepared))
     };
-    let csrf = form.csrf.clone();
     if let Ok(mut sessions) = state.admin.sessions.lock() {
-        if let Some(session) = sessions.get_mut(&id) {
+        if let Some(session) = sessions.get_mut(id) {
             session.pending = result.is_ok().then(|| Pending {
-                draft: form.draft.clone(),
-                base_export: form.base_export.clone(),
+                draft: draft.to_owned(),
+                base_export: base_export.to_owned(),
             });
         }
     }
     page(web_config::preview_page(&PreviewPage {
-        csrf: &csrf,
-        base_export: &form.base_export,
-        draft: &form.draft,
+        csrf,
+        base_export,
+        draft,
         result: result.as_deref().map_err(String::as_str),
         safety_warning,
     }))
