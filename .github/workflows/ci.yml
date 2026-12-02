@@ -49,7 +49,7 @@ jobs:
       - name: Check standalone feature boundaries
         run: |
           cargo check --no-default-features --all-targets --locked
-          for feature in db intl_clob ingest execute copy_run ops_panel; do
+          for feature in db intl_clob ingest execute copy_run ops_panel web_panel; do
             cargo check --no-default-features --features "$feature" --all-targets --locked
           done
 
@@ -107,7 +107,7 @@ jobs:
           # verify checks absolute ExecStart paths. Provide inert executable
           # placeholders inside --root, never host /opt paths. Every binary a
           # unit in deploy/systemd starts must be listed here.
-          for bin in copy_persistent persistent_control book_sampler; do
+          for bin in copy_persistent persistent_control book_sampler web_panel; do
             printf '#!/bin/sh\nexit 0\n' > "$bin_dir/$bin"
             chmod 0755 "$bin_dir/$bin"
           done
