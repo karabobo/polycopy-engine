@@ -304,6 +304,7 @@ impl<S: Signer, K: Kind> AuthenticationBuilder<'_, S, K> {
                 fee_rate_bps: inner.fee_rate_bps,
                 fee_infos: inner.fee_infos,
                 token_condition_map: inner.token_condition_map,
+                market_versions: inner.market_versions,
                 builder_fee_rates: inner.builder_fee_rates,
                 cached_version: inner.cached_version,
                 funder,
@@ -495,6 +496,9 @@ struct ClientInner<S: State> {
     fee_infos: DashMap<U256, FeeInfo>,
     /// Caches `token_id -> condition_id` to avoid repeated `/markets-by-token` calls.
     token_condition_map: DashMap<U256, B256>,
+    /// polycopy patch: market protocol version (`/clob-markets` `v`, e.g. "v1"/"v2")
+    /// per token. Polymarket V2 markets need Exchange V3 position-backed orders.
+    market_versions: DashMap<U256, String>,
     /// Local cache of builder fee rates per builder code
     builder_fee_rates: DashMap<B256, BuilderFeeRateResponse>,
     /// Lazily resolved CLOB protocol version. `0` means uncached.
@@ -1366,9 +1370,35 @@ impl<S: State> Client<S> {
             self.inner
                 .token_condition_map
                 .insert(token.token_id, response.condition_id);
+            // Absent is cached as "" so it is looked up once, not per order.
+            self.inner
+                .market_versions
+                .insert(token.token_id, response.version.clone().unwrap_or_default());
         }
 
         Ok(response)
+    }
+
+    /// polycopy patch: the market protocol version for `token_id` as reported by
+    /// `/clob-markets/{id}` (`"v1"`, `"v2"`, ...), priming the market-info cache
+    /// if needed. `None` when the venue did not report one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if market metadata cannot be resolved.
+    pub async fn market_version(&self, token_id: U256) -> Result<Option<String>> {
+        if !self.inner.market_versions.contains_key(&token_id) {
+            // The fee cache may have been primed before this field existed
+            // in a response; force one refresh through `/clob-markets`.
+            self.inner.fee_infos.remove(&token_id);
+            self.ensure_market_info_cached(token_id).await?;
+        }
+        Ok(self
+            .inner
+            .market_versions
+            .get(&token_id)
+            .map(|v| v.clone())
+            .filter(|v| !v.is_empty()))
     }
 
     /// Primes the tick-size, neg-risk, and fee caches for `token_id` from
@@ -1528,6 +1558,7 @@ impl Client<Unauthenticated> {
                 neg_risk: DashMap::new(),
                 fee_rate_bps: DashMap::new(),
                 fee_infos: DashMap::new(),
+                market_versions: DashMap::new(),
                 token_condition_map: DashMap::new(),
                 builder_fee_rates: DashMap::new(),
                 cached_version: AtomicU32::new(0),
@@ -1645,6 +1676,7 @@ impl<K: Kind> Client<Authenticated<K>> {
                 fee_rate_bps: inner.fee_rate_bps,
                 fee_infos: inner.fee_infos,
                 token_condition_map: inner.token_condition_map,
+                market_versions: inner.market_versions,
                 builder_fee_rates: inner.builder_fee_rates,
                 cached_version: inner.cached_version,
                 // Reset the order parameters that were previously stored on the client

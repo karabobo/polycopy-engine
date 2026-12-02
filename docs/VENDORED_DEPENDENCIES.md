@@ -54,3 +54,14 @@ SDK `clob::ws::types::response` 补充 `TradeMessageStatus::MatchedNotBroadcaste
 `execute` 启用 SDK `ws` 及引擎已有 `tokio-tungstenite` 依赖；锁文件新增 backoff 0.4.0、instant 0.1.13 和 SDK 所需 tokio-tungstenite/tungstenite 0.29.0。引擎 socket 仍使用已有 0.24 版本，复用 SDK 认证和消息类型，不运行 SDK 后台连接任务。没有改动签名、下单响应或资金字段兼容规则。
 
 SDK clob/ws 库测试 132 项通过；引擎另用本机模拟 socket 验证鉴权、心跳和重接，合成消息验证缺字段及 maker 身份。运行方式和补查范围见 `@docs/EXECUTION_FEEDBACK.md` — “认证实时回报（阶段 C）”。
+
+## 市场协议版本（EXEC-30）
+
+2026-12-02 Polymarket 开始上线新一代 V2 市场（`/clob-markets/{condition}` 返回 `"v":"v2"`）。这类市场按 Exchange V3 的持仓订单结算，用 0.7.0 的旧交易合约签名会被交易所以 `invalid POLY_PROXY signature` 拒绝。
+
+本地补丁：`ClobMarketInfoResponse` 新增可选字段 `version`（JSON 字段 `v`，缺失时为 `None`）；`clob_market_info` 按 token 缓存版本（未返回版本时缓存为空字符串，只查一次）；新增 `Client::market_version(token)`，命中缓存时不发请求，否则沿用 `ensure_market_info_cached` 的同一次 `/clob-markets` 读取。签名、下单和资金字段都没有改动。
+
+引擎在签名前检查版本（`copytrading::prepare::ensure_supported_market`）：`v1` 或未返回版本时照旧，其他版本作为准备阶段错误，在提交前拒绝该意图，不消耗重试次数，也不熔断。正常情况下，构建订单时已经预热了市场信息，这次检查不增加网络请求，由 `v2_markets_are_refused_before_signing_without_extra_requests` 验证。
+
+官方 SDK 0.8.0 起通过 `OrderBuilder::position_id` 支持 Exchange V3 持仓订单，但 0.9.1 仍不解析 `v` 字段。支持 V2 市场时一并升级 SDK 并保留本补丁，见 PLAN 的 EXEC-31。验证：仓库内 SDK 的 clob/ws 库测试 132 项通过，引擎全量测试通过。
+

@@ -147,6 +147,18 @@ pub struct EnvelopePreparer<'a, S: Signer, R: NegRiskResolver> {
 /// `PreparedOrderEnvelope` plus the in-memory `SignedOrder` (needed by the
 /// caller for audit — e.g. verifying the salt is stable). The `SignedOrder`
 /// is never persisted; only its JSON form is.
+/// Market protocol versions this engine signs orders for. `None` (the venue
+/// did not report a version) keeps the pre-EXEC-30 behaviour.
+pub fn ensure_supported_market(
+    version: Result<Option<String>, polymarket_client_sdk_v2::error::Error>,
+) -> Result<(), PrepareError> {
+    match version.map_err(PrepareError::MarketVersionQuery)? {
+        None => Ok(()),
+        Some(v) if v.eq_ignore_ascii_case("v1") => Ok(()),
+        Some(v) => Err(PrepareError::UnsupportedMarketVersion(v)),
+    }
+}
+
 #[derive(Debug)]
 pub struct PreparedEnvelope {
     pub envelope: PreparedOrderEnvelope,
@@ -219,6 +231,12 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
         };
 
         drop(build_span);
+        // EXEC-30: Polymarket V2 markets settle on Exchange V3 with
+        // position-backed orders; an order signed here (V1/V2 exchange) is
+        // refused by the venue as an invalid signature. Refuse before signing
+        // so the intent is rejected pre-submit instead of exhausting retries.
+        // Normally a cache hit: building the order primed the market info.
+        ensure_supported_market(self.client.market_version(token_id).await)?;
         // Step 2: Sign exactly once (blueprint invariant #5 — never rebuild).
         let sign_span = super::timing::span(super::timing::Stage::Sign);
         let signed_order = self
@@ -318,6 +336,12 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
             .await
             .map_err(PrepareError::OrderBuilding)?;
         drop(build_span);
+        // EXEC-30: Polymarket V2 markets settle on Exchange V3 with
+        // position-backed orders; an order signed here (V1/V2 exchange) is
+        // refused by the venue as an invalid signature. Refuse before signing
+        // so the intent is rejected pre-submit instead of exhausting retries.
+        // Normally a cache hit: building the order primed the market info.
+        ensure_supported_market(self.client.market_version(token_id).await)?;
         let sign_span = super::timing::span(super::timing::Stage::Sign);
         let signed_order = self
             .client
@@ -792,6 +816,10 @@ pub enum PrepareError {
     OrderBuilding(polymarket_client_sdk_v2::error::Error),
     OrderSigning(polymarket_client_sdk_v2::error::Error),
     NegRiskQuery(polymarket_client_sdk_v2::error::Error),
+    /// EXEC-30: the market is not on a protocol version this engine signs for.
+    UnsupportedMarketVersion(String),
+    /// The market version lookup failed; refusing rather than guessing.
+    MarketVersionQuery(polymarket_client_sdk_v2::error::Error),
     MissingContractConfig,
     UnsupportedPayloadVersion,
     OrderHash(crate::venue::order_hash::OrderHashError),
@@ -829,6 +857,11 @@ impl std::fmt::Display for PrepareError {
             Self::OrderBuilding(source) => write!(f, "order building failed: {source}"),
             Self::OrderSigning(source) => write!(f, "order signing failed: {source}"),
             Self::NegRiskQuery(source) => write!(f, "neg-risk query failed: {source}"),
+            Self::UnsupportedMarketVersion(version) => write!(
+                f,
+                "market version {version} is not supported yet (Polymarket V2 market, Exchange V3); not copied"
+            ),
+            Self::MarketVersionQuery(source) => write!(f, "market version query failed: {source}"),
             Self::MissingContractConfig => {
                 write!(f, "no contract config for the resolved chain/neg-risk")
             }
@@ -844,7 +877,8 @@ impl std::error::Error for PrepareError {
         match self {
             Self::OrderBuilding(source)
             | Self::OrderSigning(source)
-            | Self::NegRiskQuery(source) => Some(source),
+            | Self::NegRiskQuery(source)
+            | Self::MarketVersionQuery(source) => Some(source),
             Self::OrderHash(e) => Some(e),
             _ => None,
         }

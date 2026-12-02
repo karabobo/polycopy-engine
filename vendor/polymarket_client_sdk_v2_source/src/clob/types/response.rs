@@ -815,6 +815,9 @@ pub struct ClobMarketInfoResponse {
     pub taker_base_fee: Option<Decimal>,
     #[serde(rename = "rfqe", default)]
     pub rfq_enabled: bool,
+    /// polycopy patch: market protocol version (`"v1"`, `"v2"`). `None` when absent.
+    #[serde(rename = "v", default)]
+    pub version: Option<String>,
 }
 
 #[non_exhaustive]
