@@ -16,12 +16,14 @@
 //! and is unit-tested (the render functions against ratatui's `TestBackend`,
 //! the same approach `dashboard` uses).
 
+pub mod apply;
 pub mod checks;
 pub mod edit;
 pub mod env_file;
 pub mod labels;
 pub mod live_config;
 pub mod services;
+pub mod staging;
 pub mod stats;
 pub mod tracking;
 pub mod ui;

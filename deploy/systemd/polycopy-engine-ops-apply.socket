@@ -1,0 +1,17 @@
+[Unit]
+Description=polycopy configuration apply requests from the web panel (OPS-11 W2)
+Documentation=file:/opt/polycopy-engine/current/docs/WEB_PANEL_DESIGN.md
+
+[Socket]
+# Only the web panel's service user can connect. Each connection starts one
+# polycopy-engine-ops-apply@.service instance; nothing runs in between.
+ListenStream=/run/polycopy-engine-ops-apply.sock
+SocketUser=polycopy-engine
+SocketGroup=polycopy-engine
+SocketMode=0600
+Accept=yes
+MaxConnections=2
+
+# Static and not installed/enabled by deploy scripts. Start only by operator
+# choice (systemctl start polycopy-engine-ops-apply.socket); it does not come
+# back after a reboot unless the operator starts it again.

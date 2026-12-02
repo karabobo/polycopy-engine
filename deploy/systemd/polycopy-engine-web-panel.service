@@ -1,5 +1,5 @@
 [Unit]
-Description=polycopy read-only web panel (loopback only, OPS-11 W1)
+Description=polycopy web panel (loopback only, OPS-11)
 Documentation=file:/opt/polycopy-engine/current/docs/WEB_PANEL_DESIGN.md
 # Independent of the execution service: the panel must stay up while the
 # engine is stopped, which is when the operator most needs to look.
@@ -23,6 +23,12 @@ Environment=POLYCOPY_OPS_TRADING_CONFIG=%d/trading-config
 # Must stay a loopback address; the binary refuses anything else. Reach it
 # with: ssh -N -L 8787:127.0.0.1:8787 <host>
 Environment=POLYCOPY_WEB_PANEL_ADDR=127.0.0.1:8787
+# W2: configuration drafts are staged here for ops_apply (root, via the
+# polycopy-engine-ops-apply.socket); the panel itself never writes /etc or
+# the database and keeps every restriction below.
+StateDirectory=polycopy-engine-web
+StateDirectoryMode=0700
+ReadWritePaths=-/run/polycopy-engine-ops-apply.sock
 ExecStart=/opt/polycopy-engine/current/target/release/web_panel
 Restart=on-failure
 RestartSec=5s

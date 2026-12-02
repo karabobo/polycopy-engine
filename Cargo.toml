@@ -102,6 +102,11 @@ path = "src/bin/ops_panel.rs"
 required-features = ["ops_panel"]
 
 [[bin]]
+name = "ops_apply"
+path = "src/bin/ops_apply.rs"
+required-features = ["ops_panel"]
+
+[[bin]]
 name = "web_panel"
 path = "src/bin/web_panel.rs"
 required-features = ["web_panel"]

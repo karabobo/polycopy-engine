@@ -1,0 +1,27 @@
+[Unit]
+Description=polycopy configuration apply (one request from the web panel)
+Documentation=file:/opt/polycopy-engine/current/docs/WEB_PANEL_DESIGN.md
+ConditionPathExists=/opt/polycopy-engine/current/target/release/ops_apply
+
+[Service]
+# Runs as root, outside the web panel's sandbox, exactly like the terminal
+# panel's apply: it writes /etc/polycopy-engine, backs up the database,
+# stops/starts the trading service and runs copy_config_apply /
+# persistent_control (which source the root-only credential file in their
+# own child process, as an operator does by hand). ops_apply accepts only its
+# fixed command lines from the socket and re-validates the staged draft.
+Type=exec
+ExecStart=/opt/polycopy-engine/current/target/release/ops_apply --stdin
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+UMask=0077
+WorkingDirectory=/opt/polycopy-engine/current
+TimeoutStartSec=0
+RuntimeMaxSec=10min
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

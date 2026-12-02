@@ -794,7 +794,7 @@ pub fn env_values_differ(current: &EnvFile, generated: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::copytrading::{
         ops::{checks::consistency_checks, live_config::export_unified_json, test_db::TestDb},
@@ -825,7 +825,7 @@ mod tests {
         )
     }
 
-    async fn seeded() -> (TestDb, UnifiedConfig) {
+    pub(crate) async fn seeded() -> (TestDb, UnifiedConfig) {
         let db = TestDb::new().await;
         let unified = parse_unified(&seed_json()).unwrap();
         apply_trading_config(
