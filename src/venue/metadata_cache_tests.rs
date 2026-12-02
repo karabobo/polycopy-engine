@@ -599,3 +599,142 @@ async fn cold_warm_with_known_condition_uses_one_market_info_request() {
     server.join().unwrap();
     result
 }
+
+/// Minimal venue for EXEC-30: `/clob-markets` reports `market_version`.
+fn spawn_versioned_venue(
+    market_version: &'static str,
+) -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (count, finished) = (calls.clone(), stop.clone());
+    let server = std::thread::spawn(move || {
+        while !finished.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let bytes = read_request_headers(&mut stream).expect("complete HTTP request headers");
+            let request = String::from_utf8_lossy(&bytes);
+            let path = request.split_whitespace().nth(1).unwrap().to_owned();
+            count.fetch_add(1, Ordering::SeqCst);
+            let condition = format!("0x{}", "22".repeat(32));
+            let body = if path.starts_with("/tick-size") {
+                serde_json::json!({"minimum_tick_size":"0.01"})
+            } else if path.starts_with("/neg-risk") {
+                serde_json::json!({"neg_risk":true})
+            } else if path.starts_with("/version") {
+                serde_json::json!({"version":2})
+            } else if path.starts_with("/markets-by-token") {
+                serde_json::json!({"condition_id":condition,"primary_token_id":"123456","secondary_token_id":"123457"})
+            } else if path.starts_with("/clob-markets") {
+                serde_json::json!({"c":condition,"t":[{"t":"123456","o":"Yes"},{"t":"123457","o":"No"}],"mts":"0.01","mos":"5","nr":true,"fd":{"r":0,"e":0,"to":false},"v":market_version})
+            } else {
+                panic!("unexpected venue request: {path}")
+            };
+            let body = body.to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        }
+    });
+    (host, calls, stop, server)
+}
+
+async fn versioned_adapter(host: &str) -> IntlClobCopyAdapter {
+    // Ephemeral test key only. Explicit credentials avoid authentication I/O.
+    let signer = PrivateKeySigner::random().with_chain_id(Some(POLYGON));
+    let credentials = Credentials::new(
+        Default::default(),
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
+        "test".to_owned(),
+    );
+    let client = Client::new(host, Config::default())
+        .unwrap()
+        .authentication_builder(&signer)
+        .credentials(credentials)
+        .authenticate()
+        .await
+        .unwrap();
+    IntlClobCopyAdapter {
+        read: IntlClobReadAdapter::new(client.clone()),
+        client,
+        signer,
+        funder: None,
+        signature_type: polymarket_client_sdk_v2::clob::types::SignatureType::Eoa,
+        markets: Default::default(),
+    }
+}
+
+/// EXEC-30 regression: 2026-12-02 a Polymarket V2 market (`/clob-markets`
+/// `"v":"v2"`) was signed for the V1/V2 exchange; the venue refused five
+/// attempts as an invalid signature and the retry budget opened the fuse.
+/// Such a market must be refused before signing, from the warmed cache, for
+/// both the FAK and the post-only GTD builders; a v1 market still signs.
+#[tokio::test]
+async fn v2_markets_are_refused_before_signing_without_extra_requests() {
+    use crate::copytrading::orchestrate::EnvelopeFactory;
+    for (market_version, supported) in [("v2", false), ("v1", true)] {
+        let (host, calls, stop, server) = spawn_versioned_venue(market_version);
+        let result = async {
+            let adapter = versioned_adapter(&host).await;
+            let condition = format!("0x{}", "22".repeat(32));
+            adapter
+                .warm_token_metadata("123456", Some(&condition))
+                .await
+                .unwrap();
+            let warmed = calls.load(Ordering::SeqCst);
+            let decision = crate::copytrading::SizedDecision {
+                intent_id: 1,
+                token_id: "123456".to_owned(),
+                side: crate::copytrading::Side::Buy,
+                qty: Decimal::new(5, 0),
+                limit_price: Decimal::new(50, 2),
+                buy_budget: Some(Decimal::new(250, 2)),
+                buy_shares_exact: true,
+                maker_only: false,
+            };
+            let fak = adapter.prepare(&decision).await;
+            let gtd = adapter
+                .prepare_post_only_gtd_buy(
+                    &decision,
+                    chrono::Utc::now() + chrono::Duration::minutes(5),
+                )
+                .await;
+            if supported {
+                assert_eq!(fak.unwrap().order_type, "FAK");
+                assert_eq!(gtd.unwrap().order_type, "GTD");
+            } else {
+                for error in [fak.unwrap_err(), gtd.unwrap_err()] {
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("market version v2 is not supported"),
+                        "{error}"
+                    );
+                }
+            }
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                warmed,
+                "the version check uses the warmed market cache, no extra request"
+            );
+        };
+        let result =
+            futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(result)).await;
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}

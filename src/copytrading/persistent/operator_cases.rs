@@ -10,111 +10,62 @@ pub async fn resolve_exhausted_fak_no_match(
     account_id: i64,
     intent_id: i64,
 ) -> Result<i64, PersistentError> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
-
-    let rows: Vec<i64> = sqlx::query_scalar(
-        "SELECT rc.id FROM reconciliation_cases rc \
-         JOIN copy_intents ci ON ci.id = rc.intent_id \
-         WHERE rc.account_id = ? AND rc.intent_id = ? \
-           AND ci.status = 'needs_reconcile' AND rc.resolved_at IS NULL \
-           AND rc.case_type = 'blocked_recovery' \
-           AND rc.detail = 'retry budget exhausted'",
+    resolve_exhausted_rejections(
+        pool,
+        account_id,
+        intent_id,
+        "failure_detail LIKE '%no orders found to match with FAK order%'",
+        "all retry-budget attempts received explicit FAK no-match rejections; signal will not be replayed",
     )
-    .bind(account_id)
-    .bind(intent_id)
-    .fetch_all(&mut *tx)
     .await
-    .map_err(db_err)?;
-    let [case_id] = rows.as_slice() else {
-        return Err(PersistentError::UnresolvedRecovery);
-    };
-
-    let (total, verified): (i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*), \
-                SUM(CASE WHEN status = 'rejected' \
-                          AND submission_started_at IS NOT NULL \
-                          AND failure_detail LIKE '%no orders found to match with FAK order%' \
-                         THEN 1 ELSE 0 END) \
-         FROM order_attempts WHERE intent_id = ?",
-    )
-    .bind(intent_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(db_err)?;
-    if total < crate::copytrading::reconcile::MAX_ATTEMPTS_PER_WINDOW || total != verified {
-        return Err(PersistentError::UnresolvedRecovery);
-    }
-
-    let reserved: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM persistent_budget_reservations p \
-         JOIN order_attempts oa ON oa.id = p.order_attempt_id \
-         WHERE oa.intent_id = ? AND p.account_id = ? AND p.state = 'reserved'",
-    )
-    .bind(intent_id)
-    .bind(account_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(db_err)?;
-    if reserved != 0 {
-        return Err(PersistentError::UnresolvedRecovery);
-    }
-
-    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-    let reason = "all retry-budget attempts received explicit FAK no-match rejections; signal will not be replayed";
-    let intent = sqlx::query(
-        "UPDATE copy_intents SET status = 'rejected', rejection_reason = ?, reserved_qty = '0', \
-         updated_at = ? WHERE id = ? AND account_id = ? AND status = 'needs_reconcile'",
-    )
-    .bind(reason)
-    .bind(&now)
-    .bind(intent_id)
-    .bind(account_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(db_err)?;
-    if intent.rows_affected() != 1 {
-        return Err(PersistentError::UnresolvedRecovery);
-    }
-    let case = sqlx::query(
-        "UPDATE reconciliation_cases SET resolved_at = ?, resolution = ? \
-         WHERE id = ? AND resolved_at IS NULL",
-    )
-    .bind(&now)
-    .bind(reason)
-    .bind(case_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(db_err)?;
-    if case.rows_affected() != 1 {
-        return Err(PersistentError::UnresolvedRecovery);
-    }
-    crate::copytrading::market_slots::release_if_unused(&mut tx, intent_id)
-        .await
-        .map_err(PersistentError::Database)?;
-    tx.commit().await.map_err(db_err)?;
-    Ok(*case_id)
 }
 
-/// Atomically closes one persistent `uncertain` submission after the caller
-/// has just completed a strict authenticated history lookup which found no
-/// exact prepared envelope and obtained an explicit operator no-fill reason.
-///
-/// This is intentionally narrower than `release_definitive_rejection`: a
-/// request may have crossed the venue boundary, so it requires the linked
-/// `unknown_submission` case and records a distinct reservation state.  The
-/// caller is responsible for the venue query; keeping this module
-/// database-only makes it impossible for this function to submit an order.
 /// Closes the recovery state produced when an intent exhausted its retry budget
 /// solely through explicit post-only crossing rejections from the venue. This is
-/// the maker-only analogue of `resolve_exhausted_fak_no_match`; the WHERE clause
-/// checks for `order crosses book` instead of `FAK no-match`. The invariant is
-/// identical: every attempt must be a confirmed crossing rejection -- an
-/// uncertain/non-rejected row or a still-reserved budget slot means the intent
-/// cannot be safely resolved without replaying the order.
+/// the maker-only analogue of `resolve_exhausted_fak_no_match`.
 pub async fn resolve_exhausted_maker_only_crossing(
     pool: &SqlitePool,
     account_id: i64,
     intent_id: i64,
+) -> Result<i64, PersistentError> {
+    resolve_exhausted_rejections(
+        pool,
+        account_id,
+        intent_id,
+        "failure_detail LIKE '%order crosses book%'",
+        "all retry-budget attempts received explicit post-only crossing rejections; signal will not be replayed",
+    )
+    .await
+}
+
+/// Closes the recovery state produced when every retry-budget attempt was
+/// refused by the venue with an HTTP 400 signature rejection, e.g. an order
+/// signed for the V1 exchange on a Polymarket V2 market (EXEC-30). A 400 is
+/// returned before any order exists, so nothing was placed or filled.
+pub async fn resolve_exhausted_signature_rejection(
+    pool: &SqlitePool,
+    account_id: i64,
+    intent_id: i64,
+) -> Result<i64, PersistentError> {
+    resolve_exhausted_rejections(
+        pool,
+        account_id,
+        intent_id,
+        "failure_detail LIKE '%(400 Bad Request)%' AND failure_detail LIKE '%invalid%signature%'",
+        "all retry-budget attempts received explicit 400 signature rejections; signal will not be replayed",
+    )
+    .await
+}
+
+/// Shared body of the `resolve_exhausted_*` operator actions. `verified_sql` is
+/// a fixed predicate on `order_attempts` (never user input) that every attempt
+/// must satisfy. Database-only: it cannot construct, submit, or retry an order.
+async fn resolve_exhausted_rejections(
+    pool: &SqlitePool,
+    account_id: i64,
+    intent_id: i64,
+    verified_sql: &'static str,
+    reason: &'static str,
 ) -> Result<i64, PersistentError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
 
@@ -135,14 +86,14 @@ pub async fn resolve_exhausted_maker_only_crossing(
         return Err(PersistentError::UnresolvedRecovery);
     };
 
-    let (total, verified): (i64, i64) = sqlx::query_as(
+    let (total, verified): (i64, i64) = sqlx::query_as(&format!(
         "SELECT COUNT(*), \
-                SUM(CASE WHEN status = 'rejected' \
+                COALESCE(SUM(CASE WHEN status = 'rejected' \
                           AND submission_started_at IS NOT NULL \
-                          AND failure_detail LIKE '%order crosses book%' \
-                         THEN 1 ELSE 0 END) \
-         FROM order_attempts WHERE intent_id = ?",
-    )
+                          AND {verified_sql} \
+                         THEN 1 ELSE 0 END), 0) \
+         FROM order_attempts WHERE intent_id = ?"
+    ))
     .bind(intent_id)
     .fetch_one(&mut *tx)
     .await
@@ -166,7 +117,6 @@ pub async fn resolve_exhausted_maker_only_crossing(
     }
 
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-    let reason = "all retry-budget attempts received explicit post-only crossing rejections; signal will not be replayed";
     let intent = sqlx::query(
         "UPDATE copy_intents SET status = 'rejected', rejection_reason = ?, reserved_qty = '0', \
          updated_at = ? WHERE id = ? AND account_id = ? AND status = 'needs_reconcile'",

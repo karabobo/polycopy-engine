@@ -34,7 +34,7 @@ mod reconcile_preflight;
 #[path = "persistent_control/mark_attempt_gtd_uncertain.rs"]
 mod mark_attempt_gtd_uncertain;
 
-const USAGE: &str = "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|resolve-reserved-sell <intent-id>|resolve-expired-sizing-race <intent-id>|requeue-gtd-ws-terminal <attempt-id>|resolve-isolated-fak <attempt-id> [--apply]|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]";
+const USAGE: &str = "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-exhausted-signature-rejection <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|resolve-reserved-sell <intent-id>|resolve-expired-sizing-race <intent-id>|requeue-gtd-ws-terminal <attempt-id>|resolve-isolated-fak <attempt-id> [--apply]|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -45,8 +45,9 @@ async fn main() {
         pause_persistent_fuse, persistent_fuse_status, reconfigure_persistent_config,
         release_definitive_rejection, requeue_gtd_ws_terminal, resolve_dust_lot_sell_case,
         resolve_exhausted_fak_no_match, resolve_exhausted_maker_only_crossing,
-        resolve_expired_sizing_race_case, resolve_isolated_fak, resolve_no_virtual_lot_sell_case,
-        resume_persistent_fuse, PersistentRuntimeConfig,
+        resolve_exhausted_signature_rejection, resolve_expired_sizing_race_case,
+        resolve_isolated_fak, resolve_no_virtual_lot_sell_case, resume_persistent_fuse,
+        PersistentRuntimeConfig,
     };
     use polycopy_engine::{engine_lock::EngineLock, venue::intl_clob_exec::IntlClobCopyAdapter};
 
@@ -207,6 +208,22 @@ async fn main() {
                 let case_id = resolve_exhausted_maker_only_crossing(&pool, account_id, intent_id).await?;
                 println!(
                     "exhausted maker-only crossing retries resolved: account_id={account_id} intent_id={intent_id} case_id={case_id}; no order was submitted or replayed. Review status and use persistent_control resume <reason> separately."
+                );
+            }
+            "resolve-exhausted-signature-rejection" => {
+                let account_id = account_id_from_env()?;
+                let intent_id = std::env::args()
+                    .nth(2)
+                    .ok_or_else(|| polycopy_engine::copytrading::PersistentError::Config(
+                        "resolve-exhausted-signature-rejection requires an intent id".to_owned(),
+                    ))?
+                    .parse()
+                    .map_err(|_| polycopy_engine::copytrading::PersistentError::Config(
+                        "invalid intent id".to_owned(),
+                    ))?;
+                let case_id = resolve_exhausted_signature_rejection(&pool, account_id, intent_id).await?;
+                println!(
+                    "exhausted 400 signature-rejection retries resolved: account_id={account_id} intent_id={intent_id} case_id={case_id}; no order was submitted or replayed. Review status and use persistent_control resume <reason> separately."
                 );
             }
             "resolve-no-virtual-lot-sell" => {

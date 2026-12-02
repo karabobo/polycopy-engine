@@ -755,10 +755,11 @@ async fn operator_release_requires_a_definitive_submitted_rejection() {
     assert_eq!(state, "released_pre_boundary");
 }
 
-#[tokio::test]
-async fn exhausted_explicit_fak_no_match_retries_can_be_closed_without_replaying() {
-    let db = TestDb::new().await;
-    seed_base(&db).await;
+/// Seeds an intent whose whole retry budget was spent on attempts rejected
+/// with `failure_detail`, leaving the open `retry budget exhausted` case and a
+/// paused fuse exactly as the runtime does.
+async fn seed_exhausted_rejections(db: &TestDb, failure_detail: &str) -> i64 {
+    seed_base(db).await;
     let config = cfg();
     let now = Utc::now();
     let mut intent_id = None;
@@ -778,7 +779,7 @@ async fn exhausted_explicit_fak_no_match_retries_can_be_closed_without_replaying
                 expected_taker_order_id: format!("0xretry{index}"),
                 signed_order_json: "{}".to_owned(),
             };
-            load_or_prepare_attempt(&db, intent_id, index + 1, &envelope)
+            load_or_prepare_attempt(db, intent_id, index + 1, &envelope)
                 .await
                 .expect("retry attempt");
             let attempt_id: i64 = sqlx::query_scalar(
@@ -792,7 +793,7 @@ async fn exhausted_explicit_fak_no_match_retries_can_be_closed_without_replaying
             (intent_id, attempt_id)
         } else {
             seed_attempt(
-                &db,
+                db,
                 "fak-exhausted",
                 "1",
                 now + chrono::Duration::seconds(60),
@@ -800,18 +801,18 @@ async fn exhausted_explicit_fak_no_match_retries_can_be_closed_without_replaying
             .await
         };
         intent_id = Some(current_intent);
-        reserve_budget_and_mark_submitting(&db, &config, current_intent, attempt_id, now)
+        reserve_budget_and_mark_submitting(db, &config, current_intent, attempt_id, now)
             .await
             .expect("reserve");
         sqlx::query(
-            "UPDATE order_attempts SET status = 'rejected', \
-             failure_detail = '400 no orders found to match with FAK order' WHERE id = ?",
+            "UPDATE order_attempts SET status = 'rejected', failure_detail = ? WHERE id = ?",
         )
+        .bind(failure_detail)
         .bind(attempt_id)
         .execute(&db.pool)
         .await
         .expect("explicit rejection");
-        release_pre_boundary_failure(&db, attempt_id, "venue definitively rejected order")
+        release_pre_boundary_failure(db, attempt_id, "venue definitively rejected order")
             .await
             .expect("release");
     }
@@ -832,9 +833,17 @@ async fn exhausted_explicit_fak_no_match_retries_can_be_closed_without_replaying
     .execute(&db.pool)
     .await
     .expect("blocked case");
-    pause_fuse(&db, 1, "retry budget exhausted", "test")
+    pause_fuse(db, 1, "retry budget exhausted", "test")
         .await
         .expect("pause");
+    intent_id
+}
+
+#[tokio::test]
+async fn exhausted_explicit_fak_no_match_retries_can_be_closed_without_replaying() {
+    let db = TestDb::new().await;
+    let intent_id =
+        seed_exhausted_rejections(&db, "400 no orders found to match with FAK order").await;
 
     let case_id = resolve_exhausted_fak_no_match(&db, 1, intent_id)
         .await
@@ -858,6 +867,89 @@ async fn exhausted_explicit_fak_no_match_retries_can_be_closed_without_replaying
     resume_fuse(&db, 1, "all FAK no-match rejections reviewed")
         .await
         .expect("resolution must permit explicit resume");
+}
+
+#[tokio::test]
+async fn exhausted_400_signature_rejections_can_be_closed_without_replaying() {
+    const SIGNATURE: &str = "Status: error(400 Bad Request) making POST call to /order with \
+                             {\"error\":\"invalid POLY_PROXY signature\"}";
+    let db = TestDb::new().await;
+    let intent_id = seed_exhausted_rejections(&db, SIGNATURE).await;
+
+    // Each resolver accepts only its own rejection evidence.
+    assert_eq!(
+        resolve_exhausted_fak_no_match(&db, 1, intent_id).await,
+        Err(PersistentError::UnresolvedRecovery)
+    );
+    let case_id = resolve_exhausted_signature_rejection(&db, 1, intent_id)
+        .await
+        .expect("safe terminal resolution");
+    let (status, reason, reserved): (String, String, String) = sqlx::query_as(
+        "SELECT status, rejection_reason, reserved_qty FROM copy_intents WHERE id = ?",
+    )
+    .bind(intent_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("intent");
+    assert_eq!(status, "rejected");
+    assert!(reason.contains("400 signature"));
+    assert_eq!(reserved, "0");
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM reconciliation_cases WHERE id = ? AND resolved_at IS NULL",
+    )
+    .bind(case_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("case");
+    assert_eq!(open, 0);
+    resume_fuse(&db, 1, "all 400 signature rejections reviewed")
+        .await
+        .expect("resolution must permit explicit resume");
+    // Idempotent refusal once closed.
+    assert_eq!(
+        resolve_exhausted_signature_rejection(&db, 1, intent_id).await,
+        Err(PersistentError::UnresolvedRecovery)
+    );
+}
+
+#[tokio::test]
+async fn exhausted_post_only_crossings_can_be_closed_without_replaying() {
+    let db = TestDb::new().await;
+    let intent_id =
+        seed_exhausted_rejections(&db, "400 invalid post-only order: order crosses book").await;
+    assert_eq!(
+        resolve_exhausted_signature_rejection(&db, 1, intent_id).await,
+        Err(PersistentError::UnresolvedRecovery)
+    );
+    resolve_exhausted_maker_only_crossing(&db, 1, intent_id)
+        .await
+        .expect("safe terminal resolution");
+    let status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ?")
+        .bind(intent_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("intent");
+    assert_eq!(status, "rejected");
+}
+
+#[tokio::test]
+async fn signature_resolver_refuses_non_signature_or_non_400_attempts() {
+    let db = TestDb::new().await;
+    let fak = seed_exhausted_rejections(&db, "400 no orders found to match with FAK order").await;
+    assert_eq!(
+        resolve_exhausted_signature_rejection(&db, 1, fak).await,
+        Err(PersistentError::UnresolvedRecovery)
+    );
+    let db = TestDb::new().await;
+    let not_400 = seed_exhausted_rejections(
+        &db,
+        "Status: error(500 Internal Server Error) {\"error\":\"invalid signature\"}",
+    )
+    .await;
+    assert_eq!(
+        resolve_exhausted_signature_rejection(&db, 1, not_400).await,
+        Err(PersistentError::UnresolvedRecovery)
+    );
 }
 
 #[tokio::test]

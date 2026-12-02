@@ -141,13 +141,13 @@ pub use persistent::{
     require_gtd_expiry_settled, require_recovered_fill_expiry_settled,
     reserve_budget_and_mark_submitting, resolve_chain_proven_gtd_historical_fill,
     resolve_chain_proven_gtd_no_fill, resolve_dust_lot_sell_case, resolve_exhausted_fak_no_match,
-    resolve_exhausted_maker_only_crossing, resolve_expired_sizing_race_case,
-    resolve_no_virtual_lot_sell_case, resolve_operator_confirmed_no_fill,
-    resolve_pre_submit_balance_case, restore_reservation_and_finalize_recovered_fill,
-    resume_fuse as resume_persistent_fuse, rolling_reserved_total, OwnedPersistentSubmitMarker,
-    PersistentError, PersistentRuntimeConfig, PersistentSubmitMarker, EXIT_BUDGET_STATE,
-    EXIT_CONFIG, EXIT_FUSE_OPEN, EXIT_LOCK_COLLISION, EXIT_UNRESOLVED_RECOVERY,
-    GTD_SETTLEMENT_MARGIN_MINUTES,
+    resolve_exhausted_maker_only_crossing, resolve_exhausted_signature_rejection,
+    resolve_expired_sizing_race_case, resolve_no_virtual_lot_sell_case,
+    resolve_operator_confirmed_no_fill, resolve_pre_submit_balance_case,
+    restore_reservation_and_finalize_recovered_fill, resume_fuse as resume_persistent_fuse,
+    rolling_reserved_total, OwnedPersistentSubmitMarker, PersistentError, PersistentRuntimeConfig,
+    PersistentSubmitMarker, EXIT_BUDGET_STATE, EXIT_CONFIG, EXIT_FUSE_OPEN, EXIT_LOCK_COLLISION,
+    EXIT_UNRESOLVED_RECOVERY, GTD_SETTLEMENT_MARGIN_MINUTES,
 };
 
 #[cfg(feature = "execute")]
