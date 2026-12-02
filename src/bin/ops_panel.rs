@@ -44,16 +44,13 @@ mod panel {
     use polycopy_engine::copytrading::{
         open_read_only,
         ops::{
+            apply::{self, ApplyError, ApplyPaths, Prepared},
             checks::{consistency_checks, Level},
-            edit::{
-                dry_run, env_values_differ, generate_env, parse_unified, snapshot_database,
-                write_atomically, DryRun,
-            },
+            edit::{parse_unified, write_atomically},
             env_file::EnvFile,
-            live_config::{display_names_from_json, export_unified_json, load_live_config},
+            live_config::{display_names_from_json, load_live_config},
             services::{
-                compact_journal_line, describe, disk_usage, run_with_env_files, systemctl_action,
-                systemctl_show, Action, UNITS,
+                compact_journal_line, disk_usage, systemctl_action, systemctl_show, Action, UNITS,
             },
             stats::{account_budget, outcomes_last_24h, safety_state},
             ui::{draw, AppState, Flow, FlowStage, Page, Pending},
@@ -70,16 +67,10 @@ mod panel {
     const TICK: Duration = Duration::from_millis(200);
     const SERVICE_REFRESH: Duration = Duration::from_secs(2);
     const DATA_REFRESH: Duration = Duration::from_secs(5);
-    const TRADING_UNIT: &str = UNITS[0].unit;
 
     struct Paths {
-        public_env: PathBuf,
-        secrets: PathBuf,
-        trading_config: PathBuf,
+        apply: ApplyPaths,
         edit_copy: PathBuf,
-        archive_root: PathBuf,
-        backup_root: PathBuf,
-        bin_dir: PathBuf,
     }
 
     struct Journal {
@@ -128,36 +119,17 @@ mod panel {
     /// What an in-progress edit needs across key presses.
     struct EditContext {
         /// Export of the database state before the edit: the true previous
-        /// configuration, used for rollback (the file on disk may be stale).
+        /// configuration (archived for rollback by the shared apply).
         before_export: String,
         old_names: BTreeMap<String, String>,
         notices: Vec<(Level, String)>,
-        session: Option<EditSession>,
-        /// Set once the trading service was stopped by this edit.
+        session: Option<Prepared>,
+        /// Set once an apply archived the previous configuration.
         archive_dir: Option<PathBuf>,
     }
 
-    struct EditSession {
-        edited_text: String,
-        dry: DryRun,
-        generated_env: String,
-        env_changed: bool,
-        db_config_changed: bool,
-    }
-
-    fn path_from_env(key: &str, default: &str) -> PathBuf {
-        PathBuf::from(
-            std::env::var(key)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| default.to_owned()),
-        )
-    }
-
     fn read_env(path: &Path) -> Option<EnvFile> {
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|text| EnvFile::parse(&text))
+        apply::read_env(path)
     }
 
     fn redraw(terminal: &mut DefaultTerminal, state: &AppState) {
@@ -174,18 +146,6 @@ mod panel {
             flow.push(level, text);
         }
         redraw(terminal, state);
-    }
-
-    async fn wait_for_state(unit: &str, wanted: &[&str], seconds: u64) -> bool {
-        for _ in 0..seconds {
-            if let Ok(status) = systemctl_show(unit) {
-                if wanted.contains(&status.active_state.as_str()) {
-                    return true;
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        false
     }
 
     fn run_editor(terminal: &mut DefaultTerminal, path: &Path) -> Result<(), String> {
@@ -216,20 +176,13 @@ mod panel {
             state.message = Some((Level::Error, "修改配置需要 root 权限".to_owned()));
             return None;
         }
-        let live = match load_live_config(pool).await {
-            Ok(live) => live,
-            Err(error) => {
-                state.message = Some((Level::Error, format!("读取数据库配置失败:{error}")));
-                return None;
-            }
-        };
-        let current_file = std::fs::read_to_string(&paths.trading_config).ok();
+        let current_file = std::fs::read_to_string(&paths.apply.trading_config).ok();
         let old_names = current_file
             .as_deref()
             .map(display_names_from_json)
             .unwrap_or_default();
-        let before_export = match export_unified_json(&live, &old_names) {
-            Ok(text) => text,
+        let before_export = match apply::base_export(pool, &old_names).await {
+            Ok((_, text)) => text,
             Err(error) => {
                 state.message = Some((Level::Error, error));
                 return None;
@@ -289,60 +242,34 @@ mod panel {
                 return;
             }
         };
-        let unified = match parse_unified(&edited_text) {
-            Ok(unified) => unified,
-            Err(error) => {
-                flow.push(Level::Error, format!("文件有问题,没有做任何改动:{error}"));
-                state.flow = Some(flow);
-                return;
-            }
-        };
+        if let Err(error) = parse_unified(&edited_text) {
+            flow.push(Level::Error, format!("文件有问题,没有做任何改动:{error}"));
+            state.flow = Some(flow);
+            return;
+        }
         flow.push(Level::Ok, "正在数据库副本上试运行这些改动…");
         state.flow = Some(flow.clone());
         redraw(terminal, state);
-        let dry = match dry_run(pool, &unified, &context.old_names, &std::env::temp_dir()).await {
-            Ok(dry) => dry,
+        let prepared = match apply::prepare(
+            pool,
+            edited_text,
+            &context.old_names,
+            &read_env(&paths.apply.public_env).unwrap_or_default(),
+            &std::env::temp_dir(),
+        )
+        .await
+        {
+            Ok(prepared) => prepared,
             Err(error) => {
-                flow.push(Level::Error, format!("试运行失败,没有做任何改动:{error}"));
+                flow.lines.pop();
+                flow.push(Level::Error, error);
                 state.flow = Some(flow);
                 return;
             }
         };
         flow.lines.pop();
-
-        let current_env = read_env(&paths.public_env).unwrap_or_default();
-        let stamp = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let Some(account) = dry.after.account().cloned() else {
-            flow.push(Level::Error, "无法确定账户,没有做任何改动");
-            state.flow = Some(flow);
-            return;
-        };
-        let generated_env = generate_env(&current_env, &dry.runtime, &account, &stamp);
-        let env_changed = env_values_differ(&current_env, &generated_env);
-        let db_config_changed =
-            dry.summary.account_change != polycopy_engine::copytrading::ChangeKind::Unchanged
-                || dry.summary.leaders.iter().any(|leader| {
-                    leader.change != polycopy_engine::copytrading::ChangeKind::Unchanged
-                });
-
-        flow.push(Level::Ok, "试运行通过。改动如下:");
-        for change in &dry.changes {
-            flow.push(change.level, format!("  • {}", change.text));
-        }
-        if env_changed {
-            flow.push(
-                Level::Warn,
-                "  • 公开配置文件 persistent-public.env 会同步更新",
-            );
-        }
-        flow.push(Level::Ok, "");
-        if dry.needs_service_stop || env_changed {
-            flow.push(
-                Level::Warn,
-                "应用时会先备份,再停止交易服务(大约 10–20 秒,期间的信号会错过),改完后等你确认再启动。",
-            );
-        } else {
-            flow.push(Level::Ok, "只改了显示名,不需要停止交易服务。");
+        for (level, text) in apply::preview_lines(&prepared) {
+            flow.push(level, text);
         }
         if let Some(safety) = &state.safety {
             if safety.fuse.is_some() || !safety.open_cases.is_empty() {
@@ -354,48 +281,7 @@ mod panel {
         }
         flow.stage = FlowStage::Preview;
         state.flow = Some(flow);
-        context.session = Some(EditSession {
-            edited_text,
-            dry,
-            generated_env,
-            env_changed,
-            db_config_changed,
-        });
-    }
-
-    fn archive(
-        paths: &Paths,
-        context: &EditContext,
-        session: &EditSession,
-    ) -> Result<PathBuf, String> {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = paths
-            .archive_root
-            .join(Local::now().format("%Y%m%d-%H%M%S").to_string());
-        std::fs::create_dir_all(&dir).map_err(|error| format!("无法创建备份目录:{error}"))?;
-        let _ =
-            std::fs::set_permissions(&paths.archive_root, std::fs::Permissions::from_mode(0o700));
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        write_atomically(
-            &dir.join("trading-config.before.json"),
-            &context.before_export,
-            0o600,
-        )?;
-        if let Ok(text) = std::fs::read_to_string(&paths.trading_config) {
-            write_atomically(&dir.join("trading-config.previous-file.json"), &text, 0o600)?;
-        }
-        if let Ok(text) = std::fs::read_to_string(&paths.public_env) {
-            write_atomically(&dir.join("persistent-public.env"), &text, 0o600)?;
-        }
-        let changes = session
-            .dry
-            .changes
-            .iter()
-            .map(|change| format!("- {}", change.text))
-            .collect::<Vec<_>>()
-            .join("\n");
-        write_atomically(&dir.join("CHANGES.txt"), &format!("{changes}\n"), 0o600)?;
-        Ok(dir)
+        context.session = Some(prepared);
     }
 
     /// `y` on the preview: back up, stop, apply, sync, verify.
@@ -406,229 +292,57 @@ mod panel {
         paths: &Paths,
         context: &mut EditContext,
     ) {
-        let Some(session) = context.session.take() else {
+        let Some(prepared) = context.session.take() else {
             return;
         };
-        let mut flow = Flow::new(FlowStage::Applying, "修改配置 · 正在应用");
-        flow.push(Level::Ok, "开始应用改动:");
-        state.flow = Some(flow);
+        state.flow = Some(Flow::new(FlowStage::Applying, "修改配置 · 正在应用"));
         redraw(terminal, state);
-
-        let archive_dir = match archive(paths, context, &session) {
-            Ok(dir) => dir,
-            Err(error) => return finish_without_changes(terminal, state, error),
-        };
-        flow_push(
-            terminal,
-            state,
-            Level::Ok,
-            format!("✓ 修改前的配置已备份到 {}", archive_dir.display()),
-        );
-        context.archive_dir = Some(archive_dir.clone());
-
-        if let Err(error) = std::fs::create_dir_all(&paths.backup_root) {
-            return finish_without_changes(
-                terminal,
-                state,
-                format!("无法创建数据库备份目录:{error}"),
-            );
-        }
-        let backup = paths.backup_root.join(format!(
-            "polycopy-{}.sqlite",
-            Local::now().format("%Y%m%d-%H%M%S")
-        ));
-        if let Err(error) = snapshot_database(pool, &backup).await {
-            return finish_without_changes(terminal, state, error);
-        }
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o600));
-        }
-        flow_push(
-            terminal,
-            state,
-            Level::Ok,
-            format!("✓ 数据库已备份到 {}", backup.display()),
-        );
-
-        let stops = session.dry.needs_service_stop || session.env_changed;
-        if stops {
-            flow_push(terminal, state, Level::Warn, "… 正在停止交易服务");
-            if let Err(error) = systemctl_action(Action::Stop, TRADING_UNIT) {
-                return finish_without_changes(
-                    terminal,
-                    state,
-                    format!("停止交易服务失败:{error}"),
-                );
-            }
-            if !wait_for_state(TRADING_UNIT, &["inactive", "failed"], 30).await {
-                return fail_after_stop(terminal, state, "交易服务 30 秒内没有停下来");
-            }
-            flow_push(terminal, state, Level::Ok, "✓ 交易服务已停止");
-        }
-
-        if let Err(error) = write_atomically(&paths.trading_config, &session.edited_text, 0o640) {
-            return fail_after_stop(terminal, state, error);
-        }
-        flow_push(
-            terminal,
-            state,
-            Level::Ok,
-            format!("✓ 已写入 {}", paths.trading_config.display()),
-        );
-
-        if session.db_config_changed {
-            let ceiling = parse_unified(&session.edited_text)
-                .and_then(|unified| unified.account_cap())
-                .map(|cap| cap.normalize().to_string());
-            let ceiling = match ceiling {
-                Ok(ceiling) => ceiling,
-                Err(error) => return fail_after_stop(terminal, state, error),
-            };
-            flow_push(
-                terminal,
-                state,
-                Level::Warn,
-                "… 正在把配置写入数据库(copy_config_apply)",
-            );
-            match run_with_env_files(
-                &paths.public_env,
-                Some(&paths.secrets),
-                &[
-                    (
-                        "POLYCOPY_SETUP_CONFIG",
-                        paths.trading_config.to_string_lossy().to_string(),
-                    ),
-                    ("POLYCOPY_CONFIG_MAX_NOTIONAL_CEILING", ceiling),
-                ],
-                &paths.bin_dir.join("copy_config_apply"),
-                &[],
-            ) {
-                Ok(output) => {
-                    flow_push(terminal, state, Level::Ok, "✓ 数据库配置已更新");
-                    for line in output
-                        .lines()
-                        .filter(|l| !l.starts_with("CONFIG_APPLIED"))
-                        .take(8)
-                    {
-                        flow_push(terminal, state, Level::Ok, format!("    {line}"));
-                    }
-                }
-                Err(error) => {
-                    return fail_after_stop(
-                        terminal,
-                        state,
-                        format!("copy_config_apply 失败:{error}"),
-                    )
-                }
-            }
-        }
-
-        if session.env_changed {
-            if let Err(error) = write_atomically(&paths.public_env, &session.generated_env, 0o644) {
-                return fail_after_stop(terminal, state, error);
-            }
-            flow_push(terminal, state, Level::Ok, "✓ 公开配置文件已同步");
-        }
-
-        if session.env_changed || session.dry.before.runtime != session.dry.after.runtime {
-            flow_push(
-                terminal,
-                state,
-                Level::Warn,
-                "… 正在同步运行参数(persistent_control reconfigure)",
-            );
-            if let Err(error) = run_with_env_files(
-                &paths.public_env,
-                None,
-                &[],
-                &paths.bin_dir.join("persistent_control"),
-                &["reconfigure"],
-            ) {
-                return fail_after_stop(terminal, state, format!("reconfigure 失败:{error}"));
-            }
-            flow_push(terminal, state, Level::Ok, "✓ 运行参数已同步");
-        }
-
-        match verify(pool, paths, state).await {
-            Ok(()) => flow_push(
-                terminal,
-                state,
-                Level::Ok,
-                "✓ 复查通过:数据库、公开配置文件、运行参数三处一致",
-            ),
-            Err(problems) => {
-                for problem in problems {
-                    flow_push(terminal, state, Level::Error, format!("✗ {problem}"));
-                }
-                return fail_after_stop(terminal, state, "复查发现不一致");
-            }
-        }
-        let _ = std::fs::remove_file(&paths.edit_copy);
-
-        if let Some(flow) = &mut state.flow {
-            flow.title = "修改配置 · 完成".to_owned();
-            if stops {
-                flow.push(Level::Warn, "配置已生效。交易服务目前是停止状态。");
-                flow.stage = FlowStage::AskStart;
-            } else {
-                flow.push(Level::Ok, "配置已生效,交易服务没有被打断。");
-                flow.stage = FlowStage::Finished;
-            }
-        }
-    }
-
-    async fn verify(
-        pool: &SqlitePool,
-        paths: &Paths,
-        state: &mut AppState,
-    ) -> Result<(), Vec<String>> {
-        let live = load_live_config(pool)
+        let result = {
+            let mut progress = |level: Level, text: String| flow_push(terminal, state, level, text);
+            apply::apply(
+                pool,
+                &paths.apply,
+                &context.before_export,
+                &prepared,
+                &mut progress,
+            )
             .await
-            .map_err(|error| vec![error.to_string()])?;
-        let env = read_env(&paths.public_env);
-        let names = std::fs::read_to_string(&paths.trading_config)
-            .map(|text| display_names_from_json(&text))
-            .unwrap_or_default();
-        let secrets = std::fs::metadata(&paths.secrets).map(|_| true).ok();
-        let checks = consistency_checks(&live, env.as_ref(), secrets, &names);
-        let problems: Vec<String> = checks
-            .iter()
-            .filter(|check| check.level == Level::Error)
-            .map(|check| format!("{}:{}", check.title, check.detail))
-            .collect();
-        state.display_names = names;
-        state.checks = checks;
-        state.live = Some(live);
-        if problems.is_empty() {
-            Ok(())
-        } else {
-            Err(problems)
-        }
-    }
-
-    fn finish_without_changes(terminal: &mut DefaultTerminal, state: &mut AppState, error: String) {
-        if let Some(flow) = &mut state.flow {
-            flow.push(Level::Error, format!("✗ {error}"));
-            flow.push(Level::Ok, "没有做任何改动,交易服务没有被打断。");
-            flow.stage = FlowStage::Finished;
-        }
-        redraw(terminal, state);
-    }
-
-    fn fail_after_stop(
-        terminal: &mut DefaultTerminal,
-        state: &mut AppState,
-        error: impl Into<String>,
-    ) {
-        if let Some(flow) = &mut state.flow {
-            flow.title = "修改配置 · 出错".to_owned();
-            flow.push(Level::Error, format!("✗ {}", error.into()));
-            flow.push(
-                Level::Error,
-                "交易服务目前是停止状态。可以按 r 回滚到修改前的配置(按数据库修改前的状态恢复),再决定是否启动。",
-            );
-            flow.stage = FlowStage::Failed;
+        };
+        match result {
+            Ok(applied) => {
+                context.archive_dir = Some(applied.archive_dir);
+                let _ = std::fs::remove_file(&paths.edit_copy);
+                if let Some(flow) = &mut state.flow {
+                    flow.title = "修改配置 · 完成".to_owned();
+                    flow.stage = if applied.stopped {
+                        FlowStage::AskStart
+                    } else {
+                        FlowStage::Finished
+                    };
+                }
+            }
+            Err(ApplyError::NothingChanged(error)) => {
+                if let Some(flow) = &mut state.flow {
+                    flow.push(Level::Error, format!("✗ {error}"));
+                    flow.push(Level::Ok, "没有做任何改动,交易服务没有被打断。");
+                    flow.stage = FlowStage::Finished;
+                }
+            }
+            Err(ApplyError::AfterStop {
+                message,
+                archive_dir,
+            }) => {
+                context.archive_dir = Some(archive_dir);
+                if let Some(flow) = &mut state.flow {
+                    flow.title = "修改配置 · 出错".to_owned();
+                    flow.push(Level::Error, format!("✗ {message}"));
+                    flow.push(
+                        Level::Error,
+                        "交易服务目前是停止状态。可以按 r 回滚到修改前的配置(按数据库修改前的状态恢复),再决定是否启动。",
+                    );
+                    flow.stage = FlowStage::Failed;
+                }
+            }
         }
         redraw(terminal, state);
     }
@@ -652,92 +366,18 @@ mod panel {
             }
             return;
         };
-        let mut ok = true;
-        if let Ok(text) = std::fs::read_to_string(dir.join("persistent-public.env")) {
-            if let Err(error) = write_atomically(&paths.public_env, &text, 0o644) {
-                flow_push(terminal, state, Level::Error, format!("✗ {error}"));
-                ok = false;
-            } else {
-                flow_push(terminal, state, Level::Ok, "✓ 公开配置文件已恢复");
-            }
-        }
-        if let Err(error) = write_atomically(&paths.trading_config, &context.before_export, 0o640) {
-            flow_push(terminal, state, Level::Error, format!("✗ {error}"));
-            ok = false;
-        }
-        let ceiling = parse_unified(&context.before_export)
-            .and_then(|unified| unified.account_cap())
-            .map(|cap| cap.normalize().to_string())
-            .unwrap_or_else(|_| "10".to_owned());
-        match run_with_env_files(
-            &paths.public_env,
-            Some(&paths.secrets),
-            &[
-                (
-                    "POLYCOPY_SETUP_CONFIG",
-                    paths.trading_config.to_string_lossy().to_string(),
-                ),
-                ("POLYCOPY_CONFIG_MAX_NOTIONAL_CEILING", ceiling),
-            ],
-            &paths.bin_dir.join("copy_config_apply"),
-            &[],
-        ) {
-            Ok(_) => flow_push(terminal, state, Level::Ok, "✓ 数据库配置已恢复"),
-            Err(error) => {
-                flow_push(
-                    terminal,
-                    state,
-                    Level::Error,
-                    format!("✗ 恢复数据库配置失败:{error}"),
-                );
-                ok = false;
-            }
-        }
-        match run_with_env_files(
-            &paths.public_env,
-            None,
-            &[],
-            &paths.bin_dir.join("persistent_control"),
-            &["reconfigure"],
-        ) {
-            Ok(_) => flow_push(terminal, state, Level::Ok, "✓ 运行参数已恢复"),
-            Err(error) => {
-                flow_push(
-                    terminal,
-                    state,
-                    Level::Error,
-                    format!("✗ 恢复运行参数失败:{error}"),
-                );
-                ok = false;
-            }
-        }
-        match verify(pool, paths, state).await {
-            Ok(()) => flow_push(terminal, state, Level::Ok, "✓ 复查通过"),
-            Err(problems) => {
-                ok = false;
-                for problem in problems {
-                    flow_push(terminal, state, Level::Error, format!("✗ {problem}"));
-                }
-            }
-        }
+        let ok = {
+            let mut progress = |level: Level, text: String| flow_push(terminal, state, level, text);
+            apply::rollback(pool, &paths.apply, dir, &mut progress).await
+        };
         if let Some(flow) = &mut state.flow {
-            if ok {
-                flow.push(
-                    Level::Warn,
-                    "已回滚到修改前的配置。交易服务目前是停止状态。",
-                );
-                flow.stage = FlowStage::AskStart;
+            flow.stage = if ok {
+                FlowStage::AskStart
             } else {
-                flow.push(
-                    Level::Error,
-                    format!(
-                        "回滚没有完全成功,请不要启动交易服务,把以上信息发给维护人员。备份在 {}",
-                        dir.display()
-                    ),
-                );
-                flow.stage = FlowStage::Finished;
-            }
+                FlowStage::Finished
+            };
         }
+        redraw(terminal, state);
     }
 
     async fn start_trading(terminal: &mut DefaultTerminal, state: &mut AppState) {
@@ -745,17 +385,7 @@ mod panel {
             flow.stage = FlowStage::Applying;
         }
         flow_push(terminal, state, Level::Warn, "… 正在启动交易服务");
-        let result = systemctl_action(Action::Start, TRADING_UNIT);
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        let status = systemctl_show(TRADING_UNIT).ok();
-        let (level, text) = match (&result, &status) {
-            (Err(error), _) => (Level::Error, format!("✗ 启动命令失败:{error}")),
-            (Ok(()), Some(status)) => {
-                let (level, text) = describe(status);
-                (level, format!("交易服务:{text}"))
-            }
-            (Ok(()), None) => (Level::Warn, "已发送启动命令,但读不到状态".to_owned()),
-        };
+        let (level, text) = apply::start_trading().await;
         flow_push(terminal, state, level, text);
         if let Some(flow) = &mut state.flow {
             flow.stage = FlowStage::Finished;
@@ -763,48 +393,19 @@ mod panel {
     }
 
     pub async fn run() -> Result<String, String> {
-        let public_env = path_from_env(
-            "POLYCOPY_OPS_PUBLIC_ENV",
-            "/etc/polycopy-engine/persistent-public.env",
-        );
-        let initial_env = read_env(&public_env).ok_or_else(|| {
-            format!(
-                "读不到 {}(需要 root 权限,或用 POLYCOPY_OPS_PUBLIC_ENV 指定路径)",
-                public_env.display()
-            )
-        })?;
-        let db_path = initial_env
-            .get("POLYCOPY_DB_PATH")
-            .map(PathBuf::from)
-            .ok_or_else(|| format!("{} 里没有 POLYCOPY_DB_PATH", public_env.display()))?;
+        let apply_paths = ApplyPaths::from_env()?;
+        let db_path = apply_paths.db_path()?;
         let pool = open_read_only(&db_path)
             .await
             .map_err(|error| format!("无法只读打开数据库 {}:{error}", db_path.display()))?;
-        let trading_config = path_from_env(
-            "POLYCOPY_OPS_TRADING_CONFIG",
-            "/etc/polycopy-engine/trading-config.json",
-        );
-        let config_dir = trading_config
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("/etc/polycopy-engine"));
         let paths = Paths {
-            secrets: path_from_env(
-                "POLYCOPY_OPS_SECRETS_FILE",
-                "/etc/polycopy-engine/credentials/copy-secrets.env",
-            ),
-            edit_copy: config_dir.join("trading-config.edit.json"),
-            archive_root: config_dir.join("archive"),
-            backup_root: db_path
+            edit_copy: apply_paths
+                .trading_config
                 .parent()
-                .map(|dir| dir.join("backups"))
-                .unwrap_or_else(|| PathBuf::from("/var/lib/polycopy-engine/backups")),
-            bin_dir: std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(Path::to_path_buf))
-                .unwrap_or_else(|| PathBuf::from("/opt/polycopy-engine/current/target/release")),
-            trading_config,
-            public_env,
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("/etc/polycopy-engine"))
+                .join("trading-config.edit.json"),
+            apply: apply_paths,
         };
 
         let is_root = Command::new("id")
@@ -854,19 +455,19 @@ mod panel {
                     Ok(outcomes) => state.outcomes = Some(outcomes),
                     Err(error) => errors.push(format!("跟单统计:{error}")),
                 }
-                state.display_names = std::fs::read_to_string(&paths.trading_config)
+                state.display_names = std::fs::read_to_string(&paths.apply.trading_config)
                     .map(|text| display_names_from_json(&text))
                     .unwrap_or_default();
                 match load_live_config(&pool).await {
                     Ok(live) => {
-                        let secrets_present = match std::fs::metadata(&paths.secrets) {
+                        let secrets_present = match std::fs::metadata(&paths.apply.secrets) {
                             Ok(_) => Some(true),
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                                 Some(false)
                             }
                             Err(_) => None,
                         };
-                        let env = read_env(&paths.public_env);
+                        let env = read_env(&paths.apply.public_env);
                         state.checks = consistency_checks(
                             &live,
                             env.as_ref(),

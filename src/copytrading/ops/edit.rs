@@ -56,7 +56,14 @@ const RUNTIME_KEYS: [&str; 5] = [
     "tick_seconds",
     "backfill_every_seconds",
 ];
-const LEADER_KEYS: [&str; 5] = ["label", "display_name", "enabled", "addresses", "policy"];
+const LEADER_KEYS: [&str; 6] = [
+    "label",
+    "display_name",
+    "enabled",
+    "archived",
+    "addresses",
+    "policy",
+];
 const POLICY_KEYS: [&str; 23] = [
     "execution_strategy",
     "min_first_buy_notional_usdc",
@@ -104,6 +111,8 @@ pub struct UnifiedLeader {
     pub display_name: Option<String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    #[serde(default)]
+    pub archived: bool,
     pub addresses: Vec<String>,
     pub policy: LeaderPolicyInput,
 }
@@ -207,6 +216,7 @@ impl UnifiedConfig {
                 .map(|leader| LeaderConfigInput {
                     label: leader.label.clone(),
                     enabled: leader.enabled,
+                    archived: leader.archived,
                     addresses: leader.addresses.clone(),
                     policy: leader.policy.clone(),
                 })
@@ -369,7 +379,9 @@ pub async fn dry_run(
     );
     snapshot_database(pool, &copy).await?;
     let result = async {
-        let copy_pool = crate::copytrading::db::open(&copy)
+        // Migrated like copy_config_apply migrates the live ledger, so a
+        // dry run on a not-yet-migrated ledger behaves like the real apply.
+        let copy_pool = crate::copytrading::db::open_and_migrate(&copy)
             .await
             .map_err(|error| format!("打开数据库副本失败:{error}"))?;
         let outcome = async {
@@ -555,7 +567,18 @@ pub fn describe_changes(
         } else if !old.enabled && leader.enabled {
             changes.push(change(
                 Level::Warn,
-                format!("{name}:停用 → 启用(会开始跟单)"),
+                format!("{name}:停用 → 启用(从现在开始跟单,不补跟停用期间的成交)"),
+            ));
+        }
+        if !old.archived && leader.archived {
+            changes.push(change(
+                Level::Warn,
+                format!("{name}:归档(从活动名单移除,历史记录和持仓保留)"),
+            ));
+        } else if old.archived && !leader.archived {
+            changes.push(change(
+                Level::Warn,
+                format!("{name}:取消归档(恢复到名单,仍为停用,需要另外启用)"),
             ));
         }
         let added: Vec<String> = leader
@@ -794,7 +817,7 @@ pub fn env_values_differ(current: &EnvFile, generated: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::copytrading::{
         ops::{checks::consistency_checks, live_config::export_unified_json, test_db::TestDb},
@@ -825,7 +848,7 @@ mod tests {
         )
     }
 
-    async fn seeded() -> (TestDb, UnifiedConfig) {
+    pub(crate) async fn seeded() -> (TestDb, UnifiedConfig) {
         let db = TestDb::new().await;
         let unified = parse_unified(&seed_json()).unwrap();
         apply_trading_config(
@@ -1025,6 +1048,41 @@ mod tests {
             load_live_config(&db.pool).await.unwrap(),
             live,
             "dry run wrote to the live db"
+        );
+    }
+
+    #[tokio::test]
+    async fn archiving_round_trips_through_export_and_is_described() {
+        let (db, _) = seeded().await;
+        let live = load_live_config(&db.pool).await.unwrap();
+        let exported = export_unified_json(&live, &BTreeMap::new()).unwrap();
+        assert!(
+            !exported.contains("archived"),
+            "an unarchived roster exports exactly as before"
+        );
+        let unified = edited(&exported, |value| {
+            value["leaders"][0]["archived"] = Value::from(true);
+        });
+        let dry = dry_run(&db.pool, &unified, &BTreeMap::new(), &std::env::temp_dir())
+            .await
+            .unwrap();
+        assert!(
+            dry.changes
+                .iter()
+                .any(|c| c.text.contains("old-leader:归档")),
+            "{:?}",
+            dry.changes
+        );
+        let after = export_unified_json(&dry.after, &BTreeMap::new()).unwrap();
+        let reparsed = parse_unified(&after).unwrap();
+        assert!(reparsed.leaders[0].archived);
+        assert!(!reparsed.leaders[0].enabled);
+        let again = dry_run(&db.pool, &reparsed, &BTreeMap::new(), &std::env::temp_dir())
+            .await
+            .unwrap();
+        assert!(
+            again.changes.iter().any(|c| c.text.contains("归档")),
+            "the live db is still unarchived: the dry run did not write it"
         );
     }
 

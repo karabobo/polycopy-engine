@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).with_name('upload-linux-release.py')
-BINS = ('copy_persistent copy_config_apply persistent_control funding_control ops_panel '
+BINS = ('copy_persistent copy_config_apply persistent_control funding_control ops_panel ops_apply web_panel '
         'lock_probe ingest_observe '
         'ingest_latency_report book_sampler').split()
 
