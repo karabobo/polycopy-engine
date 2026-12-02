@@ -1,0 +1,45 @@
+[Unit]
+Description=polycopy read-only web panel (loopback only, OPS-11 W1)
+Documentation=file:/opt/polycopy-engine/current/docs/WEB_PANEL_DESIGN.md
+# Independent of the execution service: the panel must stay up while the
+# engine is stopped, which is when the operator most needs to look.
+ConditionPathExists=/var/lib/polycopy-engine/polycopy.sqlite
+ConditionPathExists=/opt/polycopy-engine/current/target/release/web_panel
+
+[Service]
+Type=exec
+User=polycopy-engine
+Group=polycopy-engine
+UMask=0077
+WorkingDirectory=/opt/polycopy-engine/current
+# /etc/polycopy-engine stays root-only. The two files the panel reads are
+# public (no secrets) and are handed over as private per-service copies taken
+# at start: restart this unit after a configuration change to refresh leader
+# display names and the consistency checks. Ledger data is always live.
+LoadCredential=public-env:/etc/polycopy-engine/persistent-public.env
+LoadCredential=trading-config:/etc/polycopy-engine/trading-config.json
+Environment=POLYCOPY_OPS_PUBLIC_ENV=%d/public-env
+Environment=POLYCOPY_OPS_TRADING_CONFIG=%d/trading-config
+# Must stay a loopback address; the binary refuses anything else. Reach it
+# with: ssh -N -L 8787:127.0.0.1:8787 <host>
+Environment=POLYCOPY_WEB_PANEL_ADDR=127.0.0.1:8787
+ExecStart=/opt/polycopy-engine/current/target/release/web_panel
+Restart=on-failure
+RestartSec=5s
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+# The engine database is read-only to this service at the kernel level, in
+# addition to the read-only SQLite connection.
+ReadOnlyPaths=/var/lib/polycopy-engine
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+# Static and not installed/enabled by deploy scripts. Start only by operator choice.

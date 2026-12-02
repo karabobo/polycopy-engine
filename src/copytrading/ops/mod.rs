@@ -23,7 +23,9 @@ pub mod labels;
 pub mod live_config;
 pub mod services;
 pub mod stats;
+pub mod tracking;
 pub mod ui;
+pub mod web;
 
 #[cfg(test)]
 pub(crate) mod test_db;

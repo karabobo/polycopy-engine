@@ -1,6 +1,6 @@
 # Web 面板设计
 
-状态：设计稿（OPS-11），未实现。现行终端面板见 [`@docs/OPS_PANEL.md` · 跟单操作面板使用说明](OPS_PANEL.md#跟单操作面板使用说明)。
+状态：W1 只读看板已实现（OPS-11，待合并、未部署）；W2、W3 为设计稿。现行终端面板见 [`@docs/OPS_PANEL.md` · 跟单操作面板使用说明](OPS_PANEL.md#跟单操作面板使用说明)。
 
 ## 目标与范围
 
@@ -29,14 +29,32 @@
 
 ## 进程与部署边界
 
-- 新增可执行程序 `web_panel`，放在独立的 feature `web_panel` 后面（依赖 `db`，W2 起依赖 `ops_panel` 的配置与校验模块）。默认构建和 `copy_persistent` 不链接任何 Web 依赖。
+- 可执行程序 `web_panel`，放在独立的 feature `web_panel` 后面（依赖 `ops_panel`，复用其查询、配置读取与一致性检查）。默认构建和 `copy_persistent` 不链接任何 Web 依赖。
 - 每台执行服务器各跑一个实例，只读本机数据库；没有跨服务器汇总页。
 - 独立的 systemd 单元，使用非 root 用户。数据库以只读方式打开（`mode=ro`），不获取引擎锁，引擎是否在运行都不影响它。
 - 只监听 `127.0.0.1`，通过 `ssh -L` 隧道访问。不开放公网端口，也不做反向代理暴露。
-- 依赖选型：`axum` 加 `tokio`（已在用）、服务端模板（`askama` 或 `maud`），前端交互用 htmx，图表用一份随程序打包的静态 JS，不依赖外部 CDN。新增依赖时同步审查 `Cargo.toml`、`Cargo.lock`，并在 CI 的功能组合检查里加入 `--features web_panel`。
+- 依赖：只新增 `axum`（关闭默认功能，仅 `http1`、`tokio`、`query`；`hyper`、`tower` 等已随 `reqwest` 在依赖树中）。W1 不用模板库和前端框架：页面由 `src/copytrading/ops/web.rs` 的纯函数生成，所有动态值经 HTML 转义，页面不含脚本，响应头的内容安全策略禁止脚本与外部资源。CI 的功能组合检查已加入 `web_panel`。W3 需要图表时再评估随程序打包的静态 JS。
 - 发布：随现有本地 Linux 产物流程打包，见 [`@docs/OPERATIONS.md` · Local Linux artifact upload (FUND-10)](OPERATIONS.md#local-linux-artifact-upload-fund-10)。
 
 ## W1 只读看板
+
+### 使用方法（已实现）
+
+代码：查询在 `src/copytrading/ops/tracking.rs`，页面在 `src/copytrading/ops/web.rs`，HTTP 服务在 `src/bin/web_panel.rs`，systemd 单元为 `deploy/systemd/polycopy-engine-web-panel.service`（静态单元，部署脚本不安装、不启用，由操作者决定是否启动）。
+
+```sh
+# 服务器上（root）安装并启动单元
+install -m 0644 /opt/polycopy-engine/current/deploy/systemd/polycopy-engine-web-panel.service /etc/systemd/system/
+systemctl daemon-reload && systemctl start polycopy-engine-web-panel
+# 本机建立隧道后打开 http://127.0.0.1:8787
+ssh -N -L 8787:127.0.0.1:8787 <服务器别名>
+```
+
+- 路由：`/` 总览、`/leaders` 列表、`/leaders/{id}?filter=all|filled|rejected|cancelled|open&before=<事件 id>` 跟单链路（每页 50 条）、`/positions` 持仓、`/trace?intent=&attempt=` 与 `/intents/{id}` 单笔追溯、`/healthz`。
+- 单元以 `polycopy-engine` 用户运行，`ReadOnlyPaths=/var/lib/polycopy-engine` 在内核层面禁止写库，另有只读 SQLite 连接；`NoNewPrivileges=yes`。
+- `/etc/polycopy-engine` 保持仅 root 可读：`persistent-public.env` 和 `trading-config.json` 通过 `LoadCredential` 在启动时复制给服务。改配置后需重启本单元，Leader 显示名和一致性检查才会更新；账本数据始终是实时的。
+- 程序拒绝监听非回环地址，并拒绝 `Host` 不是 `127.0.0.1`、`localhost`、`::1` 的请求（防 DNS 重绑定）。
+- 服务的版本号读自 `/proc/<pid>/exe`；以非 root 运行时，root 进程的版本显示为“—”。凭证文件存在性检查需要 root，网页版不做（显示为未检查）。
 
 ### 页面
 

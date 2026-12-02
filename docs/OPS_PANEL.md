@@ -6,6 +6,8 @@
 ssh -t <服务器别名> /opt/polycopy-engine/current/target/release/ops_panel
 ```
 
+浏览器只读版本（Leader 跟单链路、单笔追溯、持仓）见 [`@docs/WEB_PANEL_DESIGN.md` · 使用方法（已实现）](WEB_PANEL_DESIGN.md#使用方法已实现)；修改配置和启停服务仍在本终端面板中进行。
+
 面板的查询使用只读数据库连接，不会下单、签名或撤单。应用配置时会调用操作工具写库和管理服务，执行权限遵循 [`@AGENTS.md` · polycopy-engine：代理工作指南](../AGENTS.md#polycopy-engine代理工作指南) 和 [`@docs/OPERATIONS.md` · Operations](OPERATIONS.md#operations)。私钥文件只检查是否存在,面板本身从不读取它的内容。
 
 ## 三个页面(按 1 / 2 / 3 切换,q 退出)

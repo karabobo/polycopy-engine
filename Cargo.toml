@@ -55,6 +55,15 @@ ops_panel = [
     "execute",
     "dep:ratatui",
 ]
+# Read-only web panel (`web_panel`, OPS-11 W1): the ops panel's queries served
+# over HTTP on loopback only. Reuses `ops_panel`'s modules; never writes the
+# database, signs, submits or cancels.
+web_panel = [
+    "ops_panel",
+    "dep:axum",
+    "tokio/net",
+    "tokio/rt-multi-thread",
+]
 
 # Cargo selects each binary through required-features. Library modules retain
 # their own feature gates because they can be built independently.
@@ -93,6 +102,11 @@ path = "src/bin/ops_panel.rs"
 required-features = ["ops_panel"]
 
 [[bin]]
+name = "web_panel"
+path = "src/bin/web_panel.rs"
+required-features = ["web_panel"]
+
+[[bin]]
 name = "funding_control"
 path = "src/bin/funding_control.rs"
 required-features = ["execute"]
@@ -112,6 +126,8 @@ required-features = ["execute"]
 # signing but never returns to the caller.
 alloy = { version = "1.6.3", default-features = false, features = ["dyn-abi", "sol-types"], optional = true }
 arc-swap = { version = "1", optional = true }
+# Loopback HTTP server for the read-only web panel only (`web_panel`).
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"], optional = true }
 async-trait = { version = "0.1", optional = true }
 # Needed by both intl_clob (timestamps) and ingest (normalize.rs's
 # occurred_at formatting), so not optional.
