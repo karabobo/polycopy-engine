@@ -170,6 +170,12 @@ td.num{font-variant-numeric:tabular-nums}
 .sub{margin:6px 0 0 18px;padding-left:10px;border-left:2px solid var(--line)}
 code,pre{font-family:ui-monospace,Menlo,monospace;font-size:12px}
 pre{white-space:pre-wrap;word-break:break-all;background:var(--chip);padding:8px;border-radius:6px}
+textarea{width:100%;min-height:420px;font:12px/1.45 ui-monospace,Menlo,monospace;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg)}
+form.inline{display:inline}
+.actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+button.primary{background:var(--info);color:#fff;border:0;border-radius:4px}
+button.danger{background:var(--err);color:#fff;border:0;border-radius:4px}
+.log{font-family:ui-monospace,Menlo,monospace;font-size:12px;white-space:pre-wrap}
 input{font:inherit;padding:4px 6px;border:1px solid var(--line);border-radius:4px;background:var(--card);color:var(--fg);width:120px}
 button{font:inherit;padding:4px 10px}
 "#;
@@ -181,6 +187,7 @@ pub enum Nav {
     Leaders,
     Positions,
     Trace,
+    Config,
 }
 
 /// The common page shell. `refresh_seconds` adds a meta refresh.
@@ -196,12 +203,13 @@ pub fn layout(title: &str, nav: Nav, refresh_seconds: Option<u32>, body: &str) -
         "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">{refresh}\
          <title>{title} · 跟单面板</title><style>{STYLE}</style></head><body>\
-         <header><b>跟单面板</b><nav>{}{}{}{}</nav><span class=\"muted\">只读</span></header>\
+         <header><b>跟单面板</b><nav>{}{}{}{}{}</nav></header>\
          <main>{body}</main></body></html>",
         link(Nav::Overview, "/", "总览"),
         link(Nav::Leaders, "/leaders", "Leader"),
         link(Nav::Positions, "/positions", "持仓"),
         link(Nav::Trace, "/trace", "追溯"),
+        link(Nav::Config, "/config", "配置"),
         title = esc(title),
     )
 }

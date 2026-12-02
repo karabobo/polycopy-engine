@@ -28,6 +28,7 @@ pub mod stats;
 pub mod tracking;
 pub mod ui;
 pub mod web;
+pub mod web_config;
 
 #[cfg(test)]
 pub(crate) mod test_db;

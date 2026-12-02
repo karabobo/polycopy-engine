@@ -14,12 +14,17 @@ UMask=0077
 WorkingDirectory=/opt/polycopy-engine/current
 # /etc/polycopy-engine stays root-only. The two files the panel reads are
 # public (no secrets) and are handed over as private per-service copies taken
-# at start: restart this unit after a configuration change to refresh leader
-# display names and the consistency checks. Ledger data is always live.
+# at start; after a change made through the panel it refreshes them via
+# `ops_apply show-config`. Ledger data is always live.
 LoadCredential=public-env:/etc/polycopy-engine/persistent-public.env
 LoadCredential=trading-config:/etc/polycopy-engine/trading-config.json
 Environment=POLYCOPY_OPS_PUBLIC_ENV=%d/public-env
 Environment=POLYCOPY_OPS_TRADING_CONFIG=%d/trading-config
+# W2 login token (16+ characters, root-only file). Required for the unit to
+# start; an empty or short token keeps the panel read-only. Create it with:
+#   umask 077; openssl rand -hex 24 > /etc/polycopy-engine/credentials/web-panel-token
+LoadCredential=web-token:/etc/polycopy-engine/credentials/web-panel-token
+Environment=POLYCOPY_WEB_PANEL_TOKEN_FILE=%d/web-token
 # Must stay a loopback address; the binary refuses anything else. Reach it
 # with: ssh -N -L 8787:127.0.0.1:8787 <host>
 Environment=POLYCOPY_WEB_PANEL_ADDR=127.0.0.1:8787
