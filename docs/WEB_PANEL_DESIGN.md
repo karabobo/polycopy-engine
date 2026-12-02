@@ -22,7 +22,7 @@
 | 阶段 | 内容 | 写入能力 | 依赖 |
 |---|---|---|---|
 | W1 只读看板 | 总览、Leader 跟单追踪、单笔链路追溯、持仓与预算 | 无 | 只读 SQLite 连接 |
-| W2 配置编辑 | 浏览器编辑统一配置 → 数据库副本试运行 → 改动清单 → 确认后走现有应用流程 | 有，复用终端面板的应用步骤 | W1、认证 |
+| W2 配置编辑 | 浏览器编辑统一配置 → 数据库副本试运行 → 改动清单 → 确认后走现有应用流程；含 Leader 名单管理（CONFIG-02） | 有，经 `ops_apply` 复用终端面板的应用步骤 | W1、认证 |
 | W3 回测与参数方案 | 离线回放历史信号，对比多套参数；方案可导出为统一配置草稿，交给 W2 应用 | 不写生产数据库 | W1；行情历史数据 |
 
 每个阶段单独成 PR，前一阶段在生产稳定运行后再开始下一阶段。
@@ -30,6 +30,7 @@
 ## 进程与部署边界
 
 - 新增可执行程序 `web_panel`，放在独立的 feature `web_panel` 后面（依赖 `db`，W2 起依赖 `ops_panel` 的配置与校验模块）。默认构建和 `copy_persistent` 不链接任何 Web 依赖。
+- 每台执行服务器各跑一个实例，只读本机数据库；没有跨服务器汇总页。
 - 独立的 systemd 单元，使用非 root 用户。数据库以只读方式打开（`mode=ro`），不获取引擎锁，引擎是否在运行都不影响它。
 - 只监听 `127.0.0.1`，通过 `ssh -L` 隧道访问。不开放公网端口，也不做反向代理暴露。
 - 依赖选型：`axum` 加 `tokio`（已在用）、服务端模板（`askama` 或 `maud`），前端交互用 htmx，图表用一份随程序打包的静态 JS，不依赖外部 CDN。新增依赖时同步审查 `Cargo.toml`、`Cargo.lock`，并在 CI 的功能组合检查里加入 `--features web_panel`。
@@ -94,9 +95,57 @@ leader_events（Leader 的成交：方向、价格、份数、发生/观测时�
 实现要求：
 
 - 把终端面板 `src/bin/ops_panel.rs` 里的应用步骤抽到 `ops` 模块中的一个函数，终端和 Web 共用，避免两套写入逻辑。
-- 写操作需要提权（写 `/etc`、管理 systemd、写数据库）。Web 进程本身不以 root 运行：通过一个只接受固定动作的受限通道（例如 `sudoers` 中精确限定的命令）执行，不接受任意参数。具体方案在 W2 开始前单独评审。
 - 认证：除 SSH 隧道外，再加一层本地口令或一次性令牌；所有写操作记录操作者、时间、改动摘要，写入审计日志。
 - 并发保护：同一时间只允许一个应用流程；表单提交时携带生成时的配置哈希，配置已被别人改过则拒绝。
+
+### 提权方式（已决定：sudoers + 专用一次性命令）
+
+写操作需要 root（写 `/etc`、管理 systemd、持引擎锁写数据库）。Web 进程不以 root 运行，也不常驻一个特权辅助进程；改为新增一个一次性命令 `ops_apply`，sudoers 只放行它的几个固定子命令：
+
+```text
+polycopy-web ALL=(root) NOPASSWD: /opt/polycopy-engine/current/target/release/ops_apply apply-staged
+polycopy-web ALL=(root) NOPASSWD: /opt/polycopy-engine/current/target/release/ops_apply rollback
+polycopy-web ALL=(root) NOPASSWD: /opt/polycopy-engine/current/target/release/ops_apply service start
+polycopy-web ALL=(root) NOPASSWD: /opt/polycopy-engine/current/target/release/ops_apply service stop
+polycopy-web ALL=(root) NOPASSWD: /opt/polycopy-engine/current/target/release/ops_apply service restart
+```
+
+- `ops_apply` 调用从 `ops_panel.rs` 抽出的共享应用函数；终端面板改为调用同一函数，只保留一份写入逻辑和回滚逻辑。
+- 配置内容不经命令行参数传递。Web 进程把草稿及其哈希写入固定暂存目录；`ops_apply` 读取后**自行重新试运行**（`edit::dry_run`），核对草稿哈希和“生成表单时的配置哈希”，不信任 Web 进程的校验结果。
+- 文件锁保证同一时间只有一个应用流程；审计记录写入 journald，sudo 日志另有一份。
+- 进度逐行输出到 stdout，Web 进程读取后实时展示。
+- 代价：`web_panel` 的 systemd 单元不能启用 `NoNewPrivileges=true`（否则无法 sudo），其余加固项照常启用。
+- 前提：`/opt/polycopy-engine/current` 链接和各发布目录只有 root 可写，否则可借替换程序提权。W2 上线前核对发布脚本设置的属主和权限。
+- 不逐条放行 `systemctl`、`cp` 等通用命令：那样需要参数通配，容易被利用，且步骤编排和回滚会落到 Web 进程里，形成第二套写入逻辑。
+- 以后若需要开放到本机以外、多人使用或必须启用 `NoNewPrivileges`，改为 systemd 按需拉起的特权服务调用同一个 `ops_apply`，命令本身不变。
+
+### Leader 名单管理（并入 CONFIG-02）
+
+W2 的 Leader 页面同时交付 CONFIG-02：新增、编辑、停用、归档、恢复。背景见 [`@PLAN.md` · Mutable leader roster](../PLAN.md#mutable-leader-roster)。所有操作都只是生成新的统一配置草稿，经同一个试运行 → 改动清单 → `ops_apply` 流程生效，不另开写库路径。
+
+现状（实现前需用测试再确认）：
+
+- `label` 是 Leader 的不可变身份，事件、意图、持仓批次都按 `leader_id` 归属；改名只改 `display_name`。
+- 配置中省略的 Leader 和地址会被停用而不是删除（ADR 0001）。
+- 停用后，信号源不再订阅该 Leader 的地址（`ingest/runtime.rs`、`address_resolver.rs` 只取启用的 Leader），规划器跳过该 Leader 的事件（`plan.rs`）。已规划或在途的意图、未结订单和对账事项照常完成；已有持仓保留，但**之后的 SELL 也不再跟随**。
+
+操作语义：
+
+| 操作 | 效果 | 页面上的保护 |
+|---|---|---|
+| 新增 | 新 `label`、地址、策略；设置新的 `activation_at`，只跟随此后的事件 | 地址已属于其他 Leader（含已停用、已归档）时拒绝；不允许复用旧 `label` 给新交易者 |
+| 编辑 | 改策略、显示名、增删地址 | 列出受影响的参数；地址冲突同上 |
+| 停用 | `enabled=false`，行为同上述现状 | 确认框列出该 Leader 的持仓代币数和份数、未终结意图数、未结对账事项数，并明确说明“停用后不再跟随卖出” |
+| 归档 | 停用并从活动名单隐藏，历史页面仍可查看 | 有未终结意图或未结对账事项时拒绝；有持仓时允许，但需二次确认 |
+| 恢复 | 归档 → 停用状态，需再单独启用 | 启用时重设 `activation_at`，不补跟停用期间的事件；需确认 REST 回填游标不会把停用期间的历史成交当作新信号 |
+
+数据与配置：
+
+- 新增迁移给 `leader_config` 加 `archived_at`（可空）。统一配置中 Leader 增加 `archived: true` 标记；导出时带上已归档的 Leader，保证“导出 → 编辑 → 应用”这样一轮往返不会意外启用或丢失归档状态。
+- 停用和归档都不平仓、不释放预留、不撤在途订单；资金义务和恢复流程保持不变。
+- “只跟卖出不跟买入”的退出模式是另一项扩展，不在本次范围内。
+
+回归测试（实现前先写）：停用/恢复、地址冲突、归档的配置往返、停用后在途意图照常完成、恢复后不补跟历史事件、重启后状态保持。
 
 ## W3 回测与参数方案
 
@@ -134,9 +183,15 @@ leader_events（Leader 的成交：方向、价格、份数、发生/观测时�
 - W2 验收：在测试机上完整走一遍“修改 → 试运行 → 应用 → 回滚”，再在生产按授权执行，结果记录到 RELEASES。
 - W3 验收：对一个已有实际成交的时间窗口，用生产参数回放，结果应能还原实际跟单笔数，成交金额的偏差在可解释的范围内。
 
+## 已定决策
+
+2026-12-02 用户确认：
+
+1. W2 提权采用 sudoers 放行专用一次性命令 `ops_apply` 的固定子命令，见 [W2 · 提权方式](#提权方式已决定sudoers--专用一次性命令)。
+2. 每台服务器各跑一个 Web 面板，读本机数据库，不做跨服务器汇总页。
+3. CONFIG-02 并入 W2，见 [W2 · Leader 名单管理](#leader-名单管理并入-config-02)。
+
 ## 待决问题
 
-1. W2 的提权通道采用哪种方式（受限 sudoers 命令 / 独立的特权辅助进程），在 W2 开始前评审。
-2. 多服务器部署时，是每台服务器各跑一个 Web 面板，还是做一个汇总页通过隧道读取多台；W1 先按单机实现。
-3. 盘口级回测所需的历史盘口数据来源。
-4. 与 CONFIG-02（Leader 名单的新增、停用、归档、恢复）合并设计：W2 的 Leader 管理页面可作为 CONFIG-02 的界面。
+1. 盘口级回测所需的历史盘口数据来源。
+2. 恢复 Leader 时 REST 回填游标的处理方式，实现前读 `activity_rest_cursors` 相关代码后确定。
