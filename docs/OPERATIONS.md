@@ -178,6 +178,13 @@ its arguments and evidence requirements before writing. A crash-left
 `submitting` attempt is recovered with `reconcile-uncertain <attempt-id>`. That
 command queries the venue first and never resubmits.
 
+A `blocked_recovery` / `retry budget exhausted` case, where every attempt in the window was definitively rejected, is closed with the command matching the rejection evidence:
+- `resolve-exhausted-fak-no-match <intent-id>`: every attempt was rejected with FAK `no orders found to match`;
+- `resolve-exhausted-maker-only-crossing <intent-id>`: every attempt was a post-only `order crosses book` rejection;
+- `resolve-exhausted-signature-rejection <intent-id>`: every attempt got HTTP 400 with an `invalid ... signature` error, for example an order signed for the V1 exchange on a Polymarket V2 market (EXEC-30). A 400 means the venue never created the order.
+
+These commands are database-only. They refuse fewer attempts than the retry window, any attempt with other evidence, and any reservation still `reserved`. They mark the intent `rejected` and close the case, but never replay the signal. Resuming trading (`resume <reason>`) is a separate operator step.
+
 A pre-submit SELL case `balance_drift` / `computed sell quantity is not positive`
 with no order attempt is closed with:
 - `resolve-no-virtual-lot-sell <intent-id>` when the leader/token virtual lot is absent or zero;
