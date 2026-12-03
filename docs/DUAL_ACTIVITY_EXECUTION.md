@@ -45,7 +45,8 @@ repeated polls are never added together. A background verifier compares one such
 snapshot with a successful Polygon receipt from at least two distinct HTTPS RPC
 endpoints. Each endpoint must bind the receipt to the requested transaction and
 its current canonical block. Only configured exchange `OrderFilled` logs for the
-exact wallet/token/side count. ABI, removed-log, duplicate-index, failed-receipt,
+exact wallet/token/side count: CTF Exchange V2, neg-risk CTF Exchange V2 and Exchange V3
+(V2 markets), which share one `OrderFilled` ABI. ABI, removed-log, duplicate-index, failed-receipt,
 wrong-chain, wrong-transaction or provider disagreement errors leave the group open.
 This is canonical receipt evidence at query time, **not finality or a funding
 settlement proof**.

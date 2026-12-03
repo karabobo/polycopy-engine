@@ -2,7 +2,7 @@
 //! canonical finalized anchor as each retired order's settlement.
 use super::{
     execution_contract::PreparedOrderEnvelope,
-    gtd_chain_evidence::{Rpc, EXCHANGES, TOPIC},
+    gtd_chain_evidence::{collateral_getter, Rpc, EXCHANGES, TOPIC},
 };
 use alloy::primitives::{Address, U256};
 use rust_decimal::Decimal;
@@ -472,8 +472,11 @@ fn verify_envelope_binding(
 ) -> Result<VerifiedFundingOrder, String> {
     let signed = super::signed_order::reconstruct_signed_order(&envelope.signed_order_json)
         .map_err(|_| "invalid funding signed envelope")?;
+    // The wire format is shared by V2 and V3 (V2-market position) orders, so
+    // reconstruction yields a V2 payload; the digest match below decides
+    // which domain, and therefore which exchange, actually signed it.
     let polymarket_client_sdk_v2::clob::types::OrderPayload::V2(payload) = &signed.payload else {
-        return Err("funding supports V2 only".into());
+        return Err("funding supports V2/V3 wire orders only".into());
     };
     let order = &payload.order;
     let kind = match binding.signature_type.as_str() {
@@ -570,20 +573,25 @@ fn verify_envelope_binding(
     }
     let mut matched = None;
 
+    let v3 = polymarket_client_sdk_v2::clob::types::OrderPayload::new_v3(
+        payload.order.clone(),
+        payload.expiration,
+    );
     for neg_risk in [false, true] {
         let config = polymarket_client_sdk_v2::contract_config(binding.chain_id, neg_risk)
             .ok_or("missing exchange config")?;
-        let hash = super::order_hash::expected_order_id(
-            &signed.payload,
-            &super::order_hash::ExchangeAddresses::from_config(config),
-            binding.chain_id,
-        )
-        .map_err(|_| "invalid funding order digest")?;
-        if format!("{hash:#x}").eq_ignore_ascii_case(&envelope.expected_taker_order_id) {
-            matched = Some(format!(
-                "{:#x}",
-                config.exchange_v2.ok_or("missing V2 exchange")?
-            ));
+        let addresses = super::order_hash::ExchangeAddresses::from_config(config);
+        for (candidate, exchange) in [
+            (&signed.payload, config.exchange_v2),
+            (&v3, config.exchange_v3),
+        ] {
+            let Some(exchange) = exchange else { continue };
+            let hash =
+                super::order_hash::expected_order_id(candidate, &addresses, binding.chain_id)
+                    .map_err(|_| "invalid funding order digest")?;
+            if format!("{hash:#x}").eq_ignore_ascii_case(&envelope.expected_taker_order_id) {
+                matched = Some(format!("{exchange:#x}"));
+            }
         }
     }
     Ok(VerifiedFundingOrder {

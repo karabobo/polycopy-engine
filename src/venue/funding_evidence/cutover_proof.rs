@@ -133,7 +133,12 @@ impl Rpc {
             }
             for exchange in EXCHANGES {
                 if self
-                    .funding_call(url, exchange, &selector("getCollateral()"), &fresh)
+                    .funding_call(
+                        url,
+                        exchange,
+                        &selector(collateral_getter(exchange)),
+                        &fresh,
+                    )
                     .await?
                     .as_str()
                     != Some(address_topic(&request.binding.collateral)?.as_str())
