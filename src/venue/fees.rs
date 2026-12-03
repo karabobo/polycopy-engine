@@ -79,4 +79,31 @@ mod tests {
             Decimal::new(2079, 4)
         );
     }
+
+    /// Measured 2026-12-04 on Exchange V3 (V2 markets) taker fills without a
+    /// builder code: the venue charges this formula truncated to 5 decimals,
+    /// exactly as on the V1-market exchanges. The engine keeps the untruncated
+    /// value, so its estimate is never below the charged fee and exceeds it by
+    /// less than 0.00001.
+    #[test]
+    fn v2_market_fees_are_the_formula_truncated_to_five_decimals() {
+        let fees = TakerFees {
+            rate: Decimal::new(5, 2),
+            exponent: 1,
+        };
+        for (shares, price, charged) in [
+            ("2.674419", "0.43", "0.03277"),
+            ("5", "0.43", "0.06127"),
+            ("8.333332", "0.6", "0.09999"),
+            ("5.12", "0.55", "0.06336"),
+            ("10", "0.97", "0.01455"),
+        ] {
+            let ours = fees
+                .fee(shares.parse().unwrap(), price.parse().unwrap())
+                .unwrap();
+            let charged: Decimal = charged.parse().unwrap();
+            assert_eq!(ours.trunc_with_scale(5), charged, "{shares} @ {price}");
+            assert!(ours >= charged && ours - charged < Decimal::new(1, 5));
+        }
+    }
 }

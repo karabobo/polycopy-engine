@@ -183,7 +183,12 @@ impl Rpc {
                 return Err("cutover anchor is not finalized".into());
             }
             let collateral = self
-                .funding_call(url, &signed.exchange, &selector("getCollateral()"), anchor)
+                .funding_call(
+                    url,
+                    &signed.exchange,
+                    &selector(collateral_getter(&signed.exchange)),
+                    anchor,
+                )
                 .await?;
             if collateral.as_str().is_none_or(|v| {
                 !v.eq_ignore_ascii_case(&address_topic(&binding.collateral).unwrap_or_default())

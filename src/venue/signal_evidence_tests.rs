@@ -125,3 +125,41 @@ async fn sell_receipt_decodes_shares_principal_and_fee_in_the_correct_direction(
         (&"10".into(), &"20".into(), &"0.1".into())
     );
 }
+
+/// V2-market fills settle on Exchange V3. Its `OrderFilled` ABI is the same,
+/// so the leader's V3 log is a group member like a V2-exchange log. The V3
+/// taker topic of a taker fill is the exchange itself; only the maker binds.
+#[tokio::test]
+async fn an_exchange_v3_receipt_log_is_a_group_member() {
+    use crate::venue::gtd_chain_evidence::EXCHANGE_V3;
+    struct V3;
+    #[async_trait::async_trait]
+    impl RpcTransport for V3 {
+        async fn call(&self, url: &str, method: &str, params: Value) -> Result<Value, String> {
+            let mut v = Fake { fault: "" }.call(url, method, params).await?;
+            if method == "eth_getTransactionReceipt" {
+                let mut member = log(EXCHANGE_V3, 0, 0);
+                member["topics"][3] = json!(format!("0x{}{}", "0".repeat(24), &EXCHANGE_V3[2..]));
+                // An unrelated exchange log in the same receipt is ignored.
+                let mut other = log(EXCHANGE_V3, 1, 0);
+                other["topics"][2] = json!(format!("0x{}{}", "0".repeat(24), "cd".repeat(20)));
+                v["result"]["logs"] = json!([member, other]);
+            }
+            Ok(v)
+        }
+    }
+    let r = Rpc {
+        transport: Arc::new(V3),
+        endpoints: vec!["https://synthetic-a".into(), "https://synthetic-b".into()],
+    };
+    let p = r
+        .prove_signal_group(&h(1), &wallet(), "980001", "BUY")
+        .await
+        .unwrap();
+    assert_eq!(p.members.len(), 1);
+    assert_eq!(p.members[0].exchange, EXCHANGE_V3);
+    assert_eq!(
+        (&p.members[0].shares, &p.members[0].principal),
+        (&"20".into(), &"10".into())
+    );
+}

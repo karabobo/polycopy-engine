@@ -56,7 +56,11 @@ absence window through submission plus the existing 30-minute recovery
 settlement margin. The endpoint is the first block at or after that timestamp
 (rounded upward to seconds), must be covered by the fresh cash anchor, and must
 have the existing 128 confirmations. A target event in that window forbids a
-zero-fill proof. Dual-RPC agreement, nonempty exchange controls and the complete
+zero-fill proof. Exact-hash scans cover all three exchanges (both CTF Exchange V2
+deployments and Exchange V3). An empty Exchange V3 control stream is tolerated only for windows
+ending before block 98,280,000 (about 2026-12-01 12:00 UTC); V3 traded sparsely
+before that, and has been continuously active since. Exchange V3 exposes its collateral
+as `COLLATERAL_TOKEN()`, not `getCollateral()`. Dual-RPC agreement, nonempty exchange controls and the complete
 cash-flow scan remain required, including rejection of conflicting cash evidence
 outside the absence window. The margin is a conservative recovery rule, not
 proof of a venue-wide maximum settlement delay. It adds no order-path calls or

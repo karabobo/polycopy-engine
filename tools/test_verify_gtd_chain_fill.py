@@ -1,4 +1,4 @@
-"""Offline failure-injection tests for strict v2 OrderFilled read-only evidence."""
+"""Offline failure-injection tests for strict V2/V3 OrderFilled read-only evidence."""
 import unittest
 from unittest.mock import patch
 
@@ -51,9 +51,24 @@ class ChainFillEvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "successful"):
                 collect("https://rpc.example", HASH, FUNDER, TOKEN, 100, 100)
         receipt = {"status": "0x1", "blockHash": BLOCK_HASH, "logs": [log]}
-        with patch("verify_gtd_chain_fill.rpc_call", side_effect=[[log, log], receipt, receipt, []]):
+        # One getLogs per exchange (V2, neg-risk V2, V3) after the receipts.
+        with patch("verify_gtd_chain_fill.rpc_call", side_effect=[[log, log], receipt, receipt, [], []]):
             with self.assertRaisesRegex(ValueError, "duplicate"):
                 collect("https://rpc.example", HASH, FUNDER, TOKEN, 100, 100)
+
+    def test_exchange_v3_fill_is_collected_and_unknown_emitter_refused(self):
+        log = fixture()
+        log["address"] = EXCHANGES[2]
+        self.assertEqual(EXCHANGES[2], "0xe3333700ca9d93003f00f0f71f8515005f6c00aa")
+        receipt = {"status": "0x1", "blockHash": BLOCK_HASH, "logs": [log]}
+        with patch("verify_gtd_chain_fill.rpc_call", side_effect=[[], [], [log], receipt]):
+            self.assertEqual(
+                collect("https://rpc.example", HASH, FUNDER, TOKEN, 100, 100),
+                [(TX, 1, 2370000, 355500)],
+            )
+        log["address"] = "0x" + "e" * 40
+        with self.assertRaisesRegex(ValueError, "unknown exchange"):
+            verify_log(log, HASH, FUNDER, TOKEN)
 
     def test_unbounded_scan_rejected(self):
         with self.assertRaisesRegex(ValueError, "bounded"):

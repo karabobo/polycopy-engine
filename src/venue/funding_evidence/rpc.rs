@@ -71,7 +71,7 @@ impl Rpc {
             }
             for exchange in EXCHANGES {
                 let collateral = self
-                    .funding_call(url, exchange, &selector("getCollateral()"), &head)
+                    .funding_call(url, exchange, &selector(collateral_getter(exchange)), &head)
                     .await?;
                 if collateral.as_str().is_none_or(|v| {
                     !v.eq_ignore_ascii_case(
@@ -333,7 +333,12 @@ impl Rpc {
         let initial = self.funding_balance(url, binding, before).await?;
         for exchange in EXCHANGES {
             let collateral = self
-                .funding_call(url, exchange, &selector("getCollateral()"), anchor)
+                .funding_call(
+                    url,
+                    exchange,
+                    &selector(collateral_getter(exchange)),
+                    anchor,
+                )
                 .await?;
             if collateral.as_str().is_none_or(|v| {
                 !v.eq_ignore_ascii_case(&address_topic(&binding.collateral).unwrap_or_default())

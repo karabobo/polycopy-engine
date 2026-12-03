@@ -15,9 +15,12 @@ import urllib.request
 from decimal import Decimal
 
 TOPIC = "0xd543adfd945773f1a62f74f0ee55a5e3b9b1a28262980ba90b1a89f2ea84d8ee"
+# CTF Exchange V2, neg-risk CTF Exchange V2, and Exchange V3 (V2-market
+# position orders). All three emit the same OrderFilled ABI.
 EXCHANGES = (
     "0xe111180000d2663c0091e4f400237545b87b996b",
     "0xe2222d279d744050d28e00520010520000310f59",
+    "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
 )
 
 

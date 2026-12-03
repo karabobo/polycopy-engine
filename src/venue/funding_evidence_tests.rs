@@ -77,7 +77,13 @@ impl RpcTransport for FakeRpc {
                 let data = params[0]["data"].as_str().unwrap();
                 if data == selector("decimals()") {
                     json!("0x6")
-                } else if data == selector("getCollateral()") {
+                } else if data
+                    == selector(crate::venue::gtd_chain_evidence::collateral_getter(
+                        params[0]["to"].as_str().unwrap(),
+                    ))
+                {
+                    // Exchange V3 answers only `COLLATERAL_TOKEN()`, the V2
+                    // exchanges only `getCollateral()`.
                     json!(address_topic(&binding().collateral)?)
                 } else if data.starts_with(&selector("allowance(address,address)")) {
                     json!(if self.failure == "allowance" {
@@ -182,6 +188,43 @@ fn envelope(side: &str) -> PreparedOrderEnvelope {
         signed_order_json: raw.to_string(),
     }
 }
+/// A V2-market position order has the same wire JSON; only its EIP-712
+/// domain (version "3", Exchange V3) differs. The persisted order ID decides
+/// which exchange settles it, and a mismatched ID is still refused.
+#[test]
+fn funding_binding_names_exchange_v3_for_a_v3_signed_order() {
+    let v2 = envelope("BUY");
+    let v2_exchange = verify_envelope_binding(&v2, &binding()).unwrap().exchange;
+    assert_eq!(v2_exchange, crate::venue::gtd_chain_evidence::EXCHANGES[0]);
+
+    let signed =
+        crate::venue::signed_order::reconstruct_signed_order(&v2.signed_order_json).unwrap();
+    let polymarket_client_sdk_v2::clob::types::OrderPayload::V2(payload) = &signed.payload else {
+        panic!("wire orders reconstruct as V2 payloads");
+    };
+    let v3_payload = polymarket_client_sdk_v2::clob::types::OrderPayload::new_v3(
+        payload.order.clone(),
+        payload.expiration,
+    );
+    let config = polymarket_client_sdk_v2::contract_config(137, false).unwrap();
+    let v3_hash = crate::venue::order_hash::expected_order_id(
+        &v3_payload,
+        &crate::venue::order_hash::ExchangeAddresses::from_config(config),
+        137,
+    )
+    .unwrap();
+    let mut v3 = v2.clone();
+    v3.expected_taker_order_id = format!("{v3_hash:#x}");
+    assert_eq!(
+        verify_envelope_binding(&v3, &binding()).unwrap().exchange,
+        crate::venue::gtd_chain_evidence::EXCHANGE_V3
+    );
+
+    let mut unknown = v2;
+    unknown.expected_taker_order_id = format!("0x{}", "9".repeat(64));
+    assert!(verify_envelope_binding(&unknown, &binding()).is_err());
+}
+
 #[test]
 fn funding_proof_rejects_unsigned_tif_and_expiry_metadata() {
     let original = envelope("BUY");

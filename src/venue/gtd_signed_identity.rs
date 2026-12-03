@@ -1,4 +1,5 @@
-//! Derive the exact Polygon V2 verifying contract from a persisted wire envelope.
+//! Derive the exact Polygon verifying contract (CTF Exchange V2, or Exchange V3
+//! for V2-market position orders) from a persisted wire envelope.
 use crate::{
     venue::execution_contract::PreparedOrderEnvelope,
     venue::{
@@ -74,19 +75,105 @@ pub fn verify_v2_identity(
         return Err(fail());
     }
     let config = polymarket_client_sdk_v2::contract_config(POLYGON, neg_risk).ok_or_else(fail)?;
-    let contract = config.exchange_v2.ok_or_else(fail)?;
-    let contract_text = format!("{contract:#x}");
-    if !EXCHANGES
-        .iter()
-        .any(|value| value.eq_ignore_ascii_case(&contract_text))
-    {
-        return Err(fail());
+    let expiration = uint("expiration")?;
+    let addresses = ExchangeAddresses::from_config(config);
+    // V2 and V3 position orders share one wire format; only the EIP-712
+    // domain differs. The persisted order ID is the hash the venue accepted,
+    // so exactly one domain reproduces it and names the settling contract.
+    let candidates = [
+        (
+            OrderPayload::new(order.clone(), expiration),
+            config.exchange_v2,
+        ),
+        (OrderPayload::new_v3(order, expiration), config.exchange_v3),
+    ];
+    for (payload, contract) in candidates {
+        let Some(contract) = contract else { continue };
+        let Ok(actual) = expected_order_id(&payload, &addresses, POLYGON) else {
+            continue;
+        };
+        if !format!("{actual:#x}").eq_ignore_ascii_case(&envelope.expected_taker_order_id) {
+            continue;
+        }
+        let contract_text = format!("{contract:#x}");
+        if !EXCHANGES
+            .iter()
+            .any(|value| value.eq_ignore_ascii_case(&contract_text))
+        {
+            return Err(fail());
+        }
+        return Ok(contract_text);
     }
-    let payload = OrderPayload::new(order, uint("expiration")?);
-    let actual = expected_order_id(&payload, &ExchangeAddresses::from_config(config), POLYGON)
-        .map_err(|_| fail())?;
-    if !format!("{actual:#x}").eq_ignore_ascii_case(&envelope.expected_taker_order_id) {
-        return Err(fail());
+    Err(fail())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::venue::gtd_chain_evidence::EXCHANGE_V3;
+
+    const FUNDER: &str = "0x00000000000000000000000000000000000000aa";
+
+    /// A synthetic post-only GTD BUY and its persisted order ID under the
+    /// domain `v3` selects (V2 exchange, or Exchange V3).
+    fn envelope(neg_risk: bool, v3: bool) -> PreparedOrderEnvelope {
+        let expires = 1_800_000_000u64;
+        let raw = serde_json::json!({"order":{"salt":42,"maker":FUNDER,"signer":format!("0x{}","b".repeat(40)),
+            "tokenId":"900001","makerAmount":"5000000","takerAmount":"10000000","side":"BUY","signatureType":2,
+            "signature":format!("0x{}{}1b","1".repeat(64),"2".repeat(64)),"expiration":expires.to_string(),
+            "timestamp":"1700000000","metadata":format!("0x{}","0".repeat(64)),"builder":format!("0x{}","0".repeat(64))},
+            "orderType":"GTD","owner":"550e8400-e29b-41d4-a716-446655440000","postOnly":true});
+        let signed =
+            crate::venue::signed_order::reconstruct_signed_order(&raw.to_string()).unwrap();
+        let OrderPayload::V2(payload) = &signed.payload else {
+            unreachable!()
+        };
+        let payload = if v3 {
+            OrderPayload::new_v3(payload.order.clone(), payload.expiration)
+        } else {
+            signed.payload.clone()
+        };
+        let config = polymarket_client_sdk_v2::contract_config(POLYGON, neg_risk).unwrap();
+        let hash =
+            expected_order_id(&payload, &ExchangeAddresses::from_config(config), POLYGON).unwrap();
+        PreparedOrderEnvelope {
+            token_id: "900001".into(),
+            side: "BUY".into(),
+            price: "0.5".into(),
+            size: "10".into(),
+            buy_budget_usdc: Some("5".into()),
+            buy_shares_exact: true,
+            salt: 42,
+            order_type: "GTD".into(),
+            expires_at: chrono::DateTime::from_timestamp(expires as i64, 0)
+                .map(|value| value.to_rfc3339()),
+            post_only: true,
+            expected_taker_order_id: format!("{hash:#x}"),
+            signed_order_json: raw.to_string(),
+        }
     }
-    Ok(contract_text)
+
+    #[test]
+    fn the_matching_domain_names_the_settling_exchange() {
+        for neg_risk in [false, true] {
+            let config = polymarket_client_sdk_v2::contract_config(POLYGON, neg_risk).unwrap();
+            assert_eq!(
+                verify_v2_identity(&envelope(neg_risk, false), FUNDER, neg_risk).unwrap(),
+                format!("{:#x}", config.exchange_v2.unwrap())
+            );
+            assert_eq!(
+                verify_v2_identity(&envelope(neg_risk, true), FUNDER, neg_risk).unwrap(),
+                EXCHANGE_V3
+            );
+        }
+    }
+
+    #[test]
+    fn an_order_id_from_neither_domain_is_refused() {
+        let mut changed = envelope(false, true);
+        changed.expected_taker_order_id = format!("0x{}", "9".repeat(64));
+        assert!(verify_v2_identity(&changed, FUNDER, false).is_err());
+        // A V2 order verified against the other neg-risk config does not match.
+        assert!(verify_v2_identity(&envelope(true, false), FUNDER, false).is_err());
+    }
 }
