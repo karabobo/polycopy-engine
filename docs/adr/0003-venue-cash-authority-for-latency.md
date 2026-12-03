@@ -2,7 +2,7 @@
 
 Status: original decision accepted 2026-10-30; updated by the owner 2026-11-16.
 The additional decision below is accepted; remaining implementation is tracked separately.
-部署与启用状态见 `@RELEASES.md` — “47.238.228.42 部署状态核对 — 2026-11-02 04:27 CST”。
+部署与启用状态见 `@docs/releases/2026-11.md` — “47.238.228.42 部署状态核对 — 2026-11-02 04:27 CST”。
 
 ## Decision
 

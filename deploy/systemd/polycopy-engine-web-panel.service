@@ -3,7 +3,7 @@ Description=polycopy web panel (loopback only, OPS-11)
 Documentation=file:/opt/polycopy-engine/current/docs/WEB_PANEL_DESIGN.md
 # Independent of the execution service: the panel must stay up while the
 # engine is stopped, which is when the operator most needs to look.
-ConditionPathExists=/var/lib/polycopy-engine/polycopy.sqlite
+ConditionPathExists=/etc/polycopy-engine/persistent-public.env
 ConditionPathExists=/opt/polycopy-engine/current/target/release/web_panel
 
 [Service]

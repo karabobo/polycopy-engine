@@ -43,14 +43,14 @@ Leader 的 `policy.gtd_expiry_mode` 可设为 `market_close`，新 GTD 挂单保
 ## 47.238.228.42 应用状态
 
 2026-11-02 17:05 CST，`be849ee`／schema 40 已安装，leader1 启用 `market_close`，其他 Leader 保持默认。
-23:38 CST 完成结算对账后恢复运行，挂单期限配置未变。原配置操作与验证见 `@RELEASES.md` — “47.238.228.42 leader1 挂单至市场结束 — 2026-11-02 17:05 CST”。
+23:38 CST 完成结算对账后恢复运行，挂单期限配置未变。原配置操作与验证见 `@docs/releases/2026-11.md` — “47.238.228.42 leader1 挂单至市场结束 — 2026-11-02 17:05 CST”。
 
 ## 8.220.180.39 应用状态
 
 2026-11-03 03:37 CST，`8e1543a`／schema 41 上的两名指定 Leader 已开启跟单，均为
 `gtd_duration_seconds=3600`、FAK 优先和 0.02 USDC 绝对价差。
 原 Leader 固定 5 USDC 本金预算；新增跟随对象按成交份数 10% 定量，单笔本金上限 5 USDC。
-配置、资金缓存及运行核验见 `@RELEASES.md` — “8.220.180.39 添加 10% 跟随对象并开启跟单 — 2026-11-03 03:37 CST”。
+配置、资金缓存及运行核验见 `@docs/releases/2026-11.md` — “8.220.180.39 添加 10% 跟随对象并开启跟单 — 2026-11-03 03:37 CST”。
 
 2026-11-06 10:11 CST 起账户改为 `post_only_gtd_v1`（不再 FAK 优先），Leader 4 的 `gtd_duration_seconds` 改为 180，Leader 5 改为 1800；绝对价差不变。
-见 `@RELEASES.md` — “8.220.180.39 部署 `14e4a96` 并切换为 post-only GTD — 2026-11-06 10:11 CST”。
+见 `@docs/releases/2026-11.md` — “8.220.180.39 部署 `14e4a96` 并切换为 post-only GTD — 2026-11-06 10:11 CST”。

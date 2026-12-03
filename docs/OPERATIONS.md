@@ -14,7 +14,7 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `b8801bf`（新仓库快照，代码同旧 main `965b197`）／schema 48；服务器上没有 `previous` 链接，`8c6d727` 发布目录保留。账本 `polycopy-33d0-fresh.sqlite`，`ALLOWED_LEADER_IDS=1,2`。2026-11-30 02:41 CST 经面板调整 leader 2 `address-01ced8`：Leader 单 ≥5 USDC 时固定 5 USDC（不到 5 USDC 不跟）、`size_ratio=0.5`、不允许同方向连续加仓；leader 1 不变。重启为 PID 198006：`running-allowed`，未结事项 0，引擎及通知 active、重启 0。needrestart 不自动重启引擎（OPS-08）。核验于 2026-11-30 02:42 CST |
+| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `d1219f6`／schema 49；`previous` 指向 `b8801bf`。账本 `polycopy-33d0-fresh.sqlite`，`ALLOWED_LEADER_IDS=1,2`，策略与 2026-11-30 相同（配置指纹部署前后一致）。2026-12-02 11:52 CST 因 V2 市场签名被拒触发熔断（EXEC-30）；2026-12-03 部署时关闭 case 5，引擎以暂停状态运行（PID 281656，`paused`，熔断原因仍为 retry budget exhausted），恢复交易需用户另行确认。Web 面板（PID 281979，只监听 `127.0.0.1:8787`）和 `polycopy-engine-ops-apply.socket` 已启动；面板单元有 drop-in `20-ledger-condition.conf`，见 `@docs/WEB_PANEL_DESIGN.md` — “部署步骤（W2）”。这三个单元都没有 `[Install]`，服务器重启后要手动启动。needrestart 不自动重启引擎（OPS-08）。核验于 2026-12-03 04:20 CST |
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 
@@ -374,7 +374,7 @@ build directory by its full path:
 ssh "$TARGET_HOST" 'rm -rf /opt/polycopy-engine/releases/<full-commit>/target'
 ```
 Source trees and runtime data remain separate from build-directory cleanup.
-The completed cleanup is recorded in `@RELEASES.md` — “8.220.180.39 停机与本地归档 — 2026-11-02 04:15 CST”.
+The completed cleanup is recorded in `@docs/releases/2026-11.md` — “8.220.180.39 停机与本地归档 — 2026-11-02 04:15 CST”.
 
 ## ssh connection drops
 
@@ -429,7 +429,7 @@ for the distinction between matched cash evidence and release authority.
 ## Opt-in cash cutover (migration 0034)
 
 `47.238.228.42` 的账户未登记共享资金，现金切换未启用；使用交易所资金缓存。
-详见 `@RELEASES.md` — “47.238.228.42 FUND-11 资金确认修复 — 2026-11-03 02:20 CST”。
+详见 `@docs/releases/2026-11.md` — “47.238.228.42 FUND-11 资金确认修复 — 2026-11-03 02:20 CST”。
 
 This is the FUND-06 alternative to a global historical cash bootstrap, with the
 same engine lock, account binding and independent safety gates. It does not

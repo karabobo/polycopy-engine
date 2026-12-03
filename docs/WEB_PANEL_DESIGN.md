@@ -42,10 +42,9 @@
 
 代码：查询在 `src/copytrading/ops/tracking.rs`，页面在 `src/copytrading/ops/web.rs`，HTTP 服务在 `src/bin/web_panel.rs`，systemd 单元为 `deploy/systemd/polycopy-engine-web-panel.service`（静态单元，部署脚本不安装、不启用，由操作者决定是否启动）。
 
+发布目录只有程序文件，没有 `deploy/`。单元文件要从本地已发布提交的检出复制到服务器，安装步骤见下文“部署步骤（W2）”。
+
 ```sh
-# 服务器上（root）安装并启动单元
-install -m 0644 /opt/polycopy-engine/current/deploy/systemd/polycopy-engine-web-panel.service /etc/systemd/system/
-systemctl daemon-reload && systemctl start polycopy-engine-web-panel
 # 本机建立隧道后打开 http://127.0.0.1:8787
 ssh -N -L 8787:127.0.0.1:8787 <服务器别名>
 ```
@@ -159,13 +158,21 @@ leader_events（Leader 的成交：方向、价格、份数、发生/观测时�
 需用户授权后在目标服务器执行（root）：
 
 ```sh
-umask 077; openssl rand -hex 24 > /etc/polycopy-engine/credentials/web-panel-token
-install -m 0644 /opt/polycopy-engine/current/deploy/systemd/polycopy-engine-ops-apply.socket \
-  /opt/polycopy-engine/current/deploy/systemd/polycopy-engine-ops-apply@.service \
-  /opt/polycopy-engine/current/deploy/systemd/polycopy-engine-web-panel.service /etc/systemd/system/
+# 本地：在已发布提交的检出中，把三个单元传到服务器临时目录
+tar -C deploy/systemd -cf - polycopy-engine-ops-apply.socket polycopy-engine-ops-apply@.service \
+  polycopy-engine-web-panel.service | ssh "$TARGET_HOST" 'd=$(mktemp -d) && tar -C "$d" -xf - && echo "$d"'
+# 服务器（root）：$d 是上一步输出的目录
+umask 077; test -s /etc/polycopy-engine/credentials/web-panel-token || \
+  openssl rand -hex 24 > /etc/polycopy-engine/credentials/web-panel-token
+install -m 0644 "$d"/polycopy-engine-ops-apply.socket "$d"/polycopy-engine-ops-apply@.service \
+  "$d"/polycopy-engine-web-panel.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl start polycopy-engine-ops-apply.socket polycopy-engine-web-panel
 ```
+
+登录令牌只在服务器上生成和读取，不要输出到日志或聊天里。需要登录时，由操作者在服务器上用 root 查看该文件。
+
+单元的启动条件是 `persistent-public.env` 存在，不绑定账本文件名，因为账本路径由该文件中的 `POLYCOPY_DB_PATH` 决定。8.220.180.39 首次部署时，单元还按默认账本名 `polycopy.sqlite` 判断，所以被 systemd 跳过；当时用 drop-in `polycopy-engine-web-panel.service.d/20-ledger-condition.conf` 改为同样的条件。单元修正发布后，可以删掉这个 drop-in。
 
 三个单元都没有 `[Install]` 段，与其他单元一致：服务器重启后需要操作者再次启动。
 
