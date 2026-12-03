@@ -185,6 +185,7 @@ async fn warmed_signing_client_builds_and_signs_without_network_calls() {
         signer,
         funder: None,
         signature_type: polymarket_client_sdk_v2::clob::types::SignatureType::Eoa,
+        v2_order_cap: None,
         markets: Default::default(),
     };
     let result = async {
@@ -424,6 +425,7 @@ async fn gtd_settlement_authenticated_poll_consumes_all_unfiltered_pages_and_kee
             signer,
             funder: None,
             signature_type: SignatureType::Eoa,
+            v2_order_cap: None,
             markets: Default::default(),
         };
         let result = adapter.order_for_receipt(&OrderId("maker-a".into())).await;
@@ -538,6 +540,7 @@ async fn cold_warm_with_known_condition_uses_one_market_info_request() {
         signer,
         funder: None,
         signature_type: polymarket_client_sdk_v2::clob::types::SignatureType::Eoa,
+        v2_order_cap: None,
         markets: Default::default(),
     };
     let result = async {
@@ -671,6 +674,7 @@ async fn versioned_adapter(host: &str) -> IntlClobCopyAdapter {
         signer,
         funder: None,
         signature_type: polymarket_client_sdk_v2::clob::types::SignatureType::Eoa,
+        v2_order_cap: None,
         markets: Default::default(),
     }
 }
@@ -1054,6 +1058,63 @@ mod v2_position_routing {
             Err(StrictPositionError::UnsupportedMarketVersion { .. })
         ));
         assert!(!hit_balance(&server.join().unwrap()));
+    }
+
+    /// EXEC-31 phase 3: the V2 BUY cap follows the same routing as the
+    /// strict position read and is absent while V2 orders are refused.
+    #[tokio::test]
+    async fn the_v2_buy_cap_applies_only_to_v2_markets_while_enabled() {
+        use crate::venue::intl_clob::{StrictAccountBalanceReader, TickCollateralCache};
+        let cap = Decimal::from(2);
+        let token = v2_token().to_string();
+
+        let (host, server) = venue(2, Some("v2"), true);
+        let read = adapter(&host, true).await.with_v2_order_cap(cap);
+        // Through the per-tick cache the runner actually hands to sizing.
+        let cached = TickCollateralCache::new(&read);
+        assert_eq!(cached.v2_buy_cap(&token).await.unwrap(), Some(cap));
+        server.join().unwrap();
+
+        let (host, server) = venue(2, Some("v1"), true);
+        let read = adapter(&host, true).await.with_v2_order_cap(cap);
+        assert_eq!(read.v2_buy_cap(&token).await.unwrap(), None);
+        server.join().unwrap();
+
+        let (host, server) = venue(1, None, false);
+        let read = adapter(&host, true).await.with_v2_order_cap(cap);
+        assert!(read.v2_buy_cap(&token).await.is_err());
+        server.join().unwrap();
+
+        // Disabled, or a plain V1 ID: no venue request at all.
+        let (host, server) = venue(0, Some("v2"), true);
+        let read = adapter(&host, true).await;
+        assert_eq!(read.v2_buy_cap(&token).await.unwrap(), None);
+        let read = read.with_v2_order_cap(cap);
+        assert_eq!(read.v2_buy_cap("123456").await.unwrap(), None);
+        assert!(server.join().unwrap().is_empty());
+    }
+
+    #[test]
+    fn v2_order_config_defaults_to_refuse_and_requires_a_small_cent_cap() {
+        use crate::venue::intl_clob_exec::v2_order_cap_from_values as parse;
+        assert_eq!(parse(None, None), Ok(None));
+        assert_eq!(parse(Some("refuse"), Some("2")), Ok(None));
+        assert_eq!(parse(Some("sign"), Some("2")), Ok(Some(Decimal::from(2))));
+        assert_eq!(
+            parse(Some(" sign "), Some("2.50")),
+            Ok(Some(Decimal::new(25, 1)))
+        );
+        for (markets, cap) in [
+            (Some("sign"), None),
+            (Some("sign"), Some("0.5")),
+            (Some("sign"), Some("2.001")),
+            (Some("sign"), Some("1001")),
+            (Some("sign"), Some("two")),
+            (Some("SIGN"), Some("2")),
+            (Some("yes"), Some("2")),
+        ] {
+            assert!(parse(markets, cap).is_err(), "{markets:?} {cap:?}");
+        }
     }
 
     #[tokio::test]

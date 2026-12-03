@@ -43,6 +43,14 @@ pub async fn run() -> Result<(), PersistentError> {
             "unset"
         }
     );
+    println!(
+        "v2_orders {}",
+        if adapter.v2_orders_enabled() {
+            "sign"
+        } else {
+            "refuse"
+        }
+    );
     for token in parsed {
         println!("token {token}");
         println!("  module_byte {}", token >> 248usize);

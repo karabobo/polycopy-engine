@@ -158,7 +158,7 @@ ssh "$TARGET_HOST" 'systemd-run --wait --pipe -q -p User=polycopy-engine -p Envi
 
 ## Other `persistent_control` commands
 
-`venue-probe <token-id>...`（1–10 个十进制 token）只读查询交易所对每个 token 的返回：市场版本、价格步长、negRisk、手续费参数，以及认证账户的条件资产余额和授权（EXEC-31），并输出引擎实际使用的严格持仓 `strict_position`（V2 市场读 PositionManager，见 ADR 0006）和 `v2_position_source` 是否已配置。不迁移、不获取引擎锁、不写数据库、没有下单路径，引擎运行时也可以用；每项单独报告，查询失败显示为 ERROR，不会显示成 0。
+`venue-probe <token-id>...`（1–10 个十进制 token）只读查询交易所对每个 token 的返回：市场版本、价格步长、negRisk、手续费参数，以及认证账户的条件资产余额和授权（EXEC-31），并输出引擎实际使用的严格持仓 `strict_position`（V2 市场读 PositionManager，见 ADR 0006）和 `v2_position_source` 是否已配置，以及 V2 市场下单开关 `v2_orders`（`refuse`／`sign`）。不迁移、不获取引擎锁、不写数据库、没有下单路径，引擎运行时也可以用；每项单独报告，查询失败显示为 ERROR，不会显示成 0。
 
 `dump-trades <attempt-id>` 只读检查已提交的 FAK／GTD，包括已终结尝试，不迁移或获取引擎锁。
 FAK 查询精确订单状态与提交后 30 分钟的认证成交记录；空结果不等于无成交证明。
@@ -419,6 +419,23 @@ The CLOB balance endpoint cannot see PositionManager positions, so the strict po
 - `POLYCOPY_POSITION_RPCS`: 1–3 distinct `https://` Polygon endpoints, comma-separated, tried in order (2 s timeout each). They may be the same endpoints as `POLYCOPY_CHAIN_SIGNAL_RPCS`, and they may embed keys, so keep them out of Git and reports.
 
 Without it, every V2-market position read fails strictly (a SELL on such a token goes to `needs_reconcile`); V1 tokens are unaffected. Invalid values fail startup. Setting it is a production configuration change that needs explicit authorization and a restart; it does not resume trading. `persistent_control venue-probe` shows `v2_position_source` and each token's `strict_position`.
+
+## V2 market orders (EXEC-31 phase 3)
+
+Signing orders on Polymarket V2 markets (Exchange V3 position orders) is off by default: the preparer refuses them before signing, as since EXEC-30. Two service-environment settings control it:
+
+- `POLYCOPY_V2_MARKETS`: `refuse` (default when unset) or `sign`. Any other value fails startup.
+- `POLYCOPY_V2_MAX_ORDER_USDC`: per-order USDC cap for V2-market BUYs, a cent amount from 1 to 1000. Required with `sign`; ignored with `refuse`.
+
+`sign` also requires `POLYCOPY_POSITION_RPCS`, so V2 SELLs can be sized from the strict PositionManager read; otherwise startup fails.
+
+How the cap applies to a BUY whose market reports `v2`:
+
+- The leader policy's `max_order_notional` is lowered to the cap. Proportional and notional sizing shrink to it.
+- A sizing mode that never shrinks (fixed shares, fixed tiers, same-market balancing) is rejected above the cap. So is the GTD maker repricing after a no-fill FAK.
+- If the market version cannot be read, the BUY is rejected.
+
+V1 markets and all SELLs are unaffected. Enabling `sign` is a production trading change that needs explicit authorization and a restart. It does not resume trading.
 
 ## Activity WS connection count and telemetry
 

@@ -1,5 +1,17 @@
 use super::*;
 
+/// Signing follows the adapter's `POLYCOPY_V2_MARKETS` setting; it defaults to
+/// refusing V2 markets (EXEC-30) and is enabled only with a V2 BUY cap.
+fn v2_market_policy(
+    adapter: &crate::venue::intl_clob_exec::IntlClobCopyAdapter,
+) -> crate::copytrading::prepare::V2MarketPolicy {
+    if adapter.v2_orders_enabled() {
+        crate::copytrading::prepare::V2MarketPolicy::SignPositionOrders
+    } else {
+        crate::copytrading::prepare::V2MarketPolicy::Refuse
+    }
+}
+
 #[allow(clippy::manual_async_fn)]
 impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
     fn prepare_post_only_gtd<'a>(
@@ -15,7 +27,7 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
                 client: self.client(),
                 signer: self.signer(),
                 neg_risk_resolver: &resolver,
-                v2_markets: crate::copytrading::prepare::V2MarketPolicy::Refuse,
+                v2_markets: v2_market_policy(self),
             };
             preparer
                 .prepare_post_only_gtd(decision, expires_at)
@@ -45,7 +57,7 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
                 client: &client,
                 signer: &signer,
                 neg_risk_resolver: &resolver,
-                v2_markets: crate::copytrading::prepare::V2MarketPolicy::Refuse,
+                v2_markets: v2_market_policy(self),
             };
             preparer
                 .prepare(&decision)
@@ -145,7 +157,7 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
                 client: &client,
                 signer: &signer,
                 neg_risk_resolver: &resolver,
-                v2_markets: crate::copytrading::prepare::V2MarketPolicy::Refuse,
+                v2_markets: v2_market_policy(self),
             };
             preparer
                 .prepare_post_only_gtd_buy(&decision, expires_at)
