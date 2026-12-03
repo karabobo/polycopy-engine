@@ -20,6 +20,31 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 部署 `ded7e17`：V2 市场严格持仓读 PositionManager 并启用（EXEC-31，ADR 0006） — 2026-12-04 01:34–01:37 CST
+
+- **合并与版本**：按用户要求合并 PR #17（`b28d983` 发布记录）和 #18（ADR 0006），部署 main `ded7e17f92bed7cc270c3b11e971f1e3553d8c07`。
+  - #18 与 #17 在 `PLAN.md` 的 EXEC-31 行冲突，手工合并后重跑 CI。
+  - #17、#18 的 CI 四项都通过。
+- **改动影响**：
+  - 无迁移，schema 保持 49。
+  - V2 市场代币（编号最高字节为模块 1/2，且市场版本为 `v2`）的严格持仓改读 PositionManager 链上 `balanceOf`；普通 V1 代币路径不变、不加请求。
+  - V2 下单仍在签名前拒绝（`V2MarketPolicy::Refuse`）。
+- **配置改动**（用户授权）：`persistent-public.env` 新增 `POLYCOPY_POSITION_RPCS`，值沿用 `POLYCOPY_CHAIN_SIGNAL_RPCS` 的两个节点；指纹 `09bcbb86…` → `bb97362d…`，`trading-config.json` `f0b37f7f…` 不变。
+- **构建与上传**：本地构建 Linux 程序，上传时校验提交在 main 上，服务器复核通过。
+- **部署前**：
+  - `running-allowed`，账本没有未关闭的 case、在途尝试和排队任务。
+  - 从新版本目录以临时环境文件运行 `venue-probe`：V2 持仓 ID 走链上，`strict_position 0`（我方无此持仓）；V1 对照 token CLOB 余额 25、`strict_position 25`，与账本一致；不存在的 token `12345` 仍走 CLOB 返回 0（V1 路径的既有问题，未改）。
+- **暂停与备份**：
+  - 01:34:55 `persistent_control pause`，引擎排空后退出（退出码 21），复核账本不变。
+  - 数据库备份 `backups/polycopy-33d0-fresh-20261203T173513Z-pre-ded7e17.sqlite`（schema 49、0600）。
+  - 配置归档 `/etc/polycopy-engine/archive/20261204-013518-pre-ded7e17/`。
+- **切换与启动**：
+  - 持引擎锁切换 `current=ded7e17`、`previous=b28d983`。
+  - 以暂停状态启动 PID 311436，内嵌提交 `ded7e17`，重启 0 次；进程环境含 `POLYCOPY_POSITION_RPCS`。
+  - 按部署流程恢复为 `running-allowed`。
+- **部署后核对**：链上信号两个端点错误 0（端点 0 `range_retries` 9）；WS 三条连接已连上；引擎、通知、面板均 active。
+- **未验证**：我方尚无 V2 持仓，链上读出非零持仓的情形待第三期小额买入后核对。本地标签 `prod-20261204-ded7e17`。
+
 ## 8.220.180.39 部署 `b28d983`：`venue-probe` 与链上信号区块范围重试（EXEC-31） — 2026-12-03 20:23–20:25 CST
 
 - **合并与版本**：按用户要求合并 PR #15（`a07d0b8` 发布记录）和 #16（EXEC-31 第二期第一步），部署 main `b28d983272fc89eb99aa46c1af2c8f17d4af3323`。
