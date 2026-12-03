@@ -20,6 +20,22 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 恢复交易（现有配置） — 2026-12-03 11:26 CST
+
+- **前提**：按用户要求，先确认“V2 跳过”的行为符合预期。
+  - 代码路径：FAK 和 post-only GTD 都在签名前检查市场版本。非 `v1` 的市场返回准备阶段错误，由 `reject_pre_submit_intent` 处理：intent 改为 `rejected`，同一事务内释放共享资金预留和市场名额，不生成尝试记录，也不提交。
+  - runner 遇到 `Rejected` 只记录事件，不触发熔断；熔断只来自需要对账的错误。
+  - 实时只读核对：CLOB 对 intent 184 的市场返回 `"v":"v2"`，对最近成交的市场返回 `"v":"v1"`，与护栏的判断一致。
+- **限额**：用户选择沿用现有配置，没有改动。
+  - leader 2 的 BUY 是 Leader 单 ≥5 USDC 时固定 5 USDC，滚动额度 50 USDC/10 分钟。
+  - leader 1 单笔上限 50 USDC，滚动额度 300 USDC/10 分钟。
+  - 账户额度 3000 USDC/天。
+- **恢复**：复查结果为 `paused`、未关闭的 case 0、未结 intent 0，引擎 PID 281656 正常运行。11:26 执行 `persistent_control resume`，reason 为 “EXEC-30 V2 guard deployed (d1219f6); case 5 closed after 400 signature rejections; user approved resume with current config 2026-12-03”，状态变为 `running-allowed`。
+- **恢复后**：
+  - WS 三个连接和 REST 轮询都正常。
+  - 暂停期间的 19 条回填信号（intent 185–203，leader 2）全部按 `signal age exceeds policy` 拒绝，没有补跟。
+  - intent 184 保持 `rejected`，没有新增尝试；未关闭的 case 为 0。
+
 ## 8.220.180.39 部署 `d1219f6`：V2 市场护栏、关闭 case 5 并上线 Web 面板 — 2026-12-03 04:17–04:21 CST
 
 - **背景**：2026-12-02 11:52:48 引擎熔断停机（退出码 21）。
