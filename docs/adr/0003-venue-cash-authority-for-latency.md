@@ -33,7 +33,7 @@ Manual activity is reflected by later snapshots, with a documented observation g
 - 链上工具只保留为用户明确要求的审计工具；审计结果不自动提交交易、释放资金、改账或生成额外可执行信号。仅存在 RPC 环境变量不构成审计授权。
 - 沿用单引擎、签名订单不可重建、确认增量幂等入账及原有配置选择的资金/调度模式；不新建第二套证据账本。异常与未知不能伪装成未成交。
 
-2026-12-03 起，ADR 0005 收窄“不生成额外可执行信号”一条：V2 市场的 Exchange V3 `OrderFilled` 日志（maker 为跟随地址）可作为信号来源，与 Activity 共用同一信号分组身份，见 [ADR 0005](0005-exchange-v3-fill-signals.md#adr-0005-exchange-v3-fills-as-executable-signals-for-v2-markets)。成交确认、资金覆盖与恢复仍按本补充以交易所证据为准。
+2026-12-03 起，ADR 0005 收窄“不生成额外可执行信号”一条：V2 市场的 Exchange V3 `OrderFilled` 日志（maker 为跟随地址）可作为信号来源，与 Activity 共用同一信号分组身份，见 [ADR 0005](0005-exchange-v3-fill-signals.md#adr-0005-exchange-v3-fills-as-executable-signals-for-v2-markets)。成交确认、资金覆盖与恢复仍按本补充以交易所证据为准。同日 ADR 0006 再加一处窄例外：V2 市场代币的严格仓位查询读 PositionManager 链上余额，因为 CLOB 余额接口看不到这类持仓，见 [ADR 0006](0006-v2-position-manager-balances.md#adr-0006-positionmanager-balances-as-the-strict-position-for-v2-markets)。
 
 本补充覆盖既有文档中与其冲突的自动链上核对要求，包括 FAK 订单不可查后的链上恢复、信号分组的链上补充执行名额，以及 ADR 0002 的旧链上资金覆盖依赖；ADR 0002 的精确撤单、原价/总量/预算约束仍保留。旧实现尚存之处是待整改项，不代表本决定已完整上线。审计和实施规划见 [交易证据与执行链路重规划](../TRADE_EVIDENCE_PLAN.md)。
 

@@ -97,7 +97,7 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
 - **持久化账本：** 数据库账本是交易决策的输入；内存通道只负责唤醒。
 - **串行化：** 按 `(account_id, token_id)` 串行执行，而非按跟随对象串行。跟随对象身份用于归属和策略判断。
 - **调度：** 持久化分片算法、版本和执行通道数量；存在非终态任务时不能切换调度方案。
-- **仓位：** 使用专用的严格仓位查询接口，显式返回查询失败。
+- **仓位：** 使用专用的严格仓位查询接口，显式返回查询失败。V2 市场的持仓存放在 PositionManager，CLOB 余额接口看不到，因此严格查询改读链上 `balanceOf`，见 `@docs/adr/0006-v2-position-manager-balances.md` — “ADR 0006: PositionManager balances as the strict position for V2 markets”。
 - **决策：** 在签名前持久化数量、价格、价格步长规则、订单有效方式和截止时间；不执行过期事件。
 - **关键路径：** 从跟随信号到提交订单的路径对延迟敏感，应使用预热的元数据缓存。无法避免新增网络调用时，在交付说明中明确原因和影响。
 

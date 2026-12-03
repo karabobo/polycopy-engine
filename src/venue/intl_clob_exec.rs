@@ -160,6 +160,12 @@ impl IntlClobCopyAdapter {
             _ => {}
         }
 
+        // Validated before authenticating so a bad value fails closed early.
+        // Positions live with the funder for proxy/safe accounts (ADR 0006).
+        let v2_positions = crate::venue::v2_position::V2PositionReader::from_env(
+            funder.unwrap_or_else(|| signer.address()),
+        )
+        .map_err(CopyAdapterError::V2PositionConfig)?;
         let builder = unauthenticated
             .authentication_builder(&signer)
             .credentials(credentials)
@@ -172,7 +178,10 @@ impl IntlClobCopyAdapter {
             .authenticate()
             .await
             .map_err(CopyAdapterError::Authentication)?;
-        let read = IntlClobReadAdapter::new(client.clone());
+        let mut read = IntlClobReadAdapter::new(client.clone());
+        if let Some(reader) = v2_positions {
+            read = read.with_v2_positions(reader);
+        }
         Ok(Self {
             client,
             read,
@@ -890,6 +899,8 @@ pub enum CopyAdapterError {
     ClientInitialization(polymarket_client_sdk_v2::error::Error),
     CredentialDerivation(polymarket_client_sdk_v2::error::Error),
     Authentication(polymarket_client_sdk_v2::error::Error),
+    /// `POLYCOPY_POSITION_RPCS` is set but invalid (ADR 0006).
+    V2PositionConfig(String),
 }
 
 impl std::fmt::Display for CopyAdapterError {
@@ -952,6 +963,7 @@ impl std::fmt::Display for CopyAdapterError {
                     "unable to construct an authenticated CLOB client: {source}"
                 )
             }
+            Self::V2PositionConfig(reason) => write!(formatter, "{reason}"),
         }
     }
 }

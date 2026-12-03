@@ -2,11 +2,13 @@
 //!
 //! For each token it prints what the venue returns for the reads V2-market
 //! trading depends on: market protocol version, tick size, neg-risk flag,
-//! fee parameters and the authenticated conditional balance/allowances. It
-//! never takes the engine lock, never writes the database and has no order
+//! fee parameters, the authenticated conditional balance/allowances, and the
+//! engine's strict position read (PositionManager for V2 markets, ADR 0006).
+//! It never takes the engine lock, never writes the database and has no order
 //! path. Each read is reported independently; an error is printed as an
 //! error, never as a zero.
 use polycopy_engine::copytrading::PersistentError;
+use polycopy_engine::venue::intl_clob::{OutcomeTokenId, StrictTokenBalanceReader};
 use polycopy_engine::venue::intl_clob_exec::IntlClobCopyAdapter;
 use polymarket_client_sdk_v2::clob::types::{request::BalanceAllowanceRequest, AssetType};
 use polymarket_client_sdk_v2::types::U256;
@@ -33,6 +35,14 @@ pub async fn run() -> Result<(), PersistentError> {
         PersistentError::Config(format!("authenticated venue setup failed: {error}"))
     })?;
     let client = adapter.client();
+    println!(
+        "v2_position_source {}",
+        if adapter.read_adapter().has_v2_positions() {
+            "configured"
+        } else {
+            "unset"
+        }
+    );
     for token in parsed {
         println!("token {token}");
         println!("  module_byte {}", token >> 248usize);
@@ -69,6 +79,15 @@ pub async fn run() -> Result<(), PersistentError> {
                 println!("  allowances {allowances:?}");
             }
             Err(error) => println!("  conditional_balance ERROR {error}"),
+        }
+        let strict =
+            OutcomeTokenId::from_str(&token.to_string()).map_err(|error| error.to_string());
+        match strict {
+            Ok(id) => match adapter.read_adapter().position_for_token_strict(&id).await {
+                Ok(position) => println!("  strict_position {position}"),
+                Err(error) => println!("  strict_position ERROR {error}"),
+            },
+            Err(error) => println!("  strict_position ERROR {error}"),
         }
     }
     Ok(())

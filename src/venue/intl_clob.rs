@@ -25,6 +25,8 @@ use polymarket_client_sdk_v2::{
     types::{Decimal, U256},
 };
 
+use crate::venue::v2_position::{has_v2_position_shape, V2PositionReader};
+
 /// CLOB balance-allowance responses use the collateral/token's six-decimal
 /// atomic units even though the SDK deserializes them into `Decimal`. Every
 /// ledger, policy, and GHOST value in this project is expressed in human
@@ -168,11 +170,27 @@ pub trait StrictTradeHistoryReader: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct IntlClobReadAdapter {
     client: Client<Authenticated<Normal>>,
+    /// Strict PositionManager reader for V2-market tokens (ADR 0006). `None`
+    /// makes every V2 position read fail rather than fall back to the CLOB.
+    v2_positions: Option<std::sync::Arc<V2PositionReader>>,
 }
 
 impl IntlClobReadAdapter {
     pub fn new(client: Client<Authenticated<Normal>>) -> Self {
-        Self { client }
+        Self {
+            client,
+            v2_positions: None,
+        }
+    }
+
+    /// Route V2-market position reads to the PositionManager (ADR 0006).
+    pub fn with_v2_positions(mut self, reader: V2PositionReader) -> Self {
+        self.v2_positions = Some(std::sync::Arc::new(reader));
+        self
+    }
+
+    pub fn has_v2_positions(&self) -> bool {
+        self.v2_positions.is_some()
     }
 
     /// Returns every authenticated-account trade for one token in the supplied
@@ -443,9 +461,44 @@ impl StrictTokenBalanceReader for IntlClobReadAdapter {
         &self,
         token_id: &OutcomeTokenId,
     ) -> Result<Decimal, StrictPositionError> {
+        let token = token_id.as_sdk_token_id();
+        // The CLOB balance endpoint returns zero for assets it does not track,
+        // including PositionManager positions, so a V2-market token must never
+        // reach it. Only V2-shaped IDs pay for the (cached) version lookup.
+        if has_v2_position_shape(token) {
+            let version = self.client.market_version(token).await.map_err(|source| {
+                StrictPositionError::MarketVersion {
+                    token_id: token_id.clone(),
+                    source,
+                }
+            })?;
+            match version.as_deref() {
+                None => {}
+                Some(v) if v.eq_ignore_ascii_case("v1") => {}
+                Some(v) if v.eq_ignore_ascii_case("v2") => {
+                    let reader = self.v2_positions.as_ref().ok_or_else(|| {
+                        StrictPositionError::V2SourceUnavailable {
+                            token_id: token_id.clone(),
+                        }
+                    })?;
+                    return reader.balance(token).await.map_err(|reason| {
+                        StrictPositionError::V2Query {
+                            token_id: token_id.clone(),
+                            reason,
+                        }
+                    });
+                }
+                Some(v) => {
+                    return Err(StrictPositionError::UnsupportedMarketVersion {
+                        token_id: token_id.clone(),
+                        version: v.to_owned(),
+                    })
+                }
+            }
+        }
         let request = BalanceAllowanceRequest::builder()
             .asset_type(AssetType::Conditional)
-            .token_id(token_id.as_sdk_token_id())
+            .token_id(token)
             .build();
 
         self.client
@@ -562,6 +615,21 @@ pub enum StrictPositionError {
         token_id: OutcomeTokenId,
         source: SdkError,
     },
+    /// The market version decides which contract holds the position.
+    MarketVersion {
+        token_id: OutcomeTokenId,
+        source: SdkError,
+    },
+    UnsupportedMarketVersion {
+        token_id: OutcomeTokenId,
+        version: String,
+    },
+    /// A V2-market token with no PositionManager reader configured.
+    V2SourceUnavailable { token_id: OutcomeTokenId },
+    V2Query {
+        token_id: OutcomeTokenId,
+        reason: String,
+    },
 }
 
 impl fmt::Display for StrictPositionError {
@@ -571,6 +639,22 @@ impl fmt::Display for StrictPositionError {
                 formatter,
                 "strict conditional-token balance query failed for {token_id}: {source}"
             ),
+            Self::MarketVersion { token_id, source } => write!(
+                formatter,
+                "market version lookup for strict position failed for {token_id}: {source}"
+            ),
+            Self::UnsupportedMarketVersion { token_id, version } => write!(
+                formatter,
+                "no strict position source for market version {version} ({token_id})"
+            ),
+            Self::V2SourceUnavailable { token_id } => write!(
+                formatter,
+                "V2-market position source not configured for {token_id}"
+            ),
+            Self::V2Query { token_id, reason } => write!(
+                formatter,
+                "strict V2 position query failed for {token_id}: {reason}"
+            ),
         }
     }
 }
@@ -578,7 +662,8 @@ impl fmt::Display for StrictPositionError {
 impl Error for StrictPositionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Query { source, .. } => Some(source),
+            Self::Query { source, .. } | Self::MarketVersion { source, .. } => Some(source),
+            _ => None,
         }
     }
 }
