@@ -20,6 +20,37 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 部署 `b28d983`：`venue-probe` 与链上信号区块范围重试（EXEC-31） — 2026-12-03 20:23–20:25 CST
+
+- **合并与版本**：按用户要求合并 PR #15（`a07d0b8` 发布记录）和 #16（EXEC-31 第二期第一步），部署 main `b28d983272fc89eb99aa46c1af2c8f17d4af3323`。
+  - #16 与 #15 在 `PLAN.md` 相邻两行冲突，手工合并后重跑 CI。
+  - 两个 PR 和合并后 main 的 CI 四项都通过。
+- **改动影响**：
+  - 无迁移，schema 保持 49；配置未改动。
+  - 新增只读命令 `persistent_control venue-probe`。
+  - 链上信号：负载均衡端点返回 `invalid block range params` 时，不再计为错误、不退避，下一轮重试同一范围，计入 `range_retries`。
+- **构建与上传**：本地构建 Linux 11 个程序（glibc 下限 2.35），上传时校验提交在 main 上，服务器复核通过，`lock_probe` 通过。
+- **部署前**：
+  - `running-allowed`，账本没有未关闭的 case、在途尝试和排队任务；`a07d0b8` 运行期间没有新 intent，也没有 leader 的 V2 成交经链上到达。
+  - `a07d0b8` 端点 0 运行约 47 分钟，约 9,100 次轮询中 252 次区块范围错误。
+- **暂停与备份**：
+  - 20:23:23 `persistent_control pause`，引擎排空后退出（退出码 21），复核账本不变。
+  - 数据库备份 `backups/polycopy-33d0-fresh-20261203T122340Z-pre-b28d983.sqlite`（schema 49、0600）。
+  - 配置归档 `/etc/polycopy-engine/archive/20261203-202345-pre-b28d983/`；指纹 `persistent-public.env` `09bcbb86…`（含上次新增的 `POLYCOPY_CHAIN_SIGNAL_RPCS`），`trading-config.json` `f0b37f7f…`。
+- **切换与启动**：
+  - 持引擎锁切换 `current=b28d983`、`previous=a07d0b8`。
+  - 以暂停状态启动 PID 304576，可执行文件和日志里的内嵌提交都是 `b28d983`，重启 0 次。
+  - 按部署流程恢复为 `running-allowed`。
+- **部署后核对**：
+  - 链上信号两个端点都跟到最新区块；端点 0 首个 60 秒统计为错误 0、`range_retries` 5，没有 `poll_failure`。
+  - WS 三条连接都已连上；告警检查无告警；引擎、通知、面板均 active；两个配置文件指纹与部署前一致。
+  - 本地标签 `prod-20261203-b28d983`。
+- **`venue-probe` 只读探测**（在部署前从版本目录运行，用生产凭证）：
+  - V2 持仓 ID：市场元数据正常（`v2`、步长 0.001、negRisk、手续费 0.01），余额 0，我方本无此持仓。
+  - V1 对照 token：余额 25 份，与账本持仓批次一致。
+  - 不存在的 token `12345`：元数据接口全部 404，但余额接口返回 0、不报错。
+  - 余额接口返回的授权列表只有 negRisk adapter 和两个 V2 交易所，没有 Exchange V3，说明它很可能只读 CTF 余额、看不到 PositionManager 里的 V2 持仓。V2 持仓查询方案待定，见 PLAN 的 EXEC-31。
+
 ## 8.220.180.39 部署 `a07d0b8`：启用 V2 市场链上信号（EXEC-32） — 2026-12-03 19:35–19:37 CST
 
 - **背景**：公开 Activity WS 不推送 V2 市场成交，leader 2 的 V2 信号只能靠 REST，晚 2.9–4.9 秒，超过 3 秒信号时限。按用户要求合并 PR #14（ADR 0005），部署 main `a07d0b85e2b4b8edbf31f3acf76652bdfd090432` 并启用链上信号源。PR 和合并后 main 的 CI 四项都通过。
