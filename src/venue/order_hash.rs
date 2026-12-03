@@ -42,16 +42,34 @@ use polymarket_client_sdk_v2::{
 const ORDER_DOMAIN_NAME: &str = "Polymarket CTF Exchange";
 const ORDER_DOMAIN_VERSION_V1: &str = "1";
 const ORDER_DOMAIN_VERSION_V2: &str = "2";
+/// Exchange V3 (Polymarket V2 position orders, EXEC-31): same order struct and
+/// domain name as V2, domain version `"3"`, verifying contract `exchange_v3`.
+/// Mirrors the SDK's private `VERSION_V3` (0.8.0+).
+const ORDER_DOMAIN_VERSION_V3: &str = "3";
 
 /// The verifying-contract addresses for one chain and one token's neg-risk
 /// configuration, as returned by
 /// [`polymarket_client_sdk_v2::contract_config`]. Each order payload
-/// version signs against its own contract; V2 is optional because not
-/// every chain/neg-risk combination has a V2 exchange deployed.
+/// version signs against its own contract; V2 and V3 are optional because
+/// not every chain/neg-risk combination has them deployed. V3 position orders
+/// carry no neg-risk distinction: the SDK signs them against the same
+/// `exchange_v3` either way.
 #[derive(Debug, Clone, Copy)]
 pub struct ExchangeAddresses {
     pub v1: Address,
     pub v2: Option<Address>,
+    pub v3: Option<Address>,
+}
+
+impl ExchangeAddresses {
+    /// The addresses from one SDK [`polymarket_client_sdk_v2::ContractConfig`].
+    pub fn from_config(config: &polymarket_client_sdk_v2::ContractConfig) -> Self {
+        Self {
+            v1: config.exchange,
+            v2: config.exchange_v2,
+            v3: config.exchange_v3,
+        }
+    }
 }
 
 /// Computes the expected order ID for `payload`, given the exchange
@@ -85,8 +103,18 @@ pub fn expected_order_id(
             let domain = domain(ORDER_DOMAIN_VERSION_V2, chain_id, exchange);
             Ok(p.order.eip712_signing_hash(&domain))
         }
+        OrderPayload::V3(p) => {
+            if p.order.signatureType == SignatureType::Poly1271 as u8 {
+                return Err(OrderHashError::UnsupportedSignatureType);
+            }
+            let exchange = exchanges
+                .v3
+                .ok_or(OrderHashError::MissingV3ExchangeAddress)?;
+            let domain = domain(ORDER_DOMAIN_VERSION_V3, chain_id, exchange);
+            Ok(p.order.eip712_signing_hash(&domain))
+        }
         // `OrderPayload` is `#[non_exhaustive]`: a future SDK release could
-        // add a V3 variant. Refusing outright is correct here -- guessing a
+        // add another variant. Refusing outright is correct here -- guessing a
         // domain for an unrecognized payload shape would silently produce a
         // wrong hash instead of a visible error.
         _ => Err(OrderHashError::UnsupportedPayloadVersion),
@@ -113,6 +141,7 @@ fn domain(version: &'static str, chain_id: ChainId, exchange: Address) -> Eip712
 pub enum OrderHashError {
     UnsupportedSignatureType,
     MissingV2ExchangeAddress,
+    MissingV3ExchangeAddress,
     UnsupportedPayloadVersion,
 }
 
@@ -126,6 +155,10 @@ impl std::fmt::Display for OrderHashError {
             Self::MissingV2ExchangeAddress => write!(
                 formatter,
                 "no V2 exchange contract is configured for this chain/neg-risk combination"
+            ),
+            Self::MissingV3ExchangeAddress => write!(
+                formatter,
+                "no V3 exchange contract is configured for this chain"
             ),
             Self::UnsupportedPayloadVersion => write!(
                 formatter,
@@ -147,6 +180,7 @@ mod tests {
         ExchangeAddresses {
             v1: Address::repeat_byte(0x11),
             v2: Some(Address::repeat_byte(0x22)),
+            v3: Some(Address::repeat_byte(0x44)),
         }
     }
 
@@ -214,6 +248,7 @@ mod tests {
         let other_exchanges = ExchangeAddresses {
             v1: Address::repeat_byte(0x11),
             v2: Some(Address::repeat_byte(0x99)),
+            v3: Some(Address::repeat_byte(0x44)),
         };
         let there = expected_order_id(&payload, &other_exchanges, 137).unwrap();
         assert_ne!(here, there);
@@ -266,11 +301,69 @@ mod tests {
         let no_v2 = ExchangeAddresses {
             v1: Address::repeat_byte(0x11),
             v2: None,
+            v3: Some(Address::repeat_byte(0x44)),
         };
         assert_eq!(
             expected_order_id(&payload, &no_v2, 137),
             Err(OrderHashError::MissingV2ExchangeAddress)
         );
+    }
+
+    #[test]
+    fn a_v3_position_order_hashes_against_exchange_v3_with_domain_version_3() {
+        let order = v2_order(SignatureType::GnosisSafe);
+        let v3 = OrderPayload::new_v3(order.clone(), U256::from(9_999u64));
+        let v2 = OrderPayload::new(order.clone(), U256::from(9_999u64));
+        let expected = order.eip712_signing_hash(&domain(
+            ORDER_DOMAIN_VERSION_V3,
+            137,
+            Address::repeat_byte(0x44),
+        ));
+        assert_eq!(expected_order_id(&v3, &exchanges(), 137), Ok(expected));
+        assert_ne!(
+            expected_order_id(&v3, &exchanges(), 137),
+            expected_order_id(&v2, &exchanges(), 137)
+        );
+        // Same contract address, only the domain version differs: still distinct.
+        let same_contract = ExchangeAddresses {
+            v1: Address::repeat_byte(0x11),
+            v2: Some(Address::repeat_byte(0x44)),
+            v3: Some(Address::repeat_byte(0x44)),
+        };
+        assert_ne!(
+            expected_order_id(&v3, &same_contract, 137),
+            expected_order_id(&v2, &same_contract, 137)
+        );
+    }
+
+    #[test]
+    fn a_v3_order_without_a_configured_v3_exchange_is_rejected() {
+        let payload = OrderPayload::new_v3(v2_order(SignatureType::GnosisSafe), U256::ZERO);
+        let no_v3 = ExchangeAddresses {
+            v1: Address::repeat_byte(0x11),
+            v2: Some(Address::repeat_byte(0x22)),
+            v3: None,
+        };
+        assert_eq!(
+            expected_order_id(&payload, &no_v3, 137),
+            Err(OrderHashError::MissingV3ExchangeAddress)
+        );
+        let poly1271 = OrderPayload::new_v3(v2_order(SignatureType::Poly1271), U256::ZERO);
+        assert_eq!(
+            expected_order_id(&poly1271, &exchanges(), 137),
+            Err(OrderHashError::UnsupportedSignatureType)
+        );
+    }
+
+    #[test]
+    fn polygon_config_carries_the_deployed_exchange_v3_for_both_neg_risk_modes() {
+        let v3: Address = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
+            .parse()
+            .unwrap();
+        for neg_risk in [false, true] {
+            let config = polymarket_client_sdk_v2::contract_config(137, neg_risk).unwrap();
+            assert_eq!(ExchangeAddresses::from_config(config).v3, Some(v3));
+        }
     }
 
     #[test]

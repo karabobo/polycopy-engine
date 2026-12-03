@@ -3448,7 +3448,7 @@ dependencies = [
 
 [[package]]
 name = "polymarket_client_sdk_v2"
-version = "0.7.0"
+version = "0.9.1"
 dependencies = [
  "alloy",
  "async-stream",

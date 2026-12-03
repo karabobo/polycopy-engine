@@ -15,6 +15,7 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
                 client: self.client(),
                 signer: self.signer(),
                 neg_risk_resolver: &resolver,
+                v2_markets: crate::copytrading::prepare::V2MarketPolicy::Refuse,
             };
             preparer
                 .prepare_post_only_gtd(decision, expires_at)
@@ -44,6 +45,7 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
                 client: &client,
                 signer: &signer,
                 neg_risk_resolver: &resolver,
+                v2_markets: crate::copytrading::prepare::V2MarketPolicy::Refuse,
             };
             preparer
                 .prepare(&decision)
@@ -143,6 +145,7 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
                 client: &client,
                 signer: &signer,
                 neg_risk_resolver: &resolver,
+                v2_markets: crate::copytrading::prepare::V2MarketPolicy::Refuse,
             };
             preparer
                 .prepare_post_only_gtd_buy(&decision, expires_at)

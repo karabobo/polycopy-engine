@@ -83,15 +83,8 @@ pub fn verify_v2_identity(
         return Err(fail());
     }
     let payload = OrderPayload::new(order, uint("expiration")?);
-    let actual = expected_order_id(
-        &payload,
-        &ExchangeAddresses {
-            v1: config.exchange,
-            v2: config.exchange_v2,
-        },
-        POLYGON,
-    )
-    .map_err(|_| fail())?;
+    let actual = expected_order_id(&payload, &ExchangeAddresses::from_config(config), POLYGON)
+        .map_err(|_| fail())?;
     if !format!("{actual:#x}").eq_ignore_ascii_case(&envelope.expected_taker_order_id) {
         return Err(fail());
     }

@@ -49,9 +49,18 @@ use crate::{
     },
 };
 
+/// Share quantities are signed in whole lots of 0.01.
+const LOT_SIZE_DECIMALS: u32 = 2;
+
 /// Production's order-side amount contract, exposed for regression tests.
 /// It contains no SDK client, signer, or network state.
 pub fn construction_amount(decision: &SizedDecision) -> Result<ClobOrderAmount, PrepareError> {
+    // SDK 0.9.0+ silently rounds share sizes down to the 2-decimal lot size
+    // where 0.7.0 refused them. Keep refusing here, so the signed order can
+    // never carry fewer shares than the persisted decision.
+    if decision.qty.normalize().scale() > LOT_SIZE_DECIMALS {
+        return Err(PrepareError::SubLotShareQuantity(decision.qty));
+    }
     if decision.side == crate::copytrading::execute::Side::Buy && decision.buy_shares_exact {
         let maker_amount = (decision.qty * decision.limit_price).normalize();
         if maker_amount <= rust_decimal::Decimal::ZERO || maker_amount.scale() > 2 {
@@ -141,21 +150,63 @@ pub struct EnvelopePreparer<'a, S: Signer, R: NegRiskResolver> {
     pub client: &'a Client<Authenticated<Normal>>,
     pub signer: &'a S,
     pub neg_risk_resolver: &'a R,
+    pub v2_markets: V2MarketPolicy,
 }
 
 /// The result of envelope preparation. Contains the fully-serializable
 /// `PreparedOrderEnvelope` plus the in-memory `SignedOrder` (needed by the
 /// caller for audit — e.g. verifying the salt is stable). The `SignedOrder`
 /// is never persisted; only its JSON form is.
+/// How the preparer treats Polymarket V2 markets (`/clob-markets` `"v":"v2"`).
+///
+/// Production refuses them (EXEC-30) until EXEC-31's position, receipt and
+/// chain-evidence paths are proven; `SignPositionOrders` builds the Exchange
+/// V3 position order the venue expects for them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum V2MarketPolicy {
+    #[default]
+    Refuse,
+    SignPositionOrders,
+}
+
+/// Which order asset a market trades.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarketProtocol {
+    /// CTF token orders on the V1/V2 CTF Exchange (`"v1"` or unreported).
+    CtfToken,
+    /// Polymarket V2 position orders on Exchange V3 (`"v2"`): the market's
+    /// asset ID is the PositionManager position ID.
+    Position,
+}
+
 /// Market protocol versions this engine signs orders for. `None` (the venue
-/// did not report a version) keeps the pre-EXEC-30 behaviour.
+/// did not report a version) keeps the pre-EXEC-30 behaviour; `v2` is
+/// accepted only under [`V2MarketPolicy::SignPositionOrders`]; anything else
+/// is refused.
 pub fn ensure_supported_market(
     version: Result<Option<String>, polymarket_client_sdk_v2::error::Error>,
-) -> Result<(), PrepareError> {
+    policy: V2MarketPolicy,
+) -> Result<MarketProtocol, PrepareError> {
     match version.map_err(PrepareError::MarketVersionQuery)? {
-        None => Ok(()),
-        Some(v) if v.eq_ignore_ascii_case("v1") => Ok(()),
+        None => Ok(MarketProtocol::CtfToken),
+        Some(v) if v.eq_ignore_ascii_case("v1") => Ok(MarketProtocol::CtfToken),
+        Some(v) if v.eq_ignore_ascii_case("v2") && policy == V2MarketPolicy::SignPositionOrders => {
+            Ok(MarketProtocol::Position)
+        }
         Some(v) => Err(PrepareError::UnsupportedMarketVersion(v)),
+    }
+}
+
+/// Sets the order asset: a CTF token ID, or for a V2 market the same ID as a
+/// position ID, which makes the SDK build an Exchange V3 payload.
+fn with_asset<OrderKind>(
+    builder: polymarket_client_sdk_v2::clob::order_builder::OrderBuilder<OrderKind, Normal>,
+    asset_id: U256,
+    protocol: MarketProtocol,
+) -> polymarket_client_sdk_v2::clob::order_builder::OrderBuilder<OrderKind, Normal> {
+    match protocol {
+        MarketProtocol::CtfToken => builder.token_id(asset_id),
+        MarketProtocol::Position => builder.position_id(asset_id),
     }
 }
 
@@ -189,54 +240,54 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
             crate::copytrading::execute::Side::Sell => SdkSide::Sell,
         };
 
+        let amount = construction_amount(decision)?;
+        // EXEC-30/31: Polymarket V2 markets trade PositionManager positions on
+        // Exchange V3; a CTF-token order for one is refused by the venue as an
+        // invalid signature. Decide the asset kind before building: refused
+        // markets are rejected pre-submit instead of exhausting retries.
+        // Normally a cache hit: metadata warming primed the market info.
+        let protocol =
+            ensure_supported_market(self.client.market_version(token_id).await, self.v2_markets)?;
+
         // Step 1: Build the SignableOrder. Ordinary BUYs use a
         // cent-denominated maker-side USDC budget. Fixed-share BUYs instead
         // pin the taker amount so a better venue price cannot create extra
         // shares. SELLs remain share-denominated limit FAKs.
         let build_span = super::timing::span(super::timing::Stage::Build);
-        let signable = match construction_amount(decision)? {
-            ClobOrderAmount::BuyMakerUsdc(budget) => self
-                .client
-                .market_order()
-                .token_id(token_id)
-                .side(side)
-                .price(decision.limit_price)
-                .amount(Amount::usdc(budget).map_err(PrepareError::OrderBuilding)?)
-                .order_type(OrderType::FAK)
-                .build()
-                .await
-                .map_err(PrepareError::OrderBuilding)?,
-            ClobOrderAmount::BuyTakerShares(shares) => self
-                .client
-                .market_order()
-                .token_id(token_id)
-                .side(side)
-                .price(decision.limit_price)
-                .amount(Amount::shares(shares).map_err(PrepareError::OrderBuilding)?)
-                .order_type(OrderType::FAK)
-                .build()
-                .await
-                .map_err(PrepareError::OrderBuilding)?,
-            ClobOrderAmount::SellMakerShares(shares) => self
-                .client
-                .limit_order()
-                .token_id(token_id)
-                .side(side)
-                .price(decision.limit_price)
-                .size(shares)
-                .order_type(OrderType::FAK)
-                .build()
-                .await
-                .map_err(PrepareError::OrderBuilding)?,
+        let signable = match amount {
+            ClobOrderAmount::BuyMakerUsdc(budget) => {
+                with_asset(self.client.market_order(), token_id, protocol)
+                    .side(side)
+                    .price(decision.limit_price)
+                    .amount(Amount::usdc(budget).map_err(PrepareError::OrderBuilding)?)
+                    .order_type(OrderType::FAK)
+                    .build()
+                    .await
+                    .map_err(PrepareError::OrderBuilding)?
+            }
+            ClobOrderAmount::BuyTakerShares(shares) => {
+                with_asset(self.client.market_order(), token_id, protocol)
+                    .side(side)
+                    .price(decision.limit_price)
+                    .amount(Amount::shares(shares).map_err(PrepareError::OrderBuilding)?)
+                    .order_type(OrderType::FAK)
+                    .build()
+                    .await
+                    .map_err(PrepareError::OrderBuilding)?
+            }
+            ClobOrderAmount::SellMakerShares(shares) => {
+                with_asset(self.client.limit_order(), token_id, protocol)
+                    .side(side)
+                    .price(decision.limit_price)
+                    .size(shares)
+                    .order_type(OrderType::FAK)
+                    .build()
+                    .await
+                    .map_err(PrepareError::OrderBuilding)?
+            }
         };
 
         drop(build_span);
-        // EXEC-30: Polymarket V2 markets settle on Exchange V3 with
-        // position-backed orders; an order signed here (V1/V2 exchange) is
-        // refused by the venue as an invalid signature. Refuse before signing
-        // so the intent is rejected pre-submit instead of exhausting retries.
-        // Normally a cache hit: building the order primed the market info.
-        ensure_supported_market(self.client.market_version(token_id).await)?;
         // Step 2: Sign exactly once (blueprint invariant #5 — never rebuild).
         let sign_span = super::timing::span(super::timing::Stage::Sign);
         let signed_order = self
@@ -247,29 +298,7 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
 
         drop(sign_span);
         // Step 3: Compute the expected order ID offline (no venue call).
-        // Resolve neg-risk + exchange addresses from the on-chain token id,
-        // then delegate to the pure helper `compute_expected_taker_order_id`.
-        let token_id_match = match &signed_order.payload {
-            polymarket_client_sdk_v2::clob::types::OrderPayload::V2(p) => p.order.tokenId,
-            polymarket_client_sdk_v2::clob::types::OrderPayload::V1(p) => p.order.tokenId,
-            _ => return Err(PrepareError::UnsupportedPayloadVersion),
-        };
-        let negrisk_span = super::timing::span(super::timing::Stage::NegRisk);
-        let neg_risk_resp = self
-            .neg_risk_resolver
-            .resolve(token_id_match)
-            .await
-            .map_err(PrepareError::NegRiskQuery)?;
-        drop(negrisk_span);
-        let config = polymarket_client_sdk_v2::contract_config(
-            polymarket_client_sdk_v2::POLYGON,
-            neg_risk_resp.neg_risk,
-        )
-        .ok_or(PrepareError::MissingContractConfig)?;
-        let exchanges = ExchangeAddresses {
-            v1: config.exchange,
-            v2: config.exchange_v2,
-        };
+        let exchanges = self.exchanges_for(&signed_order.payload, protocol).await?;
         let expected_taker_order_id = compute_expected_taker_order_id(
             &signed_order.payload,
             &exchanges,
@@ -318,11 +347,14 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
         }
         let token_id = U256::from_str(&decision.token_id)
             .map_err(|e| PrepareError::InvalidTokenId(e.to_string()))?;
+        if decision.qty.normalize().scale() > LOT_SIZE_DECIMALS {
+            return Err(PrepareError::SubLotShareQuantity(decision.qty));
+        }
+        // EXEC-30/31: decide the asset kind before building (see `prepare`).
+        let protocol =
+            ensure_supported_market(self.client.market_version(token_id).await, self.v2_markets)?;
         let build_span = super::timing::span(super::timing::Stage::Build);
-        let signable = self
-            .client
-            .limit_order()
-            .token_id(token_id)
+        let signable = with_asset(self.client.limit_order(), token_id, protocol)
             .side(match decision.side {
                 crate::copytrading::execute::Side::Buy => SdkSide::Buy,
                 crate::copytrading::execute::Side::Sell => SdkSide::Sell,
@@ -336,12 +368,6 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
             .await
             .map_err(PrepareError::OrderBuilding)?;
         drop(build_span);
-        // EXEC-30: Polymarket V2 markets settle on Exchange V3 with
-        // position-backed orders; an order signed here (V1/V2 exchange) is
-        // refused by the venue as an invalid signature. Refuse before signing
-        // so the intent is rejected pre-submit instead of exhausting retries.
-        // Normally a cache hit: building the order primed the market info.
-        ensure_supported_market(self.client.market_version(token_id).await)?;
         let sign_span = super::timing::span(super::timing::Stage::Sign);
         let signed_order = self
             .client
@@ -349,29 +375,10 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
             .await
             .map_err(PrepareError::OrderSigning)?;
         drop(sign_span);
-        let negrisk_span = super::timing::span(super::timing::Stage::NegRisk);
-        let token_id_match = match &signed_order.payload {
-            polymarket_client_sdk_v2::clob::types::OrderPayload::V2(p) => p.order.tokenId,
-            polymarket_client_sdk_v2::clob::types::OrderPayload::V1(p) => p.order.tokenId,
-            _ => return Err(PrepareError::UnsupportedPayloadVersion),
-        };
-        let neg_risk_resp = self
-            .neg_risk_resolver
-            .resolve(token_id_match)
-            .await
-            .map_err(PrepareError::NegRiskQuery)?;
-        let config = polymarket_client_sdk_v2::contract_config(
-            polymarket_client_sdk_v2::POLYGON,
-            neg_risk_resp.neg_risk,
-        )
-        .ok_or(PrepareError::MissingContractConfig)?;
-        drop(negrisk_span);
+        let exchanges = self.exchanges_for(&signed_order.payload, protocol).await?;
         let expected_taker_order_id = compute_expected_taker_order_id(
             &signed_order.payload,
-            &ExchangeAddresses {
-                v1: config.exchange,
-                v2: config.exchange_v2,
-            },
+            &exchanges,
             polymarket_client_sdk_v2::POLYGON,
         )?;
         let signed_order_json =
@@ -389,6 +396,42 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
             envelope,
             signed_order,
         })
+    }
+
+    /// The verifying-contract addresses for a signed payload. CTF-token
+    /// orders resolve neg-risk from the token, as the SDK's `sign()` does;
+    /// Exchange V3 position orders carry no neg-risk distinction, so (like the
+    /// SDK) they make no neg-risk lookup. The payload kind must match the
+    /// market protocol the order was built for.
+    async fn exchanges_for(
+        &self,
+        payload: &polymarket_client_sdk_v2::clob::types::OrderPayload,
+        protocol: MarketProtocol,
+    ) -> Result<ExchangeAddresses, PrepareError> {
+        use polymarket_client_sdk_v2::clob::types::OrderPayload;
+        let neg_risk = match (payload, protocol) {
+            (OrderPayload::V1(p), MarketProtocol::CtfToken) => {
+                self.resolve_neg_risk(p.order.tokenId).await?
+            }
+            (OrderPayload::V2(p), MarketProtocol::CtfToken) => {
+                self.resolve_neg_risk(p.order.tokenId).await?
+            }
+            (OrderPayload::V3(_), MarketProtocol::Position) => false,
+            _ => return Err(PrepareError::UnsupportedPayloadVersion),
+        };
+        let config =
+            polymarket_client_sdk_v2::contract_config(polymarket_client_sdk_v2::POLYGON, neg_risk)
+                .ok_or(PrepareError::MissingContractConfig)?;
+        Ok(ExchangeAddresses::from_config(config))
+    }
+
+    async fn resolve_neg_risk(&self, token_id: U256) -> Result<bool, PrepareError> {
+        let _span = super::timing::span(super::timing::Stage::NegRisk);
+        self.neg_risk_resolver
+            .resolve(token_id)
+            .await
+            .map(|response| response.neg_risk)
+            .map_err(PrepareError::NegRiskQuery)
     }
 }
 
@@ -462,7 +505,8 @@ pub(crate) fn compute_expected_taker_order_id(
 /// Returns 0 if the payload version is unsupported (should not happen in practice).
 fn extract_salt(signed: &polymarket_client_sdk_v2::clob::types::SignedOrder) -> Option<u64> {
     let salt_u256 = match &signed.payload {
-        polymarket_client_sdk_v2::clob::types::OrderPayload::V2(p) => Some(p.order.salt),
+        polymarket_client_sdk_v2::clob::types::OrderPayload::V2(p)
+        | polymarket_client_sdk_v2::clob::types::OrderPayload::V3(p) => Some(p.order.salt),
         polymarket_client_sdk_v2::clob::types::OrderPayload::V1(p) => Some(p.order.salt),
         _ => None,
     }?;
@@ -541,10 +585,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn market_version_policy_table() {
+        use V2MarketPolicy::{Refuse, SignPositionOrders};
+        let ok = |v: Option<&str>| Ok(v.map(str::to_owned));
+        for policy in [Refuse, SignPositionOrders] {
+            assert_eq!(
+                ensure_supported_market(ok(None), policy).unwrap(),
+                MarketProtocol::CtfToken
+            );
+            assert_eq!(
+                ensure_supported_market(ok(Some("V1")), policy).unwrap(),
+                MarketProtocol::CtfToken
+            );
+            assert!(matches!(
+                ensure_supported_market(ok(Some("v3")), policy),
+                Err(PrepareError::UnsupportedMarketVersion(v)) if v == "v3"
+            ));
+        }
+        assert!(matches!(
+            ensure_supported_market(ok(Some("v2")), Refuse),
+            Err(PrepareError::UnsupportedMarketVersion(v)) if v == "v2"
+        ));
+        assert_eq!(
+            ensure_supported_market(ok(Some("v2")), SignPositionOrders).unwrap(),
+            MarketProtocol::Position
+        );
+        assert_eq!(V2MarketPolicy::default(), Refuse);
+    }
+
+    /// SDK 0.9.0 rounds sub-lot share sizes down instead of refusing them;
+    /// the engine keeps refusing so signed shares always equal the decision.
+    #[test]
+    fn sub_lot_share_quantities_are_refused_not_rounded() {
+        for side in [
+            crate::copytrading::execute::Side::Buy,
+            crate::copytrading::execute::Side::Sell,
+        ] {
+            let mut sized = decision(side);
+            sized.qty = Decimal::from_str("10.005").unwrap();
+            assert!(matches!(
+                construction_amount(&sized),
+                Err(PrepareError::SubLotShareQuantity(_))
+            ));
+            sized.qty = Decimal::from_str("10.0500").unwrap();
+            assert!(construction_amount(&sized).is_ok());
+        }
+    }
+
     fn exchanges_with_v2() -> ExchangeAddresses {
         ExchangeAddresses {
             v1: Address::repeat_byte(0x11),
             v2: Some(Address::repeat_byte(0x22)),
+            v3: None,
         }
     }
 
@@ -552,6 +645,7 @@ mod tests {
         ExchangeAddresses {
             v1: Address::repeat_byte(0x11),
             v2: None,
+            v3: None,
         }
     }
 
@@ -818,6 +912,8 @@ pub enum PrepareError {
     NegRiskQuery(polymarket_client_sdk_v2::error::Error),
     /// EXEC-30: the market is not on a protocol version this engine signs for.
     UnsupportedMarketVersion(String),
+    /// The decision's share quantity is finer than the 0.01 lot size.
+    SubLotShareQuantity(rust_decimal::Decimal),
     /// The market version lookup failed; refusing rather than guessing.
     MarketVersionQuery(polymarket_client_sdk_v2::error::Error),
     MissingContractConfig,
@@ -862,6 +958,10 @@ impl std::fmt::Display for PrepareError {
                 "market version {version} is not supported yet (Polymarket V2 market, Exchange V3); not copied"
             ),
             Self::MarketVersionQuery(source) => write!(f, "market version query failed: {source}"),
+            Self::SubLotShareQuantity(qty) => write!(
+                f,
+                "share quantity {qty} is finer than the 0.01 lot size; refusing to let the SDK round it"
+            ),
             Self::MissingContractConfig => {
                 write!(f, "no contract config for the resolved chain/neg-risk")
             }
