@@ -29,6 +29,21 @@ fn canonical_decimal_token_id(raw: &str) -> Option<String> {
     }
 }
 
+/// Sources whose observations create executable signals and share the signal
+/// group identity: Activity WS, Activity REST and, for V2 markets, Exchange V3
+/// `OrderFilled` logs (ADR 0005).
+pub(super) fn is_signal_source(source: &str) -> bool {
+    matches!(
+        source,
+        "activity_ws" | "activity_backfill" | super::chain_signal::SOURCE
+    )
+}
+
+/// Push sources that observe a fill as it happens, as opposed to REST polling.
+fn is_realtime_source(source: &str) -> bool {
+    matches!(source, "activity_ws" | super::chain_signal::SOURCE)
+}
+
 /// What happened to one already-parsed trade, regardless of which source it
 /// came from.
 #[derive(Debug, PartialEq)]
@@ -148,7 +163,7 @@ pub(super) async fn apply_observed_trade(
         apply_trade_once(pool, resolver, trade, observation).await
     };
     #[cfg(feature = "execute")]
-    if matches!(observation.source, "activity_ws" | "activity_backfill") {
+    if is_signal_source(observation.source) {
         if let ProcessOutcome::Ingested {
             canonical_event_key,
             ..
@@ -247,7 +262,7 @@ async fn apply_trade_once(
         Err(error) => return ProcessOutcome::DatabaseError(error.to_string()),
     };
 
-    let canonical_event_key = if matches!(source, "activity_ws" | "activity_backfill") {
+    let canonical_event_key = if is_signal_source(source) {
         match super::groups::event_key(&mut tx, leader_id, trade, &canonical_event_key).await {
             Ok(key) => key,
             Err(error) => return ProcessOutcome::DatabaseError(error.to_string()),
@@ -261,7 +276,7 @@ async fn apply_trade_once(
     // inside that alias's fixed REST range; actual source arrival metadata
     // is recorded separately below.
     let mut event_observed_at = observed_at.to_owned();
-    if source == "activity_ws" {
+    if is_realtime_source(source) {
         match active_rest_bound(
             &mut tx,
             leader_id,
@@ -275,7 +290,7 @@ async fn apply_trade_once(
             Err(error) => return ProcessOutcome::DatabaseError(error),
         }
     }
-    let realtime_observed = source == "activity_ws";
+    let realtime_observed = is_realtime_source(source);
     let insert_event = sqlx::query(
         "INSERT OR IGNORE INTO leader_events \
          (canonical_event_key, leader_id, condition_id, token_id, outcome_index, side, size, \
@@ -300,7 +315,7 @@ async fn apply_trade_once(
         return ProcessOutcome::DatabaseError(error.to_string());
     }
 
-    if matches!(source, "activity_ws" | "activity_backfill") {
+    if is_signal_source(source) {
         if let Err(error) = super::groups::record(
             &mut tx,
             leader_id,
@@ -344,7 +359,7 @@ async fn apply_trade_once(
                WHERE prior.leader_event_id = leader_events.id AND prior.source = ?))",
     )
     .bind(source)
-    .bind(if matches!(source, "activity_ws" | "activity_backfill") {
+    .bind(if is_signal_source(source) {
         canonical_event_key.as_str()
     } else {
         source_identifier
@@ -352,7 +367,7 @@ async fn apply_trade_once(
     .bind(raw_payload)
     .bind(received_at)
     .bind(&canonical_event_key)
-    .bind(matches!(source, "activity_ws" | "activity_backfill"))
+    .bind(is_signal_source(source))
     .bind(source)
     .execute(&mut *tx)
     .await;
@@ -362,7 +377,7 @@ async fn apply_trade_once(
 
     // Enqueue even if the canonical event predates the planner cursor. A
     // duplicate may add provenance, but cannot requeue any terminal intent.
-    if executable && matches!(source, "activity_ws" | "activity_backfill") {
+    if executable && is_signal_source(source) {
         if let Err(error) = sqlx::query(
             "INSERT OR IGNORE INTO leader_event_execution_queue (account_id, event_id) \
              SELECT a.id, e.id FROM accounts a CROSS JOIN leader_events e \

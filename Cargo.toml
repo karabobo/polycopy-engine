@@ -23,6 +23,9 @@ db = [
 ingest = [
     "db",
     "dep:arc-swap",
+    # Exchange V3 OrderFilled signal source (ADR 0005).
+    "dep:async-trait",
+    "dep:reqwest",
     "dep:polymarket_client_sdk_v2",
     "polymarket_client_sdk_v2/data",
     "dep:tokio-tungstenite",

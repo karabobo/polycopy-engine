@@ -93,7 +93,7 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
 
 ## 架构约束
 
-- **跟随对象事件：** Activity WebSocket 和 REST 回填生成规范事件。链上数据只用于确认和审计，不另建第二份可执行事件。
+- **跟随对象事件：** Activity WebSocket 和 REST 回填生成规范事件。唯一例外：V2 市场的 Exchange V3 `OrderFilled` 日志（maker 为跟随地址）作为可选的实时信号来源，与 Activity 共用同一信号分组身份，同一笔成交只有一个执行名额，见 `@docs/adr/0005-exchange-v3-fill-signals.md` — “ADR 0005: Exchange V3 fills as executable signals for V2 markets”。其余链上数据只用于确认和审计，不另建第二份可执行事件；成交确认、资金和恢复仍以交易所证据为准。
 - **持久化账本：** 数据库账本是交易决策的输入；内存通道只负责唤醒。
 - **串行化：** 按 `(account_id, token_id)` 串行执行，而非按跟随对象串行。跟随对象身份用于归属和策略判断。
 - **调度：** 持久化分片算法、版本和执行通道数量；存在非终态任务时不能切换调度方案。
