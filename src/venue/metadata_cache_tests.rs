@@ -860,3 +860,212 @@ async fn v2_markets_sign_exchange_v3_position_orders_when_enabled() {
         std::panic::resume_unwind(panic);
     }
 }
+
+/// ADR 0006 routing: a V2-market token never reaches the CLOB balance
+/// endpoint (which answers zero for assets it does not track).
+mod v2_position_routing {
+    use super::*;
+    use crate::venue::{
+        intl_clob::{OutcomeTokenId, StrictPositionError, StrictTokenBalanceReader},
+        v2_position::{JsonRpc, V2PositionReader},
+    };
+    use polymarket_client_sdk_v2::types::U256;
+    use std::sync::Mutex;
+
+    struct ChainFake;
+
+    #[async_trait::async_trait]
+    impl JsonRpc for ChainFake {
+        fn endpoints(&self) -> usize {
+            1
+        }
+        async fn call(
+            &self,
+            _: usize,
+            method: &str,
+            _: serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            Ok(match method {
+                "eth_chainId" => serde_json::json!("0x89"),
+                _ => serde_json::json!(format!("0x{:064x}", 7_000_000u64)),
+            })
+        }
+    }
+
+    /// Serves `requests` HTTP requests and records each request line.
+    fn venue(
+        requests: usize,
+        version: Option<&'static str>,
+        market_found: bool,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let seen = Mutex::new(Vec::new());
+            // A regression that skips an expected request must fail the test,
+            // not hang it: stop waiting after a bounded idle period.
+            listener.set_nonblocking(true).unwrap();
+            for _ in 0..requests {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break Some(stream),
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if std::time::Instant::now() > deadline {
+                                break None;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("{error}"),
+                    }
+                };
+                let Some(mut stream) = stream.take() else {
+                    break;
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let bytes = read_request_headers(&mut stream).unwrap();
+                let request = String::from_utf8_lossy(&bytes).to_string();
+                let line = request.lines().next().unwrap_or_default().to_owned();
+                let condition = format!("0x{}", "11".repeat(32));
+                let token = v2_token().to_string();
+                let (status, body) = if line.contains("/markets-by-token") {
+                    if market_found {
+                        (
+                            "200 OK",
+                            serde_json::json!({"condition_id":condition,"primary_token_id":token,"secondary_token_id":"654321"}),
+                        )
+                    } else {
+                        (
+                            "404 Not Found",
+                            serde_json::json!({"error":"market not found"}),
+                        )
+                    }
+                } else if line.contains("/clob-markets") {
+                    let mut info = serde_json::json!({"c":condition,"t":[{"t":token,"o":"Yes"}],"mts":"0.01","mos":"5","nr":false});
+                    if let Some(version) = version {
+                        info["v"] = serde_json::json!(version);
+                    }
+                    ("200 OK", info)
+                } else if line.contains("/balance-allowance") {
+                    (
+                        "200 OK",
+                        serde_json::json!({"balance":"3000000","allowances":{}}),
+                    )
+                } else {
+                    ("404 Not Found", serde_json::json!({"error":"unexpected"}))
+                };
+                let body = body.to_string();
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                seen.lock().unwrap().push(line);
+            }
+            seen.into_inner().unwrap()
+        });
+        (host, server)
+    }
+
+    fn v2_token() -> U256 {
+        (U256::from(1u8) << 248usize) | (U256::from(0x5eedu64) << 8) | U256::from(1u8)
+    }
+
+    async fn adapter(host: &str, chain: bool) -> IntlClobReadAdapter {
+        let signer = PrivateKeySigner::random().with_chain_id(Some(POLYGON));
+        let credentials = Credentials::new(
+            Default::default(),
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
+            "test".to_owned(),
+        );
+        let client = Client::new(host, Config::default())
+            .unwrap()
+            .authentication_builder(&signer)
+            .credentials(credentials)
+            .authenticate()
+            .await
+            .unwrap();
+        let read = IntlClobReadAdapter::new(client);
+        if chain {
+            read.with_v2_positions(V2PositionReader::with_rpc(
+                std::sync::Arc::new(ChainFake),
+                signer.address(),
+            ))
+        } else {
+            read
+        }
+    }
+
+    fn token(raw: U256) -> OutcomeTokenId {
+        OutcomeTokenId::from_str(&raw.to_string()).unwrap()
+    }
+
+    fn hit_balance(lines: &[String]) -> bool {
+        lines.iter().any(|line| line.contains("/balance-allowance"))
+    }
+
+    #[tokio::test]
+    async fn a_v2_market_token_reads_the_position_manager_not_the_clob() {
+        let (host, server) = venue(2, Some("v2"), true);
+        let read = adapter(&host, true).await;
+        let balance = read.position_for_token_strict(&token(v2_token())).await;
+        assert_eq!(balance.unwrap(), Decimal::from(7));
+        assert!(!hit_balance(&server.join().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_v2_market_token_without_a_chain_reader_is_an_error_not_zero() {
+        let (host, server) = venue(2, Some("v2"), true);
+        let read = adapter(&host, false).await;
+        let result = read.position_for_token_strict(&token(v2_token())).await;
+        assert!(matches!(
+            result,
+            Err(StrictPositionError::V2SourceUnavailable { .. })
+        ));
+        assert!(!hit_balance(&server.join().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_v2_shaped_v1_market_token_keeps_the_clob_balance() {
+        for version in [Some("v1"), None] {
+            let (host, server) = venue(3, version, true);
+            let read = adapter(&host, true).await;
+            let balance = read.position_for_token_strict(&token(v2_token())).await;
+            assert_eq!(balance.unwrap(), Decimal::from(3), "{version:?}");
+            assert!(hit_balance(&server.join().unwrap()));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_or_unsupported_version_is_an_error_not_zero() {
+        let (host, server) = venue(1, None, false);
+        let read = adapter(&host, true).await;
+        let result = read.position_for_token_strict(&token(v2_token())).await;
+        assert!(matches!(
+            result,
+            Err(StrictPositionError::MarketVersion { .. })
+        ));
+        assert!(!hit_balance(&server.join().unwrap()));
+
+        let (host, server) = venue(2, Some("v3"), true);
+        let read = adapter(&host, true).await;
+        let result = read.position_for_token_strict(&token(v2_token())).await;
+        assert!(matches!(
+            result,
+            Err(StrictPositionError::UnsupportedMarketVersion { .. })
+        ));
+        assert!(!hit_balance(&server.join().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_v1_token_skips_the_version_lookup() {
+        let (host, server) = venue(1, None, true);
+        let read = adapter(&host, true).await;
+        let balance = read
+            .position_for_token_strict(&token(U256::from(123_456u64)))
+            .await;
+        assert_eq!(balance.unwrap(), Decimal::from(3));
+        let lines = server.join().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(hit_balance(&lines));
+    }
+}
