@@ -1,9 +1,28 @@
 # Dual Activity execution feeds
 
-Activity WS and Activity REST both create executable signals. The on-chain path
-remains audit/confirmation only. Both live feeds enter `apply_trade`, use the
-same canonical fill identity, and share the existing planner, execution ledger,
-policy, order construction, budgets, recovery and financial fuse.
+Activity WS and Activity REST both create executable signals. For V2 markets,
+which the Activity WS does not publish, Exchange V3 `OrderFilled` logs whose
+maker is a watched alias are a third, optional real-time source (source
+`onchain_ws`, ADR 0005). Every other on-chain path remains audit/confirmation
+only. All live feeds enter `apply_trade`, use the same canonical fill identity,
+and share the existing planner, execution ledger, policy, order construction,
+budgets, recovery and financial fuse.
+
+## Exchange V3 fill signals (V2 markets)
+
+Decision and measurements: [`@docs/adr/0005-exchange-v3-fill-signals.md` · ADR 0005: Exchange V3 fills as executable signals for V2 markets](adr/0005-exchange-v3-fill-signals.md#adr-0005-exchange-v3-fills-as-executable-signals-for-v2-markets).
+`src/copytrading/ingest/chain_signal.rs` polls each configured HTTPS endpoint
+for new heads and fetches `OrderFilled` logs from Exchange V3, filtered
+server-side to watched makers. A decoded log carries the same wallet,
+transaction, position ID, condition (outcome byte cleared), outcome, side,
+share size and principal price that Activity REST reports for that fill, so the
+signal group `(leader, wallet, transaction, token, side)` deduplicates it with
+REST and WS in either order. The chain observation is marked
+`realtime_observed`, gets the same REST-window decision bound as a WS arrival
+and is queued like any live observation. It is real-time only: startup pins the
+head, gaps beyond 30 blocks are left to REST, a failed range is retried
+whole, and each query re-reads the last 3 blocks in case a load-balanced
+provider answered from a node that had not indexed them yet. It never confirms fills, books receipts or releases funds.
 
 ## Canonical identity and durable planning
 

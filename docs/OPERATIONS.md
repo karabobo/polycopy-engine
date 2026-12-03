@@ -391,6 +391,23 @@ unconfirmed and only the first provisional Activity credit is available.
 An old binary requires a compatible schema;
 use the recorded backup/rollback procedure for this migration.
 
+## Exchange V3 fill signals (ADR 0005)
+
+Optional and off by default. To enable, set in the service environment:
+
+- `POLYCOPY_CHAIN_SIGNAL_RPCS`: 1–3 distinct `https://` Polygon endpoints, comma-separated. They may embed provider keys, so keep them out of Git and out of reports.
+- `POLYCOPY_CHAIN_SIGNAL_POLL_MS` (optional): default 300, allowed range 100–2000.
+
+Without `POLYCOPY_CHAIN_SIGNAL_RPCS` the engine runs Activity WS and REST only. Invalid values fail startup. Enabling it is a production configuration change and needs explicit authorization. It does not resume trading.
+
+Telemetry (endpoints are named by index):
+
+- `CHAIN_SIGNAL_EVENT`: enabled, gap, rejected, poll failure.
+- `CHAIN_SIGNAL`: one line per applied log, with `block_lag_ms` and outcome.
+- `CHAIN_SIGNAL_STATS`: per endpoint every 60 s, covering head, cursor, polls, errors, logs, ingested, rejected and skipped blocks.
+
+On-chain observations are stored with source `onchain_ws`.
+
 ## Activity WS connection count and telemetry
 
 The new supervised ingest runtime defaults to three official WS connections.

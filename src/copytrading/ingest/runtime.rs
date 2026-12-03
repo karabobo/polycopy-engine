@@ -1,4 +1,5 @@
-//! Independent Activity WS and per-alias REST execution feeds.
+//! Independent Activity WS, per-alias REST and optional Exchange V3 fill
+//! execution feeds.
 use super::{activity_ws, backfill::backfill_leader_with_hints, AddressResolver, WsExecutionGate};
 use sqlx::SqlitePool;
 use std::{
@@ -65,6 +66,8 @@ pub struct IngestSupervisor {
     groups: Option<tokio::task::JoinHandle<()>>,
     realtime: tokio::task::JoinHandle<()>,
     rest: tokio::task::JoinHandle<()>,
+    /// Exchange V3 fill signals (ADR 0005); absent unless configured.
+    chain: Option<tokio::task::JoinHandle<()>>,
     execution_gate: WsExecutionGate,
     rest_health: RestHealth,
     rest_max_age: Duration,
@@ -99,6 +102,9 @@ impl Drop for IngestSupervisor {
         }
         self.realtime.abort();
         self.rest.abort();
+        if let Some(chain) = &self.chain {
+            chain.abort();
+        }
     }
 }
 
@@ -119,6 +125,7 @@ pub fn spawn_supervised_ingest_with_prefetch(
         return Err("REST polling interval must be positive".into());
     }
     let ws_config = activity_ws::WsPoolConfig::from_env()?;
+    let chain_config = super::chain_signal::ChainSignalConfig::from_env()?;
     let client = polymarket_client_sdk_v2::data::Client::new(DATA_API_HOST)?;
     let execution_gate = WsExecutionGate::default();
     let rest_health = RestHealth::default();
@@ -143,6 +150,21 @@ pub fn spawn_supervised_ingest_with_prefetch(
         )
         .await;
     });
+    let chain = chain_config.map(|config| {
+        let args = (
+            pool.clone(),
+            resolver.clone(),
+            wakeup.clone(),
+            prefetch.clone(),
+        );
+        eprintln!(
+            "CHAIN_SIGNAL_EVENT: {}",
+            serde_json::json!({"kind":"enabled","endpoint":null,"detail":"Exchange V3 OrderFilled signals enabled"})
+        );
+        tokio::spawn(async move {
+            super::chain_signal::run(args.0, args.1, config, Some(args.2), args.3).await;
+        })
+    });
     let (health, rest_wakeup) = (rest_health.clone(), wakeup.clone());
     let rest = tokio::spawn(async move {
         run_rest_feeds(
@@ -161,6 +183,7 @@ pub fn spawn_supervised_ingest_with_prefetch(
         groups,
         realtime,
         rest,
+        chain,
         execution_gate,
         rest_health,
         rest_max_age: backfill_every

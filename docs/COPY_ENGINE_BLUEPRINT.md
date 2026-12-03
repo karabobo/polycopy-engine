@@ -400,9 +400,13 @@ Implement `copytrading/ingest/{activity_ws,onchain_ws,backfill,normalize}.rs`.
 - Activity WS and Activity REST can both trigger execution through one canonical
   event and one intent per account/event. A matching observation from the other
   source confirms the existing event; it never submits a second order. On-chain
-  data remains confirmation-only. See `@docs/DUAL_ACTIVITY_EXECUTION.md` — “Canonical identity and durable planning”.
+  data remains confirmation-only, except Exchange V3 `OrderFilled` signals for
+  V2 markets, which share the same canonical identity (ADR 0005). See `@docs/DUAL_ACTIVITY_EXECUTION.md` — “Canonical identity and durable planning”.
 - On-chain WS writes audit observations and confirms existing events only. It
-  never creates an additional `leader_event`.
+  never creates an additional `leader_event`. The one exception is the Exchange
+  V3 `OrderFilled` signal source for V2 markets (ADR 0005). It may create the
+  first event of a fill, and that event is deduplicated with Activity by the
+  signal-group identity.
 - Address resolution uses an `ArcSwap<HashMap<normalized_address, leader_id>>`.
   Build and validate the replacement map fully, then atomically publish it.
 - All paths reject `occurred_at < activation_at`. This is distinct from rejecting
