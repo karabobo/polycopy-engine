@@ -20,6 +20,29 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 部署 `dba22c0`：EXEC-31 第二期收尾与第三期开关（V2 下单保持关闭） — 2026-12-04 02:45–02:48 CST
+
+- **合并与版本**：按用户要求合并 PR #19（`ded7e17` 发布记录）、#20（第二期其余项）和 #21（第三期开关），部署 main `dba22c0128b9cf14e3eb9c65304cfaecec08589d`。三个 PR 的 CI 四项都通过（#20 的 REST 回填测试一次超时，重跑通过）。
+- **改动影响**：
+  - 无迁移，schema 保持 49；配置未改动。
+  - 链上证据模块加入 Exchange V3。这些模块在生产上都未启用，行为不变。
+  - V2 手续费、用户频道和回执核对后无需改动。
+  - 新增 `POLYCOPY_V2_MARKETS`（默认 `refuse`）和 V2 单笔买入上限 `POLYCOPY_V2_MAX_ORDER_USDC`；生产未设置，V2 市场仍在签名前拒绝。
+- **构建与上传**：本地构建 Linux 程序，上传时校验提交在 main 上，服务器复核通过。
+- **部署前**：
+  - `running-allowed`，账本没有未关闭的 case、在途尝试和排队任务。
+  - 从新版本目录运行 `venue-probe`：`v2_orders refuse`、`v2_position_source configured`；V2 持仓 `strict_position 0`；V1 对照 25，与账本一致。
+- **暂停与备份**：
+  - 02:45:56 `persistent_control pause`，引擎排空后退出（退出码 21），复核账本不变。
+  - 数据库备份 `backups/polycopy-33d0-fresh-20261203T184603Z-pre-dba22c0.sqlite`（schema 49、0600）。
+  - 配置归档 `/etc/polycopy-engine/archive/20261204-024613-pre-dba22c0/`；指纹 `persistent-public.env` `bb97362d…`、`trading-config.json` `f0b37f7f…`，部署后不变。
+- **切换与启动**：
+  - 持引擎锁切换 `current=dba22c0`、`previous=ded7e17`。
+  - 以暂停状态启动 PID 317284，内嵌提交 `dba22c0`，重启 0 次。
+  - 按部署流程恢复为 `running-allowed`。
+- **部署后核对**：链上信号两个端点错误 0；WS 三条连接已连上；引擎、通知、面板均 active。本地标签 `prod-20261204-dba22c0`。
+- **未做**：开启 V2 下单（`POLYCOPY_V2_MARKETS=sign`、上限 2 USDC）需用户另行授权。
+
 ## 8.220.180.39 部署 `ded7e17`：V2 市场严格持仓读 PositionManager 并启用（EXEC-31，ADR 0006） — 2026-12-04 01:34–01:37 CST
 
 - **合并与版本**：按用户要求合并 PR #17（`b28d983` 发布记录）和 #18（ADR 0006），部署 main `ded7e17f92bed7cc270c3b11e971f1e3553d8c07`。
