@@ -323,6 +323,8 @@ struct Fake {
     head: Mutex<u64>,
     logs: Mutex<Vec<RpcLog>>,
     fail_logs: Mutex<bool>,
+    /// A provider error for `eth_getLogs`, returned once.
+    logs_error: Mutex<Option<String>>,
     /// Simulates a load-balanced provider whose log index lags its head:
     /// this many `eth_getLogs` calls return nothing, without an error.
     lagging_log_queries: Mutex<usize>,
@@ -338,6 +340,9 @@ impl Transport for Arc<Fake> {
             "eth_getLogs" => {
                 if *self.fail_logs.lock().unwrap() {
                     return Err("eth_getLogs transport failure".into());
+                }
+                if let Some(error) = self.logs_error.lock().unwrap().take() {
+                    return Err(error);
                 }
                 let f = &params[0];
                 let from = hex_u64(f["fromBlock"].as_str().unwrap()).unwrap();
@@ -733,4 +738,64 @@ async fn a_provider_whose_log_index_lags_its_head_does_not_lose_the_fill() {
         1,
         "the next poll rescans recent blocks"
     );
+}
+
+#[tokio::test]
+async fn a_range_beyond_a_lagging_node_head_is_retried_without_counting_an_error() {
+    let (db, resolver) = db().await;
+    let fake = Arc::new(Fake::default());
+    fake.logs.lock().unwrap().push(taker_buy());
+    *fake.logs_error.lock().unwrap() =
+        Some("eth_getLogs RPC error -32000: invalid block range params".into());
+    *fake.head.lock().unwrap() = 100;
+    let mut endpoint = Endpoint::new(0, fake.clone());
+    endpoint.cursor = Some(99);
+    endpoint.chain_verified = true;
+    let makers = vec![LEADER.to_owned()];
+    let seen = Seen::default();
+    endpoint
+        .poll_once(&db.pool, &resolver, &makers, &seen, &noop)
+        .await
+        .expect("a lagging node is not an endpoint failure");
+    assert_eq!(
+        endpoint.cursor,
+        Some(99),
+        "the range is retried, not skipped"
+    );
+    assert_eq!(endpoint.stats.range_retries, 1);
+    assert!(endpoint.chain_verified);
+    endpoint
+        .poll_once(&db.pool, &resolver, &makers, &seen, &noop)
+        .await
+        .unwrap();
+    assert_eq!(endpoint.cursor, Some(100));
+    assert_eq!(
+        count(&db.pool, "SELECT count(*) FROM leader_events").await,
+        1
+    );
+
+    // Any other provider error still fails the poll.
+    *fake.logs_error.lock().unwrap() = Some("eth_getLogs RPC error -32005: rate limited".into());
+    *fake.head.lock().unwrap() = 101;
+    assert!(endpoint
+        .poll_once(&db.pool, &resolver, &makers, &seen, &noop)
+        .await
+        .is_err());
+}
+
+#[test]
+fn only_block_range_errors_from_get_logs_count_as_a_lagging_node() {
+    assert!(is_head_not_indexed(
+        "eth_getLogs RPC error -32000: invalid block range params"
+    ));
+    assert!(is_head_not_indexed(
+        "eth_getLogs RPC error -32000: block range extends beyond current head block"
+    ));
+    assert!(!is_head_not_indexed(
+        "eth_getLogs RPC error -32005: rate limited"
+    ));
+    assert!(!is_head_not_indexed(
+        "eth_blockNumber RPC error -32000: invalid block range params"
+    ));
+    assert!(!is_head_not_indexed("eth_getLogs transport failure"));
 }
