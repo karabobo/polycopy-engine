@@ -19,6 +19,9 @@ mod gtd_chain_historical_fill;
 #[path = "persistent_control/dump_trades.rs"]
 mod dump_trades;
 
+#[path = "persistent_control/venue_probe.rs"]
+mod venue_probe;
+
 #[path = "persistent_control/restore_stranded_gtd.rs"]
 mod restore_stranded_gtd;
 
@@ -34,7 +37,7 @@ mod reconcile_preflight;
 #[path = "persistent_control/mark_attempt_gtd_uncertain.rs"]
 mod mark_attempt_gtd_uncertain;
 
-const USAGE: &str = "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-exhausted-signature-rejection <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|resolve-reserved-sell <intent-id>|resolve-expired-sizing-race <intent-id>|requeue-gtd-ws-terminal <attempt-id>|resolve-isolated-fak <attempt-id> [--apply]|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]";
+const USAGE: &str = "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-exhausted-signature-rejection <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|resolve-reserved-sell <intent-id>|resolve-expired-sizing-race <intent-id>|requeue-gtd-ws-terminal <attempt-id>|resolve-isolated-fak <attempt-id> [--apply]|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]|venue-probe <token-id>...";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -68,13 +71,13 @@ async fn main() {
         }
         // Keep this guard alive through the complete command. Migration is
         // itself a write and must never precede the engine ownership check.
-        let _command_lock = if matches!(command.as_str(), "status" | "dump-trades" | "pause" | "resume") {
+        let _command_lock = if matches!(command.as_str(), "status" | "dump-trades" | "venue-probe" | "pause" | "resume") {
             None
         } else {
             Some(EngineLock::acquire_for_database(&db_path).map_err(|error|
                 polycopy_engine::copytrading::PersistentError::Config(format!("cannot acquire engine lock: {error}")))?)
         };
-        let pool = if matches!(command.as_str(), "status" | "dump-trades") {
+        let pool = if matches!(command.as_str(), "status" | "dump-trades" | "venue-probe") {
             polycopy_engine::copytrading::open_read_only(&db_path).await
         } else if matches!(command.as_str(), "pause" | "resume") {
             // Emergency fuse controls must work without loading migrations.
@@ -87,6 +90,7 @@ async fn main() {
             })?;
         match command.as_str() {
             "dump-trades" => dump_trades::run(&pool).await?,
+            "venue-probe" => venue_probe::run().await?,
             "init-config" => {
                 let config = PersistentRuntimeConfig::from_env()?;
                 init_persistent_config(&pool, &config).await?;

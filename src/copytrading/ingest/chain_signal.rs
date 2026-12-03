@@ -287,8 +287,21 @@ impl Transport for HttpTransport {
             .json()
             .await
             .map_err(|_| format!("{method} malformed JSON"))?;
-        if body.get("error").is_some() {
-            return Err(format!("{method} RPC error"));
+        if let Some(error) = body.get("error") {
+            // Provider text only (never the endpoint URL), bounded in length.
+            let code = error
+                .get("code")
+                .and_then(Value::as_i64)
+                .unwrap_or_default();
+            let message: String = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(120)
+                .collect();
+            return Err(format!("{method} RPC error {code}: {message}"));
         }
         body.get("result")
             .cloned()
@@ -329,10 +342,20 @@ impl Seen {
     }
 }
 
+/// A load-balanced provider can report a head from one backend and route
+/// `eth_getLogs` to another that has not reached it, which rejects the range
+/// (`invalid block range params`, `block range extends beyond current head`).
+/// That is a lagging node, not an endpoint failure: retry the same range on
+/// the next poll without backoff.
+pub(super) fn is_head_not_indexed(error: &str) -> bool {
+    error.starts_with("eth_getLogs RPC error") && error.to_ascii_lowercase().contains("block range")
+}
+
 #[derive(Default, Debug, Clone, serde::Serialize)]
 struct Stats {
     polls: u64,
     errors: u64,
+    range_retries: u64,
     logs: u64,
     ingested: u64,
     rejected: u64,
@@ -450,10 +473,18 @@ impl<T: Transport> Endpoint<T> {
                 &format!("skipped {skipped} blocks after {cursor}; Activity REST covers them"),
             );
         }
-        let logs = self
+        let logs = match self
             .transport
             .call("eth_getLogs", logs_filter(from, head, makers))
-            .await?;
+            .await
+        {
+            Ok(logs) => logs,
+            Err(error) if is_head_not_indexed(&error) => {
+                self.stats.range_retries += 1;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         let mut logs: Vec<RpcLog> =
             serde_json::from_value(logs).map_err(|_| "malformed eth_getLogs result")?;
         logs.sort_by_key(|log| {

@@ -81,7 +81,7 @@ The observation enters the shared `apply_observed_trade` path with source `oncha
   - After a gap of more than 30 blocks, the source jumps to the most recent 30 and logs the skip.
   - History, restarts and outages remain Activity REST's job.
   - A failed range is retried whole. The cursor advances only after every log in the range was applied or deliberately rejected.
-  - Every query re-reads the last 3 scanned blocks. A load-balanced provider can report a head from one node and answer `eth_getLogs` from a node that has not indexed that block, returning an empty result without an error.
+  - Every query re-reads the last 3 scanned blocks. A load-balanced provider can report a head from one node and answer `eth_getLogs` from a node that has not indexed that block, returning an empty result without an error. If that node instead rejects the range (`invalid block range params`), the poll retries the same range next time without backoff and counts a `range_retries` stat, not an error.
 - **No reorg wait.** Logs are read at the head without waiting for confirmations, just as the Activity WS reports a trade before finality. A fill later reorganized away would already have been acted on. This is the same exposure the Activity WS has always had. Activity REST still observes the canonical outcome.
 - **Ingestion only.** Execution admission (`execution_available`) is unchanged, and the source is not on the signal-to-submit path.
 - **Known limitation (pre-existing, unchanged):** the signal-group receipt verifier only knows V1/V2 exchange `OrderFilled` logs. V2-market groups therefore stay open for additional multiplicity credits until EXEC-31 phase 2 adds the V3 ABI to the chain evidence.
