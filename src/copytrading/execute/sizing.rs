@@ -510,6 +510,31 @@ async fn size_buy<B: StrictAccountBalanceReader>(
 ) -> Step<SideSizing> {
     let event_size = load_event_size(pool, claimed.intent_id).await?;
     let event_price = load_event_price(pool, claimed.intent_id).await?;
+    // EXEC-31 phase 3: a V2-market BUY is held to its own per-order cap on
+    // top of the policy's. Lowering the policy cap shrinks proportional and
+    // notional sizing; the final check below rejects modes that never shrink.
+    let v2_cap = match balance_reader.v2_buy_cap(&claimed.token_id).await {
+        Ok(cap) => cap,
+        Err(_) => {
+            return Ok(Err(SizingOutcome::Rejected(
+                "market version unavailable for V2 BUY cap",
+            )))
+        }
+    };
+    let capped_policy;
+    let policy = match v2_cap {
+        Some(cap) => {
+            let current: Decimal = policy
+                .max_order_notional
+                .parse()
+                .map_err(|_| ExecuteError::InvalidDecimal("leader_policy.max_order_notional"))?;
+            let mut capped = policy.clone();
+            capped.max_order_notional = current.min(cap).normalize().to_string();
+            capped_policy = capped;
+            &capped_policy
+        }
+        None => policy,
+    };
     let limit_price = match buy_limit_price(policy, bounds, event_price, tick_size, ratio_fak_buy) {
         Ok(price) => price,
         Err(reason) => return Ok(Err(SizingOutcome::Rejected(reason))),
@@ -559,6 +584,11 @@ async fn size_buy<B: StrictAccountBalanceReader>(
             available_collateral
         )?),
     };
+    if v2_cap.is_some_and(|cap| buy_budget > cap) {
+        return Ok(Err(SizingOutcome::Rejected(
+            "V2 market buy budget exceeds the V2 per-order cap",
+        )));
+    }
     let qty = pinned_shares
         .unwrap_or_else(|| market_buy_shares_for_budget(buy_budget, limit_price, tick_size));
     if qty <= Decimal::ZERO {
@@ -1144,6 +1174,19 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
         return Ok(SizingOutcome::Rejected(
             "GTD maker cost exceeds original FAK reservation",
         ));
+    }
+    match balance_reader.v2_buy_cap(&claimed.token_id).await {
+        Ok(Some(cap)) if budget > cap => {
+            return Ok(SizingOutcome::Rejected(
+                "V2 market buy budget exceeds the V2 per-order cap",
+            ))
+        }
+        Ok(_) => {}
+        Err(_) => {
+            return Ok(SizingOutcome::Rejected(
+                "market version unavailable for V2 BUY cap",
+            ))
+        }
     }
     let local_funds = match crate::copytrading::shared_funding::available_with_conn(
         &mut *pool

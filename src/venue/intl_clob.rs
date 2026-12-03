@@ -119,6 +119,15 @@ pub trait StrictAccountBalanceReader: StrictTokenBalanceReader {
         Err("taker fee parameters unavailable".into())
     }
 
+    /// EXEC-31 phase 3: `Some(cap)` when `token_id` is a V2 market and V2
+    /// orders are enabled with this per-order USDC cap. `None` for V1
+    /// markets, or while V2 orders are refused (signing refuses them anyway).
+    /// An error means the market version is unknown; BUY sizing then rejects.
+    /// Wrappers must forward this: a default `None` would drop the cap.
+    async fn v2_buy_cap(&self, _token_id: &str) -> Result<Option<Decimal>, String> {
+        Ok(None)
+    }
+
     async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError>;
 
     /// Conservative usable collateral allowance.  The venue returns one or
@@ -173,6 +182,9 @@ pub struct IntlClobReadAdapter {
     /// Strict PositionManager reader for V2-market tokens (ADR 0006). `None`
     /// makes every V2 position read fail rather than fall back to the CLOB.
     v2_positions: Option<std::sync::Arc<V2PositionReader>>,
+    /// Per-order USDC cap for V2-market BUYs; `Some` only while V2 orders are
+    /// enabled (`POLYCOPY_V2_MARKETS=sign`).
+    v2_order_cap: Option<Decimal>,
 }
 
 impl IntlClobReadAdapter {
@@ -180,7 +192,14 @@ impl IntlClobReadAdapter {
         Self {
             client,
             v2_positions: None,
+            v2_order_cap: None,
         }
+    }
+
+    /// Enable the V2-market BUY cap (EXEC-31 phase 3).
+    pub fn with_v2_order_cap(mut self, cap: Decimal) -> Self {
+        self.v2_order_cap = Some(cap);
+        self
     }
 
     /// Route V2-market position reads to the PositionManager (ADR 0006).
@@ -544,6 +563,32 @@ impl StrictAccountBalanceReader for IntlClobReadAdapter {
             rate: fee.rate,
             exponent: fee.exponent,
         })
+    }
+
+    async fn v2_buy_cap(&self, token_id: &str) -> Result<Option<Decimal>, String> {
+        let Some(cap) = self.v2_order_cap else {
+            return Ok(None);
+        };
+        let token: U256 = token_id
+            .parse()
+            .map_err(|_| "invalid token for market version".to_owned())?;
+        // Same routing as the strict position read: only V2-shaped IDs can
+        // be V2 markets, and the (cached) venue version decides.
+        if !has_v2_position_shape(token) {
+            return Ok(None);
+        }
+        match self
+            .client
+            .market_version(token)
+            .await
+            .map_err(|error| error.to_string())?
+            .as_deref()
+        {
+            None => Ok(None),
+            Some(v) if v.eq_ignore_ascii_case("v1") => Ok(None),
+            Some(v) if v.eq_ignore_ascii_case("v2") => Ok(Some(cap)),
+            Some(v) => Err(format!("unsupported market version {v}")),
+        }
     }
 
     async fn collateral_snapshot_strict(
@@ -931,6 +976,10 @@ impl<B: StrictAccountBalanceReader> StrictAccountBalanceReader for TickCollatera
 
     async fn taker_fees(&self, token_id: &str) -> Result<crate::venue::fees::TakerFees, String> {
         self.inner.taker_fees(token_id).await
+    }
+
+    async fn v2_buy_cap(&self, token_id: &str) -> Result<Option<Decimal>, String> {
+        self.inner.v2_buy_cap(token_id).await
     }
 
     async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
