@@ -163,10 +163,7 @@ fn envelope(side: &str) -> PreparedOrderEnvelope {
     let config = polymarket_client_sdk_v2::contract_config(137, false).unwrap();
     let hash = crate::venue::order_hash::expected_order_id(
         &signed.payload,
-        &crate::venue::order_hash::ExchangeAddresses {
-            v1: config.exchange,
-            v2: config.exchange_v2,
-        },
+        &crate::venue::order_hash::ExchangeAddresses::from_config(config),
         137,
     )
     .unwrap();
@@ -352,10 +349,7 @@ fn rehash_envelope(env: &mut PreparedOrderEnvelope, raw: Value) {
     let config = polymarket_client_sdk_v2::contract_config(137, false).unwrap();
     let hash = crate::venue::order_hash::expected_order_id(
         &signed.payload,
-        &crate::venue::order_hash::ExchangeAddresses {
-            v1: config.exchange,
-            v2: config.exchange_v2,
-        },
+        &crate::venue::order_hash::ExchangeAddresses::from_config(config),
         137,
     )
     .unwrap();

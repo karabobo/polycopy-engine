@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1](https://github.com/Polymarket/rs-clob-client-v2/compare/v0.9.0...v0.9.1) - 2026-11-12
+
+### Fixed
+
+- use the deployed Amoy Exchange V3 address for standard and neg-risk markets ([#128](https://github.com/Polymarket/rs-clob-client-v2/pull/128))
+
+## [0.9.0](https://github.com/Polymarket/rs-clob-client-v2/compare/v0.8.0...v0.9.0) - 2026-10-28
+
+### Fixed
+
+- *(clob)* round order sizes down to the lot size to avoid exceeding the requested amount ([#125](https://github.com/Polymarket/rs-clob-client-v2/pull/125))
+
+## [0.8.0](https://github.com/Polymarket/rs-clob-client-v2/compare/v0.7.0...v0.8.0) - 2026-09-08
+
+### Added
+
+- *(clob)* support Polymarket V2 position IDs in Exchange V3 orders and market-data read operations ([#112](https://github.com/Polymarket/rs-clob-client-v2/pull/112))
+
 ## [0.7.0](https://github.com/Polymarket/rs-clob-client-v2/compare/v0.6.0...v0.7.0) - 2026-07-17
 
 ### Added

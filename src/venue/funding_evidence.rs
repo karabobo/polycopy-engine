@@ -575,10 +575,7 @@ fn verify_envelope_binding(
             .ok_or("missing exchange config")?;
         let hash = super::order_hash::expected_order_id(
             &signed.payload,
-            &super::order_hash::ExchangeAddresses {
-                v1: config.exchange,
-                v2: config.exchange_v2,
-            },
+            &super::order_hash::ExchangeAddresses::from_config(config),
             binding.chain_id,
         )
         .map_err(|_| "invalid funding order digest")?;

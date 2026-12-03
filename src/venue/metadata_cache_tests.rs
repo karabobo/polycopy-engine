@@ -738,3 +738,125 @@ async fn v2_markets_are_refused_before_signing_without_extra_requests() {
         }
     }
 }
+
+/// Fails the test if consulted: Exchange V3 position orders carry no neg-risk
+/// distinction, so preparing one must not look neg-risk up.
+struct NoNegRiskLookup;
+
+#[async_trait::async_trait]
+impl crate::copytrading::prepare::NegRiskResolver for NoNegRiskLookup {
+    async fn resolve(
+        &self,
+        _token_id: alloy::primitives::U256,
+    ) -> Result<crate::copytrading::prepare::NegRiskResponse, polymarket_client_sdk_v2::error::Error>
+    {
+        panic!("a V3 position order must not resolve neg-risk")
+    }
+}
+
+/// EXEC-31: under `SignPositionOrders`, a Polymarket V2 market's asset ID is
+/// signed as an Exchange V3 position order for every builder (FAK BUY by
+/// budget, fixed-share FAK BUY, FAK SELL, post-only GTD). The persisted
+/// `expected_taker_order_id` is the exact digest the SDK signed (the
+/// signature recovers the signer from it) under the V3 domain, and no request
+/// is made beyond metadata warming.
+#[tokio::test]
+async fn v2_markets_sign_exchange_v3_position_orders_when_enabled() {
+    use crate::copytrading::prepare::{EnvelopePreparer, V2MarketPolicy};
+    use polymarket_client_sdk_v2::clob::types::{OrderPayload, OrderSignature};
+    let (host, calls, stop, server) = spawn_versioned_venue("v2");
+    let result = async {
+        let adapter = versioned_adapter(&host).await;
+        let condition = format!("0x{}", "22".repeat(32));
+        adapter
+            .warm_token_metadata("123456", Some(&condition))
+            .await
+            .unwrap();
+        let warmed = calls.load(Ordering::SeqCst);
+        let preparer = EnvelopePreparer {
+            client: &adapter.client,
+            signer: &adapter.signer,
+            neg_risk_resolver: &NoNegRiskLookup,
+            v2_markets: V2MarketPolicy::SignPositionOrders,
+        };
+        let decision = |side, buy_budget, buy_shares_exact| crate::copytrading::SizedDecision {
+            intent_id: 1,
+            token_id: "123456".to_owned(),
+            side,
+            qty: Decimal::new(5, 0),
+            limit_price: Decimal::new(50, 2),
+            buy_budget,
+            buy_shares_exact,
+            maker_only: false,
+        };
+        use crate::copytrading::Side;
+        let fixed_buy = decision(Side::Buy, Some(Decimal::new(250, 2)), true);
+        let prepared = [
+            preparer
+                .prepare(&decision(Side::Buy, Some(Decimal::new(250, 2)), false))
+                .await
+                .unwrap(),
+            preparer.prepare(&fixed_buy).await.unwrap(),
+            preparer
+                .prepare(&decision(Side::Sell, None, false))
+                .await
+                .unwrap(),
+            preparer
+                .prepare_post_only_gtd_buy(
+                    &fixed_buy,
+                    chrono::Utc::now() + chrono::Duration::minutes(5),
+                )
+                .await
+                .unwrap(),
+        ];
+        let v3_domain = alloy::dyn_abi::Eip712Domain {
+            name: Some("Polymarket CTF Exchange".into()),
+            version: Some("3".into()),
+            chain_id: Some(alloy::primitives::U256::from(POLYGON)),
+            verifying_contract: Some(
+                "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
+                    .parse()
+                    .unwrap(),
+            ),
+            salt: None,
+        };
+        for prepared in prepared {
+            let OrderPayload::V3(payload) = &prepared.signed_order.payload else {
+                panic!("expected an Exchange V3 payload");
+            };
+            assert_eq!(
+                payload.order.tokenId,
+                alloy::primitives::U256::from(123_456u64)
+            );
+            let digest =
+                alloy::sol_types::SolStruct::eip712_signing_hash(&payload.order, &v3_domain);
+            assert_eq!(
+                prepared.envelope.expected_taker_order_id,
+                format!("{digest:#x}")
+            );
+            let OrderSignature::Ecdsa(signature) = &prepared.signed_order.signature else {
+                panic!("expected an ECDSA signature");
+            };
+            assert_eq!(
+                signature.recover_address_from_prehash(&digest).unwrap(),
+                adapter.signer.address()
+            );
+            // The persisted body is what gets submitted: it carries the
+            // position ID in the protocol's `tokenId` field.
+            let body: serde_json::Value =
+                serde_json::from_str(&prepared.envelope.signed_order_json).unwrap();
+            assert_eq!(body["order"]["tokenId"], "123456");
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            warmed,
+            "V3 preparation uses the warmed cache and makes no neg-risk request"
+        );
+    };
+    let result = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(result)).await;
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
