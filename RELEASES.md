@@ -20,6 +20,41 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 部署 `a07d0b8`：启用 V2 市场链上信号（EXEC-32） — 2026-12-03 19:35–19:37 CST
+
+- **背景**：公开 Activity WS 不推送 V2 市场成交，leader 2 的 V2 信号只能靠 REST，晚 2.9–4.9 秒，超过 3 秒信号时限。按用户要求合并 PR #14（ADR 0005），部署 main `a07d0b85e2b4b8edbf31f3acf76652bdfd090432` 并启用链上信号源。PR 和合并后 main 的 CI 四项都通过。
+- **改动影响**：
+  - 无迁移，schema 保持 49。
+  - 新增可选信号来源：maker 为跟随地址的 Exchange V3 `OrderFilled` 日志，来源记为 `onchain_ws`，与 Activity 共用信号分组身份。
+  - 成交确认、资金和恢复不变；下单关键路径没有新增网络调用。
+  - V2 市场下单仍在签名前拒绝（`V2MarketPolicy::Refuse`）。
+- **构建与上传**：
+  - 本地构建 Linux 11 个程序（glibc 下限 2.35），核对 SHA256 和内嵌提交号。
+  - 上传时校验提交在 main 上，服务器复核通过，`lock_probe` 通过。
+- **部署前**：引擎 PID 281656 `running-allowed`。账本只读核对：
+  - 未关闭的 case 0，没有在途尝试（尝试全部为 finalized 或 rejected），规划队列为空。
+- **暂停与备份**：
+  - 19:35:03 `persistent_control pause deploy a07d0b8 EXEC-32 chain signal`，引擎排空后按暂停退出（退出码 21），复核账本不变。
+  - 数据库备份 `backups/polycopy-33d0-fresh-20261203T113523Z-pre-a07d0b8.sqlite`（schema 49、0600）。
+  - 配置归档 `/etc/polycopy-engine/archive/20261203-193529-pre-a07d0b8/`。
+  - 部署前指纹：`persistent-public.env` `646a541a…`，`trading-config.json` `f0b37f7f…`。
+- **切换与配置**：
+  - 持引擎锁（`flock` 账本 `.lock`）切换 `current=a07d0b8`、`previous=d1219f6`。
+  - 在 `persistent-public.env` 末尾新增 `POLYCOPY_CHAIN_SIGNAL_RPCS`，在服务器上从现有 `POLYCOPY_GTD_CHAIN_RPCS` 复制两个 HTTPS 端点，URL 未输出。轮询间隔用默认 300 ms。
+  - 该键不归面板管理，面板重新生成文件时原样保留。`trading-config.json` 未改动。
+- **启动与恢复**：
+  - 19:36 以暂停状态启动 PID 303025。可执行文件和日志里的内嵌提交都是 `a07d0b8`，现金缓存预热后等待恢复，重启 0 次。
+  - 按部署流程恢复部署前的状态：`persistent_control resume`，状态为 `running-allowed`。
+  - 日志出现 `CHAIN_SIGNAL_EVENT enabled`，WS 三条连接都已连上。
+- **部署后核对**：
+  - 两个端点的游标都跟到最新区块。
+  - 端点 1 没有错误。端点 0（负载均衡）约 3% 的轮询返回 `invalid block range params`，原因是部分后端节点比报告的最新区块落后；失败的范围下一轮整段重试，游标照常前进。
+  - 告警检查无告警。引擎、通知、面板均 active，重启 0 次；`trading-config.json` 指纹不变。
+  - 本地标签 `prod-20261203-a07d0b8`。
+- **后续**：
+  - 端点 0 的区块范围错误改为不退避，留在下一个 PR 修正。
+  - 等 leader 2 下一笔 V2 成交，核对 `CHAIN_SIGNAL` 的 `block_lag_ms` 和信号延迟。
+
 ## 8.220.180.39 恢复交易（现有配置） — 2026-12-03 11:26 CST
 
 - **前提**：按用户要求，先确认“V2 跳过”的行为符合预期。
