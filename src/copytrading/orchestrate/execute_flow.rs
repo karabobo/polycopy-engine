@@ -150,27 +150,39 @@ where
 
     // Start advisory token lookups alongside sizing's strict collateral read.
     // Sizing keeps its original gate order and remains the only decision writer.
-    let (sizing, book, _) = tokio::join!(
-        async {
+    let (sizing, book) = {
+        let sizing = async {
             let _span = crate::copytrading::timing::span(crate::copytrading::timing::Stage::Sizing);
             size_and_reserve(pool, balance_reader, &claimed).await
-        },
-        prefetch_maker_book(pool, envelopes, &claimed),
-        async {
-            if claimed.side == crate::copytrading::execute::Side::Buy
-                && claimed.existing_decision.is_none()
-            {
-                let _span = crate::copytrading::timing::span(
-                    crate::copytrading::timing::Stage::MetadataWarm,
-                );
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_millis(500),
-                    envelopes.warm_metadata(&claimed.token_id, &claimed.condition_id),
-                )
-                .await;
+        };
+        let prefetch = async {
+            let (book, ()) = tokio::join!(prefetch_maker_book(pool, envelopes, &claimed), async {
+                if claimed.side == crate::copytrading::execute::Side::Buy
+                    && claimed.existing_decision.is_none()
+                {
+                    let _span = crate::copytrading::timing::span(
+                        crate::copytrading::timing::Stage::MetadataWarm,
+                    );
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        envelopes.warm_metadata(&claimed.token_id, &claimed.condition_id),
+                    )
+                    .await;
+                }
+            });
+            book
+        };
+        tokio::pin!(sizing, prefetch);
+        tokio::select! {
+            result = &mut sizing => {
+                let book = if matches!(result, Ok(SizingOutcome::Decision(_))) {
+                    prefetch.await
+                } else { None };
+                (result, book)
             }
-        },
-    );
+            book = &mut prefetch => (sizing.await, book),
+        }
+    };
     let decision = match sizing? {
         SizingOutcome::Decision(decision) => decision,
         SizingOutcome::NeedsReconcile(reason) => {

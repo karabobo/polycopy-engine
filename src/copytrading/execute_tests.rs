@@ -4,6 +4,114 @@ use sqlx::Row as _;
 
 use super::*;
 
+trait OrderSubmitter {
+    fn submit(
+        &self,
+        decision: &SizedDecision,
+    ) -> impl std::future::Future<Output = Result<OrderReceipt, String>> + Send;
+}
+
+/// Runs one intent all the way through: claim (or resume), size and
+/// reserve, submit via `submitter`, then finalize from the receipt.
+/// Returns `Ok(None)` if the intent could not be claimed (already claimed
+/// by another lane, not pending, or does not exist) -- not an error, since
+/// that is the expected outcome of the "single-in-flight" race this
+/// function is itself part of protecting.
+async fn execute_intent<B, S>(
+    pool: &SqlitePool,
+    balance_reader: &B,
+    submitter: &S,
+    intent_id: i64,
+) -> Result<Option<ExecutionOutcome>, ExecuteError>
+where
+    B: StrictAccountBalanceReader,
+    S: OrderSubmitter,
+{
+    let Some(claimed) = claim_or_resume_intent(pool, intent_id).await? else {
+        return Ok(None);
+    };
+
+    let decision = match size_and_reserve(pool, balance_reader, &claimed).await? {
+        SizingOutcome::Decision(decision) => decision,
+        SizingOutcome::NeedsReconcile(reason) => {
+            open_reconciliation_case(pool, &claimed, reason).await?;
+            return Ok(Some(ExecutionOutcome::NeedsReconcile(reason)));
+        }
+        SizingOutcome::Expired => {
+            cancel_expired_intent(pool, claimed.intent_id).await?;
+            return Ok(Some(ExecutionOutcome::Expired));
+        }
+        SizingOutcome::AdmissionClosed => return Ok(None),
+        SizingOutcome::CashCacheNotReady(_) => {
+            // The venue cash cache is cold or stale. The intent stays
+            // runnable; the background worker refreshes it. This is not a
+            // rejection and it must not become a fuse.
+            return Ok(None);
+        }
+        SizingOutcome::Rejected(reason) => {
+            reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
+            return Ok(Some(ExecutionOutcome::Rejected(reason)));
+        }
+        SizingOutcome::RejectedDetail(reason) => {
+            reject_pre_submit_intent(pool, claimed.intent_id, &reason).await?;
+            return Ok(Some(ExecutionOutcome::RejectedDetail(reason)));
+        }
+    };
+
+    let receipt = submitter
+        .submit(&decision)
+        .await
+        .map_err(ExecuteError::Submission)?;
+
+    let next_attempt_number = next_attempt_number(pool, decision.intent_id).await?;
+    let attempt_id = record_attempt(pool, &decision, next_attempt_number, &receipt).await?;
+    finalize_receipt(pool, decision.intent_id, attempt_id, &receipt).await?;
+
+    Ok(Some(ExecutionOutcome::Filled {
+        filled_qty: receipt.filled_qty(),
+    }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExecutionOutcome {
+    Filled { filled_qty: Decimal },
+    NeedsReconcile(&'static str),
+    Expired,
+    Rejected(&'static str),
+    RejectedDetail(String),
+}
+
+async fn record_attempt(
+    pool: &SqlitePool,
+    decision: &SizedDecision,
+    attempt_number: i64,
+    receipt: &OrderReceipt,
+) -> Result<i64, ExecuteError> {
+    let envelope_json = format!(
+        "{{\"token_id\":\"{}\",\"side\":\"{}\",\"qty\":\"{}\",\"limit_price\":\"{}\"}}",
+        decision.token_id,
+        decision.side.as_str(),
+        decision.qty,
+        decision.limit_price
+    );
+    sqlx::query_scalar(
+        "INSERT INTO order_attempts \
+         (intent_id, attempt_number, envelope_json, status, requested_qty, accepted_qty, \
+          filled_qty, remaining_qty) \
+         VALUES (?, ?, ?, 'finalized', ?, ?, ?, ?) RETURNING id",
+    )
+    .bind(decision.intent_id)
+    .bind(attempt_number)
+    .bind(envelope_json)
+    .bind(receipt.requested_qty().to_string())
+    .bind(receipt.accepted_qty().to_string())
+    .bind(receipt.filled_qty().to_string())
+    .bind(receipt.remaining_qty().to_string())
+    .fetch_one(pool)
+    .await
+    .map_err(|error| ExecuteError::Database(error.to_string()))
+}
+
 #[tokio::test]
 async fn strict_buy_tolerance_survives_tick_alignment() {
     for (leader, abs, bps, expected) in [

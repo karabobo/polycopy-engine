@@ -284,7 +284,6 @@ where
     Ok(MakerOnlyEnvelope {
         envelope,
         observation,
-        market_expires_at: market.expires_at,
     })
 }
 
@@ -328,15 +327,10 @@ pub(super) async fn record_maker_book_best_effort(
     }
 }
 
-/// The successful output of `prepare_maker_only_envelope`. Carries the
-/// envelope plus the market-end expiry that drove it (so the caller's
-/// `persist_expected_venue_order_id` step doesn't have to re-derive the
-/// same value from a second market lookup).
+/// Signed order and the book observation used for its price.
 pub(super) struct MakerOnlyEnvelope {
     pub(super) envelope: PreparedOrderEnvelope,
     pub(super) observation: MakerBookSnapshot,
-    #[allow(dead_code)]
-    pub(super) market_expires_at: DateTime<Utc>,
 }
 
 #[derive(Debug)]

@@ -326,6 +326,35 @@ impl EnvelopeFactory for UnavailablePrefetch {
 }
 
 #[tokio::test]
+async fn latency_expired_buy_cancels_advisory_warm() {
+    let (db, id, _) = ratio_fak_fixture("38.46").await;
+    sqlx::query("UPDATE copy_intents SET decision_deadline_at='2020-01-01T00:00:00Z' WHERE id=?")
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let venue = FakeVenue::succeeding(Decimal::ZERO);
+    let factory = DelayedMetadataFactory {
+        venue: FakeVenue::succeeding(Decimal::ZERO),
+        warmed: Default::default(),
+        started: Default::default(),
+    };
+    let outcome = execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::ZERO),
+        &venue,
+        &factory,
+        &EmptyHistory,
+        id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome, OrchestrateOutcome::Expired));
+    assert!(!factory.warmed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
 async fn prefetch_error_or_timeout_still_uses_normal_preparation() {
     for timeout in [false, true] {
         let (db, id, _) = ratio_fak_fixture("38.46").await;

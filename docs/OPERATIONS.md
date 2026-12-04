@@ -416,7 +416,7 @@ On-chain observations are stored with source `onchain_ws`.
 
 The CLOB balance endpoint cannot see PositionManager positions, so the strict position query reads V2-market tokens on chain. Set in the service environment:
 
-- `POLYCOPY_POSITION_RPCS`: 1–3 distinct `https://` Polygon endpoints, comma-separated, tried in order (2 s timeout each). They may be the same endpoints as `POLYCOPY_CHAIN_SIGNAL_RPCS`, and they may embed keys, so keep them out of Git and reports.
+- `POLYCOPY_POSITION_RPCS`: 1–3 distinct `https://` Polygon endpoints, comma-separated, tried cyclically from the last successful endpoint (initially the first configured endpoint) (2 s timeout each). They may be the same endpoints as `POLYCOPY_CHAIN_SIGNAL_RPCS`, and they may embed keys, so keep them out of Git and reports.
 
 Without it, every V2-market position read fails strictly (a SELL on such a token goes to `needs_reconcile`); V1 tokens are unaffected. Invalid values fail startup. Setting it is a production configuration change that needs explicit authorization and a restart; it does not resume trading. `persistent_control venue-probe` shows `v2_position_source` and each token's `strict_position`.
 

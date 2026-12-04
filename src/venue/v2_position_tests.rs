@@ -110,6 +110,17 @@ async fn malformed_results_are_errors_never_zero() {
 }
 
 #[tokio::test]
+async fn latency_second_read_starts_on_last_successful_endpoint() {
+    let mut fake = Fake::new(2);
+    fake.results[0] = Err("unavailable".into());
+    let (reader, fake) = build(fake);
+    reader.balance(v2_token()).await.unwrap();
+    fake.calls.lock().unwrap().clear();
+    reader.balance(v2_token()).await.unwrap();
+    assert_eq!(fake.methods(), vec![(1, "eth_call".to_owned())]);
+}
+
+#[tokio::test]
 async fn a_failed_endpoint_falls_over_and_all_failures_stay_errors() {
     let mut fake = Fake::new(2);
     fake.results[0] = Err("eth_call transport failure".into());
