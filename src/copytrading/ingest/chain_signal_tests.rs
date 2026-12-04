@@ -440,6 +440,35 @@ fn rest_view() -> NormalizedTrade {
 }
 
 #[tokio::test]
+async fn latency_batch_uses_one_receive_time() {
+    let (db, resolver) = db().await;
+    let fake = Arc::new(Fake::default());
+    let mut endpoint = Endpoint::new(0, fake.clone());
+    endpoint.cursor = Some(99);
+    *fake.head.lock().unwrap() = 100;
+    let first = taker_buy();
+    let mut second = first.clone();
+    second.transaction_hash = tx(42);
+    fake.logs.lock().unwrap().extend([first, second]);
+    endpoint
+        .poll_once(
+            &db.pool,
+            &resolver,
+            &[LEADER.to_owned()],
+            &Seen::default(),
+            &|_| std::thread::sleep(std::time::Duration::from_millis(10)),
+        )
+        .await
+        .unwrap();
+    let times: Vec<String> = sqlx::query_scalar("SELECT observed_at FROM leader_events")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(times.len(), 2);
+    assert_eq!(times[0], times[1]);
+}
+
+#[tokio::test]
 async fn a_chain_fill_becomes_one_queued_realtime_event_that_rest_later_joins() {
     let (db, resolver) = db().await;
     let fake = Arc::new(Fake::default());

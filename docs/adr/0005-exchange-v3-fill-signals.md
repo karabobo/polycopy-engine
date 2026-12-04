@@ -35,6 +35,8 @@ Both are measured against the same block timestamp that the signal-age check use
 
 ## Decision
 
+All fills returned by one log request share the response receive time for the decision window. Block timestamps still determine trade age.
+
 Accept exactly one on-chain executable signal source:
 
 - **Scope:** `OrderFilled` logs emitted by the deployed Exchange V3 (`0xe3333700cA9d93003F00f0F71f8515005F6c00Aa`).

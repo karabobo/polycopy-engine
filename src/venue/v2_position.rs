@@ -11,12 +11,12 @@
 //! - every endpoint error, a non-Polygon chain, and any result that is not
 //!   exactly one 32-byte word stays an error, never zero (a call to an address
 //!   without code returns `0x`);
-//! - endpoints are tried in order and the first valid answer wins;
+//! - endpoints are tried cyclically starting with the last successful endpoint and the first valid answer wins;
 //! - errors name endpoints by index only, because RPC URLs may embed keys.
 use std::{
     fmt,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -101,6 +101,7 @@ impl JsonRpc for HttpJsonRpc {
 pub struct V2PositionReader {
     rpc: Arc<dyn JsonRpc>,
     owner: Address,
+    preferred_endpoint: AtomicUsize,
     chain_verified: Vec<AtomicBool>,
 }
 
@@ -122,6 +123,7 @@ impl V2PositionReader {
         Self {
             rpc,
             owner,
+            preferred_endpoint: AtomicUsize::new(0),
             chain_verified,
         }
     }
@@ -167,9 +169,15 @@ impl V2PositionReader {
             hex_lower(self.owner.as_slice())
         );
         let mut failures = Vec::new();
-        for endpoint in 0..self.rpc.endpoints() {
+        let count = self.rpc.endpoints();
+        let first = self.preferred_endpoint.load(Ordering::Relaxed);
+        for offset in 0..count {
+            let endpoint = (first + offset) % count;
             match self.balance_on(endpoint, &data).await {
-                Ok(balance) => return Ok(balance),
+                Ok(balance) => {
+                    self.preferred_endpoint.store(endpoint, Ordering::Relaxed);
+                    return Ok(balance);
+                }
                 Err(error) => failures.push(format!("endpoint {endpoint}: {error}")),
             }
         }

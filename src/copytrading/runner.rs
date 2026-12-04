@@ -170,10 +170,6 @@ struct Candidate {
     /// The market the intent belongs to. The same-market guard is keyed by
     /// it, so the dispatcher needs it before it can take that guard.
     condition_id: String,
-    /// Read by the timing attribution stage, which reports BUY and SELL
-    /// waits separately.
-    #[allow(dead_code)]
-    side: String,
     deadline: Option<DateTime<Utc>>,
 }
 
@@ -1819,20 +1815,11 @@ async fn hydrate(
     // below SQLite's default bind-parameter limit and also keeps the SQL
     // statement small for recovery scans.
     const MAX_BIND_IDS: usize = 500;
-    type CandidateRow = (
-        i64,
-        i64,
-        i64,
-        String,
-        String,
-        String,
-        Option<String>,
-        String,
-    );
+    type CandidateRow = (i64, i64, i64, String, String, Option<String>, String);
     let mut by_id = HashMap::with_capacity(ids.len());
     for chunk in ids.chunks(MAX_BIND_IDS) {
         let mut query = QueryBuilder::<Sqlite>::new(
-            "SELECT i.id, i.leader_id, i.shard_id, i.token_id, i.side, e.condition_id, \
+            "SELECT i.id, i.leader_id, i.shard_id, i.token_id, e.condition_id, \
              i.decision_deadline_at, i.config_snapshot_json \
              FROM copy_intents i JOIN leader_events e ON e.id = i.event_id \
              WHERE i.id IN (",
@@ -1848,15 +1835,13 @@ async fn hydrate(
             .await
             .map_err(|error| PersistentError::Database(error.to_string()))?;
 
-        for (id, leader_id, shard_id, token_id, side, condition_id, deadline, snapshot_json) in rows
-        {
+        for (id, leader_id, shard_id, token_id, condition_id, deadline, snapshot_json) in rows {
             by_id.insert(
                 id,
                 (
                     leader_id,
                     shard_id,
                     token_id,
-                    side,
                     condition_id,
                     deadline,
                     snapshot_json,
@@ -1867,7 +1852,7 @@ async fn hydrate(
 
     let mut candidates = Vec::with_capacity(ids.len());
     for id in ids {
-        let Some((leader_id, shard_id, token_id, side, condition_id, deadline, snapshot_json)) =
+        let Some((leader_id, shard_id, token_id, condition_id, deadline, snapshot_json)) =
             by_id.remove(id)
         else {
             continue;
@@ -1890,7 +1875,6 @@ async fn hydrate(
             leader_id,
             token_id,
             condition_id,
-            side,
             deadline: deadline
                 .as_deref()
                 .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
@@ -2197,7 +2181,6 @@ mod scheduling_tests {
             leader_id: 1,
             condition_id: "synthetic-condition".to_owned(),
             token_id: token_id.to_owned(),
-            side: "BUY".to_owned(),
             deadline: deadline.map(|value| {
                 DateTime::parse_from_rfc3339(value)
                     .expect("deadline literal")

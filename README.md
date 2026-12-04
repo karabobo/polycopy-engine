@@ -254,12 +254,7 @@ exercised with hand-built test data, not a real query, is now wired up.
 
 ## Fixed-lane executor (Phase 4)
 
-The optional `execute` feature (`polycopy_engine::copytrading::execute`,
-implies `db` and `intl_clob`) is `execute_intent`: transition a pending intent
-to `in_progress`, size and reserve it, submit via a
-generic [`OrderSubmitter`](src/copytrading/execute.rs), then finalize the
-receipt into `position_lots`. `OrderSubmitter` is the seam for testing this
-accounting logic with fake submissions. The database transition also supports
+The executor claims pending intents, sizes and reserves orders, and applies confirmed receipts to virtual lots. The database transition also supports
 resuming an existing `in_progress` intent; it is not an exclusive ownership
 claim. Concurrent intent ownership is provided by `IntentOwner` in
 `@src/copytrading/registry.rs`, as described in `@docs/CONCURRENT_EXECUTION.md` — “Ownership and serialization”. The live execution path uses

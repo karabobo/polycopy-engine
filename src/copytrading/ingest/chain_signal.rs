@@ -485,6 +485,8 @@ impl<T: Transport> Endpoint<T> {
             }
             Err(error) => return Err(error),
         };
+        let received = chrono::Utc::now();
+        let at = received.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let mut logs: Vec<RpcLog> =
             serde_json::from_value(logs).map_err(|_| "malformed eth_getLogs result")?;
         logs.sort_by_key(|log| {
@@ -510,8 +512,6 @@ impl<T: Transport> Endpoint<T> {
                     continue;
                 }
             };
-            let received = chrono::Utc::now();
-            let at = received.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             let identifier = json!({"exchange":EXCHANGE_V3,"tx":key.0,"log_index":index,
                 "block_hash":log.block_hash.to_ascii_lowercase()})
             .to_string();

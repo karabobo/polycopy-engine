@@ -33,7 +33,7 @@ For a V2-market token only, the strict position query reads the PositionManager 
 - **Routing** inside `IntlClobReadAdapter::position_for_token_strict`:
   - A token whose top byte is not module 1 (binary) or 2 (neg-risk) is a V1 conditional token and goes straight to the CLOB, unchanged. No new lookup.
   - A V2-shaped token (V1 hash IDs also land here about 2/256 of the time) asks the cached CLOB market version. `v1` or absent goes to the CLOB as before. `v2` goes to the PositionManager. Any other version, or a failed version lookup, is an error.
-- **Endpoints:** `POLYCOPY_POSITION_RPCS`, 1–3 distinct HTTPS URLs, tried in order with a 2-second timeout each. The first valid answer wins.
+- **Endpoints:** `POLYCOPY_POSITION_RPCS`, 1–3 distinct HTTPS URLs, tried cyclically from the last successful endpoint (initially the first configured endpoint) with a 2-second timeout each. The first valid answer wins.
 
 Strictness, all errors and never zero:
 

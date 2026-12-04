@@ -107,8 +107,8 @@ pub use setup::{
 
 #[cfg(feature = "execute")]
 pub use execute::{
-    cancel_overdue_pre_submit_intent, execute_intent, finalize_receipt, finalize_receipt_replay,
-    ExecuteError, ExecutionOutcome, OrderSubmitter, Side, SizedDecision,
+    cancel_overdue_pre_submit_intent, finalize_receipt, finalize_receipt_replay, ExecuteError,
+    Side, SizedDecision,
 };
 
 #[cfg(feature = "execute")]
