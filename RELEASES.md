@@ -20,6 +20,10 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 调整 V2 单笔买入上限 — 2026-12-04 12:18 CST
+
+按用户要求将 `POLYCOPY_V2_MAX_ORDER_USDC` 从 2 调至 10，版本为 `1e512b8`。变更前已备份 schema 49 账本（`20261204T041759Z-pre-v2-cap-10`）并归档公共配置（`20261204T041803Z-pre-v2-cap-10`）。暂停排空后重启，核验进程已加载上限 10 和签名模式，资金缓存已刷新，未结对账事项和在途尝试均为零。12:18:05 CST 恢复至 `running-allowed`。
+
 ## 8.220.180.39 部署 `1e512b8` — 2026-12-04 10:16 CST
 
 - PR #23 的四项 CI 通过。合并提交与受测提交 `ea194b9` 的源码树一致。11 个 Linux 程序按合并提交构建，服务器逐项核验 SHA256、动态库和启动探针。

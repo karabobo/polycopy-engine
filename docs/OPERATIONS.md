@@ -14,7 +14,7 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `current=1e512b8`，`previous=dba22c0`，schema 49，账本 `polycopy-33d0-fresh.sqlite`。2026-12-04 10:22 CST 核验：引擎（PID 327946）运行中，跟单已按授权恢复为 `running-allowed`；V2 沿用部署前配置（单笔买入上限 2 USDC）。10:16 CST 核验 Web 面板（PID 327955）、通知和 ops-apply 套接字均 active。面板保留 `20-ledger-condition.conf`；引擎、面板和套接字重启服务器后需手动启动。needrestart 不自动重启引擎（OPS-08）。 |
+| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `current=1e512b8`，`previous=dba22c0`，schema 49，账本 `polycopy-33d0-fresh.sqlite`。2026-12-04 12:18 CST 核验：引擎（PID 330493）为 `running-allowed`，V2 下单已开启，单笔买入上限 10 USDC。10:16 CST 核验 Web 面板（PID 327955）、通知和 ops-apply 套接字均 active。面板保留 `20-ledger-condition.conf`；引擎、面板和套接字重启服务器后需手动启动。needrestart 不自动重启引擎（OPS-08）。 |
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 
