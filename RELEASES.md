@@ -20,6 +20,13 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 部署 `1e512b8` — 2026-12-04 10:16 CST
+
+- PR #23 的四项 CI 通过。合并提交与受测提交 `ea194b9` 的源码树一致。11 个 Linux 程序按合并提交构建，服务器逐项核验 SHA256、动态库和启动探针。
+- 切换前为 `running-allowed`。数据库备份 `20261204T021212Z-pre-1e512b8` 完整性检查通过，公共配置及策略归档于 `20261204T021216Z-pre-1e512b8`。切换前后配置内容一致，无数据库迁移，schema 49。
+- 暂停排空后持引擎锁切换。引擎和面板使用新版本，重启计数均为 0；通知与面板套接字 active。回滚版本为 `dba22c0`。
+- 10:16 CST 核验：跟单暂停，资金缓存已刷新，未结对账事项、在途尝试、规划队列均为 0。
+
 ## 8.220.180.39 部署 `ded7e17`：V2 市场严格持仓读 PositionManager 并启用（EXEC-31，ADR 0006） — 2026-12-04 01:34–01:37 CST
 
 - **合并与版本**：按用户要求合并 PR #17（`b28d983` 发布记录）和 #18（ADR 0006），部署 main `ded7e17f92bed7cc270c3b11e971f1e3553d8c07`。
