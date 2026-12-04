@@ -20,6 +20,10 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 开启 V2 下单 — 2026-12-04 09:20 CST
+
+生产版本 `dba22c0`。备份 schema 49 账本（`20261204T011959Z-pre-v2-sign`）并归档公共配置（`20261204T012015Z-pre-v2-sign`）。暂停排空后设置 `POLYCOPY_V2_MARKETS=sign` 和 `POLYCOPY_V2_MAX_ORDER_USDC=2`，重启并核验进程环境及持仓 RPC 已配置，恢复至 `running-allowed`。核对时未结对账事项和开启后新尝试均为 0，首笔自然 V2 买卖待验证。
+
 ## 8.220.180.39 部署 `dba22c0`：EXEC-31 第二期收尾与第三期开关（V2 下单保持关闭） — 2026-12-04 02:45–02:48 CST
 
 - **合并与版本**：按用户要求合并 PR #19（`ded7e17` 发布记录）、#20（第二期其余项）和 #21（第三期开关），部署 main `dba22c0128b9cf14e3eb9c65304cfaecec08589d`。三个 PR 的 CI 四项都通过（#20 的 REST 回填测试一次超时，重跑通过）。
