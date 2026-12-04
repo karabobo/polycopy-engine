@@ -26,6 +26,7 @@ When a new month's first entry is added, move the previous month's entries to
 - 切换前为 `running-allowed`。数据库备份 `20261204T021212Z-pre-1e512b8` 完整性检查通过，公共配置及策略归档于 `20261204T021216Z-pre-1e512b8`。切换前后配置内容一致，无数据库迁移，schema 49。
 - 暂停排空后持引擎锁切换。引擎和面板使用新版本，重启计数均为 0；通知与面板套接字 active。回滚版本为 `dba22c0`。
 - 10:16 CST 核验：跟单暂停，资金缓存已刷新，未结对账事项、在途尝试、规划队列均为 0。
+- 10:21:48 CST 经用户单独授权恢复原有跟单。恢复前未结对账事项、在途尝试及待处理意图均为 0，资金快照年龄 1928 ms。10:22 CST 复核为 `running-allowed`，引擎 PID 327946，重启计数 0，已记录 WS 和信号分组事件。
 
 ## 8.220.180.39 部署 `ded7e17`：V2 市场严格持仓读 PositionManager 并启用（EXEC-31，ADR 0006） — 2026-12-04 01:34–01:37 CST
 
