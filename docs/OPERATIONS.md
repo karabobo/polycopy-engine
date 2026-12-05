@@ -14,7 +14,7 @@ Production commands; authorization and pause handling follow
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `d1219f6`／schema 49；`previous` 指向 `b8801bf`。账本 `polycopy-33d0-fresh.sqlite`，`ALLOWED_LEADER_IDS=1,2`，策略与 2026-11-30 相同（配置指纹部署前后一致）。2026-12-02 11:52 CST 因 V2 市场签名被拒触发熔断（EXEC-30）；2026-12-03 部署时关闭 case 5，引擎 PID 281656；2026-12-03 11:26 CST 经用户确认，按现有配置恢复为 `running-allowed`。Web 面板（PID 281979，只监听 `127.0.0.1:8787`）和 `polycopy-engine-ops-apply.socket` 已启动；面板单元有 drop-in `20-ledger-condition.conf`，见 `@docs/WEB_PANEL_DESIGN.md` — “部署步骤（W2）”。这三个单元都没有 `[Install]`，服务器重启后要手动启动。needrestart 不自动重启引擎（OPS-08）。核验于 2026-12-03 11:27 CST |
+| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `current=1e512b8`，`previous=dba22c0`，schema 49，账本 `polycopy-33d0-fresh.sqlite`。2026-12-04 12:18 CST 核验：引擎（PID 330493）为 `running-allowed`，V2 下单已开启，单笔买入上限 10 USDC。10:16 CST 核验 Web 面板（PID 327955）、通知和 ops-apply 套接字均 active。面板保留 `20-ledger-condition.conf`；引擎、面板和套接字重启服务器后需手动启动。needrestart 不自动重启引擎（OPS-08）。 |
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 
@@ -436,6 +436,8 @@ How the cap applies to a BUY whose market reports `v2`:
 - If the market version cannot be read, the BUY is rejected.
 
 V1 markets and all SELLs are unaffected. Enabling `sign` is a production trading change that needs explicit authorization and a restart. It does not resume trading.
+
+To disable new V2 order signing on the current release, pause and drain the engine, set `POLYCOPY_V2_MARKETS=refuse` in the service environment, then restart the engine. Verify that `persistent_control venue-probe` reports `v2_orders refuse` before an authorized resume.
 
 ## Activity WS connection count and telemetry
 
