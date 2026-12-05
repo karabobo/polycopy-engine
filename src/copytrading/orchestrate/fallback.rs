@@ -347,6 +347,9 @@ pub(super) async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: Envel
     if changed.rows_affected()!=1 {return Ok(OrchestrateOutcome::Expired);}
     tx.commit().await.map_err(|e|ExecuteError::Database(e.to_string()))?;
     let build_span = crate::copytrading::timing::span(crate::copytrading::timing::Stage::FallbackBuild);
+    // Validate against the tick persisted above, not a stale client cache.
+    let mut decision = decision.clone();
+    decision.tick_size = Some(market.tick_size);
     let prepared = envelopes.prepare_post_only_gtd_buy(&decision, market.expires_at).await;
     drop(build_span);
     let envelope = match prepared {
@@ -429,6 +432,7 @@ pub(super) async fn prepare_sell_fallback<B: StrictAccountBalanceReader, F: Enve
         buy_budget: None,
         buy_shares_exact: false,
         maker_only: true,
+        tick_size: None,
     };
     let maker =
         match prepare_maker_only_envelope(envelopes, pool, claimed, &decision, now, None).await {

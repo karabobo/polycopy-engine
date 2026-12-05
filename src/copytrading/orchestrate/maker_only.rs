@@ -230,6 +230,8 @@ where
     let mut priced_decision = decision.clone();
     priced_decision.limit_price = maker_price;
     priced_decision.buy_budget = is_buy.then_some(exact_cost);
+    // The tick persisted below with this price; the preparer validates against it.
+    priced_decision.tick_size = Some(market.tick_size);
     // Persist the exact GTD decision before signing. The reserve and decision
     // update share one transaction; no network call runs under this lock.
     // The executed price is audit data: `planned_price` stays the sizing

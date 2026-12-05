@@ -270,6 +270,7 @@ async fn warmed_signing_client_builds_and_signs_without_network_calls() {
             buy_budget: Some(Decimal::new(250, 2)),
             buy_shares_exact: true,
             maker_only: false,
+            tick_size: None,
         };
         let fak = adapter.prepare(&decision).await.unwrap();
         assert_eq!(fak.order_type, "FAK");
@@ -706,6 +707,7 @@ async fn v2_markets_are_refused_before_signing_without_extra_requests() {
                 buy_budget: Some(Decimal::new(250, 2)),
                 buy_shares_exact: true,
                 maker_only: false,
+                tick_size: None,
             };
             let fak = adapter.prepare(&decision).await;
             let gtd = adapter
@@ -792,6 +794,7 @@ async fn v2_markets_sign_exchange_v3_position_orders_when_enabled() {
             buy_budget,
             buy_shares_exact,
             maker_only: false,
+            tick_size: None,
         };
         use crate::copytrading::Side;
         let fixed_buy = decision(Side::Buy, Some(Decimal::new(250, 2)), true);
@@ -855,6 +858,78 @@ async fn v2_markets_sign_exchange_v3_position_orders_when_enabled() {
             calls.load(Ordering::SeqCst),
             warmed,
             "V3 preparation uses the warmed cache and makes no neg-risk request"
+        );
+    };
+    let result = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(result)).await;
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// 2026-12-04/05 production (intents 238, 256): a V2 market's tick moved from
+/// 0.01 to 0.001 after the signing client had cached 0.01. The maker-only path
+/// priced and persisted against the fresh 0.001 tick, then the SDK refused the
+/// order locally ("Price 0.251 has 3 decimal places", and "Price 0.760 …" for a
+/// price that only carried a trailing zero). The preparer must validate against
+/// the tick the decision was persisted with, and a trailing zero must never
+/// count as an extra decimal place; the persisted envelope keeps the decision's
+/// price verbatim and no request is made beyond metadata warming.
+#[tokio::test]
+async fn maker_prices_follow_the_persisted_tick_not_a_stale_sdk_cache() {
+    use crate::copytrading::prepare::{EnvelopePreparer, V2MarketPolicy};
+    use crate::copytrading::Side;
+    let (host, calls, stop, server) = spawn_versioned_venue("v2");
+    let result = async {
+        let adapter = versioned_adapter(&host).await;
+        let condition = format!("0x{}", "22".repeat(32));
+        adapter
+            .warm_token_metadata("123456", Some(&condition))
+            .await
+            .unwrap();
+        let warmed = calls.load(Ordering::SeqCst);
+        let preparer = EnvelopePreparer {
+            client: &adapter.client,
+            signer: &adapter.signer,
+            neg_risk_resolver: &NoNegRiskLookup,
+            v2_markets: V2MarketPolicy::SignPositionOrders,
+        };
+        let expires = chrono::Utc::now() + chrono::Duration::minutes(5);
+        let maker =
+            |side, price: Decimal, tick: Option<Decimal>| crate::copytrading::SizedDecision {
+                intent_id: 1,
+                token_id: "123456".to_owned(),
+                side,
+                qty: Decimal::new(2776, 2),
+                limit_price: price,
+                buy_budget: (side == Side::Buy)
+                    .then(|| (Decimal::new(2776, 2) * price).round_dp(6)),
+                buy_shares_exact: side == Side::Buy,
+                maker_only: true,
+                tick_size: tick,
+            };
+        // A trailing zero is not an extra decimal place, whatever the tick.
+        let trailing = preparer
+            .prepare_post_only_gtd(&maker(Side::Buy, Decimal::new(760, 3), None), expires)
+            .await
+            .expect("0.760 equals 0.76 and fits a 0.01 tick");
+        assert_eq!(trailing.envelope.price, "0.760");
+        // A real sub-cent price signs under the tick it was persisted with.
+        for side in [Side::Sell, Side::Buy] {
+            let fine = preparer
+                .prepare_post_only_gtd(
+                    &maker(side, Decimal::new(251, 3), Some(Decimal::new(1, 3))),
+                    expires,
+                )
+                .await
+                .expect("0.251 is valid for the persisted 0.001 tick");
+            assert_eq!(fine.envelope.price, "0.251");
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            warmed,
+            "aligning the tick uses no request beyond metadata warming"
         );
     };
     let result = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(result)).await;

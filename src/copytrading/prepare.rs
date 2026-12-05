@@ -36,7 +36,7 @@ use alloy::primitives::U256;
 use polymarket_client_sdk_v2::{
     auth::{state::Authenticated, Normal, Signer},
     clob::{
-        types::{Amount, OrderType, Side as SdkSide},
+        types::{Amount, OrderType, Side as SdkSide, TickSize},
         Client,
     },
 };
@@ -248,6 +248,7 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
         // Normally a cache hit: metadata warming primed the market info.
         let protocol =
             ensure_supported_market(self.client.market_version(token_id).await, self.v2_markets)?;
+        let price = self.builder_price(token_id, decision)?;
 
         // Step 1: Build the SignableOrder. Ordinary BUYs use a
         // cent-denominated maker-side USDC budget. Fixed-share BUYs instead
@@ -258,7 +259,7 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
             ClobOrderAmount::BuyMakerUsdc(budget) => {
                 with_asset(self.client.market_order(), token_id, protocol)
                     .side(side)
-                    .price(decision.limit_price)
+                    .price(price)
                     .amount(Amount::usdc(budget).map_err(PrepareError::OrderBuilding)?)
                     .order_type(OrderType::FAK)
                     .build()
@@ -268,7 +269,7 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
             ClobOrderAmount::BuyTakerShares(shares) => {
                 with_asset(self.client.market_order(), token_id, protocol)
                     .side(side)
-                    .price(decision.limit_price)
+                    .price(price)
                     .amount(Amount::shares(shares).map_err(PrepareError::OrderBuilding)?)
                     .order_type(OrderType::FAK)
                     .build()
@@ -278,7 +279,7 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
             ClobOrderAmount::SellMakerShares(shares) => {
                 with_asset(self.client.limit_order(), token_id, protocol)
                     .side(side)
-                    .price(decision.limit_price)
+                    .price(price)
                     .size(shares)
                     .order_type(OrderType::FAK)
                     .build()
@@ -353,13 +354,14 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
         // EXEC-30/31: decide the asset kind before building (see `prepare`).
         let protocol =
             ensure_supported_market(self.client.market_version(token_id).await, self.v2_markets)?;
+        let price = self.builder_price(token_id, decision)?;
         let build_span = super::timing::span(super::timing::Stage::Build);
         let signable = with_asset(self.client.limit_order(), token_id, protocol)
             .side(match decision.side {
                 crate::copytrading::execute::Side::Buy => SdkSide::Buy,
                 crate::copytrading::execute::Side::Sell => SdkSide::Sell,
             })
-            .price(decision.limit_price)
+            .price(price)
             .size(decision.qty)
             .expiration(expires_at)
             .order_type(OrderType::GTD)
@@ -396,6 +398,28 @@ impl<'a, S: Signer, R: NegRiskResolver> EnvelopePreparer<'a, S, R> {
             envelope,
             signed_order,
         })
+    }
+
+    /// The price handed to the SDK builder, after aligning the signing
+    /// client's tick cache with the tick this decision was persisted with.
+    ///
+    /// The SDK caches a token's tick once and never refreshes it, while the
+    /// maker-only path prices against a fresh market read and persists that
+    /// tick before signing; when the venue changes a market's tick the cached
+    /// value goes stale and the SDK refuses a valid price locally. Seeding
+    /// the cache with the persisted tick makes no request. The SDK compares
+    /// decimal places, so the price is normalized: `0.760` is `0.76`. The
+    /// persisted envelope keeps the decision's price verbatim.
+    fn builder_price(
+        &self,
+        token_id: U256,
+        decision: &SizedDecision,
+    ) -> Result<rust_decimal::Decimal, PrepareError> {
+        if let Some(tick) = decision.tick_size {
+            let tick = TickSize::try_from(tick).map_err(PrepareError::OrderBuilding)?;
+            self.client.set_tick_size(token_id, tick);
+        }
+        Ok(decision.limit_price.normalize())
     }
 
     /// The verifying-contract addresses for a signed payload. CTF-token
@@ -582,6 +606,7 @@ mod tests {
             buy_budget: (side == crate::copytrading::execute::Side::Buy).then(|| Decimal::from(55)),
             buy_shares_exact: false,
             maker_only: false,
+            tick_size: None,
         }
     }
 
