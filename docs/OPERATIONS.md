@@ -438,6 +438,8 @@ How the cap applies to a BUY whose market reports `v2`:
 
 V1 markets and all SELLs are unaffected. Enabling `sign` is a production trading change; apply it with a pause, drain and restart.
 
+**Tick changes (EXEC-33):** the signing client caches each token's tick once and never refreshes it, while the post-only GTD paths price against a fresh market read and persist that tick on `copy_intents.tick_size` before signing. The preparer now validates the price against the persisted tick (seeding the client cache, no extra request) and passes the price with trailing zeros removed, so a market whose tick moved from 0.01 to 0.001 no longer has valid prices such as `0.251` or `0.760` refused locally. The persisted envelope keeps the decision's price verbatim. FAK paths keep the client's cached tick.
+
 To disable new V2 order signing on the current release, pause and drain the engine, set `POLYCOPY_V2_MARKETS=refuse` in the service environment, then restart the engine. Verify that `persistent_control venue-probe` reports `v2_orders refuse` before an authorized resume.
 
 ## Activity WS connection count and telemetry

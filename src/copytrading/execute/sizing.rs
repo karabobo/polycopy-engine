@@ -264,6 +264,7 @@ fn sized_decision(
             claimed.side,
         )
         .map_err(ExecuteError::Database)?,
+        tick_size: None,
     })
 }
 
@@ -1353,5 +1354,6 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
         // maker_only retry path, if ever added, would thread `policy.maker_only`
         // through here instead of hard-coding false.
         maker_only: false,
+        tick_size: None,
     }))
 }

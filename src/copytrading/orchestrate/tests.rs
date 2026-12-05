@@ -856,6 +856,19 @@ impl EnvelopeFactory for FakeVenue {
         decision: &'a SizedDecision,
         expires_at: chrono::DateTime<Utc>,
     ) -> Pin<Box<dyn Future<Output = Result<PreparedOrderEnvelope, String>> + Send + 'a>> {
+        // Every post-only GTD decision carries the market tick it was priced
+        // and persisted with, so signing never validates against a stale
+        // client tick cache (intents 238/256, 2026-12-04/05).
+        let market_tick = (*self
+            .minimum_tick_size_override
+            .lock()
+            .expect("minimum_tick_size_override lock"))
+        .unwrap_or(Decimal::new(1, 2));
+        assert_eq!(
+            decision.tick_size,
+            Some(market_tick),
+            "post-only GTD decision must carry the persisted market tick"
+        );
         let count = self.prepare_count.fetch_add(1, Ordering::SeqCst);
         let envelope = PreparedOrderEnvelope {
             token_id: decision.token_id.clone(),
@@ -1381,6 +1394,9 @@ async fn legacy_prepared_gtd_backfills_original_id_before_submit_marker() {
     else {
         panic!("decision");
     };
+    let mut decision = decision;
+    // As the production post-only path does: the persisted market tick.
+    decision.tick_size = Some(Decimal::new(1, 2));
     let envelope = venue
         .prepare_post_only_gtd_buy(&decision, Utc::now() + chrono::Duration::minutes(5))
         .await
@@ -1437,6 +1453,9 @@ async fn gtd_id_backfill_replays_without_resigning_after_pre_marker_crash() {
     else {
         panic!("decision");
     };
+    let mut decision = decision;
+    // As the production post-only path does: the persisted market tick.
+    decision.tick_size = Some(Decimal::new(1, 2));
     let envelope = venue
         .prepare_post_only_gtd_buy(&decision, Utc::now() + chrono::Duration::minutes(5))
         .await
@@ -1519,6 +1538,9 @@ async fn conflicting_prepared_gtd_order_id_blocks_before_marker_and_venue() {
     else {
         panic!("decision");
     };
+    let mut decision = decision;
+    // As the production post-only path does: the persisted market tick.
+    decision.tick_size = Some(Decimal::new(1, 2));
     let envelope = venue
         .prepare_post_only_gtd_buy(&decision, Utc::now() + chrono::Duration::minutes(5))
         .await

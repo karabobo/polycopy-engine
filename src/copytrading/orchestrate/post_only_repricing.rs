@@ -647,6 +647,7 @@ pub(super) async fn resume_ready<
         buy_budget: buy.then_some(dec(&s.original_budget)? - totals(pool, id).await?.1),
         buy_shares_exact: buy,
         maker_only: true,
+        tick_size: None,
     };
     // Check available funds before signing; the same requirement is rechecked
     // atomically by prepare_maker_only_envelope's reservation transaction.
