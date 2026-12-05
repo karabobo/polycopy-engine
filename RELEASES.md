@@ -20,6 +20,14 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 新增跟单对象 Address-0cb10c、Address-dba10a，V2 单笔买入上限调至 100 — 2026-12-06 06:09–06:11 CST
+
+- 按用户要求新增 leader 3 `address-0cb10c`（`0x0cb10c40…dda76c`）和 leader 4 `address-dba10a`（`0xdba10a9b…3d8239`）。两人参数相同：每笔买入固定 100 份（`max_order_shares` 100，不设 `size_ratio`），单笔名义上限 100 USDC，`fak_first_v1` GTD 140 秒，同市场同方向不重复，价格容差 0.02，信号最长等待 5 秒，滚动预算每人 200 USDC/24 小时。选择依据是引擎回测（`tools/audit_pnl_health.py leader-history`）中固定 100 份的收益率分别为 +25.7%（2821 个市场）和 +18.2%（808 个市场）。
+- 同时把 `POLYCOPY_V2_MAX_ORDER_USDC` 从 10 调到 100。该变量在 `sign` 模式下必填；100 与账户级单笔上限 `max_order_notional_usdc` 相同，等同于取消 V2 专属上限，固定 100 份的 V2 买单在价格不高于 1 时不再被拒。
+- 06:09:10 `persistent_control pause`，排空退出（退出码 21）；未结对账事项、在途尝试和执行队列均为 0。数据库备份 `polycopy-33d0-fresh-20261205T220917Z-pre-add-0cb10c-dba10a.sqlite`（schema 49）。
+- 用 `ops_apply apply-staged` 应用配置草稿：工具再次备份配置（`/etc/polycopy-engine/archive/20261206-061008`）和数据库，写入 `trading-config.json`，用 `copy_config_apply` 新建 leader 3、4（leader 1、2 不变），同步 `ALLOWED_LEADER_IDS=1,2,3,4` 并 reconfigure，三处复查一致。随后单独修改公共配置中的 V2 上限。部署后指纹 `persistent-public.env` `f4ae4a02…`、`trading-config.json` `8dac694a…`。
+- 以暂停状态启动 PID 372623（`6b38167`），进程环境已加载 V2 上限 100 和 leader 1–4，资金缓存已刷新（635.47 USDC）。06:10:57 恢复为 `running-allowed`；三条 WS 已连接，Web 面板重启后健康检查返回 200，失败单元 0。
+
 ## 8.220.180.39 部署 `6b38167`：V2 挂单按已持久化步长校验价格（EXEC-33） — 2026-12-06 06:01–06:02 CST
 
 - PR #27 的四项 CI 通过，合并后部署 main `6b38167620574a5a5ec9beee69017286549aa0f9`。11 个 Linux 程序在本地构建，上传时校验提交在 main 上；服务器逐项核验 SHA256 和启动探针，动态库无缺失。
