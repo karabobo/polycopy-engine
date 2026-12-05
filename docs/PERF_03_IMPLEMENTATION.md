@@ -4,10 +4,6 @@ Implementation and acceptance for bounded independent execution. Current work
 is tracked in `@PLAN.md` — “Current work”; deployment records are in
 `@RELEASES.md` — “Production releases”.
 
-`47.238.228.42` 已安装 `887b0b7`；增强调度未启用
-（`max_inflight_orders = NULL`，未登记共享资金）。详见
-`@docs/releases/2026-11.md` — “47.238.228.42 分段计时部署 — 2026-11-02 05:09 CST”。
-
 ## Objective and fixed boundaries
 
 Let independent token/market work on the same persisted shard start while an

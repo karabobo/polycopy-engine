@@ -13,20 +13,21 @@ Production commands; authorization and pause handling follow
 
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
-| `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
 | 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `current=1e512b8`，`previous=dba22c0`，schema 49，账本 `polycopy-33d0-fresh.sqlite`。2026-12-04 12:18 CST 核验：引擎（PID 330493）为 `running-allowed`，V2 下单已开启，单笔买入上限 10 USDC。10:16 CST 核验 Web 面板（PID 327955）、通知和 ops-apply 套接字均 active。面板保留 `20-ledger-condition.conf`；引擎、面板和套接字重启服务器后需手动启动。needrestart 不自动重启引擎（OPS-08）。 |
+
+`47.238.228.42`（`ali-47`）已于 2026-12-05 按用户决定停用并移出本表，停用前为 `014e62a`、schema 40、已暂停并停止引擎；历史记录见 `@docs/releases/2026-11.md` — “Production releases — 2026-11”。
 
 8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
 
 本页通用 SSH 命令使用显式选择的 `TARGET_HOST`，例如：
 
 ```bash
-export TARGET_HOST=ali-47  # 选择 47.238.228.42；另一台使用 aliyun-8-220-180-39
+export TARGET_HOST=aliyun-8-220-180-39  # 新增服务器时改为其 SSH 别名
 ```
 
 已登录目标服务器时只执行引号内命令。
 `deploy/` 中的远程发布、备份、工具链及安装脚本仍固定指向
-`aliyun-8-220-180-39`，尚未适配 `ali-47`；下文这些本地脚本示例仍使用该固定目标。
+`aliyun-8-220-180-39`，尚未适配其他服务器；下文这些本地脚本示例仍使用该固定目标。
 运行本地命令时使用对应版本的仓库检出。SSH 使用密钥登录。
 
 ## Layout
@@ -336,7 +337,7 @@ subsequent trades; do not overwrite newer ledger data with a pre-release backup.
 
 ## Backups
 
-下列脚本备份`8.220.180.39`，不备份 `47.238.228.42`。
+下列脚本备份 `8.220.180.39`。
 
 ```bash
 deploy/backup-db.sh pre-0023
@@ -368,7 +369,7 @@ ssh "$TARGET_HOST" 'readlink /opt/polycopy-engine/current; ls /opt/polycopy-engi
 
 Keep `current` and the previous release, including their installed binaries.
 Check systemd executable paths before removing older build directories; the
-book sampler on `8.220.180.39` uses `current`, rather than a pinned `c0cd23d` release; `47.238.228.42` has no installed book-sampler service.
+book sampler on `8.220.180.39` uses `current`, rather than a pinned `c0cd23d` release.
 
 After backing up retained data and verifying the local archive, remove an old
 build directory by its full path:
@@ -476,9 +477,6 @@ for the distinction between matched cash evidence and release authority.
 
 ## Opt-in cash cutover (migration 0034)
 
-`47.238.228.42` 的账户未登记共享资金，现金切换未启用；使用交易所资金缓存。
-详见 `@docs/releases/2026-11.md` — “47.238.228.42 FUND-11 资金确认修复 — 2026-11-03 02:20 CST”。
-
 This is the FUND-06 alternative to a global historical cash bootstrap, with the
 same engine lock, account binding and independent safety gates. It does not
 correct historical position lots or enable an unenrolled account automatically.
@@ -530,10 +528,10 @@ python3 deploy/upload-linux-release.py "$BUILD_DIR" --check-only
 构建脚本使用该提交的 `git archive`，编译全部功能，并检查 Linux x86-64 ELF、
 glibc 版本要求、`copy_persistent` 内嵌的提交号及 9 个程序的 SHA256。产物目录在仓库外。
 
-上传脚本会核验 `COMMIT` 中的提交在 `origin/main` 上可达（禁止直接上传未合入 `main` 的分支提交），并沿用 `POLYCOPY_DEPLOY_HOST` 白名单（默认且仅允许 `aliyun-8-220-180-39`）。多服务器发布（例如 47.238.228.42 使用 `ali-47`）复用同一模块的打包、主分支校验与远端校验函数，明确传入 SSH 目标：
+上传脚本会核验 `COMMIT` 中的提交在 `origin/main` 上可达（禁止直接上传未合入 `main` 的分支提交），并沿用 `POLYCOPY_DEPLOY_HOST` 白名单（默认且仅允许 `aliyun-8-220-180-39`）。多服务器发布（例如新增服务器）复用同一模块的打包、主分支校验与远端校验函数，明确传入 SSH 目标：
 
 ```sh
-TARGET_HOST=ali-47
+TARGET_HOST=<ssh-alias>
 python3 - "$BUILD_DIR" "$TARGET_HOST" <<'PYUPLOAD'
 import importlib.util
 import subprocess
