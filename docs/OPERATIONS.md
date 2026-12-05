@@ -324,7 +324,7 @@ Activation order:
 1. 确认待发布提交已合并 main 且 CI 通过，按 `@docs/OPERATIONS.md` — “Local Linux artifact upload (FUND-10)”在本地构建、核验并上传到明确选择的服务器。
 2. 备份数据库和配置，记录配置指纹；暂停新任务并等待在途操作结束，然后停止主引擎。原有熔断或对账事项按对应恢复流程处理。
 3. 核对上传产物的校验和、动态库依赖及安全探针；持引擎锁原子切换 `current`，保留旧版本和备份。迁移只按发布版本的实际需求执行。
-4. 启动服务，在暂停状态核验新进程的可执行文件、资金缓存及账本状态。部署前运行中的服务在核验通过后恢复原状态；部署前已暂停的服务保留暂停。
+4. 启动服务，在暂停状态核验新进程的可执行文件、资金缓存及账本状态。部署前运行中的服务在核验通过后恢复原状态，这是已授权部署的一部分，不另行确认；部署前已暂停、熔断或核验发现未决事项时保留暂停并报告。
 5. 对比配置指纹，在 `@RELEASES.md` — “Production releases”记录结果，并创建本地标签 `prod-YYYYMMDD-<short-hash>`。只有通知程序或其单元变更时才更新、重启通知服务。
 
 上传中断不会改变 `current`；先检查失败目录和上传记录，不能覆盖已有版本目录。
@@ -400,7 +400,7 @@ Optional and off by default. To enable, set in the service environment:
 - `POLYCOPY_CHAIN_SIGNAL_RPCS`: 1–3 distinct `https://` Polygon endpoints, comma-separated. They may embed provider keys, so keep them out of Git and out of reports.
 - `POLYCOPY_CHAIN_SIGNAL_POLL_MS` (optional): default 300, allowed range 100–2000.
 
-Without `POLYCOPY_CHAIN_SIGNAL_RPCS` the engine runs Activity WS and REST only. Invalid values fail startup. Enabling it is a production configuration change and needs explicit authorization. It does not resume trading.
+Without `POLYCOPY_CHAIN_SIGNAL_RPCS` the engine runs Activity WS and REST only. Invalid values fail startup. Enabling it is a production configuration change (see [`@AGENTS.md` · 安全与操作权限](../AGENTS.md#安全与操作权限)); apply it with a pause, drain and restart.
 
 Telemetry (endpoints are named by index):
 
@@ -418,7 +418,7 @@ The CLOB balance endpoint cannot see PositionManager positions, so the strict po
 
 - `POLYCOPY_POSITION_RPCS`: 1–3 distinct `https://` Polygon endpoints, comma-separated, tried cyclically from the last successful endpoint (initially the first configured endpoint) (2 s timeout each). They may be the same endpoints as `POLYCOPY_CHAIN_SIGNAL_RPCS`, and they may embed keys, so keep them out of Git and reports.
 
-Without it, every V2-market position read fails strictly (a SELL on such a token goes to `needs_reconcile`); V1 tokens are unaffected. Invalid values fail startup. Setting it is a production configuration change that needs explicit authorization and a restart; it does not resume trading. `persistent_control venue-probe` shows `v2_position_source` and each token's `strict_position`.
+Without it, every V2-market position read fails strictly (a SELL on such a token goes to `needs_reconcile`); V1 tokens are unaffected. Invalid values fail startup. Setting it is a production configuration change; apply it with a pause, drain and restart. `persistent_control venue-probe` shows `v2_position_source` and each token's `strict_position`.
 
 ## V2 market orders (EXEC-31 phase 3)
 
@@ -435,7 +435,7 @@ How the cap applies to a BUY whose market reports `v2`:
 - A sizing mode that never shrinks (fixed shares, fixed tiers, same-market balancing) is rejected above the cap. So is the GTD maker repricing after a no-fill FAK.
 - If the market version cannot be read, the BUY is rejected.
 
-V1 markets and all SELLs are unaffected. Enabling `sign` is a production trading change that needs explicit authorization and a restart. It does not resume trading.
+V1 markets and all SELLs are unaffected. Enabling `sign` is a production trading change; apply it with a pause, drain and restart.
 
 To disable new V2 order signing on the current release, pause and drain the engine, set `POLYCOPY_V2_MARKETS=refuse` in the service environment, then restart the engine. Verify that `persistent_control venue-probe` reports `v2_orders refuse` before an authorized resume.
 
