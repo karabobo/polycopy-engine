@@ -13,7 +13,7 @@ Production commands; authorization and pause handling follow
 
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
-| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `current=1e512b8`，`previous=dba22c0`，schema 49，账本 `polycopy-33d0-fresh.sqlite`。2026-12-04 12:18 CST 核验：引擎（PID 330493）为 `running-allowed`，V2 下单已开启，单笔买入上限 10 USDC。10:16 CST 核验 Web 面板（PID 327955）、通知和 ops-apply 套接字均 active。面板保留 `20-ledger-condition.conf`；引擎、面板和套接字重启服务器后需手动启动。needrestart 不自动重启引擎（OPS-08）。 |
+| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `current=6b38167`，`previous=1e512b8`，schema 49，账本 `polycopy-33d0-fresh.sqlite`。2026-12-06 06:11 CST 核验：引擎（PID 372623）为 `running-allowed`，跟单对象为 leader 1–4，V2 下单已开启，单笔买入上限 100 USDC；Web 面板、通知和 ops-apply 套接字均 active。面板保留 `20-ledger-condition.conf`；引擎、面板和套接字重启服务器后需手动启动。needrestart 不自动重启引擎（OPS-08）。 |
 
 `47.238.228.42`（`ali-47`）已于 2026-12-05 按用户决定停用并移出本表，停用前为 `014e62a`、schema 40、已暂停并停止引擎；历史记录见 `@docs/releases/2026-11.md` — “Production releases — 2026-11”。
 
