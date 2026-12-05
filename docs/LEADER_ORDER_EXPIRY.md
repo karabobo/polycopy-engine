@@ -42,6 +42,8 @@ Leader 的 `policy.gtd_expiry_mode` 可设为 `market_close`，新 GTD 挂单保
 
 ## 47.238.228.42 应用状态
 
+该服务器已于 2026-12-05 停用，以下为停用前的记录。
+
 2026-11-02 17:05 CST，`be849ee`／schema 40 已安装，leader1 启用 `market_close`，其他 Leader 保持默认。
 23:38 CST 完成结算对账后恢复运行，挂单期限配置未变。原配置操作与验证见 `@docs/releases/2026-11.md` — “47.238.228.42 leader1 挂单至市场结束 — 2026-11-02 17:05 CST”。
 

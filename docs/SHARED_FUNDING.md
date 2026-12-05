@@ -4,9 +4,6 @@ This is an opt-in module. Unenrolled accounts retain venue-based
 collateral admission. Migrations 0027-0032 are additive; applying them alone
 neither enrolls an account nor selects a new strategy.
 
-`47.238.228.42` 的账本为 schema 39，账户未登记共享资金，FUND-06 现金切换未启用。
-详见 `@docs/releases/2026-11.md` — “47.238.228.42 金额分档功能部署（配置未启用） — 2026-11-02 06:24 CST”。
-
 Migration 0029 adds `copy_intents.execution_price_usdc`. The maker-only GTD path
 persists its executed price there instead of overwriting `planned_price`:
 `planned_price` is the sizing decision and is read back as the retry price
@@ -717,7 +714,7 @@ but leave the mode disabled by default.
 BUY 的价格上限为 leader 成交价加上 `max(price_tolerance_abs, leader_price × price_tolerance_bps / 10000)`。
 固定 2 美分上限对应 `price_tolerance_abs="0.02"`、`price_tolerance_bps=0`。
 
-严格上限修复（已进入 main；47.238.228.42 尚未部署，8.220.180.39 已随 FUND-12 部署）：买入限价向下对齐价格步长，不能向上跨过上述上限。
+严格上限修复（已进入 main，8.220.180.39 已随 FUND-12 部署）：买入限价向下对齐价格步长，不能向上跨过上述上限。
 若价格下界与可用的限价冲突，则拒绝该意图；不通过抬高价格满足下界。
 首次 FAK、直接挂单和 FAK 后的 GTD 都受该买入上限约束。配置变更适用于新规划的意图，
 已有意图沿用持久化的策略与订单；本次修复不修改 SELL 定价、数量规则或订单恢复流程。

@@ -5,10 +5,8 @@ Implementation and acceptance for the venue cash cache. Current work is in
 `@RELEASES.md` — “Production releases”. The funding decision is documented in
 `@docs/adr/0003-venue-cash-authority-for-latency.md` — “ADR 0003: Venue-authoritative cash snapshots for BUY latency”.
 
-`47.238.228.42` 保留 `014e62a`，2026-11-03 13:10 CST 已按用户要求暂停并停止引擎；FUND-11 历史重复占用已解除；
 `8.220.180.39` 已部署 `6571a61`，2026-11-03 16:42 CST 完成 OPS-09 本地构建部署、缓存预热并恢复 REST v2 回填，两名 Leader 配置不变。详见
-`@docs/releases/2026-11.md` — “47.238.228.42 暂停运行待滑点修复部署 — 2026-11-03 13:10 CST”和
-“8.220.180.39 REST v2 修复部署 — 2026-11-03 16:42 CST”。
+`@docs/releases/2026-11.md` — “8.220.180.39 REST v2 修复部署 — 2026-11-03 16:42 CST”。
 
 ## Goal and scope
 
