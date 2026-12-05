@@ -20,6 +20,15 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 部署 `6b38167`：V2 挂单按已持久化步长校验价格（EXEC-33） — 2026-12-06 06:01–06:02 CST
+
+- PR #27 的四项 CI 通过，合并后部署 main `6b38167620574a5a5ec9beee69017286549aa0f9`。11 个 Linux 程序在本地构建，上传时校验提交在 main 上；服务器逐项核验 SHA256 和启动探针，动态库无缺失。
+- 改动影响：无迁移，schema 保持 49，配置未改。签名前用 `copy_intents.tick_size` 覆盖 SDK 步长缓存，并去掉价格末尾的 0，关键路径不增加网络请求。
+- 切换前为 `running-allowed`。06:01:08 执行 `persistent_control pause`，引擎排空后退出（退出码 21）。数据库备份 `polycopy-33d0-fresh-20261205T220119Z-pre-6b38167.sqlite`（schema 49，0600）；公共配置及策略归档于 `/etc/polycopy-engine/archive/20261205T220123Z-pre-6b38167/`。配置指纹 `persistent-public.env` `c8a4adcf…`、`trading-config.json` `f0b37f7f…`，部署后不变。
+- 切换前账本：未结对账事项 0，在途尝试 0，执行队列 0。持引擎锁切换为 `current=6b38167`、`previous=1e512b8`。
+- 以暂停状态启动 PID 371306，内嵌提交 `6b38167`，重启 0 次。资金缓存已刷新（635.47 USDC）。Web 面板（PID 371325）已切到新版本；通知和 ops-apply 套接字为 active。
+- 06:02:41 按部署流程恢复为 `running-allowed`；三条 WS 连接已连上，失败单元 0。首笔步长为 0.001 的 V2 挂单待自然验证。本地标签 `prod-20261206-6b38167`。
+
 ## 8.220.180.39 调整 V2 单笔买入上限 — 2026-12-04 12:18 CST
 
 按用户要求将 `POLYCOPY_V2_MAX_ORDER_USDC` 从 2 调至 10，版本为 `1e512b8`。变更前已备份 schema 49 账本（`20261204T041759Z-pre-v2-cap-10`）并归档公共配置（`20261204T041803Z-pre-v2-cap-10`）。暂停排空后重启，核验进程已加载上限 10 和签名模式，资金缓存已刷新，未结对账事项和在途尝试均为零。12:18:05 CST 恢复至 `running-allowed`。
