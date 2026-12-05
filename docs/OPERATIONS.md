@@ -437,6 +437,8 @@ How the cap applies to a BUY whose market reports `v2`:
 
 V1 markets and all SELLs are unaffected. Enabling `sign` is a production trading change that needs explicit authorization and a restart. It does not resume trading.
 
+To disable new V2 order signing on the current release, pause and drain the engine, set `POLYCOPY_V2_MARKETS=refuse` in the service environment, then restart the engine. Verify that `persistent_control venue-probe` reports `v2_orders refuse` before an authorized resume.
+
 ## Activity WS connection count and telemetry
 
 The new supervised ingest runtime defaults to three official WS connections.
