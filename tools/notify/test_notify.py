@@ -13,6 +13,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import notify  # noqa: E402
 
+# Tests never reach Gamma; a test that needs a market installs its own lookup.
+notify.market_lookup = lambda condition_id: None
+
 
 class FakeSender:
     def __init__(self):
@@ -722,3 +725,79 @@ class EngineCheckUnknownTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MarketTitleFallback(unittest.TestCase):
+    """A V3 OrderFilled signal lands before any Activity observation."""
+
+    def setUp(self):
+        notify._market_cache.clear()
+        self.calls = []
+
+        def lookup(condition_id):
+            self.calls.append(condition_id)
+            return {"conditionId": condition_id, "question": "Synthetic chain market",
+                    "outcomes": '["Yes", "No"]', "events": [{"slug": "synthetic-chain-event"}]}
+
+        self.addCleanup(setattr, notify, "market_lookup", notify.market_lookup)
+        self.addCleanup(notify._market_cache.clear)
+        notify.market_lookup = lookup
+
+    def chain_only_event(self, db, event_id, outcome_index=1):
+        db.execute(
+            "INSERT INTO leader_events (id,canonical_event_key,leader_id,condition_id,token_id,"
+            "outcome_index,side,size,price,occurred_at,observed_at,realtime_observed)"
+            " VALUES (?,?,2,'0xsynthetic-condition','1001',?,'BUY','10','0.5',?,?,1)",
+            (event_id, f"synthetic-chain-{event_id}", outcome_index,
+             "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z"),
+        )
+        db.execute(
+            "INSERT INTO leader_event_observations (leader_event_id,source,payload) VALUES (?,'onchain_ws','{}')",
+            (event_id,),
+        )
+
+    def test_chain_only_event_card_names_the_market(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        self.chain_only_event(db, 1)
+        event = notify.new_leader_events(db, 0)[0]
+        self.assertEqual(event["title"], "Synthetic chain market")
+        self.assertEqual(event["outcome"], "No")
+        self.assertEqual(event["event_slug"], "synthetic-chain-event")
+        text = json.dumps(notify.leader_card(event, "test", ""), ensure_ascii=False)
+        self.assertNotIn("标题未知", text)
+
+    def test_chain_only_intent_names_the_market(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        self.chain_only_event(db, 1, outcome_index=0)
+        db.execute(
+            "INSERT INTO copy_intents (id,event_id,account_id,leader_id,token_id,side,config_snapshot_json,"
+            "config_snapshot_hash,shard_scheme_version,lane_count,shard_id,status,rejection_reason)"
+            " VALUES (1,1,1,2,'1001','BUY','{}','synthetic-policy',1,1,0,'rejected','synthetic')"
+        )
+        intent = notify.intent_rows(db, 0, [])[0]
+        self.assertEqual(intent["title"], "Synthetic chain market")
+        self.assertEqual(intent["outcome"], "Yes")
+
+    def test_activity_title_wins_and_skips_the_lookup(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        notice_event(db, 1, realtime=True)
+        event = notify.new_leader_events(db, 0)[0]
+        self.assertEqual(event["title"], "Synthetic market")
+        self.assertEqual(self.calls, [])
+
+    def test_one_lookup_per_market_and_a_failed_lookup_keeps_the_placeholder(self):
+        db = notification_db()
+        self.addCleanup(db.close)
+        self.chain_only_event(db, 1)
+        self.chain_only_event(db, 2)
+        notify.new_leader_events(db, 0)
+        self.assertEqual(self.calls, ["0xsynthetic-condition"])
+        notify._market_cache.clear()
+        notify.market_lookup = lambda condition_id: None
+        event = notify.new_leader_events(db, 0)[0]
+        self.assertEqual(event["title"], "")
+        text = json.dumps(notify.leader_card(event, "test", ""), ensure_ascii=False)
+        self.assertIn("标题未知", text)
