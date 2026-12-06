@@ -198,9 +198,9 @@ These commands mark the intent `rejected`, never replay the signal, and refuse a
 
 When the lot's tokens left the account outside the engine (sold by hand on the website, or moved away), the venue position is gone but the virtual lot stays. Close that case with `resolve-external-exit-sell <intent-id> [--apply]`. To clear such a lot before a leader SELL trips the fuse, use `clear-external-exit-lot <token-id> [--apply]` (EXEC-34).
 - Both commands first run the strict, V2-aware venue position read that SELL sizing uses. Without `--apply` they print the position and tracked lots and change nothing.
-- They write only when the read succeeds and returns exactly `0`. A positive position is genuine drift and stays open; a failed read changes nothing.
+- They write only when the read succeeds and returns `0`, or a dust remainder below the 0.01-share minimum order quantity while exactly one leader holds a larger lot on the token. A hand sale of 101.85 out of 101.851852 shares leaves such a remainder. A sellable position is genuine drift and stays open; a failed read changes nothing.
 - They also refuse a token with any other non-terminal intent or live order attempt, and an intent that has an attempt.
-- With `--apply`, one transaction zeroes every tracked lot on the token. The case command also rejects the intent and closes the case, recording the cleared quantities in the resolution.
+- With `--apply`, one transaction sets the tracked lots to what the venue holds: `0` for every lot, or the dust remainder on the one lot. Later sells on a dust lot are rejected without opening a case (EXEC-13). The case command also rejects the intent and closes the case, recording the cleared quantities in the resolution.
 - Nothing is signed, submitted or replayed, and resuming trading is still a separate `resume <reason>`.
 
 A pre-submit case `balance_drift` / `intent state changed during sizing` left by
