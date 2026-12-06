@@ -22,6 +22,9 @@ mod dump_trades;
 #[path = "persistent_control/venue_probe.rs"]
 mod venue_probe;
 
+#[path = "persistent_control/external_exit.rs"]
+mod external_exit;
+
 #[path = "persistent_control/restore_stranded_gtd.rs"]
 mod restore_stranded_gtd;
 
@@ -37,7 +40,7 @@ mod reconcile_preflight;
 #[path = "persistent_control/mark_attempt_gtd_uncertain.rs"]
 mod mark_attempt_gtd_uncertain;
 
-const USAGE: &str = "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-exhausted-signature-rejection <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|resolve-reserved-sell <intent-id>|resolve-expired-sizing-race <intent-id>|requeue-gtd-ws-terminal <attempt-id>|resolve-isolated-fak <attempt-id> [--apply]|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]|venue-probe <token-id>...";
+const USAGE: &str = "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-exhausted-signature-rejection <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|resolve-reserved-sell <intent-id>|resolve-external-exit-sell <intent-id> [--apply]|clear-external-exit-lot <token-id> [--apply]|resolve-expired-sizing-race <intent-id>|requeue-gtd-ws-terminal <attempt-id>|resolve-isolated-fak <attempt-id> [--apply]|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]|venue-probe <token-id>...";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -276,6 +279,12 @@ async fn main() {
                     .parse().map_err(|_|polycopy_engine::copytrading::PersistentError::Config("invalid intent id".into()))?;
                 let case_id=polycopy_engine::copytrading::persistent::resolve_reserved_sell_case(&pool,account_id,intent_id).await?;
                 println!("reserved SELL repeat resolved: intent_id={intent_id} case_id={case_id}; prior order and lot unchanged, signal not replayed");
+            }
+            "resolve-external-exit-sell" => {
+                external_exit::resolve_sell(&pool, account_id_from_env()?).await?
+            }
+            "clear-external-exit-lot" => {
+                external_exit::clear_lot(&pool, account_id_from_env()?).await?
             }
             "resolve-expired-sizing-race" => {
                 let account_id = account_id_from_env()?;

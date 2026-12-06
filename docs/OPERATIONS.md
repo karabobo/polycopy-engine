@@ -196,6 +196,13 @@ with no order attempt is closed with:
 
 These commands mark the intent `rejected`, never replay the signal, and refuse any other lot size or an intent with an attempt.
 
+When the lot's tokens left the account outside the engine (sold by hand on the website, or moved away), the venue position is gone but the virtual lot stays. Close that case with `resolve-external-exit-sell <intent-id> [--apply]`. To clear such a lot before a leader SELL trips the fuse, use `clear-external-exit-lot <token-id> [--apply]` (EXEC-34).
+- Both commands first run the strict, V2-aware venue position read that SELL sizing uses. Without `--apply` they print the position and tracked lots and change nothing.
+- They write only when the read succeeds and returns exactly `0`. A positive position is genuine drift and stays open; a failed read changes nothing.
+- They also refuse a token with any other non-terminal intent or live order attempt, and an intent that has an attempt.
+- With `--apply`, one transaction zeroes every tracked lot on the token. The case command also rejects the intent and closes the case, recording the cleared quantities in the resolution.
+- Nothing is signed, submitted or replayed, and resuming trading is still a separate `resume <reason>`.
+
 A pre-submit case `balance_drift` / `intent state changed during sizing` left by
 the deadline-sweep race fixed in EXEC-15 (the sweep cancelled an owned intent
 while it was being sized) is closed with `resolve-expired-sizing-race <intent-id>`.
