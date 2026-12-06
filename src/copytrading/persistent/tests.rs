@@ -3224,3 +3224,71 @@ async fn external_exit_lot_clears_ahead_of_a_leader_sell() {
         Err(PersistentError::UnresolvedRecovery)
     ));
 }
+
+#[tokio::test]
+async fn external_exit_keeps_an_unsellable_dust_remainder_on_the_single_lot() {
+    let db = TestDb::new().await;
+    seed_base(&db).await;
+    let intent_id = seed_zero_sell_case(&db, "dust-remainder", "101.851852").await;
+    sqlx::query("UPDATE copy_intents SET status='rejected' WHERE id=?")
+        .bind(intent_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // Sellable remainder: genuine drift, refused.
+    assert!(matches!(
+        clear_external_exit_lot(&db, 1, "123456", "0.01".parse().unwrap()).await,
+        Err(PersistentError::UnresolvedRecovery)
+    ));
+    let cleared = clear_external_exit_lot(&db, 1, "123456", "0.001852".parse().unwrap())
+        .await
+        .expect("dust remainder clears");
+    assert_eq!(cleared.cleared, vec![(1, "101.851852".parse().unwrap())]);
+    assert_eq!(cleared.kept, "0.001852".parse::<Decimal>().unwrap());
+    let lot: String = sqlx::query_scalar("SELECT qty FROM position_lots WHERE token_id='123456'")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(lot, "0.001852");
+    // The lot is now the dust itself; nothing is left to clear.
+    assert!(matches!(
+        clear_external_exit_lot(&db, 1, "123456", "0.001852".parse().unwrap()).await,
+        Err(PersistentError::UnresolvedRecovery)
+    ));
+}
+
+#[tokio::test]
+async fn external_exit_refuses_dust_shared_by_two_leaders() {
+    let db = TestDb::new().await;
+    seed_base(&db).await;
+    let intent_id = seed_zero_sell_case(&db, "dust-shared", "50").await;
+    sqlx::query("UPDATE copy_intents SET status='rejected' WHERE id=?")
+        .bind(intent_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO leader_config (id, label) VALUES (2, 'synthetic-second')")
+        .execute(&db.pool)
+        .await
+        .ok();
+    sqlx::query("INSERT INTO position_lots (account_id, leader_id, token_id, qty) VALUES (1, 2, '123456', '20')")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        clear_external_exit_lot(&db, 1, "123456", "0.005".parse().unwrap()).await,
+        Err(PersistentError::UnresolvedRecovery)
+    ));
+    let lots: Vec<String> = sqlx::query_scalar(
+        "SELECT qty FROM position_lots WHERE token_id='123456' ORDER BY leader_id",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(lots, vec!["50".to_owned(), "20".to_owned()]);
+    // Zero is still provable for both.
+    let cleared = clear_external_exit_lot(&db, 1, "123456", Decimal::ZERO)
+        .await
+        .expect("zero clears both");
+    assert_eq!(cleared.cleared.len(), 2);
+}

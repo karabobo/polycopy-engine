@@ -514,12 +514,14 @@ pub(super) async fn resolve_zero_sell_case(
 }
 
 /// Tracked lots on one token whose tokens left the account outside the
-/// engine, as the operator proves them: a strict venue position read of
-/// exactly zero, made by the caller just before this runs.
+/// engine, as the operator proves them: a strict venue position read of zero
+/// or of unsellable dust, made by the caller just before this runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalExitLots {
-    /// `(leader_id, qty)` of every lot that was zeroed, as it stood.
+    /// `(leader_id, qty)` of every lot that was cleared, as it stood.
     pub cleared: Vec<(i64, Decimal)>,
+    /// What the lot now holds: zero, or the unsellable dust remainder.
+    pub kept: Decimal,
     /// The case this closed, when the call resolved one.
     pub case_id: Option<i64>,
 }
@@ -534,7 +536,9 @@ const EXTERNAL_EXIT_TERMINAL: &str =
 /// reads a strict zero, opens `balance_drift` / `computed sell quantity is
 /// not positive`, and the fuse stops every leader. Nothing here touches the
 /// venue; `strict_venue_balance` must be a successful strict position read
-/// taken just before, and anything other than exactly zero is refused, as is
+/// taken just before. Zero clears every lot; a remainder below the minimum
+/// order quantity is kept on the one lot that held it; anything else is
+/// refused, as is
 /// any non-terminal intent or live attempt on the token except `case_intent`.
 async fn clear_external_exit_lots(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -544,7 +548,13 @@ async fn clear_external_exit_lots(
     case_intent: Option<i64>,
     now: &str,
 ) -> Result<Vec<(i64, Decimal)>, PersistentError> {
-    if strict_venue_balance != Decimal::ZERO {
+    // A positive read below the minimum order quantity is the remainder a
+    // hand sale leaves (101.85 sold of 101.851852): it can never be sold, so
+    // the lot keeps exactly that dust and sizing rejects later sells on it
+    // without opening a case. Anything sellable is genuine drift.
+    if strict_venue_balance < Decimal::ZERO
+        || strict_venue_balance >= crate::copytrading::execute::MIN_ORDER_QTY
+    {
         return Err(PersistentError::UnresolvedRecovery);
     }
     let busy: i64 = sqlx::query_scalar(&format!(
@@ -593,10 +603,22 @@ async fn clear_external_exit_lots(
     if cleared.is_empty() {
         return Err(PersistentError::UnresolvedRecovery);
     }
+    // A dust remainder belongs to one lot; with several leaders holding the
+    // token there is no proof of whose it is, so that stays for a human.
+    let kept = strict_venue_balance;
+    if kept > Decimal::ZERO && (cleared.len() != 1 || cleared[0].1 <= kept) {
+        return Err(PersistentError::UnresolvedRecovery);
+    }
+    let kept_text = if kept > Decimal::ZERO {
+        kept.normalize().to_string()
+    } else {
+        "0".to_owned()
+    };
     let update = sqlx::query(
-        "UPDATE position_lots SET qty = '0', updated_at = ? \
+        "UPDATE position_lots SET qty = ?, updated_at = ? \
          WHERE account_id = ? AND token_id = ? AND CAST(qty AS NUMERIC) > 0",
     )
+    .bind(kept_text)
     .bind(now)
     .bind(account_id)
     .bind(token_id)
@@ -619,8 +641,9 @@ fn describe_cleared(cleared: &[(i64, Decimal)]) -> String {
 
 /// Closes `balance_drift` / `computed sell quantity is not positive` when the
 /// lot's tokens left the account outside the engine: the strict venue
-/// position is exactly zero. The SELL intent is rejected (never replayed) and
-/// every tracked lot on the token is zeroed in the same transaction.
+/// position is zero or an unsellable dust remainder. The SELL intent is
+/// rejected (never replayed) and the tracked lots are corrected in the same
+/// transaction.
 pub async fn resolve_external_exit_sell_case(
     pool: &SqlitePool,
     account_id: i64,
@@ -677,7 +700,7 @@ pub async fn resolve_external_exit_sell_case(
         return Err(PersistentError::UnresolvedRecovery);
     }
     let resolution = format!(
-        "strict venue position 0; lots cleared as exited outside the engine ({}); no order attempt existed",
+        "strict venue position {strict_venue_balance}; lots exited outside the engine ({}), kept {strict_venue_balance}; no order attempt existed",
         describe_cleared(&cleared)
     );
     let case_update = sqlx::query(
@@ -696,6 +719,7 @@ pub async fn resolve_external_exit_sell_case(
     tx.commit().await.map_err(db_err)?;
     Ok(ExternalExitLots {
         cleared,
+        kept: strict_venue_balance,
         case_id: Some(*case_id),
     })
 }
@@ -723,6 +747,7 @@ pub async fn clear_external_exit_lot(
     tx.commit().await.map_err(db_err)?;
     Ok(ExternalExitLots {
         cleared,
+        kept: strict_venue_balance,
         case_id: None,
     })
 }

@@ -2,7 +2,7 @@
 //! `clear-external-exit-lot <token-id> [--apply]`: a tracked lot whose tokens
 //! were sold or moved outside this engine. Both read the strict venue
 //! position first (the same V2-aware read SELL sizing uses) and write only
-//! when it is exactly zero; neither signs, submits or replays anything.
+//! when it is zero or an unsellable dust remainder; neither signs, submits or replays anything.
 use polycopy_engine::copytrading::persistent::{
     clear_external_exit_lot, resolve_external_exit_sell_case, ExternalExitLots,
 };
@@ -67,7 +67,7 @@ fn report(result: &ExternalExitLots) -> String {
     result
         .cleared
         .iter()
-        .map(|(leader, qty)| format!("leader {leader}: {qty} -> 0"))
+        .map(|(leader, qty)| format!("leader {leader}: {qty} -> {}", result.kept))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -91,7 +91,7 @@ pub async fn resolve_sell(pool: &SqlitePool, account_id: i64) -> Result<(), Pers
     let lots = tracked_lots(pool, account_id, &token_id).await?;
     if !apply {
         println!(
-            "dry run: intent_id={intent_id} token_id={token_id} strict_venue_position={balance} tracked_lots={lots:?}; only a position of exactly 0 can close. Re-run with --apply to write."
+            "dry run: intent_id={intent_id} token_id={token_id} strict_venue_position={balance} tracked_lots={lots:?}; only a position of 0, or below the 0.01 minimum order quantity with one tracked lot, can close. Re-run with --apply to write."
         );
         return Ok(());
     }
@@ -115,7 +115,7 @@ pub async fn clear_lot(pool: &SqlitePool, account_id: i64) -> Result<(), Persist
     let lots = tracked_lots(pool, account_id, &token_id).await?;
     if !apply {
         println!(
-            "dry run: token_id={token_id} strict_venue_position={balance} tracked_lots={lots:?}; only a position of exactly 0 can clear. Re-run with --apply to write."
+            "dry run: token_id={token_id} strict_venue_position={balance} tracked_lots={lots:?}; only a position of 0, or below the 0.01 minimum order quantity with one tracked lot, can clear. Re-run with --apply to write."
         );
         return Ok(());
     }
