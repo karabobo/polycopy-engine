@@ -338,6 +338,13 @@ pub async fn apply_trading_config(
         config.account.funder_address.as_deref(),
         &config.account.signature_type,
     )?;
+    // `fak_only_v1` is a per-leader choice; the account column keeps its
+    // original two-version contract.
+    if config.account.execution_strategy == Some(super::strategy::ExecutionStrategy::FakOnlyV1) {
+        return Err(ConfigError::InvalidPolicyField(
+            "account execution_strategy (fak_only_v1 is set per leader)",
+        ));
+    }
     // Refused before the transaction opens, so an invalid capacity writes
     // nothing at all -- not the account, not a leader, not a policy.
     validate_max_inflight_orders(config.account.max_inflight_orders).map_err(|_| {

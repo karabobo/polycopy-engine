@@ -145,6 +145,7 @@ pub fn strategy_summary(policy: &LivePolicy) -> String {
     let placement = match execution_strategy(policy) {
         Some(ExecutionStrategy::PostOnlyGtdV1) => "直接挂单(GTD)",
         None if policy.maker_only => "只挂 maker 单(不吃单)",
+        Some(ExecutionStrategy::FakOnlyV1) => "只吃单(FAK),吃不到就放弃",
         Some(ExecutionStrategy::FakFirstV1) | None => "先吃单(FAK),吃不到再挂单",
     };
     format!("{sizing};{placement}")
@@ -178,6 +179,7 @@ pub fn leader_field_rows(policy: &LivePolicy) -> Vec<FieldRow> {
         "执行方式",
         match execution_strategy(policy) {
             Some(ExecutionStrategy::FakFirstV1) => "FAK 优先，未成交再挂 GTD",
+            Some(ExecutionStrategy::FakOnlyV1) => "只用 FAK，买入未成交即放弃",
             Some(ExecutionStrategy::PostOnlyGtdV1) => "直接挂单 GTD",
             None => "沿用账户设置",
         },

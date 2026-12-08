@@ -166,6 +166,12 @@ The optional account `execution_strategy` is captured in each new intent:
   strictly outside the opposite quote and within the policy band.
 - `fak_first_v1`: retains FAK first, with the existing eligible BUY no-match to
   post-only GTD fallback. It does not create a new SELL fallback.
+- `fak_only_v1` (per leader only; migration 0050): a BUY sends one FAK. An
+  explicit no-match rejects the intent and releases its reservation in one
+  transaction; no GTD is prepared, signed or submitted. The zero-fill FAK is
+  already a definitive venue rejection, so no submission is uncertain. SELL
+  follows `fak_first_v1`. Config apply refuses it on the account, whose column
+  keeps its two-version CHECK.
 
 For eligible FAK-first BUY fallbacks, the maker price is the original persisted
 FAK limit capped by `best_ask - market_tick`, then rounded down to the market
