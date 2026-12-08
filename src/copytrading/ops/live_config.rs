@@ -692,6 +692,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fak_only_is_a_leader_strategy_and_refused_on_the_account() {
+        let db = TestDb::new().await;
+        apply_trading_config(&db.pool, &config(), SIGNER, &options())
+            .await
+            .unwrap();
+        let exported =
+            export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new())
+                .unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        json["leaders"][1]["policy"]["execution_strategy"] = serde_json::json!("fak_only_v1");
+        let input: TradingConfig = serde_json::from_value(json.clone()).unwrap();
+        apply_trading_config(&db.pool, &input, SIGNER, &options())
+            .await
+            .unwrap();
+        let stored: String = sqlx::query_scalar(
+            "SELECT execution_strategy FROM leader_policy WHERE execution_strategy IS NOT NULL",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, "fak_only_v1");
+        let reexported =
+            export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new())
+                .unwrap();
+        assert!(crate::copytrading::ops::edit::parse_unified(&reexported).is_ok());
+
+        json["account"]["execution_strategy"] = serde_json::json!("fak_only_v1");
+        let input: TradingConfig = serde_json::from_value(json).unwrap();
+        assert!(matches!(
+            apply_trading_config(&db.pool, &input, SIGNER, &options()).await,
+            Err(crate::copytrading::setup::ConfigError::InvalidPolicyField(
+                _
+            ))
+        ));
+        let account: Option<String> = sqlx::query_scalar("SELECT execution_strategy FROM accounts")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(account, None, "a refused config writes nothing");
+    }
+
+    #[tokio::test]
     async fn leader_execution_strategy_survives_export_and_clear() {
         let db = TestDb::new().await;
         apply_trading_config(&db.pool, &config(), SIGNER, &options())

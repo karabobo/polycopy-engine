@@ -1,4 +1,4 @@
-//! Versioned order policies; both use the same account funding authority.
+//! Versioned order policies; all use the same account funding authority.
 use crate::venue::execution_contract::Side;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -9,16 +9,21 @@ pub enum ExecutionStrategy {
     PostOnlyGtdV1,
     #[serde(rename = "fak_first_v1")]
     FakFirstV1,
+    /// A BUY is a single FAK: an explicit no-match rejects the intent instead
+    /// of resting a post-only GTD. SELL keeps the `fak_first_v1` exit path.
+    #[serde(rename = "fak_only_v1")]
+    FakOnlyV1,
 }
 impl ExecutionStrategy {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PostOnlyGtdV1 => "post_only_gtd_v1",
             Self::FakFirstV1 => "fak_first_v1",
+            Self::FakOnlyV1 => "fak_only_v1",
         }
     }
     pub fn parse(value: &str) -> Result<Self, String> {
-        [Self::PostOnlyGtdV1, Self::FakFirstV1]
+        [Self::PostOnlyGtdV1, Self::FakFirstV1, Self::FakOnlyV1]
             .into_iter()
             .find(|strategy| strategy.as_str() == value)
             .ok_or_else(|| "unknown execution strategy version".into())
@@ -89,6 +94,7 @@ mod tests {
         for (strategy, name) in [
             (ExecutionStrategy::PostOnlyGtdV1, "post_only_gtd_v1"),
             (ExecutionStrategy::FakFirstV1, "fak_first_v1"),
+            (ExecutionStrategy::FakOnlyV1, "fak_only_v1"),
         ] {
             let wire = serde_json::json!(name);
             assert_eq!(serde_json::to_value(strategy).unwrap(), wire);
@@ -106,6 +112,7 @@ mod tests {
         for side in [Side::Buy, Side::Sell] {
             assert!(post_only(Some("post_only_gtd_v1"), false, side).unwrap());
             assert!(!post_only(Some("fak_first_v1"), true, side).unwrap());
+            assert!(!post_only(Some("fak_only_v1"), true, side).unwrap());
         }
         assert!(post_only(None, true, Side::Buy).unwrap());
         assert!(!post_only(None, true, Side::Sell).unwrap());

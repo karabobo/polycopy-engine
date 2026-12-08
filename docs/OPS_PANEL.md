@@ -128,6 +128,7 @@ JSON 格式、金额单位、上限及快照规则见 `@docs/LEADER_NOTIONAL_TIE
 
 - `fak_first_v1`：FAK优先，BUY明确无成交后沿用GTD后备流程；期限由该Leader的 `gtd_duration_seconds` 决定。
 - `post_only_gtd_v1`：直接使用post-only GTD。
+- `fak_only_v1`：BUY 只发一次 FAK，明确无成交即拒绝该意图并释放预留，不挂 GTD；SELL 与 `fak_first_v1` 相同。只能按 Leader 设置，账户级设置会被配置校验拒绝（迁移 0050）。
 - 缺省或 `null`：沿用账户的 `execution_strategy`；账户也未指定时沿用原 `maker_only` 行为。
 
 明确设置的执行方式优先于 `maker_only`，BUY和SELL都按选定方式执行。FAK优先的SELL仍使用原FAK退出流程，没有新增SELL后备单。新配置只作用于之后规划的信号；已有意图及签名订单使用原策略快照。面板可显示、编辑、预览及导出该设置，清空后恢复继承账户方式。
