@@ -76,7 +76,7 @@ SDK clob/ws 库测试 132 项通过；引擎另用本机模拟 socket 验证鉴�
 上游变化（0.8.0–0.9.1）与对引擎的影响：
 
 - **Exchange V3 持仓订单（0.8.0）：** `ContractConfig.exchange_v3`（Polygon 为 `0xe3333700cA9d93003F00f0F71f8515005F6c00Aa`，neg-risk 与否相同）；`OrderBuilder::position_id` 生成 `OrderPayload::V3`，结构与 V2 相同，按域名 `Polymarket CTF Exchange`、域版本 `"3"`、验证合约 `exchange_v3` 签名，签名时不查 neg-risk。请求和订单里的字段名仍是 `tokenId`/`token_id`。
-- **份额按手数向下取整（0.9.0）：** `Amount::shares` 和限价单 `size` 小数超过 2 位时改为向零取整，0.7.0 是报错。引擎在 `construction_amount` 和 GTD 准备中保留原来的拒绝（`SubLotShareQuantity`），保证签名份额与持久化的决策一致；正常定量已按 2 位向下取整，所以生产路径不受影响。
+- **份额按手数向下取整（0.9.0）：** `Amount::shares` 和限价单 `size` 小数超过 2 位时改为向零取整，0.7.0 是报错。引擎在 `construction_amount` 和 GTD 准备中保留原来的拒绝（`SubLotShareQuantity`），保证签名份额与持久化的决策一致。该检查只对签份数的订单（SELL、固定份数 BUY）生效：按 USDC 预算下单的 BUY（`Amount::usdc`）只签预算，份数是按步长加两位小数的估算值，订单并不携带。最初的实现对所有订单检查，误拒了份数估算不是两位小数的预算 BUY，见 PLAN EXEC-36。
 - 其余为文档、Amoy 测试网地址和测试补充；依赖和锁文件版本不变。
 
 引擎侧：`order_hash` 支持 V3 载荷（`ExchangeAddresses.v3`，缺失时报 `MissingV3ExchangeAddress`）。`prepare` 在构建订单前按 `/clob-markets` 的 `v` 决定资产类型（`MarketProtocol`），V2 市场只有在 `V2MarketPolicy::SignPositionOrders` 时才用 `position_id` 构建 V3 订单；生产 `venue_factory` 固定为 `Refuse`，行为与 EXEC-30 相同。版本检查从签名前移到构建前，请求总数不变（仍命中预热缓存）。GTD 签名身份核验与资金证据只接受 V2 载荷，V3 订单在那里失败关闭。

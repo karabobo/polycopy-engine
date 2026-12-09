@@ -56,9 +56,14 @@ const LOT_SIZE_DECIMALS: u32 = 2;
 /// It contains no SDK client, signer, or network state.
 pub fn construction_amount(decision: &SizedDecision) -> Result<ClobOrderAmount, PrepareError> {
     // SDK 0.9.0+ silently rounds share sizes down to the 2-decimal lot size
-    // where 0.7.0 refused them. Keep refusing here, so the signed order can
-    // never carry fewer shares than the persisted decision.
-    if decision.qty.normalize().scale() > LOT_SIZE_DECIMALS {
+    // where 0.7.0 refused them. Keep refusing here for every order that signs
+    // a share amount (a SELL or an exact-share BUY), so it can never carry
+    // fewer shares than the persisted decision. A USDC-budget BUY signs only
+    // its cent budget; its share quantity is an estimate the order never
+    // carries (EXEC-36).
+    let signs_shares =
+        decision.side == crate::copytrading::execute::Side::Sell || decision.buy_shares_exact;
+    if signs_shares && decision.qty.normalize().scale() > LOT_SIZE_DECIMALS {
         return Err(PrepareError::SubLotShareQuantity(decision.qty));
     }
     if decision.side == crate::copytrading::execute::Side::Buy && decision.buy_shares_exact {
@@ -641,21 +646,43 @@ mod tests {
 
     /// SDK 0.9.0 rounds sub-lot share sizes down instead of refusing them;
     /// the engine keeps refusing so signed shares always equal the decision.
+    /// This applies to every order that signs a share amount: a SELL and an
+    /// exact-share BUY.
     #[test]
     fn sub_lot_share_quantities_are_refused_not_rounded() {
-        for side in [
-            crate::copytrading::execute::Side::Buy,
-            crate::copytrading::execute::Side::Sell,
-        ] {
-            let mut sized = decision(side);
+        let mut sell = decision(crate::copytrading::execute::Side::Sell);
+        let mut exact_buy = decision(crate::copytrading::execute::Side::Buy);
+        exact_buy.buy_shares_exact = true;
+        exact_buy.limit_price = Decimal::from_str("0.5").unwrap();
+        for sized in [&mut sell, &mut exact_buy] {
             sized.qty = Decimal::from_str("10.005").unwrap();
+            sized.buy_budget = sized
+                .buy_budget
+                .map(|_| Decimal::from_str("5.0025").unwrap());
             assert!(matches!(
-                construction_amount(&sized),
+                construction_amount(sized),
                 Err(PrepareError::SubLotShareQuantity(_))
             ));
-            sized.qty = Decimal::from_str("10.0500").unwrap();
-            assert!(construction_amount(&sized).is_ok());
+            sized.qty = Decimal::from_str("10.0600").unwrap();
+            sized.buy_budget = sized.buy_budget.map(|_| Decimal::from_str("5.03").unwrap());
+            assert!(construction_amount(sized).is_ok());
         }
+    }
+
+    /// EXEC-36: a USDC-budget BUY (a fixed-USDC tier or a ratio FAK) signs
+    /// only its cent budget. Its share quantity is an estimate the order never
+    /// carries, so a sub-lot estimate (5 USDC at 0.21 = 23.8095) is not a
+    /// reason to refuse it.
+    #[test]
+    fn usdc_budget_buy_signs_its_budget_whatever_the_share_estimate() {
+        let mut sized = decision(crate::copytrading::execute::Side::Buy);
+        sized.limit_price = Decimal::from_str("0.21").unwrap();
+        sized.qty = Decimal::from_str("23.8095").unwrap();
+        sized.buy_budget = Some(Decimal::from(5));
+        assert_eq!(
+            construction_amount(&sized).unwrap(),
+            ClobOrderAmount::BuyMakerUsdc(Decimal::from(5))
+        );
     }
 
     fn exchanges_with_v2() -> ExchangeAddresses {
