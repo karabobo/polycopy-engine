@@ -36,6 +36,11 @@ pub(super) fn verify_order_trades(
     {
         return GtdSettlement::Unverified;
     }
+    // `associate_trades` is deprecated and may be absent or empty even when
+    // the order filled (NEX, EXEC-37). Members are found by this order's ID in
+    // `maker_orders`, and their total must equal the venue's `size_matched`.
+    // A non-empty association is still cross-checked: every listed trade
+    // must be found among the members.
     let expected: HashSet<&str> = order.associate_trades.iter().map(String::as_str).collect();
     if expected.len() != order.associate_trades.len() || expected.contains("") {
         return GtdSettlement::Unverified;
@@ -44,7 +49,6 @@ pub(super) fn verify_order_trades(
     let mut members = HashMap::new();
     let mut total = Decimal::ZERO;
     let mut pending = false;
-    let mut failed = false;
     for trade in trades {
         let fills: Vec<_> = trade
             .maker_orders
@@ -74,22 +78,17 @@ pub(super) fn verify_order_trades(
         total += fill.matched_amount;
         match trade.status {
             AccountTradeStatus::Confirmed => {}
+            // On NEX only CONFIRMED is final: a FAILED trade can still be
+            // followed by CONFIRMED (EXEC-37). It is neither a fill nor a
+            // failure yet; the order's settlement stays pending.
             AccountTradeStatus::Matched
             | AccountTradeStatus::Mined
-            | AccountTradeStatus::Retrying => pending = true,
-            AccountTradeStatus::Failed => failed = true,
+            | AccountTradeStatus::Retrying
+            | AccountTradeStatus::Failed => pending = true,
             AccountTradeStatus::Unknown => return GtdSettlement::Unverified,
         }
     }
-    // A failed exact-order member is evidence of a discrepancy even if the
-    // venue has already removed it from the order's association/quantity.
-    if failed {
-        return GtdSettlement::Failed;
-    }
-    if expected.len() != members.len()
-        || !expected.iter().all(|id| members.contains_key(id))
-        || total != order.size_matched
-    {
+    if !expected.iter().all(|id| members.contains_key(id)) || total != order.size_matched {
         return GtdSettlement::Unverified;
     }
     if pending {
@@ -156,24 +155,13 @@ mod tests {
         );
     }
     #[test]
-    fn failed_member_is_not_a_smaller_final_receipt() {
-        assert_eq!(
-            verify_order_trades(
-                &order(),
-                &[
-                    trade("a", 3, AccountTradeStatus::Confirmed),
-                    trade("b", 2, AccountTradeStatus::Failed)
-                ]
-            ),
-            GtdSettlement::Failed
-        );
-    }
-    #[test]
-    fn matched_mined_and_retrying_are_pending_not_confirmed() {
+    fn matched_mined_retrying_and_failed_are_pending_not_confirmed() {
+        // A FAILED member is not final on NEX and never a smaller receipt.
         for status in [
             AccountTradeStatus::Matched,
             AccountTradeStatus::Mined,
             AccountTradeStatus::Retrying,
+            AccountTradeStatus::Failed,
         ] {
             assert_eq!(
                 verify_order_trades(
@@ -218,11 +206,41 @@ mod tests {
                 GtdSettlement::Unverified
             );
         }
-        let mut missing_association = order();
-        missing_association.associate_trades.clear();
+        // A listed association that is not among the members fails closed.
+        let mut extra_association = order();
+        extra_association.associate_trades.push("c".into());
         assert_eq!(
-            verify_order_trades(&missing_association, &[a, b]),
+            verify_order_trades(&extra_association, &[a, b]),
             GtdSettlement::Unverified
+        );
+    }
+
+    /// EXEC-37: NEX may omit `associate_trades`. Members found by order ID
+    /// that add up to `size_matched` confirm the fill; a missing member still
+    /// fails closed on the total.
+    #[test]
+    fn empty_association_confirms_by_order_id_and_size_matched() {
+        let mut order = order();
+        order.associate_trades.clear();
+        let a = trade("a", 3, AccountTradeStatus::Confirmed);
+        let b = trade("b", 2, AccountTradeStatus::Confirmed);
+        assert_eq!(
+            verify_order_trades(&order, &[a.clone(), b.clone()]),
+            GtdSettlement::ConfirmedMembers(vec![("a".into(), 3.into()), ("b".into(), 2.into())])
+        );
+        assert_eq!(
+            verify_order_trades(&order, std::slice::from_ref(&a)),
+            GtdSettlement::Unverified
+        );
+        assert_eq!(
+            verify_order_trades(&order, &[a, trade("b", 2, AccountTradeStatus::Failed)]),
+            GtdSettlement::Pending
+        );
+        let mut unfilled = order.clone();
+        unfilled.size_matched = Decimal::ZERO;
+        assert_eq!(
+            verify_order_trades(&unfilled, &[]),
+            GtdSettlement::Confirmed
         );
     }
 

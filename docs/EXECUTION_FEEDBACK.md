@@ -51,10 +51,11 @@ FROM user_order_cancellations WHERE attempt_id = ? ORDER BY id;
 | PLACEMENT / UPDATE / CANCELLATION | 记录执行事实并触发补查；取消且缺少数量不能当作零成交 |
 | MATCHED_NOT_BROADCASTED / MATCHED / MINED / RETRYING | 按成交成员保留待结事实，不增加确认持仓 |
 | CONFIRMED | 校验身份、价格、数量和成员一致性后直接增量入账；整单终态另行确认 |
-| FAILED | 该成员失败；不等于整个订单无成交，不覆盖其他已确认成员 |
-| 同成员身份变化、CONFIRMED 与 FAILED 冲突 | 保留冲突并进入核对；不以最后到达的消息覆盖历史 |
+| FAILED | 未定：NEX 上 FAILED 之后仍可能变为 CONFIRMED，不计入确认持仓，也不作为失败或冲突证据；只见 FAILED 的成员触发重新查单，长期未确认由等待期限转入对账（EXEC-37） |
+| 同成员先后出现 CONFIRMED 与 FAILED（任意顺序） | CONFIRMED 为最终状态，按确认入账，不算冲突（EXEC-37） |
+| 同成员身份变化 | 保留冲突并进入核对；不以最后到达的消息覆盖历史 |
 
-身份已核验的 WS MATCHED、MINED、CONFIRMED 成员可把执行状态推进为 matched，并在事务提交后唤醒后继派发。确认成员直接更新持仓，整单结束和剩余预留释放继续核验终态；FAILED 或冲突成员保留同 token 执行阻断。较晚到达的 HTTP DELAYED/accepted 不撤销已有匹配事实。WS 另触发后台严格查询；可确认回执沿用现有 FAK/GTD 原子结算入口。已结案订单的迟到 WS 事实或 REST 新增成交若超过账本数量，建立对账事项，不盲目重开旧结算。消息含义参考[官方实时回报协议](https://docs.polymarket.com/trading/realtime-order-updates)。
+身份已核验的 WS MATCHED、MINED、CONFIRMED 成员可把执行状态推进为 matched，并在事务提交后唤醒后继派发。确认成员直接更新持仓，整单结束和剩余预留释放继续核验终态；只见 FAILED 的成员或冲突成员保留同 token 执行阻断。较晚到达的 HTTP DELAYED/accepted 不撤销已有匹配事实。WS 另触发后台严格查询；可确认回执沿用现有 FAK/GTD 原子结算入口。已结案订单的迟到 WS 事实或 REST 新增成交若超过账本数量，建立对账事项，不盲目重开旧结算。消息含义参考[官方实时回报协议](https://docs.polymarket.com/trading/realtime-order-updates)。
 
 ### 确认回报直接入账
 

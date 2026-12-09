@@ -355,7 +355,8 @@ async fn gtd_settlement_authenticated_poll_consumes_all_unfiltered_pages_and_kee
                 ("b".into(), 2.into()),
             ])),
         ),
-        ("FAILED", Some(GtdSettlement::Failed)),
+        // EXEC-37: FAILED is not final on NEX; the settlement stays pending.
+        ("FAILED", Some(GtdSettlement::Pending)),
         ("MATCHED", Some(GtdSettlement::Pending)),
         ("MINED", Some(GtdSettlement::Pending)),
         ("RETRYING", Some(GtdSettlement::Pending)),

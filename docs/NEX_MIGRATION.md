@@ -29,19 +29,19 @@ Polymarket 计划于 2026-12-14 把 CLOB 撮合引擎换成 NEX。本文只整�
   - `src/venue/delayed_fak.rs` 的 `settled_receipt`：`size_matched > 0` 而字段为空时一直返回“未定”，延迟 FAK 无法结算。
   - `src/venue/funding_evidence/cutover.rs`：共享资金切换的证据要求非空关联。生产未启用共享资金，暂不改，启用前另行处理。
   - `src/venue/intl_clob_exec.rs`：只用于诊断输出，不影响记账。
-- **处理：** 成交成员只按订单编号匹配（`taker_order_id` 或 `maker_orders[].order_id`）。数量以匹配到的成交合计等于订单的 `size_matched` 为准。`associate_trades` 非空时仍作额外核对：它列出的成交必须都能匹配到；为空时不作要求。
+- **处理（已实现）：** 成交成员只按订单编号匹配（`taker_order_id` 或 `maker_orders[].order_id`）。数量以匹配到的成交合计等于订单的 `size_matched` 为准，成交查询窗口漏掉的成交会使合计不等，仍判为无法核实。`associate_trades` 非空时仍作额外核对：它列出的成交必须都能匹配到；为空时不作要求。
 
 ### R2：`FAILED` 不再是最终状态（必须改）
 
 - **规则：** NEX 的成交从 `MATCHED` 直接变为 `CONFIRMED` 或 `FAILED`。只有 `CONFIRMED` 是最终状态：`FAILED` 之后仍可能变为 `CONFIRMED`，`CONFIRMED` 也可能带新的 `transaction_hash` 再次出现（[NEX trading reference](https://docs.polymarket.com/nex/trading-reference)）。
 - **受影响代码：** `src/venue/gtd_settlement.rs`（`Failed` 直接判失败）、`src/copytrading/user_feedback.rs`（先失败后确认记为冲突）、`src/copytrading/feedback/evidence.rs`（GTD 成员出现失败即不成立）、`src/copytrading/venue_cash_cache/worker.rs`、`src/copytrading/orchestrate/gtd_poll.rs`、`src/venue/user_stream.rs` 的状态映射。
-- **处理：** `FAILED` 视为“未定”，与 `MATCHED` 相同，不再作为失败或冲突的证据。只有 `CONFIRMED` 计入已确认成交；先确认、后失败仍视为冲突。长期停在 `FAILED` 的成交由已有的等待期限兜底，期满转入对账，不会自动记账或释放资金。
+- **处理（已实现）：** `FAILED` 视为“未定”，与 `MATCHED` 相同，不再作为失败或冲突的证据。只有 `CONFIRMED` 计入已确认成交；同一成交先后见到 `CONFIRMED` 和 `FAILED`，不论顺序都按确认处理（事件可能乱序，见 R4）。只见 `FAILED` 的成交不入账，并触发重新查单；长期停在 `FAILED` 由已有的等待期限兜底，期满转入对账，不会自动记账或释放资金。另外修改了 `src/copytrading/user_feedback/confirmed.rs`、`src/copytrading/feedback/confirmed_members.rs` 中“确认且失败即冲突”的判断。
 
 ### R3：同一成交编号可能包含多笔成交（需核实并兼容）
 
 - **规则：** `POST /order` 回复的 `tradeIDs` 按结算组给出，每组一个编号，不是每笔成交一个。与多个 maker 的成交可以共用一个编号，各 maker 的成交分别列在 `maker_orders` 中（[NEX trading reference](https://docs.polymarket.com/nex/trading-reference)）。
 - **受影响代码：** `verify_order_trades` 要求一个成交编号里我方订单恰好出现一次。
-- **处理：** 同一成交编号内属于我方订单的 `maker_orders` 条目合计计入，不再要求恰好一条。
+- **处理：** 暂不改，保持保守。官方没有给出这种情况下的实际数据结构，按猜测合并有记错数量的风险；现在遇到时判为“无法核实”，进入等待与对账，不会自动记账或释放资金。切换后第一次遇到时按实际数据决定是否支持。
 
 ### R4：事件可能乱序（核实现有处理）
 
@@ -56,7 +56,7 @@ Polymarket 计划于 2026-12-14 把 CLOB 撮合引擎换成 NEX。本文只整�
 ### R6：成交状态的写法（需核实）
 
 - **规则：** 成交查询文档列出的状态带前缀，如 `TRADE_STATUS_CONFIRMED`；用户频道文档用 `CONFIRMED`。成交状态里仍列有 `MINED`、`RETRYING`，但 NEX 交易参考页说没有 `MINED`（[Get trades](https://docs.polymarket.com/api-reference/trade/get-trades.md)，[User channel](https://docs.polymarket.com/api-reference/wss/user.md)，[NEX trading reference](https://docs.polymarket.com/nex/trading-reference)）。
-- **处理：** 生产目前收到的是不带前缀的写法。为防切换后改变，引擎在 SDK 边界把 `TRADE_STATUS_` 前缀的值映射到同名状态，未知值仍为 `Unknown`。`MINED` 不再出现不影响逻辑。
+- **处理（已实现）：** 生产目前收到的是不带前缀的写法。为防切换后改变，`src/venue/intl_clob.rs` 把 `TRADE_STATUS_` 前缀的值映射到同名状态，未知值仍为 `Unknown`。`MINED` 不再出现不影响逻辑。
 
 ### R7：查询接口变化（不受影响）
 

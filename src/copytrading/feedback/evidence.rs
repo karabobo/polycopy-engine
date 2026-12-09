@@ -107,7 +107,7 @@ async fn verify_settlement(
     }
     let mut members: BTreeMap<String, (String, Decimal, bool, bool)> = BTreeMap::new();
     let mut order_matched = Decimal::ZERO;
-    for (payload, gtd, _, _) in rows {
+    for (payload, _gtd, _, _) in rows {
         let Some(payload) = payload else {
             continue;
         };
@@ -146,14 +146,13 @@ async fn verify_settlement(
                 members
                     .entry(trade_id)
                     .or_insert((identity.clone(), quantity, false, false));
-            if entry.0 != identity || (gtd && state == TradeState::Failed) {
+            // A FAILED member is not final on NEX: it may still confirm, and
+            // CONFIRMED wins over FAILED whatever the arrival order (EXEC-37).
+            if entry.0 != identity {
                 return Ok(false);
             }
             entry.2 |= state == TradeState::Confirmed;
             entry.3 |= state == TradeState::Failed;
-            if entry.2 && entry.3 {
-                return Ok(false);
-            }
         }
     }
     let mut required = Decimal::ZERO;
