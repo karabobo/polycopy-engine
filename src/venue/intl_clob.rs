@@ -358,7 +358,8 @@ impl From<TradeResponse> for AccountTrade {
             TradeStatusType::Confirmed => AccountTradeStatus::Confirmed,
             TradeStatusType::Retrying => AccountTradeStatus::Retrying,
             TradeStatusType::Failed => AccountTradeStatus::Failed,
-            TradeStatusType::Unknown(_) | _ => AccountTradeStatus::Unknown,
+            TradeStatusType::Unknown(raw) => prefixed_trade_status(&raw),
+            _ => AccountTradeStatus::Unknown,
         };
         let maker_orders = trade
             .maker_orders
@@ -388,6 +389,22 @@ impl From<TradeResponse> for AccountTrade {
             status,
             maker_orders,
         }
+    }
+}
+
+/// The trade-history reference lists statuses with a `TRADE_STATUS_` prefix
+/// (`TRADE_STATUS_CONFIRMED`), while production currently returns the bare
+/// names the SDK parses. Accept the prefixed form so a NEX-era change of
+/// spelling is not read as an unknown status (EXEC-37). Anything else stays
+/// unknown and is never evidence of a fill.
+fn prefixed_trade_status(raw: &str) -> AccountTradeStatus {
+    match raw.strip_prefix("TRADE_STATUS_") {
+        Some("MATCHED") => AccountTradeStatus::Matched,
+        Some("MINED") => AccountTradeStatus::Mined,
+        Some("CONFIRMED") => AccountTradeStatus::Confirmed,
+        Some("RETRYING") => AccountTradeStatus::Retrying,
+        Some("FAILED") => AccountTradeStatus::Failed,
+        _ => AccountTradeStatus::Unknown,
     }
 }
 
@@ -753,6 +770,21 @@ impl Error for StrictCollateralError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prefixed_trade_statuses_map_and_others_stay_unknown() {
+        for (raw, status) in [
+            ("TRADE_STATUS_MATCHED", AccountTradeStatus::Matched),
+            ("TRADE_STATUS_MINED", AccountTradeStatus::Mined),
+            ("TRADE_STATUS_CONFIRMED", AccountTradeStatus::Confirmed),
+            ("TRADE_STATUS_RETRYING", AccountTradeStatus::Retrying),
+            ("TRADE_STATUS_FAILED", AccountTradeStatus::Failed),
+            ("TRADE_STATUS_SETTLED", AccountTradeStatus::Unknown),
+            ("SETTLED", AccountTradeStatus::Unknown),
+        ] {
+            assert_eq!(super::prefixed_trade_status(raw), status, "{raw}");
+        }
+    }
+
     use std::{
         io::{Read as _, Write as _},
         net::TcpListener,

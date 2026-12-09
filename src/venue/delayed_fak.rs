@@ -56,9 +56,9 @@ pub(super) fn settled_receipt(
             .matched_receipt(Decimal::ZERO, Decimal::ZERO)
             .map(Some);
     }
-    if expected.is_empty() {
-        return Ok(None);
-    }
+    // `associate_trades` is deprecated and may be empty even when the order
+    // filled (NEX, EXEC-37). Members are this order's taker trades; their
+    // total must equal `size_matched`, and any listed trade must be among them.
     let limit = Decimal::from_str(&envelope.price).map_err(|_| "invalid delayed FAK limit")?;
     let side = match envelope.side.as_str() {
         "BUY" => AccountTradeSide::Buy,
@@ -99,7 +99,9 @@ pub(super) fn settled_receipt(
         principal += (trade.size * trade.price)
             .round_dp_with_strategy(6, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
     }
-    if seen.keys().copied().collect::<HashSet<_>>() != expected || qty != order.size_matched {
+    if !expected.is_subset(&seen.keys().copied().collect::<HashSet<_>>())
+        || qty != order.size_matched
+    {
         return Ok(None);
     }
     envelope.matched_receipt(qty, principal).map(Some)
@@ -443,6 +445,21 @@ mod tests {
         }
         t[0].status = AccountTradeStatus::Confirmed;
         o.status = polymarket_client_sdk_v2::clob::types::OrderStatusType::Live;
+        assert!(settled_receipt(&e, &o, &t).unwrap().is_none());
+    }
+    /// EXEC-37: NEX may omit `associate_trades`. The order's own confirmed
+    /// taker trades that add up to `size_matched` settle it; a missing trade
+    /// or an unconfirmed one keeps it pending.
+    #[test]
+    fn delayed_fak_settles_without_association_by_taker_order_id() {
+        let (e, mut o, mut t) = fixture();
+        o.associate_trades.clear();
+        assert_eq!(
+            settled_receipt(&e, &o, &t).unwrap().unwrap().filled_qty(),
+            Decimal::from(2)
+        );
+        assert!(settled_receipt(&e, &o, &t[..1]).unwrap().is_none());
+        t[1].status = AccountTradeStatus::Failed;
         assert!(settled_receipt(&e, &o, &t).unwrap().is_none());
     }
     #[test]
