@@ -83,7 +83,7 @@ pub(crate) async fn fetch<E: CopyExecution>(
     let observation = match submitted {
         Some(started) if started <= now => tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            execution.recover_delayed_fak(&attempt.envelope, started, now, zero_from),
+            recover_delayed_fak_with_retry(execution, &attempt.envelope, started, now, zero_from),
         )
         .await
         .unwrap_or_else(|_| Err("delayed FAK query timed out".into())),
@@ -94,6 +94,34 @@ pub(crate) async fn fetch<E: CopyExecution>(
         attempt_id: attempt.id,
         observation,
     }))
+}
+
+/// Read-only strict delayed-FAK recovery with the bounded retry budget. It
+/// never submits or writes; the last error is returned once the budget is
+/// exhausted.
+async fn recover_delayed_fak_with_retry<E: CopyExecution>(
+    execution: &E,
+    envelope: &PreparedOrderEnvelope,
+    submitted: DateTime<Utc>,
+    now: DateTime<Utc>,
+    zero_from: Option<DateTime<Utc>>,
+) -> Result<Option<OrderReceipt>, String> {
+    let mut attempts = 0usize;
+    loop {
+        match execution
+            .recover_delayed_fak(envelope, submitted, now, zero_from)
+            .await
+        {
+            Ok(value) => return Ok(value),
+            Err(error) => match crate::copytrading::query_retry::retry_delay(attempts) {
+                Some(delay) => {
+                    attempts += 1;
+                    tokio::time::sleep(delay).await;
+                }
+                None => return Err(error),
+            },
+        }
+    }
 }
 
 pub(crate) async fn apply(

@@ -1730,3 +1730,310 @@ async fn maker_only_leader_proportional_sell_uses_fak_for_new_and_resumed_decisi
         assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
     }
 }
+
+// ---- A2: bounded retry budget for read-only strict queries ----
+
+use std::sync::atomic::AtomicUsize;
+
+/// Delegates to a `FakeVenue` while failing the first N read-only lookups
+/// with a transient error, pinning the bounded retry budget before escalation.
+struct FlakyVenue {
+    inner: FakeVenue,
+    order_lookup_failures: AtomicUsize,
+    order_lookup_calls: AtomicUsize,
+    receipt_query_failures: AtomicUsize,
+    receipt_query_calls: AtomicUsize,
+}
+
+impl FlakyVenue {
+    fn failing_order_lookups(inner: FakeVenue, failures: usize) -> Self {
+        Self {
+            inner,
+            order_lookup_failures: AtomicUsize::new(failures),
+            order_lookup_calls: AtomicUsize::new(0),
+            receipt_query_failures: AtomicUsize::new(0),
+            receipt_query_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn failing_receipt_queries(inner: FakeVenue, failures: usize) -> Self {
+        Self {
+            inner,
+            order_lookup_failures: AtomicUsize::new(0),
+            order_lookup_calls: AtomicUsize::new(0),
+            receipt_query_failures: AtomicUsize::new(failures),
+            receipt_query_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn take_failure(counter: &AtomicUsize) -> bool {
+        counter
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok()
+    }
+}
+
+#[allow(clippy::manual_async_fn)]
+impl CopyExecution for FlakyVenue {
+    fn position_for_token_strict(
+        &self,
+        token_id: &str,
+    ) -> impl std::future::Future<Output = Result<Decimal, String>> + Send {
+        let token_id = token_id.to_owned();
+        async move { self.inner.position_for_token_strict(&token_id).await }
+    }
+
+    fn order_for_receipt(
+        &self,
+        order_id: &OrderId,
+    ) -> impl std::future::Future<Output = Result<VenueOrderState, String>> + Send {
+        let order_id = order_id.clone();
+        async move {
+            self.order_lookup_calls.fetch_add(1, Ordering::SeqCst);
+            if Self::take_failure(&self.order_lookup_failures) {
+                return Err("transient venue 503".to_owned());
+            }
+            self.inner.order_for_receipt(&order_id).await
+        }
+    }
+
+    fn query_prepared_envelope(
+        &self,
+        envelope: &PreparedOrderEnvelope,
+    ) -> impl std::future::Future<Output = Result<Option<OrderReceipt>, String>> + Send {
+        let envelope = envelope.clone();
+        async move {
+            self.receipt_query_calls.fetch_add(1, Ordering::SeqCst);
+            if Self::take_failure(&self.receipt_query_failures) {
+                return Err("transient query timeout".to_owned());
+            }
+            self.inner.query_prepared_envelope(&envelope).await
+        }
+    }
+
+    fn query_delayed_fak(
+        &self,
+        envelope: &PreparedOrderEnvelope,
+    ) -> impl std::future::Future<Output = Result<Option<OrderReceipt>, String>> + Send {
+        self.query_prepared_envelope(envelope)
+    }
+
+    fn submit_exact_envelope(
+        &self,
+        envelope: &PreparedOrderEnvelope,
+    ) -> impl std::future::Future<Output = Result<OrderReceipt, SubmitError>> + Send {
+        let envelope = envelope.clone();
+        async move { self.inner.submit_exact_envelope(&envelope).await }
+    }
+}
+
+/// Fails the first N strict trade-history queries with a transient SDK query
+/// error, then returns the recovered trade.
+struct FlakyHistory {
+    failures: AtomicUsize,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl StrictTradeHistoryReader for FlakyHistory {
+    async fn trades_for_token_between(
+        &self,
+        token_id: &OutcomeTokenId,
+        after: DateTime<Utc>,
+        before: DateTime<Utc>,
+    ) -> Result<Vec<AccountTrade>, StrictTradeHistoryError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if FlakyVenue::take_failure(&self.failures) {
+            return Err(StrictTradeHistoryError::Query {
+                token_id: token_id.clone(),
+                source: polymarket_client_sdk_v2::error::Error::validation("transient 503"),
+            });
+        }
+        RecoveredHistory
+            .trades_for_token_between(token_id, after, before)
+            .await
+    }
+}
+
+async fn seed_uncertain_fak_buy(db: &TestDb) -> i64 {
+    seed_account_and_schedule(db).await;
+    seed_leader(db, 1).await;
+    let intent_id = seed_pending_buy(db).await;
+    let transport_venue = FakeVenue::transport_error();
+    assert_eq!(
+        execute_one_intent(
+            db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &transport_venue,
+            &transport_venue,
+            &EmptyHistory,
+            intent_id,
+            Utc::now(),
+        )
+        .await
+        .expect("transport pass"),
+        OrchestrateOutcome::Uncertain
+    );
+    intent_id
+}
+
+#[tokio::test]
+async fn a_transient_order_lookup_failure_is_retried_before_escalation() {
+    let db = TestDb::new().await;
+    let intent_id = seed_uncertain_fak_buy(&db).await;
+    let venue = FlakyVenue::failing_order_lookups(FakeVenue::succeeding(Decimal::new(5, 0)), 2);
+
+    let outcome = execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::new(100, 0)),
+        &venue,
+        &venue.inner,
+        &RecoveredHistory,
+        intent_id,
+        Utc::now(),
+    )
+    .await
+    .expect("recovery pass");
+
+    assert_eq!(venue.order_lookup_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(venue.inner.submit_count.load(Ordering::SeqCst), 0);
+    // The third attempt answered, so the transient lookup failure did not
+    // open a strict_query_failure case; the FAK BUY then escalates for its
+    // missing principal as an unknown_submission case instead.
+    assert_eq!(
+        outcome,
+        OrchestrateOutcome::NeedsReconcile("strict order state not terminal")
+    );
+    let strict: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? \
+         AND case_type = 'strict_query_failure' AND resolved_at IS NULL",
+    )
+    .bind(intent_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(strict, 0);
+    let unknown: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? \
+         AND case_type = 'unknown_submission' AND resolved_at IS NULL",
+    )
+    .bind(intent_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(unknown, 1);
+}
+
+#[tokio::test]
+async fn a_transient_receipt_query_failure_is_retried_before_escalation() {
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    let intent_id = seed_pending_buy(&db).await;
+    let filled = Decimal::new(5_000_000, 6);
+    let venue = FakeVenue::succeeding(filled);
+    assert_eq!(
+        execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &venue,
+            &venue,
+            &EmptyHistory,
+            intent_id,
+            Utc::now(),
+        )
+        .await
+        .expect("first pass"),
+        OrchestrateOutcome::Filled { filled_qty: filled }
+    );
+    sqlx::query("DELETE FROM position_lots WHERE account_id = 1 AND leader_id = 1")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE order_attempts SET status = 'accepted', accounted_filled_qty = '0' \
+         WHERE intent_id = ?",
+    )
+    .bind(intent_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE copy_intents SET status = 'in_progress' WHERE id = ?")
+        .bind(intent_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let recovery = FlakyVenue::failing_receipt_queries(
+        FakeVenue::pre_accepted_with_receipt(
+            OrderReceipt::from_fak_buy_budget(Decimal::new(5, 0), Decimal::new(5, 0), filled)
+                .expect("receipt"),
+        ),
+        2,
+    );
+    assert_eq!(
+        execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::new(100, 0)),
+            &recovery,
+            &recovery.inner,
+            &EmptyHistory,
+            intent_id,
+            Utc::now(),
+        )
+        .await
+        .expect("recovery pass"),
+        OrchestrateOutcome::Filled { filled_qty: filled }
+    );
+    assert_eq!(recovery.receipt_query_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(recovery.inner.submit_count.load(Ordering::SeqCst), 0);
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NULL",
+    )
+    .bind(intent_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(open, 0);
+}
+
+#[tokio::test]
+async fn a_transient_trade_history_failure_is_retried_before_escalation() {
+    let db = TestDb::new().await;
+    let intent_id = seed_uncertain_fak_buy(&db).await;
+    let venue = FakeVenue::succeeding(Decimal::new(5, 0));
+    let history = FlakyHistory {
+        failures: AtomicUsize::new(2),
+        calls: AtomicUsize::new(0),
+    };
+
+    let outcome = execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::new(100, 0)),
+        &venue,
+        &venue,
+        &history,
+        intent_id,
+        Utc::now(),
+    )
+    .await
+    .expect("recovery pass");
+
+    assert_eq!(history.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        outcome,
+        OrchestrateOutcome::NeedsReconcile("strict order state not terminal")
+    );
+    let strict: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? \
+         AND case_type = 'strict_query_failure' AND resolved_at IS NULL",
+    )
+    .bind(intent_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(strict, 0);
+}

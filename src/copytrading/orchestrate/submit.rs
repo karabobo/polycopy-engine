@@ -21,9 +21,10 @@ where
         {
             None => Ok(RetryPreparation::Prepared),
             Some(OrchestrateOutcome::Expired) => Ok(RetryPreparation::Expired),
-            Some(OrchestrateOutcome::NeedsReconcile(reason)) => {
-                Err(OrchestrateError::Prepare(reason.into()))
-            }
+            Some(
+                outcome @ (OrchestrateOutcome::NeedsReconcile(_)
+                | OrchestrateOutcome::AccountFundsUncertain(_)),
+            ) => Ok(RetryPreparation::Outcome(outcome)),
             Some(OrchestrateOutcome::NotAdmitted) => Ok(RetryPreparation::NotAdmitted),
             Some(_) => Ok(RetryPreparation::Rejected),
         };
@@ -36,9 +37,7 @@ where
         SizingOutcome::Decision(decision) => decision,
         SizingOutcome::NeedsReconcile(reason) => {
             open_execute_case(pool, claimed, reason).await?;
-            return Err(OrchestrateError::Execute(ExecuteError::Database(
-                reason.to_owned(),
-            )));
+            return Ok(RetryPreparation::Outcome(sizing_failure_outcome(reason)));
         }
         SizingOutcome::Expired => {
             cancel_expired_intent(pool, claimed.intent_id).await?;

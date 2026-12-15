@@ -175,7 +175,7 @@ where
         SizingOutcome::Decision(decision) => decision,
         SizingOutcome::NeedsReconcile(reason) => {
             open_execute_case(pool, &claimed, reason).await?;
-            return Ok(OrchestrateOutcome::NeedsReconcile(reason));
+            return Ok(sizing_failure_outcome(reason));
         }
         SizingOutcome::Expired => {
             cancel_expired_intent(pool, claimed.intent_id).await?;
@@ -477,6 +477,7 @@ where
                 RetryPreparation::Expired => return Ok(OrchestrateOutcome::Expired),
                 RetryPreparation::Rejected => return Ok(OrchestrateOutcome::Rejected),
                 RetryPreparation::NotAdmitted => return Ok(OrchestrateOutcome::NotAdmitted),
+                RetryPreparation::Outcome(outcome) => return Ok(outcome),
             }
             let attempt = load_latest_attempt(pool, claimed.intent_id)
                 .await?

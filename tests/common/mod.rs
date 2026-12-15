@@ -568,6 +568,12 @@ pub struct VenueScript {
     pub resting_status: String,
     pub resting_matched: Mutex<Decimal>,
     pub order_lookup_error: Mutex<Option<String>>,
+    /// Per-token strict position-query failure, for token-scoped fault
+    /// injection (sizing fails for one token while others stay healthy).
+    pub strict_position_error_by_token: Mutex<std::collections::HashMap<String, String>>,
+    /// Global strict collateral balance failure, for account-level fault
+    /// injection: no token can be sized safely, so the account fuse opens.
+    pub strict_collateral_error: Mutex<Option<String>>,
     /// The market's real tick, served from the warmed cache. A SELL and a
     /// ratio FAK BUY are both priced on it, and neither may reach the venue
     /// on a missing tick.
@@ -600,6 +606,8 @@ impl VenueScript {
             resting_status: "LIVE".to_owned(),
             resting_matched: Mutex::new(Decimal::ZERO),
             order_lookup_error: Mutex::new(None),
+            strict_position_error_by_token: Mutex::new(std::collections::HashMap::new()),
+            strict_collateral_error: Mutex::new(None),
             market_tick: dec("0.01"),
         }
     }
@@ -738,8 +746,21 @@ pub fn dec(value: &str) -> Decimal {
 impl StrictTokenBalanceReader for FakeVenue {
     async fn position_for_token_strict(
         &self,
-        _token_id: &OutcomeTokenId,
+        token_id: &OutcomeTokenId,
     ) -> Result<Decimal, StrictPositionError> {
+        let error = self
+            .script
+            .strict_position_error_by_token
+            .lock()
+            .expect("script lock")
+            .get(&token_id.to_string())
+            .cloned();
+        if let Some(detail) = error {
+            return Err(StrictPositionError::Query {
+                token_id: token_id.clone(),
+                source: polymarket_client_sdk_v2::error::Error::validation(detail),
+            });
+        }
         Ok(self.script.position)
     }
 }
@@ -752,6 +773,17 @@ impl StrictAccountBalanceReader for FakeVenue {
 
     async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
         self.log.strict_balance_reads.fetch_add(1, Ordering::SeqCst);
+        if let Some(detail) = self
+            .script
+            .strict_collateral_error
+            .lock()
+            .expect("script lock")
+            .clone()
+        {
+            return Err(StrictCollateralError::Query {
+                source: polymarket_client_sdk_v2::error::Error::validation(detail),
+            });
+        }
         let barrier = {
             self.script
                 .balance_barrier

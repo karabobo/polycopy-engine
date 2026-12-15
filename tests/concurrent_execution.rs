@@ -2662,6 +2662,159 @@ async fn runner_finalizes_in_flight_orders_after_fuse_open_before_exiting() {
     );
 }
 
+/// A1: a token-scoped strict-query failure isolates its intent/token (visible
+/// reconciliation case, `needs_reconcile`) and never latches the account fuse
+/// or stops the round. Other tokens keep trading in the same round.
+#[tokio::test]
+async fn runner_isolates_a_token_scoped_sizing_failure_without_latching_the_account_fuse() {
+    let pool = common::open_temp_db("runner-token-scoped-failure").await;
+    seed_account_and_schedule(&pool, 1).await;
+    common::seed_lot(&pool, "910001", "10").await;
+    let broken = common::seed_intent_in_condition(
+        &pool,
+        "910001",
+        Side::Sell,
+        "10",
+        "0.50",
+        "token-scoped-broken",
+        "0xcond-910001",
+    )
+    .await;
+    let healthy = common::seed_intent_in_condition(
+        &pool,
+        "910002",
+        Side::Buy,
+        "10",
+        "0.50",
+        "token-scoped-healthy",
+        "0xcond-910002",
+    )
+    .await;
+
+    let script = VenueScript::new("1000");
+    script
+        .strict_position_error_by_token
+        .lock()
+        .expect("script lock")
+        .insert("910001".to_owned(), "transient position 503".to_owned());
+    let (venue, log) = FakeVenue::new(script);
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+
+    let mut reports = Vec::new();
+    runner
+        .run_rounds_with_observer(3, |report| reports.push(report.clone()))
+        .await
+        .expect("rounds");
+    let events: Vec<_> = reports
+        .iter()
+        .flat_map(|report| report.events.clone())
+        .collect();
+    assert!(
+        reports.iter().all(|report| report.stop.is_none()),
+        "a token-scoped failure must not stop the runner: {events:?}"
+    );
+    assert_eq!(
+        log.submit_count(),
+        1,
+        "only the healthy token may be submitted: {events:?}"
+    );
+    assert_eq!(
+        common::intent_row(&pool, healthy).await.status,
+        "completed",
+        "the healthy token keeps trading in the next round"
+    );
+    assert_eq!(
+        common::intent_row(&pool, broken).await.status,
+        "needs_reconcile"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            polycopy_engine::copytrading::runner::RunnerEvent::Blocked { intent_id, reason }
+                if *intent_id == broken && reason == "strict token balance query failed"
+        )),
+        "the token-scoped failure must surface as a visible Blocked event: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            polycopy_engine::copytrading::runner::RunnerEvent::FuseLatched { .. }
+        )),
+        "no fuse may be latched for a token-scoped failure: {events:?}"
+    );
+    let fused: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM persistent_execution_fuse WHERE account_id = 1 AND paused_at IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("fuse count");
+    assert_eq!(fused, 0, "the account fuse stays clear");
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NULL",
+    )
+    .bind(broken)
+    .fetch_one(&pool)
+    .await
+    .expect("case count");
+    assert_eq!(open, 1, "the token-scoped failure keeps a visible case");
+}
+
+/// A1: account-level funds uncertainty (strict collateral truth unavailable)
+/// still latches the account fuse and stops the round before any submission.
+#[tokio::test]
+async fn runner_latches_the_account_fuse_when_collateral_truth_is_unknown() {
+    let pool = common::open_temp_db("runner-account-funds-uncertain").await;
+    seed_account_and_schedule(&pool, 1).await;
+    let intent = seed_intent(&pool, "910011", Side::Buy, "10", "0.50", "account-fuse").await;
+
+    let script = VenueScript::new("1000");
+    *script.strict_collateral_error.lock().expect("script lock") =
+        Some("transient collateral 503".to_owned());
+    let (venue, log) = FakeVenue::new(script);
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+
+    let report = runner.run_round().await.expect("round");
+    assert_eq!(
+        report.stop,
+        Some(polycopy_engine::copytrading::runner::StopReason::FuseOpen),
+        "account-level funds uncertainty must stop the round: {:?}",
+        report.events
+    );
+    assert_eq!(log.submit_count(), 0, "nothing may be submitted");
+    assert!(
+        report.events.iter().any(|event| matches!(
+            event,
+            polycopy_engine::copytrading::runner::RunnerEvent::FuseLatched {
+                intent_id: Some(id),
+                reason,
+            } if *id == intent && reason == "strict collateral balance query failed"
+        )),
+        "the fuse latch must name the account-level cause: {:?}",
+        report.events
+    );
+    let fused: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM persistent_execution_fuse WHERE account_id = 1 AND paused_at IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("fuse count");
+    assert_eq!(fused, 1, "the account fuse is latched");
+}
+
 /// A parked submission must not prevent bounded fuse shutdown.
 #[tokio::test]
 async fn fifth_lifecycle_a_parked_in_flight_submit_does_not_pin_the_runner_past_its_finalization_deadline(

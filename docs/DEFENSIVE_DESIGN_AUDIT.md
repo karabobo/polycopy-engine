@@ -38,6 +38,21 @@
 - 建议：先定义错误分类矩阵——只有“资金状态不确定”才开账户熔断；局部错误拒绝该 intent
   或只隔离该 token，继续调度其他 token。需补故障注入与恢复回归测试（当前 53 处测试引用
   fuse 相关符号）。
+- **2026-12-15 已执行**：`OrchestrateOutcome` 新增 `AccountFundsUncertain(&'static str)`，
+  并加 `FaultDomain { Account, Token }` 与 `OrchestrateOutcome::fault_domain()`；
+  `sizing_failure_outcome()` 把 `strict collateral balance query failed` /
+  `strict collateral allowance query failed` 归为账户级，其余 sizing 失败
+  （token position、策略快照、状态竞争）保持 token 级。runner 的 `handle_outcome`：
+  `Blocked`/`NeedsReconcile` 只记录 `RunnerEvent::Blocked`，不再 `open_runtime_fuse`、
+  `latch_breaker` 或停止；`AccountFundsUncertain`、`Uncertain`、非预算类
+  `Persistent` 错误与其他 `OrchestrateError` 仍熔断。`gtd_poll_requires_fuse` 改为仅
+  账户域返回 true；`RetryPreparation` 新增 `Outcome(OrchestrateOutcome)`，重试准备阶段的
+  sizing 失败不再伪装成 `ExecuteError::Database`。回归测试：`orchestrate/tests.rs` 的
+  故障域与映射单测，`tests/concurrent_execution.rs` 的
+  `runner_isolates_a_token_scoped_sizing_failure_without_latching_the_account_fuse`
+  （token 级失败后其他 token 下一轮继续成交，无熔断）与
+  `runner_latches_the_account_fuse_when_collateral_truth_is_unknown`
+  （账户级抵押品查询失败仍熔断且零提交）。
 
 ### A2 严格查询失败无瞬时/确定性分类（P0，风险中）
 
@@ -47,6 +62,16 @@
   与上述即时升级的标准不一致。
 - 影响：一次超时或 5xx 即可触发对账事项与账户熔断。
 - 建议：只读查询加有限重试/退避；仅确定性失败或超过时限才开 case，并统一 GTD 与 FAK 口径。
+- **2026-12-15 已执行**：新增 `src/copytrading/query_retry.rs`（`RETRY_DELAYS =
+  [100ms, 250ms]`，共 3 次尝试，仅 `execute` feature）。接入点全部是只读严格查询：
+  `orchestrate/settle.rs` 的 `query_delayed_fak`、`order_for_receipt`、
+  `query_prepared_envelope`；`orchestrate/delayed_fak.rs` 的 `recover_delayed_fak`；
+  `reconcile.rs` 的 `recover_lost_submission_response`（仅对
+  `TradeHistoryRecoveryError::Query(_)` 重试，本地校验错误不重试）。写与提交不重试；
+  预算耗尽后仍按原逻辑开 `strict_query_failure` / `NeedsReconcile`。GTD 查单沿用既有
+  `GtdLookupRetry` 过期余量窗口，本次未改动。回归测试：`query_retry` 预算单测与
+  `orchestrate/recovery_tests.rs` 的 3 个 `a_transient_*` 测试（前两次瞬时失败、第三次
+  成功，不升级对账、不重复提交）。
 
 ### A3 启动阻断依赖巨型精确形状 SQL（P1，风险中）
 
@@ -141,18 +166,22 @@
 ## 建议推进顺序
 
 1. **A4 + A6**：低风险纯清理，立即减少代码与心智负担。A4 两步与 A6 表级/case 级盘点已完成，A7 feature 改名已同步。
-2. **A1 + A2**：核心问题，改动资金路径，需先定错误分类矩阵并补故障注入回归。
+2. **A1 + A2**：核心问题，改动资金路径，需先定错误分类矩阵并补故障注入回归。两项已按上述故障域与有界重试方案执行并补回归测试。
 3. **A3、A5、A7、A8**：后续增量。
 
 ## 验证范围
 
 - 审计阶段为只读：静态阅读与关键词统计。A4（两步，12 个命令）、A6（迁移
-  `0049_drop_unused_tables.sql` 与 `case_type_zh` 补映射）、A7（feature 改名 `persistent`）
-  已改代码与配置（2026-12-15）。改动后已在本地 Rust 1.100.1（macOS arm64）验证：
+  `0049_drop_unused_tables.sql` 与 `case_type_zh` 补映射）、A7（feature 改名 `persistent`）、
+  A1（按故障域收敛熔断）、A2（只读严格查询有界重试）已改代码与配置（2026-12-15）。
+  改动后已在本地 Rust 1.100.1（macOS arm64）验证：
   `cargo fmt --all -- --check`、`cargo clippy --all-targets --all-features --locked -- -D warnings`、
-  `cargo test --all-features --locked`（31 个测试目标、1138 项通过、0 失败）、
-  无默认特性与 6 个独立 feature 的 `cargo check --no-default-features --all-targets --locked`
-  全部通过；`python3 tools/check_docs.py` 0 error / 0 unlinked。clippy 发现的 3 处
+  `cargo test --all-features --locked`（31 个测试目标、1144 项通过、0 失败，较 A4/A6/A7 时
+  新增 A1/A2 回归 7 项：`query_retry` 预算单测、3 个 `a_transient_*`、故障域与映射单测、
+  2 个 runner 故障注入集成测试）、无默认特性与 6 个独立 feature 的
+  `cargo check --no-default-features --all-targets --locked` 全部通过；
+  `python3 tools/check_docs.py` 61 个文件 0 error / 0 unlinked，
+  `python3 -m unittest tools/test_check_docs.py` 11 项通过。clippy 发现的 3 处
   删除测试后的死代码（`FillProof::fixture`、`HIST_ORDER_HASH`、`HIST_FUNDER`）已清理。
-- 统计口径：非测试 `src/**/*.rs` 约 5.5 万行；全量测试 1138 项；`fuse` 相关测试引用 53 处。
-  上述行号均对应基线提交 `965b197`，A4/A6/A7 改动后部分行号已偏移。
+- 统计口径：非测试 `src/**/*.rs` 约 5.5 万行；全量测试 1144 项；`fuse` 相关测试引用 53 处。
+  上述行号均对应基线提交 `965b197`，A4/A6/A7/A1/A2 改动后部分行号已偏移。

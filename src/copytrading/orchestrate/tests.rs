@@ -1758,7 +1758,9 @@ async fn reconciliation_locked_gtd_still_enters_poll_phase_and_blocks_new_work()
         .await
         .unwrap();
     assert!(matches!(outcome, OrchestrateOutcome::Blocked(_)));
-    assert!(gtd_poll_requires_fuse(&outcome));
+    // A token lock is token-scoped: it blocks this account/token, never the
+    // account fuse.
+    assert!(!gtd_poll_requires_fuse(&outcome));
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
     let fresh_status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ?")
         .bind(fresh)
@@ -1769,7 +1771,7 @@ async fn reconciliation_locked_gtd_still_enters_poll_phase_and_blocks_new_work()
 }
 
 #[test]
-fn unsafe_gtd_poll_outcomes_stop_the_tick_but_retry_does_not() {
+fn account_funds_uncertainty_keeps_the_fuse_but_token_scoped_outcomes_do_not() {
     assert!(!gtd_poll_requires_fuse(
         &OrchestrateOutcome::GtdLookupRetry {
             detail: "temporary 404".into(),
@@ -1777,12 +1779,52 @@ fn unsafe_gtd_poll_outcomes_stop_the_tick_but_retry_does_not() {
         }
     ));
     assert!(gtd_poll_requires_fuse(&OrchestrateOutcome::Uncertain));
-    assert!(gtd_poll_requires_fuse(&OrchestrateOutcome::NeedsReconcile(
-        "unknown"
-    )));
-    assert!(gtd_poll_requires_fuse(&OrchestrateOutcome::Blocked(
+    assert!(gtd_poll_requires_fuse(
+        &OrchestrateOutcome::AccountFundsUncertain("strict collateral balance query failed")
+    ));
+    assert_eq!(
+        OrchestrateOutcome::Uncertain.fault_domain(),
+        FaultDomain::Account
+    );
+    assert_eq!(
+        OrchestrateOutcome::AccountFundsUncertain("strict collateral allowance query failed")
+            .fault_domain(),
+        FaultDomain::Account
+    );
+    // Token/intent-scoped outcomes are isolated by their reconciliation case
+    // and token lock, never by the account fuse.
+    assert_eq!(
+        OrchestrateOutcome::NeedsReconcile("unknown").fault_domain(),
+        FaultDomain::Token
+    );
+    assert_eq!(
+        OrchestrateOutcome::Blocked("locked").fault_domain(),
+        FaultDomain::Token
+    );
+    assert!(!gtd_poll_requires_fuse(
+        &OrchestrateOutcome::NeedsReconcile("unknown")
+    ));
+    assert!(!gtd_poll_requires_fuse(&OrchestrateOutcome::Blocked(
         "locked"
     )));
+    // Sizing: account cash/allowance reads keep the account domain; token
+    // position and policy snapshots stay token-scoped.
+    assert_eq!(
+        sizing_failure_outcome("strict collateral balance query failed"),
+        OrchestrateOutcome::AccountFundsUncertain("strict collateral balance query failed")
+    );
+    assert_eq!(
+        sizing_failure_outcome("strict collateral allowance query failed"),
+        OrchestrateOutcome::AccountFundsUncertain("strict collateral allowance query failed")
+    );
+    assert_eq!(
+        sizing_failure_outcome("strict token balance query failed"),
+        OrchestrateOutcome::NeedsReconcile("strict token balance query failed")
+    );
+    assert_eq!(
+        sizing_failure_outcome("computed sell quantity is not positive"),
+        OrchestrateOutcome::NeedsReconcile("computed sell quantity is not positive")
+    );
 }
 
 #[tokio::test]

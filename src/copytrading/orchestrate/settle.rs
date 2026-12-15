@@ -1,5 +1,26 @@
 use super::*;
 
+/// Runs one read-only strict venue query with the bounded retry budget.
+/// The closure is re-evaluated for every attempt so a retry starts a fresh
+/// request; nothing here writes or resubmits.
+macro_rules! strict_read {
+    ($query:expr) => {{
+        let mut attempts = 0usize;
+        loop {
+            match $query.await {
+                Ok(value) => break Ok(value),
+                Err(error) => match crate::copytrading::query_retry::retry_delay(attempts) {
+                    Some(delay) => {
+                        attempts += 1;
+                        tokio::time::sleep(delay).await;
+                    }
+                    None => break Err(error),
+                },
+            }
+        }
+    }};
+}
+
 pub(super) async fn query_first<E, H>(
     pool: &SqlitePool,
     execution: &E,
@@ -23,7 +44,7 @@ where
             if attempt.envelope.order_type == "FAK" && attempt.envelope.side == "SELL" {
                 // The adapter's GTD settlement marker does not describe a FAK.
                 // Use the exact signed envelope's confirmed trade receipt.
-                match execution.query_delayed_fak(&attempt.envelope).await {
+                match strict_read!(execution.query_delayed_fak(&attempt.envelope)) {
                     Ok(Some(receipt))
                         if receipt.filled_qty() >= matched_qty
                             && receipt.remaining_qty() == Decimal::ZERO =>
@@ -65,7 +86,7 @@ where
                     "FAK settlement unresolved",
                 ));
             }
-            let state = match execution.order_for_receipt(&order_id).await {
+            let state = match strict_read!(execution.order_for_receipt(&order_id)) {
                 Ok(state) => state,
                 Err(detail) => {
                     let detail_string = detail.to_string();
@@ -136,7 +157,7 @@ pub(super) async fn reconcile_or_finalize<E>(
 where
     E: CopyExecution,
 {
-    let receipt = match execution.query_prepared_envelope(&attempt.envelope).await {
+    let receipt = match strict_read!(execution.query_prepared_envelope(&attempt.envelope)) {
         Ok(receipt) => receipt,
         Err(detail) => {
             // P3-4: this query occurs after the submission boundary. A
