@@ -81,8 +81,9 @@ Add an explicit optional venue-cash-cache setting in unified trading configurati
 absent/disabled preserves current behavior. Choose concrete names consistent with
 existing runtime fields. Persist and round-trip enablement, refresh cadence and
 maximum snapshot age; validation rejects zero, invalid/overflow values and a
-cadence that cannot refresh before the maximum age. Suggested defaults when enabled:
-2 s refresh, 10 s maximum age. These are freshness settings, not financial limits.
+cadence that cannot refresh before the maximum age. Current defaults when enabled:
+1 s minimum refresh spacing, 2 s maximum snapshot age (refresh is on-demand). These
+are freshness settings, not financial limits.
 Do not introduce a hidden env-only enable switch or edit existing risk limits.
 
 This mode is the single funding authority; the retired shared-funding ledger was
@@ -207,8 +208,10 @@ recent. No full-history audit and no RPC on startup for this mode.
 
 ### 6. Background loop and hot path
 
-One bounded refresh/confirmation worker per account, coalescing terminal events with
-timer ticks. At most one snapshot request in flight per account; preserve test seams
+One bounded refresh/confirmation worker per account, woken on demand (startup,
+stale/cold admission, submission reply, confirmed receipt) and coalesced to at most
+one snapshot per refresh interval. It keeps polling only while unconfirmed pending
+spends remain, so an idle account makes no venue calls. At most one snapshot request in flight per account; preserve test seams
 for out-of-order stale completions. Bound network deadlines and batch size, cancel
 workers on shutdown, release no money on cancellation/error. Busy trading need not
 reach global quiescence to refresh a snapshot; ledger transactions reconcile races.

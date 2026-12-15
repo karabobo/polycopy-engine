@@ -515,10 +515,20 @@ pub fn describe_changes(
                     format!(
                         "账户 {}：场地现金缓存刷新 {}s/{}s → {}s/{}s（刷新间隔/最大快照年龄）",
                         account.label,
-                        previous_cache.refresh_interval_seconds.unwrap_or(2),
-                        previous_cache.max_snapshot_age_seconds.unwrap_or(10),
-                        current_cache.refresh_interval_seconds.unwrap_or(2),
-                        current_cache.max_snapshot_age_seconds.unwrap_or(10),
+                        previous_cache.refresh_interval_seconds.unwrap_or(
+                            crate::copytrading::venue_cash_cache::DEFAULT_REFRESH_INTERVAL_MS
+                                / 1000,
+                        ),
+                        previous_cache.max_snapshot_age_seconds.unwrap_or(
+                            crate::copytrading::venue_cash_cache::DEFAULT_MAX_AGE_MS / 1000,
+                        ),
+                        current_cache.refresh_interval_seconds.unwrap_or(
+                            crate::copytrading::venue_cash_cache::DEFAULT_REFRESH_INTERVAL_MS
+                                / 1000,
+                        ),
+                        current_cache.max_snapshot_age_seconds.unwrap_or(
+                            crate::copytrading::venue_cash_cache::DEFAULT_MAX_AGE_MS / 1000,
+                        ),
                     ),
                 ));
             }

@@ -267,6 +267,7 @@ pub(crate) async fn account_confirmed_owned(
     }
     tx.commit().await.map_err(db_err)?;
     if changed {
+        crate::copytrading::venue_cash_cache::request_refresh();
         registry.notify_committed();
     }
     Ok(changed)

@@ -55,13 +55,13 @@ pub mod worker;
 #[cfg(feature = "execute")]
 pub use worker::request_refresh;
 
-/// Default background refresh cadence when the mode is enabled without an
-/// explicit cadence.
-pub const DEFAULT_REFRESH_INTERVAL_MS: i64 = 2_000;
+/// Default minimum spacing between on-demand snapshot refreshes when the mode
+/// is enabled without an explicit cadence.
+pub const DEFAULT_REFRESH_INTERVAL_MS: i64 = 1_000;
 
 /// Default maximum age of an adopted snapshot when the mode is enabled
 /// without an explicit bound.
-pub const DEFAULT_MAX_AGE_MS: i64 = 10_000;
+pub const DEFAULT_MAX_AGE_MS: i64 = 2_000;
 
 /// Longest accepted refresh cadence (one hour).
 pub const MAX_REFRESH_INTERVAL_MS: i64 = 3_600_000;
@@ -80,7 +80,8 @@ pub const ADMISSION_CLOSED: &str =
 /// the rolling budgets and the fuse are unchanged by this mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VenueCashCacheSettings {
-    /// How often the background worker asks the venue for a fresh snapshot.
+    /// Minimum spacing between snapshot requests; on-demand refreshes are
+    /// coalesced to this cadence so a burst of events asks the venue once.
     pub refresh_interval_ms: i64,
     /// How long an adopted snapshot may still be used for admission.
     pub max_age_ms: i64,

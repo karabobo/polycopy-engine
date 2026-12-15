@@ -107,7 +107,9 @@ limits and gates remain authoritative. This branch has not been deployed.
 
 The optional `account.venue_cash_cache` block round-trips through the unified
 configuration and its change preview. `enabled` defaults to false; refresh
-interval defaults to 2 seconds and maximum snapshot age to 10 seconds. Enable it through configuration apply and restart to load the new setting. Existing caps, budgets and fuse
+interval defaults to 1 second and maximum snapshot age to 2 seconds. Refresh is
+on-demand (startup, stale admission, submit reply, confirmed receipt), coalesced
+to at most one snapshot per refresh interval. Enable it through configuration apply and restart to load the new setting. Existing caps, budgets and fuse
 remain unchanged. Runtime cache diagnostics in the separate panel process are
 not included in this release; local process identity must not be interpreted
 as the engine's health.
