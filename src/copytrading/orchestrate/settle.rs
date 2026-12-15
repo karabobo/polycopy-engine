@@ -248,7 +248,9 @@ pub(super) fn is_terminal_filled_order_status(status: &str) -> bool {
 /// EVIDENCE-02: an order without venue terminal evidence isolates only its
 /// account/token. The case blocks new work on the token (see
 /// `list_runnable_intents`) and stays visible; the intent keeps its accepted
-/// attempt, reservation and own polling, and no account fuse is latched.
+/// attempt, reservation and own polling, and no account fuse is latched. The
+/// case is marked `auto_recoverable`, so it does not block startup/resume
+/// while that polling can still resolve it.
 pub(in crate::copytrading) async fn isolate_token(
     pool: &SqlitePool,
     intent: i64,
@@ -256,7 +258,7 @@ pub(in crate::copytrading) async fn isolate_token(
     detail: &str,
 ) -> Result<(), OrchestrateError> {
     debug_assert!(detail.ends_with(ISOLATION_SUFFIX));
-    crate::copytrading::reconcile::open_superseded_attempt_case(
+    crate::copytrading::reconcile::open_auto_recoverable_attempt_case(
         pool,
         intent,
         attempt,
@@ -269,8 +271,8 @@ pub(in crate::copytrading) async fn isolate_token(
 
 pub(super) const ISOLATION_SUFFIX: &str = "; token isolated";
 
-/// Exact GTD isolation case detail; exempt from startup/resume only on an
-/// accepted GTD (EXEC-17 rule, extended by EVIDENCE-02 GTD).
+/// GTD isolation case detail. Startup/resume exemption comes from the
+/// `auto_recoverable` flag set by `isolate_token`, not from this text.
 pub(crate) const GTD_ISOLATION_DETAIL: &str =
     "accepted GTD has no venue terminal evidence after expiry margin; token isolated";
 

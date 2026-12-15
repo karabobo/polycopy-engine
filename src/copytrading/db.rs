@@ -798,6 +798,114 @@ mod tests {
             let _ = fs::remove_file(format!("{}-shm", db.display()));
         }
     }
+
+    #[tokio::test]
+    async fn auto_recoverable_migration_backfills_only_existing_auto_recoverable_isolation_cases() {
+        let path = unique_temp_db_path();
+        let copy = unique_temp_db_path();
+        let pool = open(&path).await.unwrap();
+        let migrations = sqlx::migrate!("./migrations");
+        let mut old = sqlx::migrate!("./migrations");
+        old.migrations = std::borrow::Cow::Owned(
+            migrations
+                .iter()
+                .filter(|m| m.version <= 49)
+                .cloned()
+                .collect(),
+        );
+        old.run(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO accounts (id, label, signing_address, signature_type) \
+             VALUES (1, 'primary', '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'eoa')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO leader_config (id, label) VALUES (1, 'leader')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO leader_events \
+             (id, canonical_event_key, leader_id, condition_id, token_id, outcome_index, \
+              side, size, price, occurred_at, observed_at) \
+             VALUES (1, 'evt-1', 1, '0xcond', '123456', 0, 'BUY', '1', '0.5', \
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO copy_intents \
+             (id, event_id, account_id, leader_id, token_id, side, config_snapshot_json, \
+              config_snapshot_hash, shard_scheme_version, lane_count, shard_id, status) \
+             VALUES (1, 1, 1, 1, '123456', 'BUY', '{}', 'h', 1, 1, 0, 'in_progress')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO order_attempts \
+             (id, intent_id, attempt_number, envelope_json, status, requested_qty) \
+             VALUES (1, 1, 1, '{\"order_type\":\"FAK\"}', 'accepted', '1')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Old-schema rows: one exact-shape FAK isolation case, one ordinary
+        // case with the same detail on a mismatched order type, and one
+        // unrelated open case.
+        sqlx::query(
+            "INSERT INTO reconciliation_cases \
+             (account_id, token_id, intent_id, order_attempt_id, case_type, detail) \
+             VALUES (1, '123456', 1, 1, 'unknown_submission', \
+                     'accepted FAK has no venue terminal evidence after settlement wait; token isolated')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO reconciliation_cases \
+             (account_id, token_id, intent_id, order_attempt_id, case_type, detail) \
+             VALUES (1, '123456', 1, 1, 'unknown_submission', \
+                     'accepted GTD has no venue terminal evidence after expiry margin; token isolated')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO reconciliation_cases \
+             (account_id, token_id, intent_id, order_attempt_id, case_type, detail) \
+             VALUES (1, '123456', 1, 1, 'strict_query_failure', 'venue lookup failed')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("VACUUM INTO ?")
+            .bind(copy.to_str().unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let upgraded = open_and_migrate(&copy).await.unwrap();
+        let flags: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT case_type, COALESCE(detail, ''), auto_recoverable \
+             FROM reconciliation_cases ORDER BY id",
+        )
+        .fetch_all(&upgraded)
+        .await
+        .unwrap();
+        assert_eq!(flags.len(), 3);
+        assert_eq!(flags[0].2, 1, "exact FAK isolation row is backfilled");
+        assert_eq!(flags[1].2, 0, "GTD detail on a FAK attempt stays blocking");
+        assert_eq!(flags[2].2, 0, "unrelated open case stays blocking");
+        upgraded.close().await;
+        pool.close().await;
+        for db in [path, copy] {
+            let _ = fs::remove_file(&db);
+            let _ = fs::remove_file(format!("{}-wal", db.display()));
+            let _ = fs::remove_file(format!("{}-shm", db.display()));
+        }
+    }
 }
 
 // Touched so an edited migration is re-embedded; see build.rs.

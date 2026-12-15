@@ -1339,7 +1339,7 @@ async fn recovered_overfill_is_accounted_instead_of_left_as_local_failure() {
 }
 
 #[tokio::test]
-async fn delayed_fak_isolation_case_does_not_block_startup_but_any_variant_does() {
+async fn auto_recoverable_isolation_case_does_not_block_startup_but_blocking_cases_do() {
     use crate::copytrading::orchestrate::delayed_fak::{ISOLATION_CASE, ISOLATION_DETAIL};
     let db = TestDb::new().await;
     seed_base(&db).await;
@@ -1355,7 +1355,76 @@ async fn delayed_fak_isolation_case_does_not_block_startup_but_any_variant_does(
         .execute(&*db)
         .await
         .unwrap();
+    crate::copytrading::reconcile::open_auto_recoverable_attempt_case(
+        &db,
+        intent_id,
+        attempt_id,
+        ISOLATION_CASE,
+        ISOLATION_DETAIL,
+    )
+    .await
+    .unwrap();
+    let flag: i64 = sqlx::query_scalar(
+        "SELECT auto_recoverable FROM reconciliation_cases WHERE order_attempt_id = ?",
+    )
+    .bind(attempt_id)
+    .fetch_one(&*db)
+    .await
+    .unwrap();
+    assert_eq!(
+        flag, 1,
+        "the isolation path marks the case auto-recoverable"
+    );
+    assert_startup_clear(&db, 1)
+        .await
+        .expect("auto-recoverable isolation case alone must not block startup");
+    pause_fuse(&db, 1, "test", "test").await.unwrap();
+    resume_fuse(&db, 1, "test")
+        .await
+        .expect("resume ignores the auto-recoverable case");
+
+    async fn blocked(db: &SqlitePool) -> bool {
+        assert_startup_clear(db, 1).await == Err(PersistentError::UnresolvedRecovery)
+    }
+    // The flag, not the detail text, decides: clearing it blocks startup even
+    // with the exact isolation detail still present.
+    sqlx::query("UPDATE reconciliation_cases SET auto_recoverable = 0 WHERE order_attempt_id = ?")
+        .bind(attempt_id)
+        .execute(&*db)
+        .await
+        .unwrap();
+    assert!(blocked(&db).await, "non-recoverable case blocks startup");
+    sqlx::query("UPDATE reconciliation_cases SET auto_recoverable = 1 WHERE order_attempt_id = ?")
+        .bind(attempt_id)
+        .execute(&*db)
+        .await
+        .unwrap();
+    assert_startup_clear(&db, 1)
+        .await
+        .expect("restored flag is exempt again");
+    // The generic superseded-attempt path keeps blocking even when the same
+    // isolation text is used: only the token-isolation insert sets the flag.
+    sqlx::query("DELETE FROM reconciliation_cases WHERE order_attempt_id = ?")
+        .bind(attempt_id)
+        .execute(&*db)
+        .await
+        .unwrap();
     crate::copytrading::reconcile::open_superseded_attempt_case(
+        &db,
+        intent_id,
+        attempt_id,
+        ISOLATION_CASE,
+        ISOLATION_DETAIL,
+    )
+    .await
+    .unwrap();
+    assert!(blocked(&db).await, "ordinary path stays blocking");
+    sqlx::query("DELETE FROM reconciliation_cases WHERE order_attempt_id = ?")
+        .bind(attempt_id)
+        .execute(&*db)
+        .await
+        .unwrap();
+    crate::copytrading::reconcile::open_auto_recoverable_attempt_case(
         &db,
         intent_id,
         attempt_id,
@@ -1366,68 +1435,7 @@ async fn delayed_fak_isolation_case_does_not_block_startup_but_any_variant_does(
     .unwrap();
     assert_startup_clear(&db, 1)
         .await
-        .expect("isolation case alone must not block startup");
-    pause_fuse(&db, 1, "test", "test").await.unwrap();
-    resume_fuse(&db, 1, "test")
-        .await
-        .expect("resume ignores the isolation case");
-
-    // Each variant must block again: the exemption is exact.
-    async fn blocked(db: &SqlitePool) -> bool {
-        assert_startup_clear(db, 1).await == Err(PersistentError::UnresolvedRecovery)
-    }
-    sqlx::query("UPDATE reconciliation_cases SET detail = 'other' WHERE order_attempt_id = ?")
-        .bind(attempt_id)
-        .execute(&*db)
-        .await
-        .unwrap();
-    assert!(blocked(&db).await, "different detail");
-    sqlx::query("UPDATE reconciliation_cases SET detail = ? WHERE order_attempt_id = ?")
-        .bind(ISOLATION_DETAIL)
-        .bind(attempt_id)
-        .execute(&*db)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE copy_intents SET status = 'needs_reconcile' WHERE id = ?")
-        .bind(intent_id)
-        .execute(&*db)
-        .await
-        .unwrap();
-    assert!(blocked(&db).await, "intent not in progress");
-    sqlx::query("UPDATE copy_intents SET status = 'in_progress' WHERE id = ?")
-        .bind(intent_id)
-        .execute(&*db)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE order_attempts SET envelope_json = json_set(envelope_json, '$.order_type', 'GTD') WHERE id = ?")
-        .bind(attempt_id).execute(&*db).await.unwrap();
-    assert!(blocked(&db).await, "not a FAK");
-    // The GTD isolation detail is exempt only on a GTD attempt.
-    sqlx::query("UPDATE reconciliation_cases SET detail = ? WHERE order_attempt_id = ?")
-        .bind(crate::copytrading::orchestrate::GTD_ISOLATION_DETAIL)
-        .bind(attempt_id)
-        .execute(&*db)
-        .await
-        .unwrap();
-    assert_startup_clear(&db, 1)
-        .await
-        .expect("GTD isolation case on a GTD is exempt");
-    sqlx::query("UPDATE order_attempts SET envelope_json = json_set(envelope_json, '$.order_type', 'FAK') WHERE id = ?")
-        .bind(attempt_id).execute(&*db).await.unwrap();
-    assert!(blocked(&db).await, "GTD detail on a FAK");
-    sqlx::query("UPDATE reconciliation_cases SET detail = ? WHERE order_attempt_id = ?")
-        .bind(ISOLATION_DETAIL)
-        .bind(attempt_id)
-        .execute(&*db)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE order_attempts SET envelope_json = json_set(envelope_json, '$.order_type', 'GTD') WHERE id = ?")
-        .bind(attempt_id).execute(&*db).await.unwrap();
-    sqlx::query("UPDATE order_attempts SET envelope_json = json_set(envelope_json, '$.order_type', 'FAK') WHERE id = ?")
-        .bind(attempt_id).execute(&*db).await.unwrap();
-    assert_startup_clear(&db, 1)
-        .await
-        .expect("restored shape is exempt again");
+        .expect("auto-recoverable isolation case is exempt again");
     // A second, ordinary open case on the same token still blocks.
     sqlx::query("INSERT INTO reconciliation_cases (account_id, token_id, intent_id, order_attempt_id, case_type) VALUES (1, '123456', ?, ?, 'unknown_submission')")
         .bind(intent_id).bind(attempt_id).execute(&*db).await.unwrap();
@@ -1436,6 +1444,8 @@ async fn delayed_fak_isolation_case_does_not_block_startup_but_any_variant_does(
         .execute(&*db)
         .await
         .unwrap();
+    // An auto-recoverable case is only exempt while the engine can still
+    // resolve it: a non-accepted attempt blocks through the attempt gate.
     sqlx::query("UPDATE order_attempts SET status = 'uncertain' WHERE id = ?")
         .bind(attempt_id)
         .execute(&*db)
