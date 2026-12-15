@@ -101,9 +101,7 @@ pub use setup::{
 };
 
 #[cfg(feature = "execute")]
-pub use execute::{
-    finalize_receipt, finalize_receipt_replay, ExecuteError, Side, SizedDecision,
-};
+pub use execute::{finalize_receipt, finalize_receipt_replay, ExecuteError, Side, SizedDecision};
 
 #[cfg(feature = "execute")]
 pub use reconcile::{
@@ -140,7 +138,6 @@ pub use persistent::{
     PersistentError, PersistentRuntimeConfig, PersistentSubmitMarker, EXIT_BUDGET_STATE,
     EXIT_CONFIG, EXIT_FUSE_OPEN, EXIT_LOCK_COLLISION, EXIT_UNRESOLVED_RECOVERY,
     GTD_SETTLEMENT_MARGIN_MINUTES,
-
 };
 
 #[cfg(feature = "execute")]

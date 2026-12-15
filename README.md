@@ -26,10 +26,15 @@ Key runtime properties:
   pending spends, and admission. The former shared-funding ledger was retired
   on 2026-12-15; see
   [`@docs/VENUE_CASH_CACHE_IMPLEMENTATION.md` · FUND-10: CLOB cash snapshots off the BUY hot path](docs/VENUE_CASH_CACHE_IMPLEMENTATION.md#fund-10-clob-cash-snapshots-off-the-buy-hot-path).
-- **Execution strategy:** only `fak_first_v1` is supported. The
+- **Execution strategy:** `fak_first_v1` (FAK, then a post-only GTD fallback)
+  and `fak_only_v1` (a BUY is a single FAK; set per leader, EXEC-35) are
+  supported. The
   `post_only_gtd_v1` strategy was retired on 2026-12-15: configuration
   parsing, planning, and persisted intents refuse it. See
   [`@docs/DEFENSIVE_DESIGN_AUDIT.md` · 过重主动防御审计](docs/DEFENSIVE_DESIGN_AUDIT.md#过重主动防御审计).
+- **Polymarket V2 markets and NEX:** V2 markets sign Exchange V3 position
+  orders and read positions from PositionManager (`@docs/adr/0006-v2-position-manager-balances.md`);
+  fills settle under the NEX trade semantics (`@docs/NEX_MIGRATION.md`).
 - **Single engine:** a cross-process database lock (`EngineLock`) prevents two
   engine instances from sharing one database and sending concurrently.
 - **Signed envelopes:** each attempt persists exactly one signed envelope and

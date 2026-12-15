@@ -48,9 +48,10 @@ impl ExecutionStrategy {
         match value {
             "fak_first_v1" => Ok(Self::FakFirstV1),
             "fak_only_v1" => Ok(Self::FakOnlyV1),
-            RETIRED_POST_ONLY_STRATEGY => {
-                Err("execution strategy post_only_gtd_v1 is retired; use fak_first_v1 or fak_only_v1".into())
-            }
+            RETIRED_POST_ONLY_STRATEGY => Err(
+                "execution strategy post_only_gtd_v1 is retired; use fak_first_v1 or fak_only_v1"
+                    .into(),
+            ),
             _ => Err("unknown execution strategy version".into()),
         }
     }
