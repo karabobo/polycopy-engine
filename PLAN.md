@@ -14,7 +14,7 @@ homes; Git/PR history retains the work. Unassigned follow-ups are not commitment
 
 | ID | Task / completion evidence | State | Owner | Branch / PR | Relevant reference / ADR |
 |---|---|---|---|---|---|
-| EXEC-37 | NEX 撮合引擎切换准备（2026-12-14） | Polymarket 2026-12-14 06:00–08:00 UTC 停盘切换到 NEX，合约、签名、接口路由不变。影响引擎的规则：`associate_trades` 废弃（GTD 成交核实与延迟 FAK 结算依赖它）、`FAILED` 不再是最终状态、同一成交编号可含多笔成交、事件可能乱序。处理方式与受影响代码见主题文档；切换当日 13:50–16:10（北京时间）暂停引擎 | 说明与代码完成（GTD／延迟 FAK 不依赖 `associate_trades`、`FAILED` 视为未定、`TRADE_STATUS_` 前缀映射），待 PR、合并确认与部署；切换当日暂停引擎 | Claude | `codex/nex-readiness` | `@docs/NEX_MIGRATION.md` — “NEX 撮合引擎切换准备（EXEC-37）” |
+| EXEC-37 | NEX 撮合引擎切换准备（2026-12-14） | Polymarket 2026-12-14 06:00–08:00 UTC 停盘切换到 NEX，合约、签名、接口路由不变。影响引擎的规则：`associate_trades` 废弃（GTD 成交核实与延迟 FAK 结算依赖它）、`FAILED` 不再是最终状态、同一成交编号可含多笔成交、事件可能乱序。处理方式与受影响代码见主题文档；切换当日 13:50–16:10（北京时间）暂停引擎 | 已部署 `caaa11e`（2026-12-10）；NEX 已于 2026-12-14 08:13 UTC 切换完成，期间引擎因用户 12-11 要求暂停而未交易；2026-12-16 起无跟单对象、无活动账本，文档“待核实”各项待新账本恢复交易后核对 | Claude | endriskolas96 PR #35 | `@docs/NEX_MIGRATION.md` — “NEX 撮合引擎切换准备（EXEC-37）” |
 | EVIDENCE-01 | 交易所证据优先，重规划成交确认、结算及执行链路 | 审计与规划完成，待实施；ADR 已更新；3秒只限首次信号为推荐方案，待采纳。DELAYED 35–42 的终态缺失已核实，失败原因未确认 | Codex | `codex/fix-fak-confirmed-settlement` | [交易证据与执行链路重规划](docs/TRADE_EVIDENCE_PLAN.md) |
 | EXEC-18 | post-only 改价判定不可追溯 | 已退役：2026-12-15 改价替换随共享资金账本移除（历史记录见 git） | Claude | main | 已退役（`post_only_gtd_v1` 策略同步退役） |
 | EXEC-09 | 执行回报与结算拆分 A–F、双单计时及飞书通知 | PR #43 已合并 main，随 `eea1579` 部署至 8.220.180.39（引擎未启动）。待办：G 阶段；生产 300ms 延迟未验证 | Codex | `codex/execution-feedback-pipeline` | `@docs/EXECUTION_FEEDBACK.md` — “本轮实现范围” |
