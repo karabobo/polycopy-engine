@@ -13,7 +13,7 @@ Production commands; authorization and pause handling follow
 
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
-| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `current=6b38167`，`previous=1e512b8`，schema 49，账本 `polycopy-33d0-fresh.sqlite`。2026-12-06 06:11 CST 核验：引擎（PID 372623）为 `running-allowed`，跟单对象为 leader 1–4，V2 下单已开启，单笔买入上限 100 USDC；Web 面板、通知和 ops-apply 套接字均 active。面板保留 `20-ledger-condition.conf`；引擎、面板和套接字重启服务器后需手动启动。needrestart 不自动重启引擎（OPS-08）。 |
+| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `current=caaa11e`，`previous=81797be`。2026-12-16 01:02 CST 起无跟单对象、无活动账本：旧账本 `polycopy-33d0-fresh.sqlite`（schema 50）已归档到 `/var/lib/polycopy-engine/retired-20261215-leaders/`，`trading-config.json` 已归档，引擎为 failed（熔断退出），Web 面板和通知已停止，ops-apply 套接字仍在监听。下次部署需新配置并从空账本开始，见 `@RELEASES.md` — “8.220.180.39 停用全部跟单对象并归档账本 — 2026-12-16 01:01–01:02 CST”。needrestart 不自动重启引擎（OPS-08）。 |
 
 `47.238.228.42`（`ali-47`）已于 2026-12-05 按用户决定停用并移出本表，停用前为 `014e62a`、schema 40、已暂停并停止引擎；历史记录见 `@docs/releases/2026-11.md` — “Production releases — 2026-11”。
 
@@ -36,7 +36,7 @@ export TARGET_HOST=aliyun-8-220-180-39  # 新增服务器时改为其 SSH 别名
 | Binaries | `/opt/polycopy-engine/current/target/release/` |
 | Public environment | `/etc/polycopy-engine/persistent-public.env` |
 | Credentials | `/etc/polycopy-engine/credentials/` (systemd `LoadCredential`, root-only) |
-| Database | 以目标服务器 `persistent-public.env` 的 `POLYCOPY_DB_PATH` 为准；8.220.180.39 当前账本为 `/var/lib/polycopy-engine/polycopy-33d0-fresh.sqlite`（2026-11-26 起）。2026-11-29 核对：数据目录只有这一个账本，根分区上已找不到更早的 `polycopy-leader-new-20261112T180504Z.sqlite`、`polycopy-20261103.sqlite`、`polycopy.sqlite`，`backups/` 中也没有它们的备份 |
+| Database | 以目标服务器 `persistent-public.env` 的 `POLYCOPY_DB_PATH` 为准；8.220.180.39 自 2026-12-16 起没有活动账本，上一账本 `polycopy-33d0-fresh.sqlite`（2026-11-26 至 2026-12-16）已归档到 `/var/lib/polycopy-engine/retired-20261215-leaders/`。2026-11-29 核对：数据目录只有这一个账本，根分区上已找不到更早的 `polycopy-leader-new-20261112T180504Z.sqlite`、`polycopy-20261103.sqlite`、`polycopy.sqlite`，`backups/` 中也没有它们的备份 |
 | Backups | `/var/lib/polycopy-engine/backups/` |
 
 **Services:**

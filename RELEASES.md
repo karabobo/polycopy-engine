@@ -20,6 +20,14 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 停用全部跟单对象并归档账本 — 2026-12-16 01:01–01:02 CST
+
+- 背景：引擎自 2026-12-11 01:20 CST 起按用户要求暂停（`user requested stop: ongoing losses 2026-12-10`，熔断退出 21），`current=caaa11e`、`previous=81797be`、schema 50。按用户要求不再跟随 leader 1–4，旧账本整体归档，下次部署从全新空账本开始。
+- 归档前账本：意图 518 条，未完成意图 0，对账事项 6 条均已关闭，在途尝试 0。4 名 leader 名下仍记有 84 个代币的虚拟持仓批次；这些代币留在钱包，链上不受影响，引擎不再跟踪，由用户自行处理。
+- 01:01:30 最终备份 `polycopy-33d0-fresh-20261215T170130Z-final-retire-leaders.sqlite`（schema 50，0600）。
+- 停止 Web 面板和通知服务。持引擎锁把账本及 `-wal`、`-shm`、`.lock` 移到 `/var/lib/polycopy-engine/retired-20261215-leaders/`；只读打开 `quick_check` 为 ok，schema 50，leader 4 名、意图 518 条。`trading-config.json` 移到 `/etc/polycopy-engine/archive/retired-20261215-leaders/`，同目录另存一份 `persistent-public.env`；通知游标 `cursor.json` 移到 `/var/lib/polycopy-engine-notify/retired-20261215-leaders/`。没有删除任何文件。
+- 现状：引擎为 failed（熔断退出），Web 面板和通知已停止，只有 ops-apply 套接字仍在监听；数据目录里已没有活动账本，服务器上也没有 `trading-config.json`，引擎无法启动。`persistent-public.env` 仍指向旧账本路径并保留 `ALLOWED_LEADER_IDS=1,2,3,4`，下次部署时随新配置重新生成。
+
 ## 8.220.180.39 新增跟单对象 Address-0cb10c、Address-dba10a，V2 单笔买入上限调至 100 — 2026-12-06 06:09–06:11 CST
 
 - 按用户要求新增 leader 3 `address-0cb10c`（`0x0cb10c40…dda76c`）和 leader 4 `address-dba10a`（`0xdba10a9b…3d8239`）。两人参数相同：每笔买入固定 100 份（`max_order_shares` 100，不设 `size_ratio`），单笔名义上限 100 USDC，`fak_first_v1` GTD 140 秒，同市场同方向不重复，价格容差 0.02，信号最长等待 5 秒，滚动预算每人 200 USDC/24 小时。选择依据是引擎回测（`tools/audit_pnl_health.py leader-history`）中固定 100 份的收益率分别为 +25.7%（2821 个市场）和 +18.2%（808 个市场）。
