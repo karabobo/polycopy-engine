@@ -304,6 +304,7 @@ where
                 crate::copytrading::persistent::PersistentError::AdmissionClosed
             )
         ) {
+            crate::copytrading::venue_cash_cache::request_refresh();
             release_pre_boundary_failure(pool, attempt.id, "submission admission is closed")
                 .await?;
             return Ok(OrchestrateOutcome::NotAdmitted);
@@ -396,6 +397,9 @@ where
             submit.await
         }
     };
+    // The venue reply changes balance/allowance visibility; wake the cash
+    // cache so the next admission sees it without waiting for a poll.
+    crate::copytrading::venue_cash_cache::request_refresh();
     use crate::copytrading::feedback::{ExecutionState, Feedback};
     use crate::venue::execution_contract::SubmissionFeedback;
     match reply {

@@ -49,7 +49,6 @@ where
         account, settings.refresh_interval_ms, settings.max_age_ms
     );
     let worker = spawn_venue_cash_worker(pool.clone(), account, reader, settings);
-    venue_cash_cache::request_refresh();
     let mut announced = false;
     loop {
         if worker.is_finished() {

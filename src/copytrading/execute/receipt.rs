@@ -82,6 +82,7 @@ pub(super) async fn finalize_receipt_transaction(
     tx.commit()
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    crate::copytrading::venue_cash_cache::request_refresh();
     crate::venue::telemetry::record(
         "settlement_commit",
         started.elapsed(),

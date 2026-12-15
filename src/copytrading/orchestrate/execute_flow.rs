@@ -204,6 +204,9 @@ where
             .map_err(ExecuteError::Database)?
             {
                 crate::venue::telemetry::checkpoint("pending_cash_wait");
+                // A pending spend may already be confirmed by the venue; ask
+                // the worker to confirm it and retire the hold.
+                crate::copytrading::venue_cash_cache::request_refresh();
                 return Ok(OrchestrateOutcome::NotAdmitted);
             }
             reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;

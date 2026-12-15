@@ -131,7 +131,7 @@ pub struct VenueCashCacheConfig {
     /// Whether the mode is on for this account.
     #[serde(default)]
     pub enabled: bool,
-    /// How often the background worker asks the venue for a fresh snapshot.
+    /// Minimum spacing between on-demand venue snapshot refreshes.
     #[serde(default)]
     pub refresh_interval_seconds: Option<i64>,
     /// How long an adopted snapshot may still be used for admission.
