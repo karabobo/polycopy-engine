@@ -221,7 +221,7 @@ async fn e_cash_wait_keeps_original_deadline_and_does_not_reserve_twice() {
 }
 
 #[tokio::test]
-async fn e_runner_and_feedback_repair_share_one_query_budget() {
+async fn e_runner_and_feedback_repair_each_respect_their_query_budget() {
     use common::{dec, FakeVenue, VenueScript};
     use polycopy_engine::copytrading::{
         runner::{Runner, RunnerSettings},
@@ -250,7 +250,11 @@ async fn e_runner_and_feedback_repair_share_one_query_budget() {
         venue.clone(),
     );
     let registry = runner.registry();
-    let permit = registry.try_claim_query().unwrap();
+    // PERF-11: polling and feedback repair have separate budgets; exhaust both.
+    let permit = (
+        registry.try_claim_query().unwrap(),
+        registry.try_claim_repair_query().unwrap(),
+    );
     runner.run_round().await.unwrap();
     assert!(
         !user_feedback::repair_one(&pool, 1, &registry, venue.as_ref())

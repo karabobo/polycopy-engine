@@ -105,8 +105,33 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
 
     let ratio_fak_buy =
         claimed.side == Side::Buy && policy.size_ratio.is_some() && !policy.maker_only;
+    // PERF-11: the BUY metadata reads are independent idempotent lookups
+    // (normally cache hits). Issue them together so a cold cache costs the
+    // slowest one, not their sum. Their use and rejection order are unchanged.
+    let (tick_lookup, v2_lookup, fee_lookup) = if claimed.side == Side::Buy {
+        let (tick, v2, fees) = tokio::join!(
+            async {
+                if ratio_fak_buy {
+                    market_tick(balance_reader, &claimed.token_id).await
+                } else {
+                    None
+                }
+            },
+            balance_reader.v2_buy_cap(&claimed.token_id),
+            async {
+                if policy.maker_only {
+                    None
+                } else {
+                    Some(balance_reader.taker_fees(&claimed.token_id).await)
+                }
+            },
+        );
+        (tick, Some(v2), fees)
+    } else {
+        (None, None, None)
+    };
     let tick_size: Decimal = if ratio_fak_buy {
-        match market_tick(balance_reader, &claimed.token_id).await {
+        match tick_lookup {
             Some(tick) => tick,
             None => {
                 return Ok(SizingOutcome::Rejected(
@@ -131,6 +156,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             size_buy(
                 pool,
                 balance_reader,
+                v2_lookup.expect("BUY metadata is looked up above"),
                 claimed,
                 &policy,
                 &bounds,
@@ -155,7 +181,7 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     }
     let planned_notional = buy_budget.unwrap_or(qty * limit_price);
     let fees = if claimed.side == Side::Buy && !policy.maker_only {
-        match balance_reader.taker_fees(&claimed.token_id).await {
+        match fee_lookup.expect("BUY taker fees are looked up above") {
             Ok(fees) => Some(fees),
             Err(detail) => {
                 return Ok(SizingOutcome::RejectedDetail(format!(
@@ -492,6 +518,7 @@ async fn size_sell<B: StrictAccountBalanceReader>(
 async fn size_buy<B: StrictAccountBalanceReader>(
     pool: &SqlitePool,
     balance_reader: &B,
+    v2_lookup: Result<Option<Decimal>, String>,
     claimed: &ClaimedIntent,
     policy: &crate::copytrading::plan::PolicySnapshot,
     bounds: &PriceBounds,
@@ -504,7 +531,7 @@ async fn size_buy<B: StrictAccountBalanceReader>(
     // EXEC-31 phase 3: a V2-market BUY is held to its own per-order cap on
     // top of the policy's. Lowering the policy cap shrinks proportional and
     // notional sizing; the final check below rejects modes that never shrink.
-    let v2_cap = match balance_reader.v2_buy_cap(&claimed.token_id).await {
+    let v2_cap = match v2_lookup {
         Ok(cap) => cap,
         Err(_) => {
             return Ok(Err(SizingOutcome::Rejected(
