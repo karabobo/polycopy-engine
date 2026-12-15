@@ -132,6 +132,18 @@
   `funding_health.rs`（30 秒 lease）、`shared_funding` 提交屏障、`venue_cash_cache`。
 - 每套各有独立的关闭/恢复规则，出问题时难以一眼判断是谁关闭了准入。
 - 建议：运行时逻辑可暂不动，先增加只读 `admission_status` 汇总供 `status` 与面板展示。
+- **2026-12-15 已执行**：新增 `src/copytrading/admission_status.rs`（`execute` 特性），
+  只读汇总 5 个闸门——`persistent_fuse`、`shared_funding`（reconcile / maintenance /
+  health lease 过期 / 未知 gate 值，未登记为 `NotApplicable`）、`reconciliation`
+  （复用 `persistent::fuse::blocking_recovery_counts`，与 `assert_startup_clear`
+  同一谓词，另单独计数 `auto_recoverable_cases`）、`venue_cash_cache`（cold / stale /
+  非法设置，未启用为 `NotApplicable`）、`runtime_gate`（仅进程内可见的
+  `SupervisorGate`，跨进程读为 `NotObserved`）。运行时逻辑未改，闸门仍各自关闭/恢复。
+  `persistent_control status` 在原输出后追加 `admission: open (...)` 或
+  `admission: closed (...)` 一行（含各关闭闸门原因），有自动恢复中的异常单时再报数量；
+  `ops_panel` 总览页“安全状态”框新增“新单准入”一行，关闭时逐行列出闸门中文名与原因。
+  测试：`admission_status` 6 项（空账户、保险丝、共享资金四种状态、对账阻断与
+  auto-recoverable 计数、余额缓存 cold/stale/ready、运行期闸门）+ 面板渲染 1 项。
 
 ### A6 表、迁移与对账类型线性增长（P2，风险低）
 
@@ -181,21 +193,24 @@
 1. **A4 + A6**：低风险纯清理，立即减少代码与心智负担。A4 两步与 A6 表级/case 级盘点已完成，A7 feature 改名已同步。
 2. **A1 + A2**：核心问题，改动资金路径，需先定错误分类矩阵并补故障注入回归。两项已按上述故障域与有界重试方案执行并补回归测试。
 3. **A3**：已以 `auto_recoverable` 显式列与迁移回填完成；`assert_startup_clear` 不再匹配精确形状文本。
-4. **A5、A7、A8**：后续增量。
+4. **A5**：已以只读 `admission_status` 汇总接入 `persistent_control status` 与面板。
+5. **A8**：剩余项，按“校验矩阵”梳理后删除真正重复的校验层。
 
 ## 验证范围
 
 - 审计阶段为只读：静态阅读与关键词统计。A4（两步，12 个命令）、A6（迁移
   `0049_drop_unused_tables.sql` 与 `case_type_zh` 补映射）、A7（feature 改名 `persistent`）、
   A1（按故障域收敛熔断）、A2（只读严格查询有界重试）、A3（迁移
-  `0050_reconciliation_case_auto_recoverable.sql` 与显式启动豁免标记）已改代码与配置
+  `0050_reconciliation_case_auto_recoverable.sql` 与显式启动豁免标记）、A5（只读
+  `admission_status` 汇总接入 `status` 与面板）已改代码与配置
   （2026-12-15）。改动后已在本地 Rust 1.100.1（macOS arm64）验证：
   `cargo fmt --all -- --check`、`cargo clippy --all-targets --all-features --locked -- -D warnings`、
-  `cargo test --all-features --locked`（31 个测试目标、1145 项通过、0 失败；A1/A2 回归
-  7 项、A3 重写启动豁免测试并新增迁移回填测试 1 项）、无默认特性与 6 个独立 feature 的
+  `cargo test --all-features --locked`（31 个测试目标、1152 项通过、0 失败；A1/A2 回归
+  7 项、A3 重写启动豁免测试并新增迁移回填测试 1 项、A5 新增 7 项）、无默认特性与
+  6 个独立 feature 的
   `cargo check --no-default-features --all-targets --locked` 全部通过；
   `python3 tools/check_docs.py` 61 个文件 0 error / 0 unlinked，
   `python3 -m unittest tools/test_check_docs.py` 11 项通过。clippy 发现的 3 处
   删除测试后的死代码（`FillProof::fixture`、`HIST_ORDER_HASH`、`HIST_FUNDER`）已清理。
-- 统计口径：非测试 `src/**/*.rs` 约 5.5 万行；全量测试 1145 项；`fuse` 相关测试引用 53 处。
-  上述行号均对应基线提交 `965b197`，A4/A6/A7/A1/A2/A3 改动后部分行号已偏移。
+- 统计口径：非测试 `src/**/*.rs` 约 5.5 万行；全量测试 1152 项；`fuse` 相关测试引用 53 处。
+  上述行号均对应基线提交 `965b197`，A4/A6/A7/A1/A2/A3/A5 改动后部分行号已偏移。

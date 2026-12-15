@@ -115,6 +115,18 @@ async fn main() {
                     }
                     None => println!("persistent status: running-allowed account_id={account_id}"),
                 }
+                let admission = polycopy_engine::copytrading::admission_status::load(
+                    &pool, account_id,
+                )
+                .await
+                .map_err(polycopy_engine::copytrading::PersistentError::Database)?;
+                println!("{}", admission.summary_line());
+                if admission.auto_recoverable_cases > 0 {
+                    println!(
+                        "auto-recoverable open cases: {} (the running engine resolves them; they do not block startup)",
+                        admission.auto_recoverable_cases
+                    );
+                }
             }
             "pause" => {
                 let account_id = account_id_from_env()?;

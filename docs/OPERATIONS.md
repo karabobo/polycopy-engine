@@ -155,7 +155,13 @@ ssh "$TARGET_HOST" 'systemd-run --wait --pipe -q -p User=polycopy-engine -p Envi
 ssh "$TARGET_HOST" 'systemd-run --wait --pipe -q -p User=polycopy-engine -p EnvironmentFile=/etc/polycopy-engine/persistent-public.env /opt/polycopy-engine/current/target/release/persistent_control resume manual resume'
 ```
 
-`status` prints either `running-allowed` or `paused` with the time, actor and reason.
+`status` prints either `running-allowed` or `paused` with the time, actor and reason,
+followed by one read-only admission summary line: `admission: open (...)` with each gate
+(`persistent_fuse`, `shared_funding`, `reconciliation`, `venue_cash_cache`,
+`runtime_gate`) and its state, or `admission: closed (...)` listing every closed gate and
+its reason. `runtime_gate` is `not-observed` from this command because the in-memory
+supervisor gate only exists inside the trading process. When auto-recoverable open cases
+exist, a second line reports their count; they do not block startup.
 
 ## Other `persistent_control` commands
 

@@ -42,7 +42,7 @@ mod panel {
 
     use chrono::{Local, Utc};
     use polycopy_engine::copytrading::{
-        open_read_only,
+        admission_status, open_read_only,
         ops::{
             apply::{self, ApplyError, ApplyPaths, Prepared},
             checks::{consistency_checks, Level},
@@ -481,6 +481,23 @@ mod panel {
                                 Err(error) => errors.push(format!("账户额度:{error}")),
                             },
                             None => state.account_budget = None,
+                        }
+                        let admission_account = live
+                            .runtime
+                            .as_ref()
+                            .map(|runtime| runtime.account_id)
+                            .or_else(|| live.account().map(|account| account.id));
+                        match admission_account {
+                            Some(account_id) => {
+                                match admission_status::load(&pool, account_id).await {
+                                    Ok(admission) => state.admission = Some(admission),
+                                    Err(error) => {
+                                        state.admission = None;
+                                        errors.push(format!("准入状态:{error}"));
+                                    }
+                                }
+                            }
+                            None => state.admission = None,
                         }
                         if state.selected_leader >= live.leaders.len() {
                             state.selected_leader = live.leaders.len().saturating_sub(1);
