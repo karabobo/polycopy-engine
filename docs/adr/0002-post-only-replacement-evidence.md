@@ -1,6 +1,9 @@
 # 0002: Post-only replacement evidence and retained cash obligations
 
-Status: accepted by the owner, 2026-10-25. Implementation is not deployment authorization.
+Status: accepted by the owner, 2026-10-25. Superseded in practice on 2026-12-15: the
+shared-funding ledger and the `post_only_gtd_v1` replacement loop were retired with
+it (see `@docs/DEFENSIVE_DESIGN_AUDIT.md` — “过重主动防御审计”). Implementation is
+not deployment authorization.
 
 2026-11-16：下文旧链上资金覆盖依赖已由 [ADR 0003 的补充决定](0003-venue-cash-authority-for-latency.md#2026-11-16-补充决定交易所证据优先不自动走链上核对) 取代；精确撤单、总目标、价格及预算约束保留。实现差异见 [重规划](../TRADE_EVIDENCE_PLAN.md)。
 

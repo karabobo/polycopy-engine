@@ -3,8 +3,8 @@
 //!
 //! The gates stay separate at runtime on purpose: each has its own close and
 //! reopen rule (a feed reconnect clears only feed admission, a latched breaker
-//! needs an operator decision, shared funding needs a verified reconciliation,
-//! the venue cash cache expires on a timer). What was missing is one place an
+//! needs an operator decision, reconciliation needs its cases resolved, the
+//! venue cash cache expires on a timer). What was missing is one place an
 //! operator can look to answer "which gate is holding admission closed right
 //! now, and why".
 //!
@@ -13,15 +13,12 @@
 //!
 //! ## What an out-of-process reader can and cannot see
 //!
-//! The shared-funding health lease and the venue cash cache both record the
-//! synthetic session id of the process that wrote them. From an operator
-//! command or the panel that session belongs to the trading process, not to
-//! us, so comparing it against our own [`process_session`] would always
-//! mismatch. The summary therefore checks what is observable from outside --
-//! the durable gate state, the lease/observation timestamp and whether a
-//! session is recorded at all -- and reports the in-process
-//! [`SupervisorGate`] atomics as [`GateState::NotObserved`] unless the caller
-//! supplies the live gate.
+//! The venue cash cache records the synthetic session id of the process that
+//! wrote it. From an operator command or the panel that session belongs to
+//! the trading process, not to us, so the summary checks what is observable
+//! from outside -- the observation timestamp and whether a session is
+//! recorded at all -- and reports the in-process [`SupervisorGate`] atomics
+//! as [`GateState::NotObserved`] unless the caller supplies the live gate.
 
 use chrono::Utc;
 use sqlx::SqlitePool;
@@ -41,8 +38,7 @@ pub enum GateState {
     Open,
     /// The gate is closed, with the reason it reports.
     Closed(String),
-    /// The account has not enabled this gate (shared funding not enrolled,
-    /// venue cash cache disabled).
+    /// The account has not enabled this gate (venue cash cache disabled).
     NotApplicable,
     /// The gate only exists inside the trading process (the in-memory
     /// supervisor gate) and cannot be read from another process.
@@ -70,7 +66,6 @@ impl GateState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmissionStatus {
     pub persistent_fuse: GateState,
-    pub shared_funding: GateState,
     pub reconciliation: GateState,
     pub venue_cash_cache: GateState,
     pub runtime_gate: GateState,
@@ -82,10 +77,9 @@ pub struct AdmissionStatus {
 
 impl AdmissionStatus {
     /// Every gate in a stable display order.
-    pub fn gates(&self) -> [(&'static str, &GateState); 5] {
+    pub fn gates(&self) -> [(&'static str, &GateState); 4] {
         [
             ("persistent_fuse", &self.persistent_fuse),
-            ("shared_funding", &self.shared_funding),
             ("reconciliation", &self.reconciliation),
             ("venue_cash_cache", &self.venue_cash_cache),
             ("runtime_gate", &self.runtime_gate),
@@ -125,7 +119,6 @@ impl AdmissionStatus {
             .map(|(name, state)| match state {
                 GateState::Open => format!("{name}=open"),
                 GateState::NotApplicable => match name {
-                    "shared_funding" => "shared_funding=not-enrolled".to_owned(),
                     "venue_cash_cache" => "venue_cash_cache=disabled".to_owned(),
                     _ => format!("{name}=n/a"),
                 },
@@ -156,13 +149,11 @@ pub async fn load_with_gate(
 ) -> Result<AdmissionStatus, String> {
     let now_ms = Utc::now().timestamp_millis();
     let persistent_fuse = persistent_fuse_state(pool, account_id).await?;
-    let shared_funding = shared_funding_state(pool, account_id, now_ms).await?;
     let (reconciliation, auto_recoverable_cases) = reconciliation_state(pool, account_id).await?;
     let venue_cash_cache = venue_cash_cache_state(pool, account_id, now_ms).await?;
     let runtime_gate = runtime_gate_state(gate);
     Ok(AdmissionStatus {
         persistent_fuse,
-        shared_funding,
         reconciliation,
         venue_cash_cache,
         runtime_gate,
@@ -182,53 +173,6 @@ async fn persistent_fuse_state(pool: &SqlitePool, account_id: i64) -> Result<Gat
         None => GateState::Open,
         Some((reason, paused_at)) => GateState::Closed(format!("paused at {paused_at}: {reason}")),
     })
-}
-
-async fn shared_funding_state(
-    pool: &SqlitePool,
-    account_id: i64,
-    now_ms: i64,
-) -> Result<GateState, String> {
-    type Row = (String, i64, i64, String, String);
-    let row: Option<Row> = sqlx::query_as(
-        "SELECT gate, operator_maintenance, health_until_ms, process_session, reason \
-         FROM shared_funding_accounts WHERE account_id = ?",
-    )
-    .bind(account_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(db)?;
-    let Some((gate, operator_maintenance, health_until_ms, session, reason)) = row else {
-        return Ok(GateState::NotApplicable);
-    };
-    if operator_maintenance != 0 || gate == "maintenance" {
-        return Ok(GateState::Closed(if reason.trim().is_empty() {
-            "operator maintenance".to_owned()
-        } else {
-            format!("operator maintenance: {reason}")
-        }));
-    }
-    match gate.as_str() {
-        "reconcile" => Ok(GateState::Closed(if reason.trim().is_empty() {
-            "gate is reconcile".to_owned()
-        } else {
-            format!("reconcile: {reason}")
-        })),
-        "ready" => {
-            if session.is_empty() {
-                return Ok(GateState::Closed(
-                    "ready but no process session is recorded".to_owned(),
-                ));
-            }
-            if health_until_ms <= now_ms {
-                return Ok(GateState::Closed(
-                    "ready but the health lease has expired".to_owned(),
-                ));
-            }
-            Ok(GateState::Open)
-        }
-        other => Ok(GateState::Closed(format!("unknown gate value {other}"))),
-    }
 }
 
 async fn reconciliation_state(
@@ -313,7 +257,7 @@ fn runtime_gate_state(gate: Option<&SupervisorGate>) -> GateState {
 mod tests {
     use super::*;
     use crate::copytrading::db::open_and_migrate;
-    use crate::copytrading::shared_funding::process_session;
+    use crate::copytrading::venue_cash_cache::process_session;
 
     struct TestDb {
         pool: SqlitePool,
@@ -364,14 +308,12 @@ mod tests {
         assert!(status.is_open());
         assert!(status.closed().is_empty());
         assert_eq!(status.persistent_fuse, GateState::Open);
-        assert_eq!(status.shared_funding, GateState::NotApplicable);
         assert_eq!(status.reconciliation, GateState::Open);
         assert_eq!(status.venue_cash_cache, GateState::NotApplicable);
         assert_eq!(status.runtime_gate, GateState::NotObserved);
         assert_eq!(status.auto_recoverable_cases, 0);
         let line = status.summary_line();
         assert!(line.starts_with("admission: open"), "{line}");
-        assert!(line.contains("shared_funding=not-enrolled"), "{line}");
         assert!(line.contains("venue_cash_cache=disabled"), "{line}");
         assert!(line.contains("runtime_gate=not-observed"), "{line}");
     }
@@ -390,67 +332,6 @@ mod tests {
         let line = status.summary_line();
         assert!(line.starts_with("admission: closed ("), "{line}");
         assert!(line.contains("persistent_fuse: paused at"), "{line}");
-    }
-
-    #[tokio::test]
-    async fn shared_funding_reports_reconcile_maintenance_and_lease_expiry() {
-        let db = TestDb::new().await;
-        let now_ms = Utc::now().timestamp_millis();
-        let insert = |gate: &'static str,
-                      maintenance: i64,
-                      health_until_ms: i64,
-                      session: &'static str,
-                      reason: &'static str| {
-            let pool = db.pool.clone();
-            async move {
-                sqlx::query(
-                    "INSERT INTO shared_funding_accounts \
-                     (account_id, gate, operator_maintenance, reason, binding_json, baseline, \
-                      health_until_ms, process_session) \
-                     VALUES (1, ?, ?, ?, '{}', '0', ?, ?) \
-                     ON CONFLICT(account_id) DO UPDATE SET gate = excluded.gate, \
-                     operator_maintenance = excluded.operator_maintenance, \
-                     reason = excluded.reason, health_until_ms = excluded.health_until_ms, \
-                     process_session = excluded.process_session",
-                )
-                .bind(gate)
-                .bind(maintenance)
-                .bind(reason)
-                .bind(health_until_ms)
-                .bind(session)
-                .execute(&pool)
-                .await
-                .unwrap();
-            }
-        };
-
-        insert("reconcile", 0, 0, "", "restart requires reconciliation").await;
-        let status = load(&db, 1).await.unwrap();
-        assert_eq!(
-            status.shared_funding,
-            GateState::Closed("reconcile: restart requires reconciliation".to_owned())
-        );
-
-        insert("maintenance", 1, 0, "", "operator paused").await;
-        let status = load(&db, 1).await.unwrap();
-        assert_eq!(
-            status.shared_funding,
-            GateState::Closed("operator maintenance: operator paused".to_owned())
-        );
-
-        // Ready with a live lease and a recorded session is open.
-        insert("ready", 0, now_ms + 30_000, process_session(), "health ok").await;
-        let status = load(&db, 1).await.unwrap();
-        assert_eq!(status.shared_funding, GateState::Open);
-
-        // Ready but the lease is already expired closes the gate.
-        insert("ready", 0, now_ms - 1, process_session(), "health ok").await;
-        let status = load(&db, 1).await.unwrap();
-        assert_eq!(
-            status.shared_funding,
-            GateState::Closed("ready but the health lease has expired".to_owned())
-        );
-        assert!(status.summary_line().contains("shared_funding: ready but"));
     }
 
     #[tokio::test]

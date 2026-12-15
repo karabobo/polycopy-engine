@@ -19,7 +19,6 @@ Start with [`@AGENTS.md` · polycopy-engine：代理工作指南](../AGENTS.md#p
 | 交易证据与执行链路重规划 | [交易证据与执行链路重规划](TRADE_EVIDENCE_PLAN.md) | 已确认 ADR、全链路审计、证据合同、taker delay/GTD 时效建议 |
 | Execution feedback | [`@docs/EXECUTION_FEEDBACK.md` · 执行回报与结算落盘（EXEC-09）](EXECUTION_FEEDBACK.md#执行回报与结算落盘exec-09) | A/B 状态与事务、C 认证回报与补查、D 零成交续接、E 派发与并发、飞书通知 |
 | 离线延迟压测 | [`@docs/EXECUTION_LATENCY_BENCHMARK.md` · 测量范围](EXECUTION_LATENCY_BENCHMARK.md#测量范围) | EXEC-09 F 的模拟网络矩阵、预热、计时口径与结果 |
-| Shared funds and strategy versions | [`@docs/SHARED_FUNDING.md` · Shared funding module](SHARED_FUNDING.md#shared-funding-module) | Module contract, evidence requirements and deferred activation |
 | Signal ingestion | [`@docs/DUAL_ACTIVITY_EXECUTION.md` · Dual Activity execution feeds](DUAL_ACTIVITY_EXECUTION.md#dual-activity-execution-feeds) | WS/REST groups, receipt members, execution claims and durable planning |
 | Pending signal research | [`@docs/PENDING_SIGNAL_DESIGN.md` · Pending 优先信号：设计与只读验证](PENDING_SIGNAL_DESIGN.md#pending-优先信号设计与只读验证), [`@docs/PENDING_SIGNAL_LONG_REPORT.md` · Pending 信号只读比较与减少歧义方案](PENDING_SIGNAL_LONG_REPORT.md#pending-信号只读比较与减少歧义方案) | Proposed decoding/dedup/failure boundaries; not executable policy |
 | Operations | [`@docs/OPERATIONS.md` · Operations](OPERATIONS.md#operations), [`@docs/OPS_PANEL.md` · 跟单操作面板使用说明](OPS_PANEL.md#跟单操作面板使用说明) | Operator commands and configuration |

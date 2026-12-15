@@ -86,37 +86,5 @@ pub(crate) async fn zero_still_valid(
     if !super::feedback::verify_settled_quantity(conn, attempt, Decimal::ZERO, true).await? {
         return Ok(false);
     }
-    let members: Vec<(String, bool, String, String)> = sqlx::query_as(
-        "SELECT retained,dirty,observed_qty,observed_principal FROM funding_cash_members WHERE attempt_id=? OR owner_attempt_id=?",
-    )
-    .bind(attempt)
-    .bind(attempt)
-    .fetch_all(conn)
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(members.iter().all(|(amount, dirty, qty, principal)| {
-        !dirty && zero(amount) && zero(qty) && zero(principal)
-    }))
-}
-
-pub(crate) const REPLACEMENT_CONFLICT: &str = "canceled GTD evidence changed before replacement";
-
-/// Check every finalized maker attempt under the same write lock as the new
-/// submission marker, including when recovering a prepared replacement.
-pub(crate) async fn conflicting_canceled_attempt(
-    conn: &mut sqlx::SqliteConnection,
-    intent: i64,
-) -> Result<Option<i64>, String> {
-    // A new member can be disjoint from the REST receipt even when its
-    // quantity is smaller than the quantity already accounted.
-    sqlx::query_scalar(
-        "SELECT h.attempt_id FROM order_attempts a JOIN post_only_cancel_holds h ON h.attempt_id=a.id \
-         WHERE a.intent_id=? AND EXISTS(SELECT 1 FROM user_feedback_inbox u \
-         WHERE u.attempt_id=h.attempt_id AND u.id>h.feedback_inbox_id) \
-         ORDER BY h.attempt_id LIMIT 1",
-    )
-    .bind(intent)
-    .fetch_optional(conn)
-    .await
-    .map_err(|e| e.to_string())
+    Ok(true)
 }

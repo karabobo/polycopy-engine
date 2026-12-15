@@ -71,9 +71,6 @@ pub(super) async fn record_zero(
     // in place; GTD preparation reprices that same hold, rather than adding one.
     sqlx::query("UPDATE persistent_budget_reservations SET amount_usdc='0' WHERE order_attempt_id=? AND state='reserved'")
         .bind(attempt).execute(&mut *tx).await.map_err(|e|ExecuteError::Database(e.to_string()))?;
-    super::super::shared_funding::rejected_with_conn(&mut tx, intent, attempt)
-        .await
-        .map_err(ExecuteError::Database)?;
     let committing = std::time::Instant::now();
     tx.commit()
         .await

@@ -83,11 +83,9 @@ cadence that cannot refresh before the maximum age. Suggested defaults when enab
 2 s refresh, 10 s maximum age. These are freshness settings, not financial limits.
 Do not introduce a hidden env-only enable switch or edit existing risk limits.
 
-This mode does not require a shared_funding_accounts row. Reject conflicting
-simultaneous venue-cache and enrolled chain-funding authority explicitly. Do not
-silently deregister or migrate an already enrolled account. Keep existing chain
-funding accounts operating under their existing rules unless separately converted.
-Only code/config validation is implemented now; no actual account is enabled.
+This mode is the single funding authority; the retired shared-funding ledger was
+never enrolled in production. Only code/config validation is implemented now; no
+actual account is enabled.
 
 ### 2. Durable observation and request sequencing
 
@@ -238,7 +236,7 @@ symbol compile error). Reuse actual integration seams and scripted venue respons
 
 | ID | Acceptance scenario and required observation |
 |---|---|
-| A01 | Healthy opted-in BUY, FAK fallback and submit validation use zero collateral balance/allowance/snapshot calls; panic-on-call reader proves it. Local account has no shared-funding row and RPC is unconfigured. |
+| A01 | Healthy opted-in BUY, FAK fallback and submit validation use zero collateral balance/allowance/snapshot calls; panic-on-call reader proves it. No chain RPC is configured. |
 | A02 | Snapshot seq 11 issued but not applied, then a spend/confirmation arrives while last-applied=10; seq 11 returns and cannot retire it. New eligible seq 12 may. Also reverse two replies; older response cannot replace newer balance or resurrect authority. |
 | A03 | Initial 100, confirmed BUY 20: pending amount protects the request-overlap window. Under the explicit venue-authority contract, eligible post-confirmation balance 80 retires only the covered 20 and leaves available 80, never 100 or 60. Repeated adoption/receipt is unchanged. |
 | A04 | MATCHED/MINED/RETRYING/FAILED, missing/foreign trade, incomplete pagination and unknown fee do not prematurely retire spend or change confirmed lots. Multiple confirmed trade members must cover the exact retired amount. |
@@ -321,9 +319,8 @@ Remaining limits: the venue freshness trust boundary in ADR 0003 still applies.
 Trade-history responses do not carry an exact paid-fee field. Known FAK fees
 are computed from the authenticated confirmed members using the intent's pinned
 fee rate and exponent, as detailed below. Unknown fee evidence remains held.
-Measure live latency savings during rollout. Direct maker replacement still requires
-existing shared-funding enrollment; this work does not enable it under venue
-cash authority.
+Measure live latency savings during rollout. Direct maker replacement
+(post_only_gtd_v1 repricing) is retired with the shared-funding ledger.
 
 ## Confirmation follow-up (2026-10-31)
 

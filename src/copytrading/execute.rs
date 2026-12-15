@@ -168,13 +168,7 @@ pub enum SizingOutcome {
     Decision(SizedDecision),
     NeedsReconcile(&'static str),
     Expired,
-    /// Shared-funding admission closed (health lease, maintenance or
-    /// reconciliation) between the runner's pre-check and the admission
-    /// transaction. This is a refusal to act now, not a fault: nothing was
-    /// persisted and the intent stays runnable for a later round. Callers
-    /// must return `NotAdmitted`, never a reason to latch the fuse.
-    AdmissionClosed,
-    /// The opt-in venue cash cache could not admit this order right now
+    /// The venue cash cache could not admit this order right now
     /// (cold, stale, or owned by a previous process generation).
     ///
     /// This is recoverable and it is *not* a fault: the background worker

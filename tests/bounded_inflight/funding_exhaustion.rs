@@ -25,7 +25,7 @@ impl EnvelopeFactory for HeldEnvelope {
 async fn exhausted_cash_does_not_stop_an_already_funded_order() {
     let pool = common::open_temp_db("test02-exhausted").await;
     seed_account_and_schedule(&pool, 1).await;
-    common::enroll_shared_funding(&pool, 1, "5").await;
+    common::enable_venue_cash_cache(&pool, 1, "5").await;
     let first = seed_intent_in_condition(
         &pool,
         "900001",
@@ -57,7 +57,7 @@ async fn exhausted_cash_does_not_stop_an_already_funded_order() {
     else {
         panic!("first order must be funded")
     };
-    let funds = polycopy_engine::copytrading::shared_funding::available_with_conn(
+    let admission = polycopy_engine::copytrading::venue_cash_cache::admission_with_conn(
         &mut pool.acquire().await.unwrap(),
         1,
         Some(second),
@@ -66,9 +66,12 @@ async fn exhausted_cash_does_not_stop_an_already_funded_order() {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(funds.baseline, dec("5"));
+    let polycopy_engine::copytrading::venue_cash_cache::CacheAdmission::Ready(funds) = admission
+    else {
+        panic!("cache must be ready")
+    };
+    assert_eq!(funds.snapshot_min, dec("5"));
     assert_eq!(funds.held, dec("5"));
-    assert_eq!(funds.debit, dec("0"));
     assert_eq!(funds.available, dec("0"));
     let release = Arc::new(tokio::sync::Semaphore::new(0));
     let factory = Arc::new(HeldEnvelope {
@@ -120,35 +123,35 @@ async fn exhausted_cash_does_not_stop_an_already_funded_order() {
         .await
         .unwrap();
     assert_eq!(cases, 0);
-    let receipts: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM shared_funding_receipts WHERE retired=0")
+    let spends: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM venue_cash_pending_spends WHERE account_id = 1")
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(receipts, 1);
-    let debit: String =
-        sqlx::query_scalar("SELECT debit FROM shared_funding_receipts WHERE retired=0")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    assert_eq!(spends, 1);
+    let debit: String = sqlx::query_scalar(
+        "SELECT principal_usdc FROM venue_cash_pending_spends WHERE account_id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(dec(&debit), decision.qty * decision.limit_price);
     assert!(dec(&debit) > dec("0") && dec(&debit) <= dec("5"));
-    let loser_holds: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM shared_funding_holds WHERE intent_id=?")
+    let loser_spends: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM venue_cash_pending_spends WHERE intent_id=?")
             .bind(second)
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(loser_holds, 0);
-    // FAK share rounding may leave a retained remainder. It and the actual
-    // receipt debit must still account for exactly A's one reservation.
-    let held: String =
-        sqlx::query_scalar("SELECT amount FROM shared_funding_holds WHERE intent_id=?")
+    assert_eq!(loser_spends, 0);
+    // The funded intent's reservation still accounts for its one decision.
+    let reserved: String =
+        sqlx::query_scalar("SELECT planned_notional_usdc FROM copy_intents WHERE id=?")
             .bind(first)
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(dec(&debit) + dec(&held), dec("5"));
+    assert_eq!(dec(&reserved), dec("5"));
     let fuses: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM persistent_execution_fuse WHERE paused_at IS NOT NULL",
     )
@@ -164,7 +167,7 @@ async fn assert_small_cash_is_a_local_refusal(shared: bool) {
         let pool = common::open_temp_db("test02-small-cash").await;
         seed_account_and_schedule(&pool, 1).await;
         if shared {
-            common::enroll_shared_funding(&pool, 1, amount).await;
+            common::enable_venue_cash_cache(&pool, 1, amount).await;
         }
         let intent = seed_intent_in_condition(
             &pool,
@@ -212,7 +215,7 @@ async fn assert_small_cash_is_a_local_refusal(shared: bool) {
 }
 
 #[tokio::test]
-async fn zero_or_subcent_shared_cash_is_rejected_without_reconciliation() {
+async fn zero_or_subcent_cached_cash_is_rejected_without_reconciliation() {
     assert_small_cash_is_a_local_refusal(true).await;
 }
 

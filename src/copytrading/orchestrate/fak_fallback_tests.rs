@@ -2019,100 +2019,76 @@ async fn fallback_pricing_uses_original_limit_without_reflooring_leader_price() 
 
 #[tokio::test]
 async fn fallback_pricing_crossing_retry_keeps_original_budget_and_fixed_shares() {
-    for enrolled in [false, true] {
-        let (db, id) = fallback_pricing_fixture("0.50", "0.02", "0.99").await;
-        if enrolled {
-            fallback_pricing_enroll(&db, "100").await;
-        }
-        let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
-        *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(49, 2)));
-        venue.submit_results.lock().unwrap()[1] = Err(SubmitError::Rejected(
-            "invalid post-only order: order crosses book".into(),
-        ));
-        assert_eq!(
-            execute_one_intent(
-                &db,
-                &FixedBalance(Decimal::from(100)),
-                &venue,
-                &venue,
-                &EmptyHistory,
-                id,
-                Utc::now()
-            )
-            .await
+    let (db, id) = fallback_pricing_fixture("0.50", "0.02", "0.99").await;
+    let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
+    *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(49, 2)));
+    venue.submit_results.lock().unwrap()[1] = Err(SubmitError::Rejected(
+        "invalid post-only order: order crosses book".into(),
+    ));
+    assert_eq!(
+        execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::from(100)),
+            &venue,
+            &venue,
+            &EmptyHistory,
+            id,
+            Utc::now()
+        )
+        .await
+        .unwrap(),
+        OrchestrateOutcome::Rejected
+    );
+    let orders = fallback_pricing_orders(&db, id).await;
+    assert_eq!(
+        orders[1].price.parse::<Decimal>().unwrap(),
+        Decimal::new(48, 2)
+    );
+    // Resume from durable attempts with a fresh adapter and changed policy:
+    // neither the last maker cost nor a looser live policy is the authority.
+    sqlx::query("UPDATE leader_policy SET price_tolerance_abs='0.20' WHERE leader_id=1")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let resumed = FakeVenue::succeeding(Decimal::ZERO);
+    *resumed.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(70, 2)));
+    assert_eq!(
+        execute_one_intent(
+            &db,
+            &FixedBalance(Decimal::from(100)),
+            &resumed,
+            &resumed,
+            &EmptyHistory,
+            id,
+            Utc::now()
+        )
+        .await
+        .unwrap(),
+        OrchestrateOutcome::Resting
+    );
+    let orders = fallback_pricing_orders(&db, id).await;
+    assert_eq!(orders.len(), 3);
+    assert_eq!(
+        orders[2].price.parse::<Decimal>().unwrap(),
+        Decimal::new(52, 2)
+    );
+    assert_eq!(orders[2].size.parse::<Decimal>().unwrap(), Decimal::from(5));
+    assert_eq!(
+        orders[2]
+            .buy_budget_usdc
+            .as_ref()
+            .unwrap()
+            .parse::<Decimal>()
             .unwrap(),
-            OrchestrateOutcome::Rejected
-        );
-        let orders = fallback_pricing_orders(&db, id).await;
-        assert_eq!(
-            orders[1].price.parse::<Decimal>().unwrap(),
-            Decimal::new(48, 2)
-        );
-        // Resume from durable attempts with a fresh adapter and changed policy:
-        // neither the last maker cost nor a looser live policy is the authority.
-        sqlx::query("UPDATE leader_policy SET price_tolerance_abs='0.20' WHERE leader_id=1")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        let resumed = FakeVenue::succeeding(Decimal::ZERO);
-        *resumed.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(70, 2)));
-        assert_eq!(
-            execute_one_intent(
-                &db,
-                &FixedBalance(Decimal::from(100)),
-                &resumed,
-                &resumed,
-                &EmptyHistory,
-                id,
-                Utc::now()
-            )
-            .await
-            .unwrap(),
-            OrchestrateOutcome::Resting
-        );
-        let orders = fallback_pricing_orders(&db, id).await;
-        assert_eq!(orders.len(), 3);
-        assert_eq!(
-            orders[2].price.parse::<Decimal>().unwrap(),
-            Decimal::new(52, 2)
-        );
-        assert_eq!(orders[2].size.parse::<Decimal>().unwrap(), Decimal::from(5));
-        assert_eq!(
-            orders[2]
-                .buy_budget_usdc
-                .as_ref()
-                .unwrap()
-                .parse::<Decimal>()
-                .unwrap(),
-            Decimal::new(260, 2)
-        );
-        assert_eq!(resumed.fak_prepare_count.load(Ordering::SeqCst), 0);
-        if enrolled {
-            let hold: String =
-                sqlx::query_scalar("SELECT amount FROM shared_funding_holds WHERE intent_id=?")
-                    .bind(id)
-                    .fetch_one(&db.pool)
-                    .await
-                    .unwrap();
-            assert_eq!(hold.parse::<Decimal>().unwrap(), Decimal::new(260, 2));
-        }
-    }
+        Decimal::new(260, 2)
+    );
+    assert_eq!(resumed.fak_prepare_count.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
 async fn fallback_pricing_never_reduces_fixed_shares_to_bypass_funds_or_closed_admission() {
-    for mode in [
-        "venue-funds",
-        "venue-allowance",
-        "ledger-funds",
-        "maintenance",
-        "stale-health",
-    ] {
+    for mode in ["venue-funds", "venue-allowance"] {
         let (db, id) = fallback_pricing_fixture("0.50", "0.02", "0.99").await;
-        let enrolled = mode != "venue-funds" && mode != "venue-allowance";
-        if enrolled {
-            fallback_pricing_enroll(&db, "100").await;
-        }
         let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
         *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(49, 2)));
         venue.submit_results.lock().unwrap()[1] = Err(SubmitError::Rejected(
@@ -2132,30 +2108,6 @@ async fn fallback_pricing_never_reduces_fixed_shares_to_bypass_funds_or_closed_a
             .unwrap(),
             OrchestrateOutcome::Rejected
         );
-        match mode {
-            "ledger-funds" => {
-                // A reduced authoritative baseline leaves less than the cost
-                // of all five shares at the new price. Never round down shares.
-                sqlx::query(
-                    "UPDATE shared_funding_accounts SET baseline='2.59' WHERE account_id=1",
-                )
-                .execute(&db.pool)
-                .await
-                .unwrap();
-            }
-            "maintenance" => crate::copytrading::shared_funding::begin_maintenance(&db.pool, 1)
-                .await
-                .unwrap(),
-            "stale-health" => {
-                sqlx::query(
-                    "UPDATE shared_funding_accounts SET health_until_ms=0 WHERE account_id=1",
-                )
-                .execute(&db.pool)
-                .await
-                .unwrap();
-            }
-            _ => {}
-        }
         let resumed = FakeVenue::succeeding(Decimal::ZERO);
         *resumed.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(70, 2)));
         let reader = FallbackCash {
@@ -2181,15 +2133,7 @@ async fn fallback_pricing_never_reduces_fixed_shares_to_bypass_funds_or_closed_a
         )
         .await
         .unwrap();
-        assert_eq!(
-            outcome,
-            if mode == "maintenance" || mode == "stale-health" {
-                OrchestrateOutcome::NotAdmitted
-            } else {
-                OrchestrateOutcome::Rejected
-            },
-            "{mode}"
-        );
+        assert_eq!(outcome, OrchestrateOutcome::Rejected, "{mode}");
         assert_eq!(resumed.prepare_count.load(Ordering::SeqCst), 0, "{mode}");
         assert_eq!(resumed.submit_count.load(Ordering::SeqCst), 0, "{mode}");
         assert_eq!(fallback_pricing_orders(&db, id).await.len(), 2);
@@ -2289,7 +2233,7 @@ async fn direct_post_only_initial_price_keeps_original_ceiling_shares_and_budget
         let (db, id) = fallback_pricing_fixture(leader, tolerance, max).await;
         sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.execution_strategy','post_only_gtd_v1') WHERE id=?")
             .bind(id).execute(&db.pool).await.unwrap();
-        fallback_pricing_enroll(&db, "100").await;
+        enable_cash_cache(&db, "100").await;
         let venue = FakeVenue::succeeding(Decimal::ZERO);
         *venue.best_ask_override.lock().unwrap() = Some(Ok(ask.parse().unwrap()));
         venue.with_minimum_tick_size(tick.parse().unwrap());
@@ -2331,13 +2275,6 @@ async fn direct_post_only_initial_price_keeps_original_ceiling_shares_and_budget
         assert!(price <= ceiling.parse::<Decimal>().unwrap());
         assert!(price < ask.parse::<Decimal>().unwrap());
         assert!(cost <= budget.parse::<Decimal>().unwrap());
-        let hold: String =
-            sqlx::query_scalar("SELECT amount FROM shared_funding_holds WHERE intent_id=?")
-                .bind(id)
-                .fetch_one(&db.pool)
-                .await
-                .unwrap();
-        assert_eq!(hold.parse::<Decimal>().unwrap(), cost);
     }
 }
 

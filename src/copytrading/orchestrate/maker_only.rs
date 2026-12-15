@@ -100,7 +100,7 @@ where
         ));
     }
     let market_span = crate::copytrading::timing::span(crate::copytrading::timing::Stage::Market);
-    let mut market = market_spec_for_intent(pool, envelopes, claimed, condition_id)
+    let market = market_spec_for_intent(pool, envelopes, claimed, condition_id)
         .await
         .map_err(MakerOnlyError::MarketSpec)?;
     drop(market_span);
@@ -128,20 +128,6 @@ where
             )
         }
     };
-    if policy.uses_direct_post_only() {
-        if let Some(expiry) = sqlx::query_scalar::<_, String>(
-            "SELECT original_expiry FROM post_only_repricing WHERE intent_id=?",
-        )
-        .bind(claimed.intent_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| MakerOnlyError::Prepare(e.to_string()))?
-        {
-            market.expires_at = expiry
-                .parse()
-                .map_err(|_| MakerOnlyError::Prepare("invalid original GTD expiry".into()))?;
-        }
-    }
     let book = book.map_err(MakerOnlyError::BestAsk)?;
     let is_buy = decision.side == crate::copytrading::execute::Side::Buy;
     let opposite = if is_buy { book.best_ask } else { book.best_bid }.ok_or_else(|| {
@@ -256,26 +242,6 @@ where
     if changed.rows_affected() != 1 {
         return Err(MakerOnlyError::Expired);
     }
-    crate::copytrading::shared_funding::reserve_decision_with_conn(
-        &mut tx,
-        claimed.intent_id,
-        if is_buy { exact_cost } else { Decimal::ZERO },
-        Utc::now().timestamp_millis(),
-    )
-    .await
-    .map_err(|message| {
-        if message == crate::copytrading::shared_funding::ADMISSION_CLOSED {
-            MakerOnlyError::AdmissionClosed
-        } else {
-            MakerOnlyError::Prepare(message)
-        }
-    })?;
-    if policy.uses_direct_post_only() {
-        sqlx::query("INSERT OR IGNORE INTO post_only_repricing(intent_id,original_qty,original_limit,original_budget,original_expiry,last_action_ms) VALUES(?,?,?,?,?,?)")
-            .bind(claimed.intent_id).bind(decision.qty.to_string()).bind(decision.limit_price.to_string())
-            .bind(decision.buy_budget.unwrap_or(Decimal::ZERO).to_string()).bind(market.expires_at.to_rfc3339())
-            .bind(now.timestamp_millis()).execute(&mut *tx).await.map_err(|e|MakerOnlyError::Prepare(e.to_string()))?;
-    }
     tx.commit()
         .await
         .map_err(|e| MakerOnlyError::Prepare(e.to_string()))?;
@@ -374,7 +340,4 @@ pub(super) enum MakerOnlyError {
     BestAsk(String),
     Prepare(String),
     Expired,
-    /// Shared-funding admission closed before the pre-sign decision was
-    /// persisted. A refusal to act now, never a durable rejection.
-    AdmissionClosed,
 }

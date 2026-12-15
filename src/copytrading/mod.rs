@@ -71,24 +71,12 @@ pub mod runner;
 #[cfg(feature = "execute")]
 pub mod funds;
 
-#[cfg(feature = "execute")]
-pub mod shared_funding;
-
 /// The opt-in venue-authoritative cash cache (FUND-10).
 ///
 /// It is gated on `db` alone because its settings and validation are part of
 /// the unified trading configuration, which the `db`-only build also owns.
 #[cfg(feature = "db")]
 pub mod venue_cash_cache;
-
-#[cfg(feature = "execute")]
-pub mod funding_health;
-
-#[cfg(feature = "execute")]
-pub mod funding_activation;
-
-#[cfg(feature = "execute")]
-pub mod funding_history;
 
 #[cfg(feature = "ingest")]
 pub mod ingest;
@@ -154,9 +142,6 @@ pub use persistent::{
     GTD_SETTLEMENT_MARGIN_MINUTES,
 
 };
-
-#[cfg(feature = "execute")]
-pub mod funding_retention_plan;
 
 #[cfg(feature = "execute")]
 pub mod user_feedback;

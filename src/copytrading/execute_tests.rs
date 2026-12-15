@@ -41,7 +41,6 @@ where
             cancel_expired_intent(pool, claimed.intent_id).await?;
             return Ok(Some(ExecutionOutcome::Expired));
         }
-        SizingOutcome::AdmissionClosed => return Ok(None),
         SizingOutcome::CashCacheNotReady(_) => {
             // The venue cash cache is cold or stale. The intent stays
             // runnable; the background worker refreshes it. This is not a

@@ -178,14 +178,9 @@ pub async fn mark_attempt_submitting(
     super::venue_cash_cache::ensure_submit_with_conn(&mut tx, intent_id)
         .await
         .map_err(ReconcileError::Database)?;
-    super::shared_funding::mark_submitting_with_conn(
-        &mut tx,
-        intent_id,
-        attempt_id,
-        Utc::now().timestamp_millis(),
-    )
-    .await
-    .map_err(ReconcileError::Database)?;
+    super::execution_dependencies::submission_predecessors(&mut tx, intent_id)
+        .await
+        .map_err(ReconcileError::Database)?;
     let result = sqlx::query(
         "UPDATE order_attempts \
          SET status = 'submitting', submission_started_at = ?, \
@@ -307,9 +302,6 @@ pub async fn mark_attempt_rejected(
     if result.rows_affected() != 1 {
         return Err(ReconcileError::InvalidAttemptTransition);
     }
-    super::shared_funding::rejected_with_conn(&mut tx, intent_id, attempt_id)
-        .await
-        .map_err(ReconcileError::Database)?;
     super::feedback::record_with_conn(
         &mut tx,
         intent_id,

@@ -117,11 +117,6 @@ path = "src/bin/web_panel.rs"
 required-features = ["web_panel"]
 
 [[bin]]
-name = "funding_control"
-path = "src/bin/funding_control.rs"
-required-features = ["execute"]
-
-[[bin]]
 name = "persistent_control"
 path = "src/bin/persistent_control.rs"
 required-features = ["execute"]

@@ -534,16 +534,6 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
             Fak(Option<crate::venue::OrderReceipt>),
             Gtd(super::orchestrate::GtdStatusFetch),
         }
-        // Direct-maker replacement requires the runner's balance, envelope and
-        // admission marker. Its existing poll owns cancel/confirm/replace as
-        // one protocol; this read-only worker must never terminalize it early.
-        let runner_owned: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM post_only_repricing WHERE intent_id=? AND phase!='stopped')")
-            .bind(intent).fetch_one(pool).await.map_err(db_err)?;
-        if envelope.order_type == "GTD" && runner_owned {
-            acknowledge(pool, attempt, generation, true).await?;
-            owner.committed();
-            return Ok(true);
-        }
         let read = async {
             if envelope.order_type == "FAK" {
                 venue

@@ -61,7 +61,7 @@ cargo check --no-default-features --features <feature> --all-targets --locked
 - **不确定提交**：请求可能已跨过网络边界时视为状态不确定，先查单，不能按失败直接重提；证明不了就进 `needs_reconcile`。
 - **记账**：只有已确认的 `filled_qty` 才改变虚拟持仓批次；回执记账、预留释放与意图终结必须原子且幂等。
 - **代币查询**：查询失败不等于零持仓，相关账户或代币的新任务等待对账。
-- **无成交与撤单替换**：GTD 成交、无成交判定与资金保留的证据要求见 `@docs/SHARED_FUNDING.md` — “GTD matched exposure and confirmed settlement”；直接挂单替换的证据要求见 `@docs/adr/0002-post-only-replacement-evidence.md` — “0002: Post-only replacement evidence and retained cash obligations”。订单替换与释放资金分别处理。
+- **无成交与成交确认**：GTD 成交、无成交判定以交易所认证回报为准，只有已确认的 `filled_qty` 才入账；`post_only_gtd_v1` 改价替换与共享资金账本已于 2026-12-15 退役，`venue_cash_cache` 是唯一资金权威，见 `@docs/DEFENSIVE_DESIGN_AUDIT.md` — “过重主动防御审计”。
 - **金额表示**：金额、价格、数量使用 `rust_decimal::Decimal` 或已有精确表示，不引入浮点资金计算。
 
 ## 架构边界
