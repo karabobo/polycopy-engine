@@ -28,6 +28,49 @@ When a new month's first entry is added, move the previous month's entries to
 - 停止 Web 面板和通知服务。持引擎锁把账本及 `-wal`、`-shm`、`.lock` 移到 `/var/lib/polycopy-engine/retired-20261215-leaders/`；只读打开 `quick_check` 为 ok，schema 50，leader 4 名、意图 518 条。`trading-config.json` 移到 `/etc/polycopy-engine/archive/retired-20261215-leaders/`，同目录另存一份 `persistent-public.env`；通知游标 `cursor.json` 移到 `/var/lib/polycopy-engine-notify/retired-20261215-leaders/`。没有删除任何文件。
 - 现状：引擎为 failed（熔断退出），Web 面板和通知已停止，只有 ops-apply 套接字仍在监听；数据目录里已没有活动账本，服务器上也没有 `trading-config.json`，引擎无法启动。`persistent-public.env` 仍指向旧账本路径并保留 `ALLOWED_LEADER_IDS=1,2,3,4`，下次部署时随新配置重新生成。
 
+## 8.220.180.39 暂停交易；Polymarket 切换到 NEX — 2026-12-11 01:20 CST／2026-12-14
+
+- 2026-12-11 01:20:18 CST（12-10 17:20 UTC）通过 `persistent_control pause` 暂停，原因 `user requested stop: ongoing losses 2026-12-10`（用户因持续亏损要求停止，在另一会话中执行）。引擎排空后以退出码 21 停止，版本仍为 `caaa11e`，无配置或数据库变更。部署后至暂停共生成 118 条交易意图，14 条完成。
+- 2026-12-14 Polymarket 停盘迁移到 NEX，08:13 UTC（16:13 CST）结束，较计划晚 13 分钟，随后约 5 分钟只允许平仓。切换期间引擎一直暂停，未提交订单。
+- 2026-12-15 只读核验：仍为暂停，未结对账事项 0，在途尝试 0；CLOB `/time` 正常响应。`@docs/NEX_MIGRATION.md` — “NEX 撮合引擎切换准备（EXEC-37）” 中待核实各项需恢复交易、出现新成交后才能核对。恢复交易需用户单独授权。
+
+## 8.220.180.39 部署 `caaa11e`：按 NEX 成交规则结算（EXEC-37） — 2026-12-10 03:26–03:27 CST
+
+- 版本：PR #35 合并提交 `caaa11e`，本地构建 Linux 产物并上传核验；无迁移、无配置变更。为 2026-12-14 NEX 撮合引擎切换准备：GTD 与延迟 FAK 结算不再依赖 `associate_trades`，`FAILED` 改为未定，`TRADE_STATUS_` 前缀状态映射；说明见 `@docs/NEX_MIGRATION.md` — “NEX 撮合引擎切换准备（EXEC-37）”。GitHub Actions 仍因账单无法运行；本地 1252 个测试、clippy、fmt、功能组合与文档检查通过。
+- 03:26 `persistent_control pause`，排空退出（退出码 21）；未结对账事项、非终态意图、在途尝试和执行队列均为 0。数据库备份 `polycopy-33d0-fresh-20261209T192649Z-pre-caaa11e.sqlite`（schema 50），配置归档 `/etc/polycopy-engine/archive/20261209T192743Z-pre-caaa11e`（指纹 `trading-config.json` `514bbc41…`、`persistent-public.env` `f4ae4a02…`，部署后不变）。持引擎锁切换 `current=caaa11e`、`previous=81797be`。
+- 以暂停状态启动 PID 471952（`caaa11e`），schema 50，未结案例 0；03:27 恢复为 `running-allowed`，WS 已连接，Web 面板重启到新版本，通知服务 active，失败单元 0。
+
+## 8.220.180.39 部署 `81797be`：按金额下单的 FAK 买入不再被份数小数位检查误拒（EXEC-36） — 2026-12-09 23:21–23:23 CST
+
+- 版本：PR #34 合并提交 `81797be`，本地构建 Linux 产物并上传核验；无迁移、无配置变更。修复前 leader 3、4 的固定金额分档 BUY（intent 335、336、338、340、342、357、358）在准备阶段被拒，均未提交。GitHub Actions 仍因账单无法运行；本地 1249 个测试、clippy、fmt、文档检查通过。
+- 23:21 `persistent_control pause`，排空退出（退出码 21）；未结对账事项、非终态意图、在途尝试和执行队列均为 0。数据库备份 `polycopy-33d0-fresh-20261209T152207Z-pre-81797be.sqlite`（schema 50），配置归档 `/etc/polycopy-engine/archive/20261209T152300Z-pre-81797be`（指纹 `trading-config.json` `514bbc41…`、`persistent-public.env` `f4ae4a02…`，部署后不变）。持引擎锁切换 `current=81797be`、`previous=0bd9b12`。
+- 以暂停状态启动 PID 467859（`81797be`），schema 50，未结案例 0；23:23 恢复为 `running-allowed`，WS 已连接，Web 面板重启到新版本，通知服务 active，失败单元 0。
+
+## 8.220.180.39 部署 `0bd9b12`：只用 FAK（`fak_only_v1`）与按金额分档（EXEC-35） — 2026-12-09 03:41–03:44 CST
+
+- 版本：PR #33 合并提交 `0bd9b12`，本地构建 Linux 产物并上传核验。新增迁移 0050（重建 `leader_policy` 放宽 `execution_strategy` CHECK），部署前在备份副本上试运行：4 行逐字一致，外键与完整性检查通过。GitHub Actions 仍因账单无法运行；本地 1248 个测试、clippy、fmt、功能组合与文档检查通过。
+- 03:41 `persistent_control pause`，排空退出（退出码 21）；未结对账事项、非终态意图、在途尝试和执行队列均为 0。数据库备份 `polycopy-33d0-fresh-20261208T194148Z-pre-0bd9b12.sqlite`（schema 49），配置归档 `/etc/polycopy-engine/archive/20261208T194148Z-pre-0bd9b12`（指纹 `trading-config.json` `8dac694a…`、`persistent-public.env` `f4ae4a02…`）。持引擎锁切换 `current=0bd9b12`、`previous=134a146`。
+- 按用户要求用 `ops_apply apply-staged` 改配置（工具再次备份到 `/etc/polycopy-engine/archive/20261209-034347` 与 `polycopy-20261209-034347.sqlite`）：leader 1 `authentic-ski-33d0`、3 `address-0cb10c`、4 `address-dba10a` 的 `execution_strategy` 由 `fak_first_v1` 改为 `fak_only_v1`（BUY 无成交即放弃，不挂 GTD；SELL 不变）；leader 3、4 去掉固定 100 份，改为按跟随对象成交金额分档：<5 USDC 不跟，5–<50 跟 5 USDC，50–<200 跟 15 USDC，≥200 跟 30 USDC。leader 1 仍按 50% 比例，leader 2 不变；预算与其他字段不变。复查三处一致，部署后 `trading-config.json` 指纹 `514bbc41…`，`persistent-public.env` 不变。
+- 以暂停状态启动 PID 442840（`0bd9b12`），schema 50，策略与分档按上入库，未结案例 0；03:44 恢复为 `running-allowed`，WS 已连接，Web 面板重启到新版本，失败单元 0。
+
+## 8.220.180.39 部署 `134a146`：外部卖出恢复接受不可卖零头（EXEC-34）；清理 Satoshi June 2027 并恢复交易 — 2026-12-07 04:17–04:18 CST
+
+- PR #32 因 GitHub Actions 账单问题未能运行 CI。本地已运行 fmt、Clippy、全功能测试（1246 通过）、7 个独立功能组合、模块依赖环和文档检查，均通过。经用户确认后合并，部署 main `134a146d2f6e3fa8cd005369c31b2243f28bc387`。本地构建，上传后服务器逐项核验 SHA256 和启动探针。
+- 切换前引擎仍为熔断暂停：未结对账事项 0，未终结意图 0，在途尝试 0。数据库备份 `polycopy-33d0-fresh-20261206T201734Z-pre-134a146.sqlite`（schema 49，0600）；配置归档于 `/etc/polycopy-engine/archive/20261206T201738Z-pre-134a146/`。配置指纹 `persistent-public.env` `f4ae4a02…`、`trading-config.json` `8dac694a…`，部署后不变。停止服务后持引擎锁切换为 `current=134a146`、`previous=585dc6e`。
+- `clear-external-exit-lot`（Satoshi June 2027 Yes）：预演读到严格持仓 0.001852；`--apply` 后 leader 3 持仓 101.851852→0.001852（零头，后续卖出按尘埃持仓拒绝，不开案例）。
+- 以暂停状态启动 PID 397654（`134a146`），核验无未决事项后，04:18 按用户授权 `resume`，状态为 `running-allowed`，三条 WS 有数据。Web 面板已切到新版本；通知和 ops-apply 套接字为 active，失败单元 0。本地标签 `prod-20261207-134a146`。
+
+## 8.220.180.39 部署 `585dc6e`：引擎外卖出的持仓恢复命令（EXEC-34）；清理三笔已在引擎外卖出的持仓 — 2026-12-07 03:44–03:50 CST
+
+- 起因：12-07 03:09:46 intent 283（leader 4 SELL，Austin 72–73°F Yes）按虚拟持仓 11.36 份定量，严格持仓读到 0，开 `balance_drift` / `computed sell quantity is not positive`，熔断退出（退出码 21）。用户确认该 11.36 份（12-07 01:55 @0.195）及两笔 Satoshi（12-06 16:05–16:06，101.85 @0.21、100 @0.25）均为本人在网页卖出。
+- PR #29 因 GitHub Actions 账单问题未能运行 CI（任务未启动）。本地已完整运行 CI 对应检查，均通过：fmt、7 个独立功能组合、全功能构建和测试（1244 通过）、Clippy、模块依赖环、Python 离线测试和文档检查。gitleaks 本机未安装，未运行；改动中按密钥模式检索无命中。经用户确认后合并，部署 main `585dc6e48678453fe1a7f46f6fb0f4a268aaa812`。11 个 Linux 程序在本地构建，上传后服务器逐项核验 SHA256 和启动探针。
+- 切换前引擎已因熔断停止。数据库备份 `polycopy-33d0-fresh-20261206T194514Z-pre-585dc6e.sqlite`（schema 49，0600）；配置归档于 `/etc/polycopy-engine/archive/20261206T194517Z-pre-585dc6e/`。配置指纹 `persistent-public.env` `f4ae4a02…`、`trading-config.json` `8dac694a…`，部署后不变。持引擎锁切换为 `current=585dc6e`、`previous=6b38167`。
+- 引擎停止时运行恢复命令，带引擎的 `LoadCredential` 做严格 V2 持仓读取，先预演后 `--apply`：
+  - `resolve-external-exit-sell 283`：严格持仓 0，leader 4 持仓 11.36→0，intent 283 置为 rejected，case 6 关闭；
+  - `clear-external-exit-lot`（Satoshi Dec 2027 Yes）：严格持仓 0，leader 3 持仓 100→0；
+  - Satoshi June 2027 Yes 严格持仓为 0.001852（卖出 101.85，剩余零头），命令按设计拒绝，leader 3 持仓仍为 101.851852。#16 若卖出该代币，会再次触发同类熔断，待后续处理。
+- 03:49:11 以暂停状态启动 PID 396618（`585dc6e`），资金缓存预热中，等待明确恢复。未结对账事项 0，未终结意图 0，在途尝试 0。Web 面板重启到新版本（PID 396883），通知和 ops-apply 套接字为 active，失败单元 0。本次为熔断停机，**保持暂停**，恢复交易需用户另行授权。本地标签 `prod-20261207-585dc6e`。
+
 ## 8.220.180.39 新增跟单对象 Address-0cb10c、Address-dba10a，V2 单笔买入上限调至 100 — 2026-12-06 06:09–06:11 CST
 
 - 按用户要求新增 leader 3 `address-0cb10c`（`0x0cb10c40…dda76c`）和 leader 4 `address-dba10a`（`0xdba10a9b…3d8239`）。两人参数相同：每笔买入固定 100 份（`max_order_shares` 100，不设 `size_ratio`），单笔名义上限 100 USDC，`fak_first_v1` GTD 140 秒，同市场同方向不重复，价格容差 0.02，信号最长等待 5 秒，滚动预算每人 200 USDC/24 小时。选择依据是引擎回测（`tools/audit_pnl_health.py leader-history`）中固定 100 份的收益率分别为 +25.7%（2821 个市场）和 +18.2%（808 个市场）。
