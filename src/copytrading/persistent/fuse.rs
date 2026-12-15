@@ -140,6 +140,12 @@ pub(crate) async fn blocking_recovery_counts(
     // in-progress intent -- the only shape the engine's own polling can
     // resolve. New auto-recoverable case types only need the flag at insert
     // time; this query never matches case_type, detail or order_type text.
+    //
+    // Migration 0050 backfilled the isolation cases that existed when the flag
+    // was added. A binary older than that migration cannot write rows after
+    // the backfill: it only embeds migrations through 0048 and sqlx refuses to
+    // start against a newer schema, so restoring such a binary also restores
+    // the pre-0050 backup that the next upgrade backfills again.
     let open_cases: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM reconciliation_cases rc \
          WHERE rc.account_id = ? AND rc.resolved_at IS NULL \

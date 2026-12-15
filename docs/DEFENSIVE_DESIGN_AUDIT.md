@@ -20,7 +20,7 @@
 | A2 | 严格查询失败无瞬时/确定性分类 | `src/copytrading/orchestrate/settle.rs`、`gtd_poll.rs` | 中 | P0 |
 | A3 | 启动阻断依赖巨型精确形状 SQL | `src/copytrading/persistent/fuse.rs` | 中 | P1 |
 | A4 | 事故专用运维子命令与遗留修复模块 | `src/bin/persistent_control.rs`、`persistent/operator_cases.rs`、`persistent/stranded_cases.rs`（已删除） | 低-中 | P1 |
-| A5 | 多套并行准入状态 | `gate.rs`、`funding_activation.rs`、`funding_health.rs`、`shared_funding`、`venue_cash_cache`（后三套资金闸门已随资金权威收敛退役） | 低 | P2 |
+| A5 | 多套并行准入状态 | `gate.rs`、`funding_activation.rs`、`funding_health.rs`、`shared_funding`、`venue_cash_cache`（`funding_activation`、`funding_health`、`shared_funding` 已随资金权威收敛退役；`gate.rs` 与 `venue_cash_cache` 保留） | 低 | P2 |
 | A6 | 表、迁移与对账类型线性增长 | `migrations/`、`reconcile.rs` | 低 | P2 |
 | A7 | 退役功能残留 | `Cargo.toml`、`src/copytrading/mod.rs` | 低 | P2 |
 | A8 | 多层重复校验 | `execute/admission.rs`、`execute/pricing.rs`、prepare/submit/venue | 中 | P2 |
@@ -133,7 +133,8 @@
 - 每套各有独立的关闭/恢复规则，出问题时难以一眼判断是谁关闭了准入。
 - 建议：运行时逻辑可暂不动，先增加只读 `admission_status` 汇总供 `status` 与面板展示。
 - **2026-12-15 已执行**：新增 `src/copytrading/admission_status.rs`（`execute` 特性），
-  只读汇总 5 个闸门——`persistent_fuse`、`shared_funding`（reconcile / maintenance /
+  只读汇总 5 个闸门（当时；同日资金权威收敛后 `shared_funding` 退役，现为 4 个）——
+  `persistent_fuse`、`shared_funding`（reconcile / maintenance /
   health lease 过期 / 未知 gate 值，未登记为 `NotApplicable`）、`reconciliation`
   （复用 `persistent::fuse::blocking_recovery_counts`，与 `assert_startup_clear`
   同一谓词，另单独计数 `auto_recoverable_cases`）、`venue_cash_cache`（cold / stale /
@@ -150,12 +151,27 @@
   `orchestrate/post_only_repricing`（`post_only_gtd_v1` 改价替换依赖共享资金 hold，见 [`@docs/adr/0002-post-only-replacement-evidence.md` · 0002: Post-only replacement evidence and retained cash obligations](adr/0002-post-only-replacement-evidence.md#0002-post-only-replacement-evidence-and-retained-cash-obligations)）与
   `funding_control` 二进制全部删除；提交/回执/准入/定额/名额/启动只走
   `venue_cash_cache` 一条资金权威路径（未启用账户严格直读交易所）。新增迁移
-  退役表暂保留以兼容旧二进制回滚（`8c6d727` 启动查询 `shared_funding_accounts`），
-  删除这 10 张表的 `0051_drop_shared_funding.sql` 放在后续分支/发布（`codex/drop-shared-funding-tables`），
-  待新版稳定后再执行。`admission_status` 汇总由 5 个闸门
+  退役表暂保留，删除这 10 张表的 `0051_drop_shared_funding.sql` 放在后续分支/发布
+  （`codex/drop-shared-funding-tables`），待新版稳定后再执行。注意本发布同时应用
+  0049/0050，schema 由 48 升至 50；旧二进制 `8c6d727` 只内嵌到 0048，sqlx 会因
+  `VersionMissing` 拒绝启动，因此升级后无法二进制回滚，升级前备份是唯一回退点
+  （详见 `docs/OPERATIONS.md` “Shared funding (retired 2026-12-15)”）。  `admission_status` 汇总由 5 个闸门
   减为 4 个（`persistent_fuse`、`reconciliation`、`venue_cash_cache`、`runtime_gate`），
   面板与 `OPERATIONS.md` 同步；`docs/SHARED_FUNDING.md` 删除。改动 82 个文件，
   +488 / -13672（净删除约 1.3 万行）。
+- **2026-12-15 审查修复（子代理复审）**：
+  - 文档修正：升级同时应用 0049/0050，schema 由 48 升至 50；旧二进制 `8c6d727`
+    只内嵌到 0048，sqlx 会因 `VersionMissing` 拒绝启动，升级后无法二进制回滚，
+    升级前备份是唯一回退点（`OPERATIONS.md` 同步修正）。
+  - `post_only_gtd_v1` 退役：`ExecutionStrategy` 仅保留 `fak_first_v1`，配置解析拒绝
+    退役名称；规划期直接拒绝（`execution strategy post_only_gtd_v1 is retired`）；
+    存量快照在定额/准入前拒绝并释放，已在途订单按既有查单/到期流程收尾。删除该策略的
+    专属测试与 `uses_direct_post_only` 分支。
+  - 现金缓存 worker 拆分刷新与确认两个独立循环（`tokio::join!`）：慢确认不再阻塞快照；
+    唤醒信号按账户分发（`request_refresh(account_id)`），多账户/并发测试不再互相抢唤醒；
+    确认后由刷新循环按 `refresh_interval_ms` 合并补快照；未确认/未覆盖支出与失败请求
+    使用指数退避（上限 30 s），新事件唤醒立即重置；状态查询错误不再被静默当作空闲。
+  - `fuse.rs` 说明 0050 回填与旧二进制不可运行于新 schema 的关系（无需兼容旧文本形状）。
 - **2026-12-15 现金缓存新鲜度收紧**：`venue_cash_cache` worker 由“固定 2 秒轮询”
   改为按需刷新——启动、准入发现 cold/stale、提交收到交易所回复、回执落盘/确认成交时
   通过 `request_refresh()` 唤醒；快照请求按 `refresh_interval_ms` 合并（默认 1 s），

@@ -743,7 +743,7 @@ mod tests {
             export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new())
                 .unwrap();
         let mut json: serde_json::Value = serde_json::from_str(&exported).unwrap();
-        json["account"]["execution_strategy"] = serde_json::json!("post_only_gtd_v1");
+        json["account"]["execution_strategy"] = serde_json::json!("fak_first_v1");
         json["leaders"][1]["policy"]["execution_strategy"] = serde_json::json!("fak_first_v1");
         let input: TradingConfig = serde_json::from_value(json).unwrap();
         apply_trading_config(&db.pool, &input, SIGNER, &options())
@@ -757,7 +757,7 @@ mod tests {
             json["leaders"][1]["policy"]["execution_strategy"],
             "fak_first_v1"
         );
-        assert_eq!(json["account"]["execution_strategy"], "post_only_gtd_v1");
+        assert_eq!(json["account"]["execution_strategy"], "fak_first_v1");
         assert!(crate::copytrading::ops::edit::parse_unified(&exported).is_ok());
         let reapplied: TradingConfig = serde_json::from_str(&exported).unwrap();
         let applied = apply_trading_config(&db.pool, &reapplied, SIGNER, &options())
@@ -854,5 +854,18 @@ mod tests {
         json["leaders"][1]["policy"]["execution_strategy"] = serde_json::json!("unknown_strategy");
         assert!(serde_json::from_value::<TradingConfig>(json.clone()).is_err());
         assert!(crate::copytrading::ops::edit::parse_unified(&json.to_string()).is_err());
+        for place in ["account", "leader"] {
+            let mut retired = serde_json::from_str::<serde_json::Value>(&exported).unwrap();
+            if place == "account" {
+                retired["account"]["execution_strategy"] = serde_json::json!("post_only_gtd_v1");
+            } else {
+                retired["leaders"][1]["policy"]["execution_strategy"] =
+                    serde_json::json!("post_only_gtd_v1");
+            }
+            assert!(serde_json::from_value::<TradingConfig>(retired.clone()).is_err());
+            let error =
+                crate::copytrading::ops::edit::parse_unified(&retired.to_string()).unwrap_err();
+            assert!(error.contains("retired"), "{error}");
+        }
     }
 }

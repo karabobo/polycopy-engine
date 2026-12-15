@@ -42,6 +42,11 @@ pub(super) async fn finalize_receipt_transaction(
     fail_before_commit: bool,
 ) -> Result<(), ExecuteError> {
     let started = std::time::Instant::now();
+    let account_id: i64 = sqlx::query_scalar("SELECT account_id FROM copy_intents WHERE id = ?")
+        .bind(intent_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
     let mut tx = pool
         .begin_with("BEGIN IMMEDIATE")
         .await
@@ -82,7 +87,7 @@ pub(super) async fn finalize_receipt_transaction(
     tx.commit()
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    crate::copytrading::venue_cash_cache::request_refresh();
+    crate::copytrading::venue_cash_cache::request_refresh(account_id);
     crate::venue::telemetry::record(
         "settlement_commit",
         started.elapsed(),

@@ -5,7 +5,9 @@
 //! any venue dependency: the ledger owns *what is known*, and this file owns
 //! *how it is learned*.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use rust_decimal::Decimal;
 use sqlx::SqlitePool;
@@ -20,22 +22,35 @@ use super::{
     Adoption, QuantityCoverage, VenueCashCacheSettings,
 };
 
-/// The process-wide wake signal for the venue cash worker.
+/// Per-account wake signals for the refresh and confirmation loops.
 ///
 /// The hot path must never wait for a venue request, so it only *asks* for a
-/// refresh. The worker decides when to act.
-static WAKE: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
+/// refresh. Each account's worker has its own signal, so one account's event
+/// can never consume another account's wakeup.
+type WakeMap = OnceLock<Mutex<BTreeMap<i64, Arc<tokio::sync::Notify>>>>;
+static REFRESH_WAKES: WakeMap = OnceLock::new();
+static CONFIRM_WAKES: WakeMap = OnceLock::new();
 
-fn wake_signal() -> &'static Arc<tokio::sync::Notify> {
-    WAKE.get_or_init(|| Arc::new(tokio::sync::Notify::new()))
+fn wake_for(map: &'static WakeMap, account_id: i64) -> Arc<tokio::sync::Notify> {
+    let mut guard = map
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        guard
+            .entry(account_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Notify::new())),
+    )
 }
 
-/// Asks the background worker to refresh the venue cash snapshot now.
+/// Asks the background worker for `account_id` to take a fresh snapshot and
+/// check outstanding spends now.
 ///
 /// This is a hint, never a wait: the caller continues immediately and the
 /// order stays unadmitted until a fresh observation exists.
-pub fn request_refresh() {
-    wake_signal().notify_one();
+pub fn request_refresh(account_id: i64) {
+    wake_for(&REFRESH_WAKES, account_id).notify_one();
+    wake_for(&CONFIRM_WAKES, account_id).notify_one();
 }
 
 /// How many pending spends one confirmation pass may look at.
@@ -46,11 +61,15 @@ pub const CONFIRMATION_DEADLINE_MS: u64 = 5_000;
 
 /// How long one snapshot refresh may wait for the venue's balance/allowance.
 ///
-/// The worker runs refresh and confirmation in one sequential loop, so an
-/// unbounded balance request would stop every later refresh and every
-/// confirmation pass; once the last snapshot aged out, BUY admission would
-/// stay closed for the whole account. The same bound as trade history applies.
+/// The refresh loop owns its own task branch, so a slow confirmation pass can
+/// no longer hold a snapshot back; the same bound still keeps a hung balance
+/// request from stalling the next refresh.
 pub const SNAPSHOT_DEADLINE_MS: u64 = CONFIRMATION_DEADLINE_MS;
+
+/// Upper bound on the retry delay while a spend stays unconfirmed or a venue
+/// request keeps failing. An admission wakeup still asks for an immediate
+/// pass, so a retry delay never delays an order that needs fresh cash.
+pub const MAX_RETRY_BACKOFF_MS: u64 = 30_000;
 
 /// The guard that keeps one background worker alive for one account.
 ///
@@ -83,13 +102,18 @@ impl VenueCashWorker {
 
 /// Starts the bounded on-demand background worker for one account.
 ///
-/// The worker wakes on [`request_refresh`]: process startup, a stale or cold
-/// admission check, a submission reply and a confirmed receipt. Snapshot
-/// requests are coalesced to at most one per `refresh_interval_ms`. Each wake
-/// also runs one confirmation pass; while unconfirmed pending spends remain it
-/// keeps polling at that cadence so a spend is retired as soon as the venue
-/// confirms it. An idle account with nothing to confirm makes no venue calls.
-/// The worker holds no database writer lock across a network call.
+/// The worker runs two independent loops in one task:
+///
+/// * the refresh loop wakes on [`request_refresh`] (process startup, a stale
+///   or cold admission check, a submission reply, a confirmed receipt) and
+///   coalesces snapshots to at most one per `refresh_interval_ms`;
+/// * the confirmation loop runs trade-history passes while pending spends
+///   remain unconfirmed, backing off while nothing is confirmed.
+///
+/// A slow confirmation pass therefore never holds a snapshot back, and a
+/// slow snapshot never holds confirmation back. An idle account with nothing
+/// to confirm makes no venue calls. Neither loop holds a database writer
+/// lock across a network call.
 pub fn spawn_venue_cash_worker<B>(
     pool: SqlitePool,
     account_id: i64,
@@ -99,77 +123,183 @@ pub fn spawn_venue_cash_worker<B>(
 where
     B: StrictAccountBalanceReader + StrictTradeHistoryReader + Send + Sync + 'static,
 {
-    let wake = Arc::clone(wake_signal());
+    let refresh_wake = wake_for(&REFRESH_WAKES, account_id);
+    let confirm_wake = wake_for(&CONFIRM_WAKES, account_id);
     let handle = tokio::spawn(async move {
-        let min_spacing =
-            std::time::Duration::from_millis(settings.refresh_interval_ms.max(1) as u64);
-        let mut last_refresh: Option<std::time::Instant> = None;
-        let mut first = true;
-        loop {
-            if !first {
-                if has_unconfirmed_pending(&pool, account_id).await {
-                    tokio::select! {
-                        _ = tokio::time::sleep(min_spacing) => {}
-                        _ = wake.notified() => {}
-                    }
-                } else {
-                    wake.notified().await;
-                }
-            }
-            first = false;
-            if let Some(last) = last_refresh {
-                let elapsed = last.elapsed();
-                if elapsed < min_spacing {
-                    tokio::time::sleep(min_spacing - elapsed).await;
-                }
-            }
-            last_refresh = Some(std::time::Instant::now());
-            if let Err(error) = refresh_once(&pool, account_id, reader.as_ref()).await {
-                eprintln!("venue cash cache refresh failed for account {account_id}: {error}");
-            }
-            // The confirmation pass is bounded and off the hot path. A spend
-            // it cannot confirm stays held; nothing is released on a timer.
-            match confirm_outstanding_once(&pool, account_id, reader.as_ref()).await {
-                Ok(confirmed) if confirmed > 0 => {
-                    eprintln!(
-                        "venue cash cache confirmed {confirmed} pending spend(s) for account {account_id}"
-                    );
-                    // A confirmation only retires against a snapshot issued
-                    // strictly after it; take that snapshot now instead of
-                    // waiting for the next event.
-                    last_refresh = Some(std::time::Instant::now());
-                    if let Err(error) = refresh_once(&pool, account_id, reader.as_ref()).await {
-                        eprintln!(
-                            "venue cash cache refresh failed for account {account_id}: {error}"
-                        );
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    eprintln!(
-                        "venue cash cache confirmation failed for account {account_id}: {error}"
-                    );
-                }
-            }
-        }
+        let min_spacing = Duration::from_millis(settings.refresh_interval_ms.max(1) as u64);
+        let max_backoff = Duration::from_millis(
+            MAX_RETRY_BACKOFF_MS.max(settings.refresh_interval_ms.max(1) as u64),
+        );
+        tokio::join!(
+            refresh_loop(
+                &pool,
+                account_id,
+                reader.as_ref(),
+                min_spacing,
+                max_backoff,
+                refresh_wake.clone(),
+            ),
+            confirm_loop(
+                &pool,
+                account_id,
+                reader.as_ref(),
+                min_spacing,
+                max_backoff,
+                confirm_wake,
+                refresh_wake,
+            ),
+        );
     });
     VenueCashWorker { handle }
 }
 
+/// Takes snapshots on demand, retrying with backoff while spends are
+/// outstanding or a snapshot keeps failing.
+async fn refresh_loop<B: StrictAccountBalanceReader>(
+    pool: &SqlitePool,
+    account_id: i64,
+    reader: &B,
+    min_spacing: Duration,
+    max_backoff: Duration,
+    wake: Arc<tokio::sync::Notify>,
+) {
+    let mut last_refresh: Option<std::time::Instant> = None;
+    let mut backoff = min_spacing;
+    let mut first = true;
+    loop {
+        if !first {
+            let outstanding = match has_outstanding_spends(pool, account_id).await {
+                Ok(outstanding) => outstanding,
+                Err(error) => {
+                    eprintln!(
+                        "venue cash cache state check failed for account {account_id}: {error}"
+                    );
+                    // Unknown state is retried after the backoff rather than
+                    // treated as idle; an event still wakes the loop at once.
+                    true
+                }
+            };
+            if outstanding {
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = wake.notified() => { backoff = min_spacing; }
+                }
+            } else {
+                wake.notified().await;
+                backoff = min_spacing;
+            }
+        }
+        first = false;
+        if let Some(last) = last_refresh {
+            let elapsed = last.elapsed();
+            if elapsed < min_spacing {
+                tokio::time::sleep(min_spacing - elapsed).await;
+            }
+        }
+        last_refresh = Some(std::time::Instant::now());
+        match refresh_once(pool, account_id, reader).await {
+            Ok(retired) => {
+                backoff = if retired > Decimal::ZERO {
+                    min_spacing
+                } else {
+                    (backoff * 2).min(max_backoff)
+                };
+            }
+            Err(error) => {
+                eprintln!("venue cash cache refresh failed for account {account_id}: {error}");
+                backoff = (backoff * 2).min(max_backoff);
+            }
+        }
+    }
+}
+
+/// Confirms pending spends from authenticated trade history. A spend this
+/// pass cannot confirm stays held; nothing is released on a timer.
+async fn confirm_loop<B: StrictTradeHistoryReader>(
+    pool: &SqlitePool,
+    account_id: i64,
+    reader: &B,
+    min_spacing: Duration,
+    max_backoff: Duration,
+    wake: Arc<tokio::sync::Notify>,
+    refresh_wake: Arc<tokio::sync::Notify>,
+) {
+    let mut backoff = min_spacing;
+    let mut first = true;
+    loop {
+        if !first {
+            let pending = match has_unconfirmed_pending(pool, account_id).await {
+                Ok(pending) => pending,
+                Err(error) => {
+                    eprintln!(
+                        "venue cash cache state check failed for account {account_id}: {error}"
+                    );
+                    true
+                }
+            };
+            if pending {
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = wake.notified() => { backoff = min_spacing; }
+                }
+            } else {
+                wake.notified().await;
+                backoff = min_spacing;
+            }
+        }
+        first = false;
+        match confirm_outstanding_once(pool, account_id, reader).await {
+            Ok(confirmed) if confirmed > 0 => {
+                eprintln!(
+                    "venue cash cache confirmed {confirmed} pending spend(s) for account {account_id}"
+                );
+                backoff = min_spacing;
+                // A confirmation only retires against a snapshot issued
+                // strictly after it. Ask the refresh loop for one; that loop
+                // still enforces its own minimum spacing between snapshots.
+                refresh_wake.notify_one();
+            }
+            Ok(_) => {
+                // A pass that confirms nothing (for example a terminal
+                // failure, a price conflict or a partial fill awaiting more
+                // members) backs off instead of polling every interval.
+                backoff = (backoff * 2).min(max_backoff);
+            }
+            Err(error) => {
+                eprintln!("venue cash cache confirmation failed for account {account_id}: {error}");
+                backoff = (backoff * 2).min(max_backoff);
+            }
+        }
+    }
+}
+
 /// Whether this account still has a spend awaiting trade-history confirmation.
-///
-/// Only such a spend needs the worker to keep polling; a fully confirmed spend
-/// is retired by the next snapshot and an idle account stays quiet.
-async fn has_unconfirmed_pending(pool: &SqlitePool, account_id: i64) -> bool {
-    sqlx::query_scalar::<_, i64>(
+async fn has_unconfirmed_pending(pool: &SqlitePool, account_id: i64) -> Result<bool, String> {
+    let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM venue_cash_pending_spends \
          WHERE account_id = ? AND fully_confirmed = 0 AND venue_order_id IS NOT NULL",
     )
     .bind(account_id)
     .fetch_one(pool)
     .await
-    .map(|count| count > 0)
-    .unwrap_or(false)
+    .map_err(db)?;
+    Ok(count > 0)
+}
+
+/// Whether this account still has a spend that a snapshot or a confirmation
+/// can still retire: either not fully confirmed, or confirmed beyond what a
+/// snapshot has already covered.
+async fn has_outstanding_spends(pool: &SqlitePool, account_id: i64) -> Result<bool, String> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM venue_cash_pending_spends \
+         WHERE account_id = ? AND venue_order_id IS NOT NULL \
+           AND (fully_confirmed = 0 OR confirmed_usdc != covered_usdc)",
+    )
+    .bind(account_id)
+    .fetch_one(pool)
+    .await
+    .map_err(db)?;
+    Ok(count > 0)
 }
 
 /// Takes one fresh venue snapshot and adopts it.

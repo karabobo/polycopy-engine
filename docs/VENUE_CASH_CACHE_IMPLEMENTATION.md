@@ -85,8 +85,8 @@ are freshness settings, not financial limits.
 Do not introduce a hidden env-only enable switch or edit existing risk limits.
 
 This mode is the single funding authority; the retired shared-funding ledger was
-never enrolled in production. Only code/config validation is implemented now; no
-actual account is enabled.
+never enrolled in production. The mode is implemented and enabled for the
+production account's configuration.
 
 ### 2. Durable observation and request sequencing
 
@@ -206,10 +206,15 @@ recent. No full-history audit and no RPC on startup for this mode.
 
 ### 6. Background loop and hot path
 
-One bounded refresh/confirmation worker per account, woken on demand (startup,
-stale/cold admission, submission reply, confirmed receipt) and coalesced to at most
-one snapshot per refresh interval. It keeps polling only while unconfirmed pending
-spends remain, so an idle account makes no venue calls. At most one snapshot request in flight per account; preserve test seams
+One bounded worker per account with two independent loops, woken on demand
+(startup, stale/cold admission, submission reply, confirmed receipt) through a
+per-account signal: the refresh loop coalesces snapshots to at most one per
+refresh interval, and the confirmation loop runs trade-history passes only while
+unconfirmed pending spends remain. A slow confirmation pass therefore never
+holds a snapshot back, and a confirmed spend asks the refresh loop for a new
+snapshot instead of taking one without spacing. Retries back off exponentially
+(up to 30 s) while nothing is confirmed or a request fails; a new event resets
+the delay. An idle account makes no venue calls. At most one snapshot request in flight per account; preserve test seams
 for out-of-order stale completions. Bound network deadlines and batch size, cancel
 workers on shutdown, release no money on cancellation/error. Busy trading need not
 reach global quiescence to refresh a snapshot; ledger transactions reconcile races.

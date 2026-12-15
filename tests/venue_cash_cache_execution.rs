@@ -478,7 +478,7 @@ async fn a14_the_background_worker_makes_the_request_the_hot_path_no_longer_make
         worker_reader.clone(),
         settings,
     );
-    venue_cash_cache::request_refresh();
+    venue_cash_cache::request_refresh(1);
     let mut warmed = false;
     for _ in 0..200 {
         let mut conn = pool.acquire().await.expect("connection");

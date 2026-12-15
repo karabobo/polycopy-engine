@@ -152,7 +152,16 @@ where
         .await?
         .ok_or_else(|| OrchestrateError::Prepare("missing prepared fallback GTD".into()))?;
     persist_expected_venue_order_id(pool, claimed.intent_id, attempt.id, &attempt.envelope).await?;
-    submit_prepared(pool, execution, marker, claimed.intent_id, attempt, now).await
+    submit_prepared(
+        pool,
+        execution,
+        marker,
+        claimed.intent_id,
+        claimed.account_id,
+        attempt,
+        now,
+    )
+    .await
 }
 
 /// Rejection reason when a `fak_only_v1` BUY FAK finds no match.
@@ -320,7 +329,7 @@ pub(super) async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: Envel
         // stays runnable. The background worker refreshes the cache; the
         // executor never falls back to a synchronous venue read.
         SizingOutcome::CashCacheNotReady(reason) => {
-            crate::copytrading::venue_cash_cache::request_refresh();
+            crate::copytrading::venue_cash_cache::request_refresh(claimed.account_id);
             let intent_id = claimed.intent_id;
             eprintln!(
                 "intent {intent_id}: venue cash cache is not ready ({reason}); no order was \

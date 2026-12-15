@@ -77,6 +77,11 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     }
 
     let policy = load_policy_snapshot(pool, claimed.intent_id).await?;
+    if crate::copytrading::strategy::is_retired_post_only(policy.execution_strategy.as_deref()) {
+        return Ok(SizingOutcome::Rejected(
+            "execution strategy post_only_gtd_v1 is retired",
+        ));
+    }
     if claimed.side == Side::Buy
         && policy.selected_buy_tier.as_ref().is_some_and(|tier| {
             matches!(
@@ -143,14 +148,9 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
         ..
     } = sizing;
 
-    let qty = if policy.uses_direct_post_only() {
-        round_order_qty_down(qty)
-    } else {
-        qty
-    };
     if qty <= Decimal::ZERO {
         return Ok(SizingOutcome::Rejected(
-            "post-only quantity is below the share increment",
+            "computed order quantity is not positive",
         ));
     }
     let planned_notional = buy_budget.unwrap_or(qty * limit_price);
@@ -248,16 +248,15 @@ fn sized_decision(
         limit_price,
         buy_budget,
         buy_shares_exact: claimed.side == Side::Buy
-            && (policy.uses_direct_post_only()
-                || ((policy.max_order_shares.is_some()
-                    || policy.size_ratio.is_some()
-                    || (policy.maker_only
-                        && policy
-                            .selected_buy_tier
-                            .as_ref()
-                            .and_then(|tier| tier.fixed_usdc())
-                            .is_some()))
-                    && (policy.maker_only || policy.size_ratio.is_none()))),
+            && ((policy.max_order_shares.is_some()
+                || policy.size_ratio.is_some()
+                || (policy.maker_only
+                    && policy
+                        .selected_buy_tier
+                        .as_ref()
+                        .and_then(|tier| tier.fixed_usdc())
+                        .is_some()))
+                && (policy.maker_only || policy.size_ratio.is_none())),
         maker_only: crate::copytrading::strategy::post_only(
             policy.execution_strategy.as_deref(),
             policy.maker_only,
@@ -1032,6 +1031,11 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
         return Ok(SizingOutcome::Rejected("no-FAK best-ask retry is BUY-only"));
     }
     let policy = load_policy_snapshot(pool, claimed.intent_id).await?;
+    if crate::copytrading::strategy::is_retired_post_only(policy.execution_strategy.as_deref()) {
+        return Ok(SizingOutcome::Rejected(
+            "execution strategy post_only_gtd_v1 is retired",
+        ));
+    }
     let tier_fixed = policy
         .selected_buy_tier
         .as_ref()

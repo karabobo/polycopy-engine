@@ -142,12 +142,17 @@ pub fn strategy_summary(policy: &LivePolicy) -> String {
         ),
         SizingMode::Notional => format!("每次最多 {} USDC", policy.max_order_notional),
     };
-    let placement = match execution_strategy(policy) {
-        Some(ExecutionStrategy::PostOnlyGtdV1) => "直接挂单(GTD)",
-        None if policy.maker_only => "只挂 maker 单(不吃单)",
-        Some(ExecutionStrategy::FakOnlyV1) => "只吃单(FAK),吃不到就放弃",
-        Some(ExecutionStrategy::FakFirstV1) | None => "先吃单(FAK),吃不到再挂单",
-    };
+    let placement =
+        if crate::copytrading::strategy::is_retired_post_only(policy.execution_strategy.as_deref())
+        {
+            "直接挂单(GTD)(已退役)"
+        } else if execution_strategy(policy).is_none() && policy.maker_only {
+            "只挂 maker 单(不吃单)"
+        } else if execution_strategy(policy) == Some(ExecutionStrategy::FakOnlyV1) {
+            "只吃单(FAK),吃不到就放弃"
+        } else {
+            "先吃单(FAK),吃不到再挂单"
+        };
     format!("{sizing};{placement}")
 }
 
@@ -177,14 +182,23 @@ pub fn leader_field_rows(policy: &LivePolicy) -> Vec<FieldRow> {
     let mut rows = Vec::new();
     rows.push(row(
         "执行方式",
-        match execution_strategy(policy) {
-            Some(ExecutionStrategy::FakFirstV1) => "FAK 优先，未成交再挂 GTD",
-            Some(ExecutionStrategy::FakOnlyV1) => "只用 FAK，买入未成交即放弃",
-            Some(ExecutionStrategy::PostOnlyGtdV1) => "直接挂单 GTD",
-            None => "沿用账户设置",
+        if crate::copytrading::strategy::is_retired_post_only(policy.execution_strategy.as_deref())
+        {
+            "直接挂单 GTD（已退役，需改为 FAK 优先或只用 FAK）"
+        } else {
+            match execution_strategy(policy) {
+                Some(ExecutionStrategy::FakFirstV1) => "FAK 优先，未成交再挂 GTD",
+                Some(ExecutionStrategy::FakOnlyV1) => "只用 FAK，买入未成交即放弃",
+                None => "沿用账户设置",
+            }
         },
         "明确设置时优先于账户执行方式和只挂 maker 单选项",
-        Active,
+        if crate::copytrading::strategy::is_retired_post_only(policy.execution_strategy.as_deref())
+        {
+            Inactive
+        } else {
+            Active
+        },
     ));
     rows.push(row(
         "首笔金额过滤",

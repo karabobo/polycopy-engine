@@ -496,6 +496,12 @@ async fn evaluate_event(
     let Some(mut policy) = policy else {
         return Ok(reject(shard_id, "no policy configured for this leader"));
     };
+    if super::strategy::is_retired_post_only(policy.execution_strategy.as_deref()) {
+        return Ok(reject(
+            shard_id,
+            "execution strategy post_only_gtd_v1 is retired",
+        ));
+    }
 
     let occurred_at = parse_rfc3339(&event.occurred_at).ok_or(PlanError::InvalidTimestamp)?;
     let observed_at = parse_rfc3339(&event.observed_at).ok_or(PlanError::InvalidTimestamp)?;
@@ -666,16 +672,6 @@ pub struct PolicySnapshot {
     pub maker_floor_below_leader: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maker_floor_mode: Option<String>,
-}
-
-impl PolicySnapshot {
-    /// Direct, versioned GTD orders have their own pricing and replacement rules.
-    /// An older maker-only BUY snapshot follows its original execution contract.
-    #[cfg(feature = "execute")]
-    pub(crate) fn uses_direct_post_only(&self) -> bool {
-        self.execution_strategy.as_deref()
-            == Some(super::strategy::ExecutionStrategy::PostOnlyGtdV1.as_str())
-    }
 }
 
 fn shard_for(account_id: i64, token_id: &str, lane_count: i64) -> i64 {
@@ -890,22 +886,17 @@ mod tests {
         let db = TestDb::new().await;
         seed_account_and_leader(&db).await;
         seed_two_leaders_with_repeat_policy(&db, true, true).await;
-        sqlx::query("UPDATE accounts SET execution_strategy='post_only_gtd_v1'")
-            .execute(&*db)
-            .await
-            .unwrap();
         sqlx::query("UPDATE leader_policy SET execution_strategy='fak_first_v1',maker_only=1 WHERE leader_id=2").execute(&*db).await.unwrap();
         for (generation, expected) in [
-            (0, ["post_only_gtd_v1", "fak_first_v1"]),
-            (1, ["fak_first_v1", "post_only_gtd_v1"]),
-            (2, ["fak_first_v1", "fak_first_v1"]),
+            (0, [None, Some("fak_first_v1")]),
+            (1, [Some("fak_first_v1"), Some("fak_first_v1")]),
+            (2, [Some("fak_first_v1"), Some("fak_first_v1")]),
         ] {
             if generation == 1 {
                 sqlx::query("UPDATE accounts SET execution_strategy='fak_first_v1'")
                     .execute(&*db)
                     .await
                     .unwrap();
-                sqlx::query("UPDATE leader_policy SET execution_strategy='post_only_gtd_v1' WHERE leader_id=2").execute(&*db).await.unwrap();
             } else if generation == 2 {
                 sqlx::query("UPDATE leader_policy SET execution_strategy=NULL WHERE leader_id=2")
                     .execute(&*db)
@@ -933,7 +924,7 @@ mod tests {
                     let policy: PolicySnapshot = serde_json::from_str(&raw).unwrap();
                     assert_eq!(
                         policy.execution_strategy.as_deref(),
-                        Some(expected[(leader_id - 1) as usize])
+                        expected[(leader_id - 1) as usize]
                     );
                 }
             }
@@ -946,9 +937,32 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<PolicySnapshot>(&old)
                 .unwrap()
-                .execution_strategy
-                .as_deref(),
-            Some("post_only_gtd_v1")
+                .execution_strategy,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn retired_post_only_strategy_is_rejected_at_planning() {
+        let db = TestDb::new().await;
+        seed_account_and_leader(&db).await;
+        seed_policy(&db, 3600, "1").await;
+        sqlx::query("UPDATE accounts SET execution_strategy='post_only_gtd_v1'")
+            .execute(&*db)
+            .await
+            .unwrap();
+        insert_event(&db, "5", &chrono::Utc::now().to_rfc3339()).await;
+        plan_next_batch(&db, 1).await.unwrap();
+        let (status, reason): (String, Option<String>) = sqlx::query_as(
+            "SELECT status, rejection_reason FROM copy_intents ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&*db)
+        .await
+        .unwrap();
+        assert_eq!(status, "rejected");
+        assert_eq!(
+            reason.as_deref(),
+            Some("execution strategy post_only_gtd_v1 is retired")
         );
     }
 
@@ -1464,27 +1478,21 @@ mod tests {
         let db = TestDb::new().await;
         seed_account_and_leader(&db).await;
         seed_policy(&db, 3600, "1").await;
-        sqlx::query("UPDATE accounts SET execution_strategy='post_only_gtd_v1'")
-            .execute(&*db)
-            .await
-            .unwrap();
         insert_event(&db, "5", &chrono::Utc::now().to_rfc3339()).await;
         plan_next_batch(&db, 1).await.unwrap();
         sqlx::query("UPDATE accounts SET execution_strategy='fak_first_v1'")
             .execute(&*db)
             .await
             .unwrap();
+        insert_event(&db, "5", &chrono::Utc::now().to_rfc3339()).await;
         plan_next_batch(&db, 1).await.unwrap();
         let raw: String =
-            sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents LIMIT 1")
+            sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents ORDER BY id LIMIT 1")
                 .fetch_one(&*db)
                 .await
                 .unwrap();
         let snapshot: PolicySnapshot = serde_json::from_str(&raw).unwrap();
-        assert_eq!(
-            snapshot.execution_strategy.as_deref(),
-            Some("post_only_gtd_v1")
-        );
+        assert_eq!(snapshot.execution_strategy, None);
     }
 
     #[tokio::test]
