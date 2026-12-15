@@ -147,16 +147,21 @@ mod live {
         // The hot-operation capacity is account-level runtime policy read from
         // the account row the config apply writes. It is not a second source
         // of truth for the lane schedule and it is not an environment
-        // variable: an absent value keeps the legacy lane scheduling.
-        let max_inflight_orders =
-            read_persisted_max_inflight_orders(&pool, config.account_id).await?;
+        // variable. An absent value selects the PERF-11 default; the runner
+        // still keeps legacy lanes for an account without the venue cash cache.
+        let max_inflight_orders = Some(
+            read_persisted_max_inflight_orders(&pool, config.account_id)
+                .await?
+                .unwrap_or(DEFAULT_MAX_INFLIGHT_ORDERS),
+        );
         let settings = RunnerSettings {
             account_id: config.account_id,
             allowed_leader_ids: config.allowed_leader_ids.clone(),
             max_order_notional: config.max_order_notional,
             tick: config.tick,
             lane_count,
-            max_gtd_queries: 2,
+            // Per group: polling and feedback repair each get this many.
+            max_gtd_queries: 4,
             max_inflight_orders,
             finalization_deadline: Duration::from_secs(30),
         };
@@ -306,6 +311,10 @@ mod live {
         }
         Ok(lane_count as u32)
     }
+
+    /// Default hot-operation capacity when the account sets none (PERF-11).
+    /// Distinct tokens run concurrently; one token stays serialized.
+    const DEFAULT_MAX_INFLIGHT_ORDERS: u32 = 8;
 
     async fn read_persisted_max_inflight_orders(
         pool: &SqlitePool,
