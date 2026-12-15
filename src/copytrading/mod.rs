@@ -44,6 +44,9 @@ pub mod runner_batch;
 pub mod prepare;
 
 #[cfg(feature = "execute")]
+pub(crate) mod query_retry;
+
+#[cfg(feature = "execute")]
 pub mod orchestrate;
 
 #[cfg(feature = "execute")]
@@ -127,8 +130,9 @@ pub use orchestrate::{
     apply_gtd_status, execute_one_intent, execute_one_intent_with_marker,
     fetch_accepted_gtd_status, gtd_poll_requires_fuse, list_runnable_intents,
     list_runnable_intents_by_phase, live_execute_enabled, poll_accepted_gtd_intent,
-    resolve_isolated_fak, EnvelopeFactory, GtdStatusFetch, IsolatedFakResolution, OrchestrateError,
-    OrchestrateOutcome, StandardSubmitAttemptMarker, SubmitAttemptMarker,
+    resolve_isolated_fak, sizing_failure_outcome, EnvelopeFactory, FaultDomain, GtdStatusFetch,
+    IsolatedFakResolution, OrchestrateError, OrchestrateOutcome, StandardSubmitAttemptMarker,
+    SubmitAttemptMarker,
 };
 
 #[cfg(feature = "execute")]

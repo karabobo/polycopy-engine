@@ -1304,11 +1304,21 @@ where
             }
             Ok(OrchestrateOutcome::Blocked(reason))
             | Ok(OrchestrateOutcome::NeedsReconcile(reason)) => {
+                // Token/intent-scoped: the orchestrator already opened a
+                // reconciliation case and moved the intent to
+                // `needs_reconcile`, which blocks only this account/token.
+                // Other tokens keep trading; no account fuse is latched.
                 state.events.push(RunnerEvent::Blocked {
                     intent_id,
                     reason: reason.to_owned(),
                 });
+            }
+            Ok(OrchestrateOutcome::AccountFundsUncertain(reason)) => {
                 open_runtime_fuse(&self.deps.pool, self.deps.settings.account_id, reason).await?;
+                state.events.push(RunnerEvent::FuseLatched {
+                    intent_id: Some(intent_id),
+                    reason: reason.to_owned(),
+                });
                 self.deps.gate.latch_breaker();
                 state.stop = Some(StopReason::FuseOpen);
             }

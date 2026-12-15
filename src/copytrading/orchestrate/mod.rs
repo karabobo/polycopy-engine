@@ -241,6 +241,10 @@ pub enum OrchestrateOutcome {
         remaining: chrono::Duration,
     },
     Uncertain,
+    /// Account-level funds state is unknown (collateral balance or allowance
+    /// could not be read strictly). Unlike token-scoped reconciliation this
+    /// keeps the account circuit breaker: no token can be sized safely.
+    AccountFundsUncertain(&'static str),
     NeedsReconcile(&'static str),
     Expired,
     Rejected,
@@ -252,15 +256,41 @@ pub enum OrchestrateOutcome {
     NotAdmitted,
 }
 
-/// Retryable GTD lookup failures leave new work eligible; unknown venue truth
-/// requiring reconciliation stops the tick before any further submission.
+/// Blast radius of an outcome. Only account-level funds uncertainty may latch
+/// the account circuit breaker. Token/intent-scoped outcomes already opened a
+/// reconciliation case and blocked their account/token, so other tokens keep
+/// trading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultDomain {
+    Account,
+    Token,
+}
+
+impl OrchestrateOutcome {
+    pub fn fault_domain(&self) -> FaultDomain {
+        match self {
+            Self::Uncertain | Self::AccountFundsUncertain(_) => FaultDomain::Account,
+            _ => FaultDomain::Token,
+        }
+    }
+}
+
+/// Sizing failures that mean the account's cash or allowance state is unknown
+/// rather than one token's state. Everything else (token position, policy
+/// snapshots, state races) is isolated to the intent/token.
+pub fn sizing_failure_outcome(reason: &'static str) -> OrchestrateOutcome {
+    match reason {
+        "strict collateral balance query failed" | "strict collateral allowance query failed" => {
+            OrchestrateOutcome::AccountFundsUncertain(reason)
+        }
+        _ => OrchestrateOutcome::NeedsReconcile(reason),
+    }
+}
+
+/// Retryable GTD lookup failures leave new work eligible; only account-level
+/// uncertainty stops the tick before any further submission.
 pub fn gtd_poll_requires_fuse(outcome: &OrchestrateOutcome) -> bool {
-    matches!(
-        outcome,
-        OrchestrateOutcome::Uncertain
-            | OrchestrateOutcome::NeedsReconcile(_)
-            | OrchestrateOutcome::Blocked(_)
-    )
+    outcome.fault_domain() == FaultDomain::Account
 }
 
 #[derive(Debug)]

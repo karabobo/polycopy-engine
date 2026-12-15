@@ -8,6 +8,9 @@ pub(super) enum RetryPreparation {
     /// Admission closed before anything was persisted. Nothing is rejected;
     /// the prepared attempt stays for a later round.
     NotAdmitted,
+    /// Preparation stopped on a non-error outcome (token/account
+    /// reconciliation) that the runner must classify by fault domain.
+    Outcome(OrchestrateOutcome),
 }
 
 /// Only an explicitly rejected post-only crossing can request an early round.
@@ -306,7 +309,7 @@ pub(super) async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: Envel
         SizingOutcome::Decision(decision) => decision,
         SizingOutcome::NeedsReconcile(reason) => {
             open_execute_case(pool, claimed, reason).await?;
-            return Ok(OrchestrateOutcome::NeedsReconcile(reason));
+            return Ok(sizing_failure_outcome(reason));
         }
         SizingOutcome::Expired => {
             cancel_expired_intent(pool, claimed.intent_id).await?;

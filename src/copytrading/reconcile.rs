@@ -621,7 +621,26 @@ where
             }
         };
 
-    match lookup_prepared_fak_in_trade_history(reader, &pending.envelope, pending.window).await {
+    // A read-only trade-history lookup gets the bounded retry budget before a
+    // query failure opens a reconciliation case. Local validation errors are
+    // deterministic and are not retried.
+    let mut attempts = 0usize;
+    let lookup = loop {
+        match lookup_prepared_fak_in_trade_history(reader, &pending.envelope, pending.window).await
+        {
+            Err(error @ TradeHistoryRecoveryError::Query(_)) => {
+                match super::query_retry::retry_delay(attempts) {
+                    Some(delay) => {
+                        attempts += 1;
+                        tokio::time::sleep(delay).await;
+                    }
+                    None => break Err(error),
+                }
+            }
+            other => break other,
+        }
+    };
+    match lookup {
         Ok(TradeHistoryLookup::Recovered {
             order_id,
             filled_qty,
