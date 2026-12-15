@@ -187,6 +187,26 @@
   `execute/pricing.rs:164` 的 `defensively_cap_below_one` 被 sizing 多处调用；
   prepare、submit 与 venue 适配层各有一层校验。
 - 建议：列一张“校验矩阵”（哪层查什么、为何不可省），删除真正重复的，保留签名前那层。
+- **2026-12-15 校验矩阵**（从上到下，越靠后越接近签名/网络边界）：
+
+| 层 | 位置 | 查什么 | 结论 |
+| --- | --- | --- | --- |
+| 定量 | `execute/sizing.rs` 的 `size_sell` / `buy_limit_price` | 策略绝对价格带 `clamp_to_policy_band`（要求 `min>0`、`max>min`、`max<1`，钳制后必在 `(0,1)`）；SELL 最小数量 `MIN_ORDER_QTY`；数量为正 | 保留，是持久化决策与签名前唯一的绝对价格护栏 |
+| 定量（已删） | `execute/pricing.rs` 的 `defensively_cap_below_one` | 价格 `>=1` / `<=0` | **删除**：两处调用都紧跟 `clamp_to_policy_band`，合法价格带下结果必在 `(0,1)`，检查不可达；`clamp_to_policy_band` 内不可达的 `clamped <= 0` 分支一并移除 |
+| 准入重验 | `execute/admission.rs` 的 `reverify_admission`（`persist_decision` 写事务内） | BUY 重读共享资金/现金缓存/抵押品快照并核对 `principal+fee <= available`；同市场对冲数量重算；SELL 重算 lot 与同 token 其他预留 | 保留：与定量不在同一把锁下，是决策落库的线性化点 |
+| 签名前 | `prepare.rs` 的 `construction_amount`（`prepare()` 内） | 固定份额 BUY：`qty*price` 为正、至多两位小数且等于 `buy_budget`；普通 BUY：预算为正且至多两位小数；SELL 份额由 sizing 保证为正 | 保留：构建并签名订单前的最后一道本地校验 |
+| maker-only GTD | `orchestrate/maker_only.rs` 的 `prepare_maker_only_envelope` | `maker_price` 在 `(0,1)`；GTD 成本不超过已持久化预算；盘口新鲜度；策略底价 | 保留：GTD 价格由最优卖价重算，不经过 `clamp_to_policy_band` |
+| 提交标记（网络边界前最后一道） | `persistent/submit_budget.rs` 的 `reserve_budget_and_mark_submitting` | 运行期 `SupervisorGate`、熔断、写锁内截止时间、意图状态、单笔/Leader/账户预算、现金缓存 `ensure_submit_with_conn`、共享资金 `mark_submitting_with_conn` | 保留：锁等待后、POST 前唯一还能看到真实准入状态的位置 |
+| 提交前预检 | `orchestrate/submit.rs` 的 `submit_prepared_with_book` | 截止时间（新鲜时钟）、GTD 订单 ID 校验 | 保留：为不查截止时间的 marker 与 GTD 提供统一预检；写锁内的截止时间检查仍是权威判定 |
+| venue 适配 | `venue/intl_clob_exec.rs` 的 `submit_feedback` | 从持久化 JSON 重建 `SignedOrder`（失败即本地错误） | 保留：只重建不重算价格/数量，不重复 sizing 校验 |
+
+- **2026-12-15 已执行**：删除 `defensively_cap_below_one` 及 sizing 两处不可达调用；简化
+  `clamp_to_policy_band`（合法价格带下 `min <= clamped <= max`，结果必在 `(0,1)`）；合并
+  `admission.rs` 内两对重复查询——`active_token_reservation` 并入
+  `sum_other_active_reservations_with_conn`（`sum_other_active_reservations` 改为取连接后调用），
+  `load_same_market_lot_quantities` 改为取连接后调用
+  `same_market_lot_quantities_with_conn`。新增回归测试
+  `policy_price_band_is_the_single_absolute_rail_and_rejects_unsafe_bands`（`execute_tests.rs`）。
 
 ## 建议推进顺序
 
@@ -194,7 +214,7 @@
 2. **A1 + A2**：核心问题，改动资金路径，需先定错误分类矩阵并补故障注入回归。两项已按上述故障域与有界重试方案执行并补回归测试。
 3. **A3**：已以 `auto_recoverable` 显式列与迁移回填完成；`assert_startup_clear` 不再匹配精确形状文本。
 4. **A5**：已以只读 `admission_status` 汇总接入 `persistent_control status` 与面板。
-5. **A8**：剩余项，按“校验矩阵”梳理后删除真正重复的校验层。
+5. **A8**：已列出校验矩阵，删除不可达的重复价格护栏并合并重复查询函数；其余层各有独立边界，保留。
 
 ## 验证范围
 
@@ -202,15 +222,15 @@
   `0049_drop_unused_tables.sql` 与 `case_type_zh` 补映射）、A7（feature 改名 `persistent`）、
   A1（按故障域收敛熔断）、A2（只读严格查询有界重试）、A3（迁移
   `0050_reconciliation_case_auto_recoverable.sql` 与显式启动豁免标记）、A5（只读
-  `admission_status` 汇总接入 `status` 与面板）已改代码与配置
-  （2026-12-15）。改动后已在本地 Rust 1.100.1（macOS arm64）验证：
+  `admission_status` 汇总接入 `status` 与面板）、A8（校验矩阵与删除不可达重复校验/合并
+  重复查询）已改代码与配置（2026-12-15）。改动后已在本地 Rust 1.100.1（macOS arm64）验证：
   `cargo fmt --all -- --check`、`cargo clippy --all-targets --all-features --locked -- -D warnings`、
-  `cargo test --all-features --locked`（31 个测试目标、1152 项通过、0 失败；A1/A2 回归
-  7 项、A3 重写启动豁免测试并新增迁移回填测试 1 项、A5 新增 7 项）、无默认特性与
-  6 个独立 feature 的
+  `cargo test --all-features --locked`（31 个测试目标、1153 项通过、0 失败；A1/A2 回归
+  7 项、A3 重写启动豁免测试并新增迁移回填测试 1 项、A5 新增 7 项、A8 新增价格带回归 1 项）、
+  无默认特性与 6 个独立 feature 的
   `cargo check --no-default-features --all-targets --locked` 全部通过；
   `python3 tools/check_docs.py` 61 个文件 0 error / 0 unlinked，
   `python3 -m unittest tools/test_check_docs.py` 11 项通过。clippy 发现的 3 处
   删除测试后的死代码（`FillProof::fixture`、`HIST_ORDER_HASH`、`HIST_FUNDER`）已清理。
-- 统计口径：非测试 `src/**/*.rs` 约 5.5 万行；全量测试 1152 项；`fuse` 相关测试引用 53 处。
-  上述行号均对应基线提交 `965b197`，A4/A6/A7/A1/A2/A3/A5 改动后部分行号已偏移。
+- 统计口径：非测试 `src/**/*.rs` 约 5.5 万行；全量测试 1153 项；`fuse` 相关测试引用 53 处。
+  上述行号均对应基线提交 `965b197`，A4/A6/A7/A1/A2/A3/A5/A8 改动后部分行号已偏移。

@@ -470,18 +470,9 @@ async fn size_sell<B: StrictAccountBalanceReader>(
     // price. A clamp result outside (0, 1) is a local rejection
     // (matches the existing SizingOutcome::Rejected surface used
     // for the "no tracked virtual lot" path a few lines above).
+    // The band is the single absolute price rail: a valid band keeps
+    // the result inside the CLOB's open (0, 1) interval by construction.
     let price = match clamp_to_policy_band(price, bounds.min, bounds.max) {
-        Ok(price) => price,
-        Err(reason) => {
-            return Ok(Err(SizingOutcome::Rejected(reason)));
-        }
-    };
-    // Defense in depth: never hand the venue a price at or above
-    // 1.00 even if policy or tick rounding somehow produced one.
-    // The Polymarket CLOB rejects 1.00 locally; the executor must
-    // do the same so a misconfigured policy cannot trigger the
-    // circuit-breaker safety stop.
-    let price = match defensively_cap_below_one(price) {
         Ok(price) => price,
         Err(reason) => {
             return Ok(Err(SizingOutcome::Rejected(reason)));
@@ -637,10 +628,9 @@ fn buy_limit_price(
     if bounds.min > limit_price {
         return Err("buy minimum price exceeds leader tolerance");
     }
-    // P2-5: same absolute-band enforcement as the SELL branch.
+    // P2-5: same absolute-band enforcement as the SELL branch; the band
+    // also keeps the result inside the CLOB's open (0, 1) price interval.
     let limit_price = clamp_to_policy_band(limit_price, bounds.min, bounds.max)?;
-    // Defense in depth: same one-dollar safety rail as SELL.
-    let limit_price = defensively_cap_below_one(limit_price)?;
     if ratio_fak_buy && limit_price % tick_size != Decimal::ZERO {
         return Err("size_ratio FAK policy band is not aligned to market tick");
     }

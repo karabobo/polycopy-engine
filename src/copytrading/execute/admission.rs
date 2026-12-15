@@ -73,38 +73,18 @@ pub(super) async fn load_same_market_lot_quantities(
     pool: &SqlitePool,
     claimed: &ClaimedIntent,
 ) -> Result<(Decimal, Decimal), ExecuteError> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT pl.token_id, pl.qty \
-         FROM position_lots pl \
-         WHERE pl.account_id = ? AND pl.leader_id = ? \
-           AND pl.token_id IN ( \
-             SELECT DISTINCT sibling.token_id FROM leader_events sibling \
-             JOIN copy_intents current_intent ON current_intent.event_id = ? \
-             JOIN leader_events current_event ON current_event.id = current_intent.event_id \
-             WHERE sibling.leader_id = ? AND sibling.condition_id = current_event.condition_id \
-           )",
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    same_market_lot_quantities_with_conn(
+        &mut conn,
+        claimed.account_id,
+        claimed.leader_id,
+        &claimed.token_id,
+        claimed.intent_id,
     )
-    .bind(claimed.account_id)
-    .bind(claimed.leader_id)
-    .bind(claimed.intent_id)
-    .bind(claimed.leader_id)
-    .fetch_all(pool)
     .await
-    .map_err(|error| ExecuteError::Database(error.to_string()))?;
-
-    let mut sibling_qty = Decimal::ZERO;
-    let mut this_qty = Decimal::ZERO;
-    for (token_id, raw_qty) in rows {
-        let qty = raw_qty
-            .parse::<Decimal>()
-            .map_err(|_| ExecuteError::InvalidDecimal("position_lots.qty"))?;
-        if token_id == claimed.token_id {
-            this_qty += qty;
-        } else {
-            sibling_qty += qty;
-        }
-    }
-    Ok((sibling_qty, this_qty))
 }
 
 /// Records the venue read and returns what may be committed against it, in
@@ -310,7 +290,7 @@ pub(super) async fn reverify_admission(
                 &claimed.token_id,
             )
             .await?;
-            let reserved = active_token_reservation(
+            let reserved = sum_other_active_reservations_with_conn(
                 conn,
                 claimed.account_id,
                 &claimed.token_id,
@@ -356,36 +336,11 @@ pub(super) async fn position_lot_quantity(
     }
 }
 
-pub(super) async fn active_token_reservation(
-    conn: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    account_id: i64,
-    token_id: &str,
-    exclude_intent_id: i64,
-) -> Result<Decimal, ExecuteError> {
-    let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT reserved_qty FROM copy_intents WHERE account_id = ? AND token_id = ? AND id != ? \
-         AND side = 'SELL' AND status = 'in_progress'",
-    )
-    .bind(account_id)
-    .bind(token_id)
-    .bind(exclude_intent_id)
-    .fetch_all(&mut **conn)
-    .await
-    .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    let mut total = Decimal::ZERO;
-    for row in rows {
-        total += row
-            .parse::<Decimal>()
-            .map_err(|_| ExecuteError::InvalidDecimal("copy_intents.reserved_qty"))?;
-    }
-    Ok(total)
-}
-
 /// Connection-scoped form of [`load_same_market_lot_quantities`], used at the
 /// admission point where the read must see the same snapshot the decision is
 /// written against.
 pub(super) async fn same_market_lot_quantities_with_conn(
-    conn: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    conn: &mut sqlx::SqliteConnection,
     account_id: i64,
     leader_id: i64,
     token_id: &str,
@@ -406,7 +361,7 @@ pub(super) async fn same_market_lot_quantities_with_conn(
     .bind(leader_id)
     .bind(intent_id)
     .bind(leader_id)
-    .fetch_all(&mut **conn)
+    .fetch_all(&mut *conn)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
 
@@ -489,6 +444,23 @@ pub(crate) async fn sum_other_active_reservations(
     token_id: &str,
     exclude_intent_id: i64,
 ) -> Result<Decimal, ExecuteError> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    sum_other_active_reservations_with_conn(&mut conn, account_id, token_id, exclude_intent_id)
+        .await
+}
+
+/// Connection-scoped form of [`sum_other_active_reservations`], used by the
+/// admission reverification that runs inside the decision's write
+/// transaction.
+pub(super) async fn sum_other_active_reservations_with_conn(
+    conn: &mut sqlx::SqliteConnection,
+    account_id: i64,
+    token_id: &str,
+    exclude_intent_id: i64,
+) -> Result<Decimal, ExecuteError> {
     // Terminal partial fills hold nothing to protect: finalization zeroes
     // `reserved_qty` on the same statement that writes the status, so only
     // genuinely in-flight work can still commit shares to this token.
@@ -500,7 +472,7 @@ pub(crate) async fn sum_other_active_reservations(
     .bind(account_id)
     .bind(token_id)
     .bind(exclude_intent_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
 
