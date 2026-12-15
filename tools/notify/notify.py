@@ -173,6 +173,88 @@ def _event_metadata(raw: str | None) -> dict:
     return metadata
 
 
+GAMMA_MARKETS_URL = os.environ.get(
+    "NOTIFY_GAMMA_MARKETS_URL", "https://gamma-api.polymarket.com/markets"
+)
+#: A miss is retried after this long; a hit never changes, so it is kept.
+MARKET_MISS_RETRY_SECONDS = 60.0
+MARKET_CACHE_LIMIT = 2000
+_market_cache: dict[str, tuple[dict | None, float]] = {}
+
+
+def _gamma_market(condition_id: str) -> dict | None:
+    """One market's display strings from the public Gamma API.
+
+    Signals from Exchange V3 `OrderFilled` logs (ADR 0005) reach the ledger
+    before any Activity observation, and a log carries no title; the card
+    would otherwise say "(标题未知)". Any failure returns None, never raises.
+    """
+
+    url = f"{GAMMA_MARKETS_URL}?condition_ids={urllib.request.quote(condition_id)}"
+    request = urllib.request.Request(url, headers={"User-Agent": "polycopy-notify"})
+    try:
+        with urllib.request.urlopen(request, timeout=3) as response:
+            markets = json.loads(response.read().decode("utf-8", "replace"))
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+        return None
+    if not isinstance(markets, list):
+        return None
+    for market in markets:
+        if isinstance(market, dict) and str(market.get("conditionId", "")).lower() == condition_id.lower():
+            return market
+    return None
+
+
+#: Replaced in tests; production resolves through Gamma.
+market_lookup = _gamma_market
+
+
+def _market_metadata(condition_id: str | None, outcome_index: int | None) -> dict:
+    if not condition_id:
+        return {}
+    now = time.monotonic()
+    cached = _market_cache.get(condition_id)
+    if cached is not None and (cached[0] is not None or now - cached[1] < MARKET_MISS_RETRY_SECONDS):
+        market = cached[0]
+    else:
+        market = market_lookup(condition_id)
+        if len(_market_cache) >= MARKET_CACHE_LIMIT:
+            _market_cache.clear()
+        _market_cache[condition_id] = (market, now)
+    if not market:
+        return {}
+    metadata = {}
+    if isinstance(market.get("question"), str) and market["question"].strip():
+        metadata["title"] = market["question"]
+    outcomes = market.get("outcomes")
+    if isinstance(outcomes, str):
+        try:
+            outcomes = json.loads(outcomes)
+        except ValueError:
+            outcomes = None
+    if isinstance(outcomes, list) and isinstance(outcome_index, int) and 0 <= outcome_index < len(outcomes):
+        if isinstance(outcomes[outcome_index], str):
+            metadata["outcome"] = outcomes[outcome_index]
+    events = market.get("events")
+    if isinstance(events, list) and events and isinstance(events[0], dict):
+        slug = events[0].get("slug")
+        if isinstance(slug, str) and slug:
+            metadata["event_slug"] = slug
+    return metadata
+
+
+def _with_market_fallback(metadata: dict, condition_id: str | None, outcome_index: int | None) -> dict:
+    """Fill only what the Activity payload left empty."""
+
+    if all(metadata.get(key) for key in ("title", "outcome", "event_slug")):
+        return metadata
+    merged = dict(metadata)
+    for key, value in _market_metadata(condition_id, outcome_index).items():
+        if not merged.get(key):
+            merged[key] = value
+    return merged
+
+
 def new_leader_events(db: sqlite3.Connection, after_id: int) -> list[dict[str, Any]]:
     """Every new fill by a watched leader, with the market name recovered from
     the raw observation. `leader_events` stores only a condition id; the human
@@ -186,14 +268,15 @@ def new_leader_events(db: sqlite3.Connection, after_id: int) -> list[dict[str, A
         "        ORDER BY (o.source='activity_ws') DESC,o.id)),"
         "       EXISTS(SELECT 1 FROM leader_event_execution_queue q WHERE q.event_id=e.id),"
         "       EXISTS(SELECT 1 FROM copy_intents i WHERE i.event_id=e.id),"
-        "       EXISTS(SELECT 1 FROM leader_event_observations o WHERE o.leader_event_id=e.id AND o.source='activity_backfill')"
+        "       EXISTS(SELECT 1 FROM leader_event_observations o WHERE o.leader_event_id=e.id AND o.source='activity_backfill'),"
+        "       e.condition_id"
         " FROM leader_events e WHERE e.id > ? ORDER BY e.id",
         (after_id,),
     ).fetchall()
 
     events = []
     for row in rows:
-        payload = _event_metadata(row[8])
+        payload = _with_market_fallback(_event_metadata(row[8]), row[12], row[5])
         events.append(
             {
                 "id": row[0],
@@ -255,7 +338,8 @@ def intent_rows(db: sqlite3.Connection, after_id: int, watching: list[int]) -> l
         # The latest FAK attempt, for an intent that continued as a GTD.
         "       (SELECT json_object('status', a.status, 'price', json_extract(a.envelope_json, '$.price'),"
         "        'detail', a.failure_detail) FROM order_attempts a WHERE a.intent_id = i.id"
-        "        AND json_extract(a.envelope_json, '$.order_type') = 'FAK' ORDER BY a.attempt_number DESC LIMIT 1)"
+        "        AND json_extract(a.envelope_json, '$.order_type') = 'FAK' ORDER BY a.attempt_number DESC LIMIT 1),"
+        "       e.condition_id, e.outcome_index"
         f" FROM copy_intents i JOIN leader_events e ON e.id = i.event_id"
         f" WHERE {clause} ORDER BY i.id",
         (after_id,),
@@ -263,7 +347,7 @@ def intent_rows(db: sqlite3.Connection, after_id: int, watching: list[int]) -> l
 
     intents = []
     for row in rows:
-        payload = _event_metadata(row[11])
+        payload = _with_market_fallback(_event_metadata(row[11]), row[18], row[19])
         prior_fak = None
         if row[17]:
             try:
