@@ -171,7 +171,7 @@ HTTPS Polygon RPC。部署后检查完整历史和链上读取是否成功；历
 对账工具处理。证据与超时规则见 `@docs/SHARED_FUNDING.md` — “延迟 FAK 证据闭环（EXEC-07）”。
 
 
-The `reconcile-*`, `resolve-*`, `cancel-overdue-pre-submit`, `release-definitive-rejection`, `mark-attempt-gtd-uncertain`, `reconfigure` and `init-config` commands work differently from the fuse commands:
+The `reconcile-*`, `resolve-isolated-fak`, `reconfigure` and `init-config` commands work differently from the fuse commands:
 - they take the engine lock, so **stop the engine first**;
 - they migrate the database before running;
 - the authenticated ones check that the credential matches the database account.
@@ -181,20 +181,18 @@ its arguments and evidence requirements before writing. A crash-left
 `submitting` attempt is recovered with `reconcile-uncertain <attempt-id>`. That
 command queries the venue first and never resubmits.
 
-A `blocked_recovery` / `retry budget exhausted` case, where every attempt in the window was definitively rejected, is closed with the command matching the rejection evidence:
-- `resolve-exhausted-fak-no-match <intent-id>`: every attempt was rejected with FAK `no orders found to match`;
-- `resolve-exhausted-maker-only-crossing <intent-id>`: every attempt was a post-only `order crosses book` rejection;
-- `resolve-exhausted-signature-rejection <intent-id>`: every attempt got HTTP 400 with an `invalid ... signature` error, for example an order signed for the V1 exchange on a Polymarket V2 market (EXEC-30). A 400 means the venue never created the order.
-
-These commands are database-only. They refuse fewer attempts than the retry window, any attempt with other evidence, and any reservation still `reserved`. They mark the intent `rejected` and close the case, but never replay the signal. Resuming trading (`resume <reason>`) is a separate operator step.
-
-A pre-submit SELL case `balance_drift` / `computed sell quantity is not positive`
-with no order attempt is closed with:
-- `resolve-no-virtual-lot-sell <intent-id>` when the leader/token virtual lot is absent or zero;
-- `resolve-dust-lot-sell <intent-id>` when the lot is a positive remainder below 0.01 shares (EXEC-13). Such a lot rounds to an empty order and can never be sold. The lot is left unchanged, and from `EXEC-13` onward sizing rejects later sells on it without opening a case.
-- `resolve-reserved-sell <intent-id>` when an older submitted SELL of this leader/token still reserves the entire rounded lot (EXEC-22). It refuses missing/insufficient reservations, an attempted later intent or another case type; it rejects only the later signal and leaves the earlier order, reservation and lot unchanged.
-
-These commands mark the intent `rejected`, never replay the signal, and refuse any other lot size or an intent with an attempt.
+Incident-specific one-shot resolvers from earlier phases (`resolve-no-virtual-lot-sell`,
+`resolve-dust-lot-sell`, `resolve-reserved-sell`, `resolve-expired-sizing-race`,
+`requeue-gtd-ws-terminal`, `resolve-exhausted-fak-no-match`,
+`resolve-exhausted-maker-only-crossing`, `restore-stranded-gtd`, `resolve-exhausted-signature-rejection`) were retired on
+2026-12-15; the states they repaired are no longer produced by current code
+(EXEC-13/15/22, EVIDENCE-02). Their history is in Git and the archived diagnoses.
+Also retired on 2026-12-15: `cancel-overdue-pre-submit` (the runner sweeps expired
+never-submitted intents automatically), `release-definitive-rejection`
+(definitive rejections release automatically in the submit path),
+`mark-attempt-gtd-uncertain` (only repaired the fixed poll-resting-gtd-404
+startup deadlock), and `reconcile-gtd-chain-historical-fill` (used once for
+intent 723 / attempt 537).
 
 When the lot's tokens left the account outside the engine (sold by hand on the website, or moved away), the venue position is gone but the virtual lot stays. Close that case with `resolve-external-exit-sell <intent-id> [--apply]`. To clear such a lot before a leader SELL trips the fuse, use `clear-external-exit-lot <token-id> [--apply]` (EXEC-34).
 - Both commands first run the strict, V2-aware venue position read that SELL sizing uses. Without `--apply` they print the position and tracked lots and change nothing.

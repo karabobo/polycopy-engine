@@ -49,14 +49,14 @@ pub use super::setup::{MAX_BUDGET_WINDOW_SECONDS, MIN_BUDGET_WINDOW_SECONDS};
 
 pub mod cash_startup;
 mod fuse;
+mod external_exit;
 mod operator_cases;
 mod recovered_fill;
-mod stranded_cases;
 mod submit_budget;
 pub use fuse::*;
+pub use external_exit::*;
 pub use operator_cases::*;
 pub use recovered_fill::*;
-pub use stranded_cases::*;
 pub use submit_budget::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

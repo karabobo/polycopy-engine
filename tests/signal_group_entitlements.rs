@@ -1,5 +1,5 @@
 //! Synthetic Activity group regressions. No live API or real identifiers.
-#![cfg(feature = "copy_run")]
+#![cfg(feature = "persistent")]
 mod common;
 use polycopy_engine::copytrading::{
     ingest::{apply_trade, AddressResolver, NormalizedTrade, ProcessOutcome, TradeSide},

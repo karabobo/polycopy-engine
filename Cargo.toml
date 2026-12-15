@@ -43,7 +43,7 @@ execute = [
     "tokio/rt-multi-thread",
     "tokio/time",
 ]
-copy_run = [
+persistent = [
     "execute",
     "ingest",
     # copy_persistent turns SIGTERM/SIGINT into a graceful runner stop.
@@ -85,7 +85,7 @@ required-features = ["execute"]
 [[bin]]
 name = "copy_persistent"
 path = "src/bin/copy_persistent.rs"
-required-features = ["copy_run"]
+required-features = ["persistent"]
 
 [[bin]]
 name = "ingest_latency_report"

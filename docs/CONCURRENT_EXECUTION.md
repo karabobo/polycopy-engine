@@ -248,9 +248,9 @@ balance task is spawned to retire shadow spends. Migrations 0023–0025 are reta
 `unproven_collateral_spends` holds legacy shadow rows and is not deducted from
 funding. `account_funds_state` remains active for stored balance/allowance and
 read-sequence watermarks in `@src/copytrading/funds.rs`
-(`record_snapshot_and_read_collateral`). `runner_events_log` is retained, but
-the current source has no reader/writer for that table. Preserve the tables
-and applied migration checksums.
+(`record_snapshot_and_read_collateral`). `runner_events_log`, `market_order_locks`
+and `intent_wait_observations` had no current reader/writer; migration 0051
+drops them. Preserve applied migration checksums.
 
 ## 用户回报后台补查（EXEC-09 C）
 

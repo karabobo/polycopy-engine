@@ -41,6 +41,7 @@ pub fn case_type_zh(case_type: &str) -> &str {
         "unknown_submission" => "下单结果不确定",
         "blocked_recovery" => "恢复被阻塞",
         "local_submission_failure" => "本地提交失败",
+        "balance_drift" => "余额或持仓不一致",
         other => other,
     }
 }

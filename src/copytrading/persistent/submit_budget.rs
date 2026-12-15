@@ -354,34 +354,3 @@ pub async fn release_pre_boundary_failure_with_conn(
     .map(|_| ())
     .map_err(db_err)
 }
-
-/// Releases a rolling-budget reservation only for an attempt with a durable,
-/// definitive venue rejection. It is intentionally unavailable for uncertain
-/// or merely prepared attempts, which could still require reconciliation.
-pub async fn release_definitive_rejection(
-    pool: &SqlitePool,
-    account_id: i64,
-    attempt_id: i64,
-) -> Result<(), PersistentError> {
-    let definitive: i64 = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM order_attempts oa \
-         JOIN copy_intents ci ON ci.id = oa.intent_id \
-         WHERE oa.id = ? AND ci.account_id = ? AND oa.status = 'rejected' \
-           AND oa.submission_started_at IS NOT NULL \
-           AND oa.failure_detail IS NOT NULL AND trim(oa.failure_detail) <> '')",
-    )
-    .bind(attempt_id)
-    .bind(account_id)
-    .fetch_one(pool)
-    .await
-    .map_err(db_err)?;
-    if definitive == 0 {
-        return Err(PersistentError::UnresolvedRecovery);
-    }
-    release_pre_boundary_failure(
-        pool,
-        attempt_id,
-        "operator verified definitive venue rejection",
-    )
-    .await
-}

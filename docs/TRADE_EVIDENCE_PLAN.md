@@ -102,7 +102,7 @@ flowchart TD
 | `persistent_control dump-trades` | 存在 RPC 配置就自动做链上缺席扫描 | 默认仅交易所诊断；链上工具必须明确选择审计命令或显式选项，环境变量不触发。 |
 | `ingest/group_worker` → `groups::confirm` | RPC 可补充可执行信号槽；目标服务器未启用 | 移出自动交易信号链；先核实交易所接口逐笔粒度与 WS/REST 去重契约，保留分批与重复入场语义。 |
 | `copy_persistent` shared-funding 激活/续租 | 旧 RPC 资金模式仍存在；目标账户未加入 | 不因 RPC 配置自动启用或成为当前缓存模式的准入门槛；旧工具保持明确人工审计属性。若别的账户仍实际采用旧模式，先清点再单独迁移，不能静默切换资金权威。 |
-| `reconcile-gtd-chain-*`、`funding_control`、`verify_gtd_chain_fill.py` | 显式链上操作工具 | 保留为用户明确要求时的独立审计入口；不在默认排障步骤或自动恢复中调用。 |
+| `reconcile-gtd-chain-no-fill`、`funding_control`、`verify_gtd_chain_fill.py` | 显式链上操作工具 | 保留为用户明确要求时的独立审计入口；不在默认排障步骤或自动恢复中调用。 |
 
 **信号粒度待验证**：锁定 SDK 的 Data API `Activity`/`Trade` 结构没有账户认证成交那样的稳定 `trade_id`，不能假设 Leader 公共 Activity 能直接使用本账户用户通道的 ID。先离线重放真实脱敏 WS/REST 多行、聚合与重复快照，核实可区分粒度。不能用“每个 tx 只跟一次”悄悄替换用户的分批跟单，也不能改用链上补槽。接口粒度若不足，列明具体差异后再决定替代方案，不把该子问题捆绑到 FAK 结算修复。
 

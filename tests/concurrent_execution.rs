@@ -19,7 +19,7 @@
 //! schedule_  S7  lane-schedule change and rollback gates
 //! ```
 
-#![cfg(feature = "copy_run")]
+#![cfg(feature = "persistent")]
 
 mod common;
 

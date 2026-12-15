@@ -49,7 +49,7 @@ jobs:
       - name: Check standalone feature boundaries
         run: |
           cargo check --no-default-features --all-targets --locked
-          for feature in db intl_clob ingest execute copy_run ops_panel web_panel; do
+          for feature in db intl_clob ingest execute persistent ops_panel web_panel; do
             cargo check --no-default-features --features "$feature" --all-targets --locked
           done
 
