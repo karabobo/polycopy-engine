@@ -1226,6 +1226,27 @@ mod tests {
     }
 
     #[test]
+    fn matched_async_response_with_trade_ids_and_no_hashes_is_complete_feedback() {
+        // The CLOB async execution pipeline returns tradeIDs without
+        // transactionsHashes. Submission feedback only needs status and
+        // amounts; settlement confirmation comes from trade history, never
+        // from a transaction hash in this response.
+        let response: polymarket_client_sdk_v2::clob::types::response::PostOrderResponse =
+            serde_json::from_value(serde_json::json!({
+                "success": true, "errorMsg": "", "orderID": "0xabc", "status": "matched",
+                "makingAmount": "5", "takingAmount": "2.75",
+                "tradeIDs": ["trade-a", "trade-b"], "transactionsHashes": []
+            }))
+            .unwrap();
+        assert_eq!(response.trade_ids, vec!["trade-a", "trade-b"]);
+        assert!(response.transaction_hashes.is_empty());
+        assert!(matches!(
+            feedback_from_post_response(&envelope("BUY", "5"), &response),
+            Ok(SubmissionFeedback::Matched(_))
+        ));
+    }
+
+    #[test]
     fn delayed_fak_ack_is_not_a_transport_failure() {
         let mut e = envelope("BUY", "5");
         e.expected_taker_order_id = "0xabc".into();
