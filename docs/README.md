@@ -7,7 +7,7 @@ Start with [`@AGENTS.md` · polycopy-engine：代理工作指南](../AGENTS.md#p
 
 | Topic | Read here | Use |
 |---|---|---|
-| Project and local commands | [`@README.md` · polycopy-engine](../README.md#polycopy-engine) | Build and entry points; phase narratives are background |
+| Project and local commands | [`@README.md` · polycopy-engine](../README.md#polycopy-engine) | Build, binaries, features, and entry points |
 | Vocabulary | [`@CONTEXT.md` · Polycopy Engine](../CONTEXT.md#polycopy-engine) | Shared domain terms |
 | Implementation intent | [`@docs/COPY_ENGINE_BLUEPRINT.md` · Copy Engine Blueprint](COPY_ENGINE_BLUEPRINT.md#copy-engine-blueprint) | Execution intent and financial correctness; phase labels organize the design |
 | Execution lanes | [`@docs/CONCURRENT_EXECUTION.md` · Concurrent execution: design, protocol and review notes](CONCURRENT_EXECUTION.md#concurrent-execution-design-protocol-and-review-notes) | Runner design and residual risks |
