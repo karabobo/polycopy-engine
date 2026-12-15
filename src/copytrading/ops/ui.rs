@@ -22,6 +22,7 @@ use super::{
     },
     stats::{case_type_zh, AccountBudget, OutcomeCounts, SafetyState},
 };
+use crate::copytrading::admission_status::AdmissionStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -99,6 +100,8 @@ pub struct AppState {
     pub selected_service: usize,
     pub disk: Option<(u8, u64)>,
     pub safety: Option<SafetyState>,
+    /// Read-only summary of every admission gate (audit item A5).
+    pub admission: Option<AdmissionStatus>,
     pub outcomes: Option<OutcomeCounts>,
     pub account_budget: Option<AccountBudget>,
     pub live: Option<LiveConfig>,
@@ -134,6 +137,7 @@ impl AppState {
             selected_service: 0,
             disk: None,
             safety: None,
+            admission: None,
             outcomes: None,
             account_budget: None,
             live: None,
@@ -259,6 +263,17 @@ fn level_mark(level: Level) -> &'static str {
         Level::Ok => "✓",
         Level::Warn => "!",
         Level::Error => "✗",
+    }
+}
+
+fn admission_gate_zh(gate: &str) -> &str {
+    match gate {
+        "persistent_fuse" => "保险丝",
+        "shared_funding" => "共享资金",
+        "reconciliation" => "异常单",
+        "venue_cash_cache" => "余额缓存",
+        "runtime_gate" => "运行期闸门",
+        other => other,
     }
 }
 
@@ -556,6 +571,35 @@ fn draw_overview(frame: &mut Frame, state: &AppState, area: Rect) {
                     .as_deref()
                     .map(ledger_time)
                     .unwrap_or_else(|| "-".to_owned())
+            )));
+        }
+    }
+    if let Some(admission) = &state.admission {
+        let closed = admission.closed();
+        if closed.is_empty() {
+            safety_lines.push(Line::from(vec![
+                Span::raw("新单准入:"),
+                Span::styled("开放", level_style(Level::Ok)),
+            ]));
+        } else {
+            safety_lines.push(Line::from(vec![
+                Span::raw("新单准入:"),
+                Span::styled(
+                    format!("已关闭 — {} 个闸门", closed.len()),
+                    level_style(Level::Error),
+                ),
+            ]));
+            for (gate, reason) in closed {
+                safety_lines.push(Line::from(Span::styled(
+                    format!("  {}:{}", admission_gate_zh(gate), reason),
+                    level_style(Level::Error),
+                )));
+            }
+        }
+        if admission.auto_recoverable_cases > 0 {
+            safety_lines.push(Line::from(format!(
+                "  自动恢复中的异常单:{} 个(引擎会自行处理,不阻断启动)",
+                admission.auto_recoverable_cases
             )));
         }
     }
@@ -1133,6 +1177,40 @@ mod tests {
         ] {
             assert!(has(&rendered, text), "missing {text}: {rendered}");
         }
+    }
+
+    #[test]
+    fn overview_shows_closed_admission_gates_in_chinese() {
+        use crate::copytrading::admission_status::{AdmissionStatus, GateState};
+        let mut state = state();
+        state.admission = Some(AdmissionStatus {
+            persistent_fuse: GateState::Open,
+            shared_funding: GateState::Closed("reconcile: restart".into()),
+            reconciliation: GateState::Open,
+            venue_cash_cache: GateState::NotApplicable,
+            runtime_gate: GateState::NotObserved,
+            auto_recoverable_cases: 2,
+        });
+        let rendered = render(&state);
+        for text in [
+            "新单准入:已关闭",
+            "共享资金:reconcile:restart",
+            "自动恢复中的异常单:2个",
+        ] {
+            assert!(has(&rendered, text), "missing {text}: {rendered}");
+        }
+
+        state.admission = Some(AdmissionStatus {
+            persistent_fuse: GateState::Open,
+            shared_funding: GateState::Open,
+            reconciliation: GateState::Open,
+            venue_cash_cache: GateState::NotApplicable,
+            runtime_gate: GateState::NotObserved,
+            auto_recoverable_cases: 0,
+        });
+        let rendered = render(&state);
+        assert!(has(&rendered, "新单准入:开放"), "{rendered}");
+        assert!(!has(&rendered, "自动恢复中的异常单"), "{rendered}");
     }
 
     #[test]

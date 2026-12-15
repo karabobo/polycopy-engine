@@ -118,6 +118,23 @@ pub async fn assert_startup_clear(
     pool: &SqlitePool,
     account_id: i64,
 ) -> Result<(), PersistentError> {
+    let (open_cases, nonterminal) = blocking_recovery_counts(pool, account_id)
+        .await
+        .map_err(db_err)?;
+    if open_cases != 0 || nonterminal != 0 {
+        return Err(PersistentError::UnresolvedRecovery);
+    }
+    Ok(())
+}
+
+/// Counts the recovery work that blocks startup and `resume`: open cases that
+/// are not auto-recoverable (or no longer point at a live accepted attempt),
+/// and attempts left `submitting`/`uncertain`. Shared with `admission_status`
+/// so the operator view and the startup gate use the same predicate.
+pub(crate) async fn blocking_recovery_counts(
+    pool: &SqlitePool,
+    account_id: i64,
+) -> Result<(i64, i64), sqlx::Error> {
     // Every open case blocks startup unless it is explicitly marked
     // `auto_recoverable` AND still points at an accepted latest attempt of an
     // in-progress intent -- the only shape the engine's own polling can
@@ -140,8 +157,7 @@ pub async fn assert_startup_clear(
     )
     .bind(account_id)
     .fetch_one(pool)
-    .await
-    .map_err(db_err)?;
+    .await?;
     let nonterminal: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM order_attempts oa \
          JOIN copy_intents ci ON ci.id = oa.intent_id \
@@ -149,12 +165,8 @@ pub async fn assert_startup_clear(
     )
     .bind(account_id)
     .fetch_one(pool)
-    .await
-    .map_err(db_err)?;
-    if open_cases != 0 || nonterminal != 0 {
-        return Err(PersistentError::UnresolvedRecovery);
-    }
-    Ok(())
+    .await?;
+    Ok((open_cases, nonterminal))
 }
 
 pub async fn pause_fuse(

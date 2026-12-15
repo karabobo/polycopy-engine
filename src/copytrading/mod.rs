@@ -61,6 +61,10 @@ pub mod registry;
 #[cfg(feature = "execute")]
 pub mod gate;
 
+/// Read-only view of every independent admission gate (audit item A5).
+#[cfg(feature = "execute")]
+pub mod admission_status;
+
 #[cfg(feature = "execute")]
 pub mod runner;
 
