@@ -34,7 +34,7 @@ pub(crate) mod attempt_eligibility;
 #[cfg(feature = "execute")]
 pub mod timing;
 
-#[cfg(feature = "copy_run")]
+#[cfg(feature = "persistent")]
 pub mod metadata_warmer;
 
 #[cfg(feature = "execute")]
@@ -107,8 +107,8 @@ pub use setup::{
 
 #[cfg(feature = "execute")]
 pub use execute::{
-    cancel_overdue_pre_submit_intent, execute_intent, finalize_receipt, finalize_receipt_replay,
-    ExecuteError, ExecutionOutcome, OrderSubmitter, Side, SizedDecision,
+    execute_intent, finalize_receipt, finalize_receipt_replay, ExecuteError, ExecutionOutcome,
+    OrderSubmitter, Side, SizedDecision,
 };
 
 #[cfg(feature = "execute")]
@@ -137,12 +137,9 @@ pub use persistent::{
     assert_startup_clear as assert_persistent_startup_clear, ensure_fuse_clear,
     fuse_status as persistent_fuse_status, init_config as init_persistent_config,
     pause_fuse as pause_persistent_fuse, reconfigure_config as reconfigure_persistent_config,
-    release_definitive_rejection, release_pre_boundary_failure, requeue_gtd_ws_terminal,
-    require_gtd_expiry_settled, require_recovered_fill_expiry_settled,
-    reserve_budget_and_mark_submitting, resolve_chain_proven_gtd_historical_fill,
-    resolve_chain_proven_gtd_no_fill, resolve_dust_lot_sell_case, resolve_exhausted_fak_no_match,
-    resolve_exhausted_maker_only_crossing, resolve_expired_sizing_race_case,
-    resolve_no_virtual_lot_sell_case, resolve_operator_confirmed_no_fill,
+    release_pre_boundary_failure, require_gtd_expiry_settled,
+    require_recovered_fill_expiry_settled, reserve_budget_and_mark_submitting,
+    resolve_chain_proven_gtd_no_fill, resolve_operator_confirmed_no_fill,
     resolve_pre_submit_balance_case, restore_reservation_and_finalize_recovered_fill,
     resume_fuse as resume_persistent_fuse, rolling_reserved_total, OwnedPersistentSubmitMarker,
     PersistentError, PersistentRuntimeConfig, PersistentSubmitMarker, EXIT_BUDGET_STATE,

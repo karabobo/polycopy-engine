@@ -133,8 +133,9 @@ Both supervisors stopping is fatal; either one stopping alone is survivable.
 The default polling interval is **2 seconds per alias**, configurable via
 `runtime.backfill_every_seconds` / `POLYCOPY_PERSISTENT_BACKFILL_EVERY_SECONDS`.
 Explicit existing values, including 600 seconds, are preserved. Applying this PR
-alone does not rewrite production configuration. The bounded `copy_run` live
-feed uses the same availability semantics and a two-second default as well.
+alone does not rewrite production configuration. The former bounded `copy_run`
+live feed (retired in OPS-07; the feature is now named `persistent`) used the
+same availability semantics and a two-second default as well.
 
 Before rollout, back up the database for migration 0026, review the explicit
 polling interval in the unified configuration, and follow `@docs/OPERATIONS.md` — “Deploy a release”.

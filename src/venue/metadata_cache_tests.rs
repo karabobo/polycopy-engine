@@ -111,7 +111,7 @@ async fn fee_metadata_missing_fd_is_free_but_lookup_failure_is_an_error() {
     }
 }
 
-#[cfg(feature = "copy_run")]
+#[cfg(feature = "persistent")]
 #[tokio::test]
 async fn warmed_signing_client_builds_and_signs_without_network_calls() {
     use crate::copytrading::orchestrate::EnvelopeFactory;

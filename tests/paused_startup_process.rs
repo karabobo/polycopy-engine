@@ -1,5 +1,5 @@
 //! Real process acceptance: synthetic account, isolated SQLite and loopback CLOB.
-#![cfg(all(feature = "copy_run", debug_assertions))]
+#![cfg(all(feature = "persistent", debug_assertions))]
 use polycopy_engine::{
     copytrading::{
         open_and_migrate,

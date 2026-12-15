@@ -168,7 +168,7 @@ HTTPS Polygon RPC。部署后检查完整历史和链上读取是否成功；历
 对账工具处理。证据与超时规则见 `@docs/SHARED_FUNDING.md` — “延迟 FAK 证据闭环（EXEC-07）”。
 
 
-The `reconcile-*`, `resolve-*`, `cancel-overdue-pre-submit`, `release-definitive-rejection`, `mark-attempt-gtd-uncertain`, `reconfigure` and `init-config` commands work differently from the fuse commands:
+The `reconcile-*`, `resolve-isolated-fak`, `reconfigure` and `init-config` commands work differently from the fuse commands:
 - they take the engine lock, so **stop the engine first**;
 - they migrate the database before running;
 - the authenticated ones check that the credential matches the database account.
@@ -178,32 +178,18 @@ its arguments and evidence requirements before writing. A crash-left
 `submitting` attempt is recovered with `reconcile-uncertain <attempt-id>`. That
 command queries the venue first and never resubmits.
 
-A pre-submit SELL case `balance_drift` / `computed sell quantity is not positive`
-with no order attempt is closed with:
-- `resolve-no-virtual-lot-sell <intent-id>` when the leader/token virtual lot is absent or zero;
-- `resolve-dust-lot-sell <intent-id>` when the lot is a positive remainder below 0.01 shares (EXEC-13). Such a lot rounds to an empty order and can never be sold. The lot is left unchanged, and from `EXEC-13` onward sizing rejects later sells on it without opening a case.
-- `resolve-reserved-sell <intent-id>` when an older submitted SELL of this leader/token still reserves the entire rounded lot (EXEC-22). It refuses missing/insufficient reservations, an attempted later intent or another case type; it rejects only the later signal and leaves the earlier order, reservation and lot unchanged.
-
-These commands mark the intent `rejected`, never replay the signal, and refuse any other lot size or an intent with an attempt.
-
-A pre-submit case `balance_drift` / `intent state changed during sizing` left by
-the deadline-sweep race fixed in EXEC-15 (the sweep cancelled an owned intent
-while it was being sized) is closed with `resolve-expired-sizing-race <intent-id>`.
-It requires an intent in `needs_reconcile` with no order attempt, no other open
-case, and an expired decision deadline; it marks the intent `cancelled` /
-`decision deadline expired`, releases its unsent hold and market slot, and
-never replays the signal. From EXEC-15 onward the sweep skips intents owned by a
-lane, and sizing reports such a concurrent expiry as `Expired`, not a case.
-
-A GTD escalated before EVIDENCE-02 as `strict_query_failure` / `GTD live-order
-lookup failed after expiry margin…` (attempt `uncertain`, intent
-`needs_reconcile`) is returned to its normal terminal path with
-`requeue-gtd-ws-terminal <attempt-id>` only when the authenticated user channel
-already holds that exact order's CANCELLATION with `size_matched` equal to its
-confirmed members. It restores `accepted` / `in_progress` and closes that case;
-the next poll finalizes or releases from that evidence in the usual transaction.
-It refuses without that evidence, with another open case on the intent, or for a
-superseded attempt, and never submits, replays or reads the chain.
+Incident-specific one-shot resolvers from earlier phases (`resolve-no-virtual-lot-sell`,
+`resolve-dust-lot-sell`, `resolve-reserved-sell`, `resolve-expired-sizing-race`,
+`requeue-gtd-ws-terminal`, `resolve-exhausted-fak-no-match`,
+`resolve-exhausted-maker-only-crossing`, `restore-stranded-gtd`) were retired on
+2026-12-15; the states they repaired are no longer produced by current code
+(EXEC-13/15/22, EVIDENCE-02). Their history is in Git and the archived diagnoses.
+Also retired on 2026-12-15: `cancel-overdue-pre-submit` (the runner sweeps expired
+never-submitted intents automatically), `release-definitive-rejection`
+(definitive rejections release automatically in the submit path),
+`mark-attempt-gtd-uncertain` (only repaired the fixed poll-resting-gtd-404
+startup deadlock), and `reconcile-gtd-chain-historical-fill` (used once for
+intent 723 / attempt 537).
 
 An accepted FAK isolated by EVIDENCE-02 (`unknown_submission` / `accepted FAK
 has no venue terminal evidence after settlement wait; token isolated`) whose

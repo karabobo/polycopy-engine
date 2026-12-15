@@ -111,21 +111,6 @@ pub struct FillProof {
     detail: String,
 }
 impl FillProof {
-    #[cfg(test)]
-    pub(crate) fn fixture(
-        order_hash: &str,
-        maker: &str,
-        token: &str,
-        fills: Vec<ChainFill>,
-    ) -> Self {
-        Self {
-            order_hash: order_hash.to_owned(),
-            maker: maker.to_owned(),
-            token: token.to_owned(),
-            detail: format!("test-only two-node scan; fills={}", fills.len()),
-            fills,
-        }
-    }
     pub fn order_hash(&self) -> &str {
         &self.order_hash
     }

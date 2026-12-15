@@ -1,0 +1,158 @@
+# 过重主动防御审计
+
+2026-12-15 基于 `main` `965b197` 对 `src/` 非测试代码（约 5.5 万行）的只读审计。
+本文件只记录发现与裁剪建议，未改动任何代码。行号对应上述基线提交。
+
+## 总体判断
+
+“过重主动防御”不是零散问题，而是三条结构性来源：
+
+1. **故障域放大**：单个 intent 的局部错误会被升级为账户级熔断、进程停机并等待人工 `resume`。
+2. **每次事故追加一套机制**：新 case 类型、新表、新运维子命令，旧机制不退休，累积为
+   54 张表、48 个迁移、22 个运维子命令。
+3. **缺少瞬时/确定性错误区分**：只读查询一报错就判“不确定”，没有有限重试缓冲。
+
+## 清单
+
+| ID | 主题 | 位置 | 风险 | 优先级 |
+|---|---|---|---|---|
+| A1 | 单笔错误触发全账户熔断停机 | `src/copytrading/runner.rs` | 高 | P0 |
+| A2 | 严格查询失败无瞬时/确定性分类 | `src/copytrading/orchestrate/settle.rs`、`gtd_poll.rs` | 中 | P0 |
+| A3 | 启动阻断依赖巨型精确形状 SQL | `src/copytrading/persistent/fuse.rs` | 中 | P1 |
+| A4 | 事故专用运维子命令与遗留修复模块 | `src/bin/persistent_control.rs`、`persistent/operator_cases.rs`、`persistent/stranded_cases.rs`（已删除） | 低-中 | P1 |
+| A5 | 多套并行准入状态 | `gate.rs`、`funding_activation.rs`、`funding_health.rs`、`shared_funding`、`venue_cash_cache` | 低 | P2 |
+| A6 | 表、迁移与对账类型线性增长 | `migrations/`、`reconcile.rs` | 低 | P2 |
+| A7 | 退役功能残留 | `Cargo.toml`、`src/copytrading/mod.rs` | 低 | P2 |
+| A8 | 多层重复校验 | `execute/admission.rs`、`execute/pricing.rs`、prepare/submit/venue | 中 | P2 |
+
+## 详细发现
+
+### A1 单笔错误触发全账户熔断停机（P0，风险高）
+
+- `runner.rs:1307-1320`：`Blocked`、`NeedsReconcile`、`Uncertain` 均调用 `open_runtime_fuse`、
+  `latch_breaker` 并设置 `StopReason::FuseOpen`。
+- `runner.rs:1348-1395`：任何未单独列出的 `OrchestrateError` 同样开熔断并停止；
+  `runner.rs` 内共有 6 处 `open_runtime_fuse` 调用。
+- 影响：一个 intent 的局部错误（校验失败、数据库错误、协议细节错误）即可让整个账户停服，
+  需要人工 `persistent_control resume`。历史上多次生产熔断（EXEC-15/19/29 等）均属此类。
+- 建议：先定义错误分类矩阵——只有“资金状态不确定”才开账户熔断；局部错误拒绝该 intent
+  或只隔离该 token，继续调度其他 token。需补故障注入与恢复回归测试（当前 53 处测试引用
+  fuse 相关符号）。
+
+### A2 严格查询失败无瞬时/确定性分类（P0，风险中）
+
+- `orchestrate/settle.rs:45-58`、`70-83`：`query_delayed_fak`、`order_for_receipt` 任何 `Err`
+  都立刻写 `strict_query_failure` 对账事项并返回 `NeedsReconcile`。
+- `orchestrate/gtd_poll.rs:275` 附近的 GTD 查单有 `GtdLookupRetry` 窗口与过期余量，
+  与上述即时升级的标准不一致。
+- 影响：一次超时或 5xx 即可触发对账事项与账户熔断。
+- 建议：只读查询加有限重试/退避；仅确定性失败或超过时限才开 case，并统一 GTD 与 FAK 口径。
+
+### A3 启动阻断依赖巨型精确形状 SQL（P1，风险中）
+
+- `persistent/fuse.rs:117-170`：`assert_startup_clear` 用嵌套 `EXISTS` 加精确 `detail`
+  字符串匹配来豁免 delayed-FAK 隔离事项；其他任何未结事项与非终态尝试都会以退出码 23
+  阻断启动。
+- 影响：每新增一种“可自动恢复”的 case 形状都要改这段 SQL，否则阻断启动。
+- 建议：在 `reconciliation_cases` 上增加显式的“是否阻断启动/是否可自动恢复”分类列，
+  SQL 只查标志。
+
+### A4 事故专用运维子命令与遗留修复模块（P1，风险低-中）
+
+- `bin/persistent_control.rs:37` 的 usage 列出 22 个子命令，其中大量是一次事故产物：
+  `resolve-dust-lot-sell`、`resolve-no-virtual-lot-sell`、`resolve-reserved-sell`、
+  `resolve-expired-sizing-race`、`requeue-gtd-ws-terminal`、`mark-attempt-gtd-uncertain`、
+  `restore-stranded-gtd`、`resolve-exhausted-fak-no-match`、
+  `resolve-exhausted-maker-only-crossing`、`reconcile-gtd-chain-historical-fill` 等。
+- `persistent/operator_cases.rs`（709 行）承载这些一次性判定；`persistent/stranded_cases.rs`
+  （514 行）开头自述修复的是 `open_superseded_attempt_case` 存在之前产生的遗留状态，
+  正常流程已不会再产生。
+- 建议：先退役明确的一次性命令与 `stranded_cases`，再把剩余收敛为通用
+  `case resolve <id>` 工具。只影响运维路径，不触及下单主链路。
+- **2026-12-15 已执行第一步**：退役 8 个一次性命令（`resolve-exhausted-fak-no-match`、
+  `resolve-exhausted-maker-only-crossing`、`resolve-no-virtual-lot-sell`、
+  `resolve-dust-lot-sell`、`resolve-reserved-sell`、`resolve-expired-sizing-race`、
+  `requeue-gtd-ws-terminal`、`restore-stranded-gtd`），删除 `stranded_cases.rs`、
+  `restore_stranded_gtd.rs` 与对应库函数、测试及 `OPERATIONS.md` 说明；运维子命令由
+  22 个减至 14 个（另保留未列入 usage 的 `dump-trades`）。剩余 `resolve-*` 只保留
+  `resolve-isolated-fak`。
+- **2026-12-15 已执行第二步**：再退役 4 个命令——`cancel-overdue-pre-submit`（runner 的
+  `sweep_expired_never_submitted_unowned` 已自动清扫过期未提交意图）、
+  `release-definitive-rejection`（`submit.rs` 对确定性拒绝自动释放）、
+  `mark-attempt-gtd-uncertain`（只修复已修复的 poll-resting-gtd-404 启动死锁）、
+  `reconcile-gtd-chain-historical-fill`（发布记录注明仅用于 intent 723 / attempt 537
+  一次）。删除 `gtd_chain_historical_fill.rs`、`mark_attempt_gtd_uncertain.rs`、
+  对应库函数 `resolve_chain_proven_gtd_historical_fill` / `release_definitive_rejection` /
+  `cancel_overdue_pre_submit_intent` 及测试；`dump-trades` 补入 usage。运维命令现为
+  11 个（init-config、reconfigure、status、pause、resume、dump-trades、
+  resolve-isolated-fak、reconcile-uncertain、reconcile-gtd-chain-no-fill、reconcile-fill、
+  reconcile-preflight），均为当前流程仍会产生状态的通用/证据型命令。
+
+### A5 多套并行准入状态（P2，风险低）
+
+- `gate.rs` 三个原子位（feed 准入、熔断、停止请求），另有 `funding_activation.rs`、
+  `funding_health.rs`（30 秒 lease）、`shared_funding` 提交屏障、`venue_cash_cache`。
+- 每套各有独立的关闭/恢复规则，出问题时难以一眼判断是谁关闭了准入。
+- 建议：运行时逻辑可暂不动，先增加只读 `admission_status` 汇总供 `status` 与面板展示。
+
+### A6 表、迁移与对账类型线性增长（P2，风险低）
+
+- `migrations/` 48 个迁移、54 张表；`open_reconciliation_case` 调用点 28 处；
+  case 类型至少包括 `blocked_recovery`、`strict_query_failure`、`unknown_submission`、
+  `balance_drift`、`local_submission_failure` 等。
+- 建议：先做只读盘点（无引用表、无写入列、各 case_type 的触发与解决路径），再决定合并。
+- **2026-12-15 盘点结果（表级）**：54 张表中，迁移 0008/0011 的 `*_new` 是重建表的临时名，
+  已 `RENAME` 为正式表，不算孤立。真正无任何非测试源码引用的表有 3 张：
+  `market_order_locks`（迁移 0015）、`intent_wait_observations`（0023）、
+  `runner_events_log`（0025），均无后续迁移或代码读写；候选退役表（需先确认生产库是否
+  有历史数据依赖）。低频表（1–2 处引用）：`order_feedback_events`、
+  `user_order_cancellations`、`signal_group_claims`、`signal_group_members`、
+  `user_stream_health`、`intent_book_snapshots`。
+- **2026-12-15 盘点结果（case 类型）**：源码写入的 case_type 为 `unknown_submission`、
+  `strict_query_failure`、`blocked_recovery`、`local_submission_failure`、`balance_drift`；
+  `ops/stats.rs` 的 `case_type_zh` 只映射前四类，`balance_drift` 落入 `other` 未翻译。
+  **2026-12-15 已补**：`case_type_zh` 增加 `balance_drift` → “余额或持仓不一致”。
+  3 张孤立表经确认无源码、测试、工具或部署脚本读写（`runner_events_log` 的写入方已在
+  `96ffa7d` 移除），新增迁移 `0049_drop_unused_tables.sql` 以 `DROP TABLE IF EXISTS`
+  删除；部署前仍应按运维流程备份数据库。
+
+### A7 退役功能残留（P2，风险低）
+
+- `Cargo.toml:43-48` 保留 `copy_run` feature，`copy_persistent` 的 `required-features`
+  仍为 `["copy_run"]`，而 README 已说明 `copy_run` runner 在 OPS-07 退役；
+  代码中只有 `src/copytrading/mod.rs:37` 一处 cfg 与 `metadata_cache_tests.rs` 等
+  8 个测试文件（1 个单元测试模块 + 7 个 `tests/*.rs` 集成测试）的 `cfg(feature = "copy_run")` 引用它。
+- 另有 4 个诊断二进制：`book_sampler`、`lock_probe`、`ingest_observe`、
+  `ingest_latency_report`，可评估保留价值。
+- 建议：feature 改名或去掉这层间接；评估诊断二进制去留。
+- **2026-12-15 已执行**：feature 由 `copy_run` 改名为 `persistent`（`Cargo.toml`、
+  `copy_persistent` 的 `required-features`、`src/copytrading/mod.rs`、
+  `metadata_cache_tests.rs` 与 7 个集成测试的 `cfg`、CI 独立特性矩阵同步；改后
+  `*.rs` 与 `Cargo.toml` 中已无 `copy_run` 引用）。4 个诊断二进制
+  仍被 `deploy/upload-linux-release.py`、systemd 单元和发布校验引用，本轮保留。
+
+### A8 多层重复校验（P2，风险中）
+
+- `execute/admission.rs:160-336` 的 `reverify_admission` 在定量后重查准入、余额与预留；
+  `execute/pricing.rs:164` 的 `defensively_cap_below_one` 被 sizing 多处调用；
+  prepare、submit 与 venue 适配层各有一层校验。
+- 建议：列一张“校验矩阵”（哪层查什么、为何不可省），删除真正重复的，保留签名前那层。
+
+## 建议推进顺序
+
+1. **A4 + A6**：低风险纯清理，立即减少代码与心智负担。A4 两步与 A6 表级/case 级盘点已完成，A7 feature 改名已同步。
+2. **A1 + A2**：核心问题，改动资金路径，需先定错误分类矩阵并补故障注入回归。
+3. **A3、A5、A7、A8**：后续增量。
+
+## 验证范围
+
+- 审计阶段为只读：静态阅读与关键词统计。A4（两步，12 个命令）、A6（迁移
+  `0049_drop_unused_tables.sql` 与 `case_type_zh` 补映射）、A7（feature 改名 `persistent`）
+  已改代码与配置（2026-12-15）。改动后已在本地 Rust 1.100.1（macOS arm64）验证：
+  `cargo fmt --all -- --check`、`cargo clippy --all-targets --all-features --locked -- -D warnings`、
+  `cargo test --all-features --locked`（31 个测试目标、1138 项通过、0 失败）、
+  无默认特性与 6 个独立 feature 的 `cargo check --no-default-features --all-targets --locked`
+  全部通过；`python3 tools/check_docs.py` 0 error / 0 unlinked。clippy 发现的 3 处
+  删除测试后的死代码（`FillProof::fixture`、`HIST_ORDER_HASH`、`HIST_FUNDER`）已清理。
+- 统计口径：非测试 `src/**/*.rs` 约 5.5 万行；全量测试 1138 项；`fuse` 相关测试引用 53 处。
+  上述行号均对应基线提交 `965b197`，A4/A6/A7 改动后部分行号已偏移。

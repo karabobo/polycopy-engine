@@ -1619,9 +1619,8 @@ async fn a_strict_query_failure_opens_a_visible_case_and_blocks_the_intent() {
 
 #[tokio::test]
 async fn mark_attempt_gtd_lookup_failed_promotes_an_accepted_attempt_to_uncertain() {
-    // Unit pin for the helper that backs both
-    // `poll_resting_gtd`'s lookup-error arm in the orchestrator
-    // and the `mark-attempt-gtd-uncertain` operator command (see
+    // Unit pin for the helper that backs `poll_resting_gtd`'s
+    // lookup-error arm in the orchestrator (see
     // `docs/poll-resting-gtd-404-permanently-blocks-startup.md`).
     //
     // Three properties to pin -- the orchestrator fix needs all

@@ -2191,9 +2191,7 @@ async fn an_expired_persisted_decision_is_never_resumed_or_left_reserved() {
             .unwrap(),
         SizingOutcome::Expired
     ));
-    cancel_overdue_pre_submit_intent(&db, 1, intent)
-        .await
-        .unwrap();
+    cancel_expired_intent(&db, intent).await.unwrap();
 
     let (status, reserved): (String, String) =
         sqlx::query_as("SELECT status, reserved_qty FROM copy_intents WHERE id = ?")
