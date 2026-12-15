@@ -81,6 +81,19 @@
 - 影响：每新增一种“可自动恢复”的 case 形状都要改这段 SQL，否则阻断启动。
 - 建议：在 `reconciliation_cases` 上增加显式的“是否阻断启动/是否可自动恢复”分类列，
   SQL 只查标志。
+- **2026-12-15 已执行**：新增迁移 `0050_reconciliation_case_auto_recoverable.sql`，为
+  `reconciliation_cases` 增加 `auto_recoverable INTEGER NOT NULL DEFAULT 0 CHECK (0/1)`；
+  迁移同时按旧精确形状回填已有未结隔离事项（避免部署后旧库新阻断启动）。新增
+  `reconcile::open_auto_recoverable_attempt_case`，仅 `isolate_token`（FAK/GTD 代币隔离）
+  使用并置 `auto_recoverable = 1`；通用 `open_superseded_attempt_case` 与其他所有
+  `open_reconciliation_case` 保持默认 0。`assert_startup_clear` 不再匹配 case_type、
+  detail 或 order_type 文本：未结事项仅在 `auto_recoverable = 1` 且仍关联该意图最新
+  accepted 尝试、意图仍 `in_progress` 时豁免；`submitting`/`uncertain` 尝试检查保留。
+  回归测试：`persistent/tests.rs` 的
+  `auto_recoverable_isolation_case_does_not_block_startup_but_blocking_cases_do`（标志而非
+  文本决定豁免、通用路径同文本仍阻断、普通未结事项阻断、非 accepted 尝试阻断）、
+  `db.rs` 的 `auto_recoverable_migration_backfills_only_existing_auto_recoverable_isolation_cases`
+  （旧 schema 49 升级回填）与 `feedback_tests.rs` 对 `isolate_token` 写入标记的断言。
 
 ### A4 事故专用运维子命令与遗留修复模块（P1，风险低-中）
 
@@ -167,21 +180,22 @@
 
 1. **A4 + A6**：低风险纯清理，立即减少代码与心智负担。A4 两步与 A6 表级/case 级盘点已完成，A7 feature 改名已同步。
 2. **A1 + A2**：核心问题，改动资金路径，需先定错误分类矩阵并补故障注入回归。两项已按上述故障域与有界重试方案执行并补回归测试。
-3. **A3、A5、A7、A8**：后续增量。
+3. **A3**：已以 `auto_recoverable` 显式列与迁移回填完成；`assert_startup_clear` 不再匹配精确形状文本。
+4. **A5、A7、A8**：后续增量。
 
 ## 验证范围
 
 - 审计阶段为只读：静态阅读与关键词统计。A4（两步，12 个命令）、A6（迁移
-  `0051_drop_unused_tables.sql` 与 `case_type_zh` 补映射）、A7（feature 改名 `persistent`）、
-  A1（按故障域收敛熔断）、A2（只读严格查询有界重试）已改代码与配置（2026-12-15）。
-  改动后已在本地 Rust 1.100.1（macOS arm64）验证：
+  `0049_drop_unused_tables.sql` 与 `case_type_zh` 补映射）、A7（feature 改名 `persistent`）、
+  A1（按故障域收敛熔断）、A2（只读严格查询有界重试）、A3（迁移
+  `0050_reconciliation_case_auto_recoverable.sql` 与显式启动豁免标记）已改代码与配置
+  （2026-12-15）。改动后已在本地 Rust 1.100.1（macOS arm64）验证：
   `cargo fmt --all -- --check`、`cargo clippy --all-targets --all-features --locked -- -D warnings`、
-  `cargo test --all-features --locked`（31 个测试目标、1144 项通过、0 失败，较 A4/A6/A7 时
-  新增 A1/A2 回归 7 项：`query_retry` 预算单测、3 个 `a_transient_*`、故障域与映射单测、
-  2 个 runner 故障注入集成测试）、无默认特性与 6 个独立 feature 的
+  `cargo test --all-features --locked`（31 个测试目标、1145 项通过、0 失败；A1/A2 回归
+  7 项、A3 重写启动豁免测试并新增迁移回填测试 1 项）、无默认特性与 6 个独立 feature 的
   `cargo check --no-default-features --all-targets --locked` 全部通过；
   `python3 tools/check_docs.py` 61 个文件 0 error / 0 unlinked，
   `python3 -m unittest tools/test_check_docs.py` 11 项通过。clippy 发现的 3 处
   删除测试后的死代码（`FillProof::fixture`、`HIST_ORDER_HASH`、`HIST_FUNDER`）已清理。
-- 统计口径：非测试 `src/**/*.rs` 约 5.5 万行；全量测试 1144 项；`fuse` 相关测试引用 53 处。
-  上述行号均对应基线提交 `965b197`，A4/A6/A7/A1/A2 改动后部分行号已偏移。
+- 统计口径：非测试 `src/**/*.rs` 约 5.5 万行；全量测试 1145 项；`fuse` 相关测试引用 53 处。
+  上述行号均对应基线提交 `965b197`，A4/A6/A7/A1/A2/A3 改动后部分行号已偏移。

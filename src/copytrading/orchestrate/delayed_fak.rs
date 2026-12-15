@@ -227,8 +227,8 @@ async fn settlement_wait(
     Ok(OrchestrateOutcome::Resting)
 }
 
-/// Exact FAK isolation case shape; `assert_startup_clear`/`resume` exempt
-/// only this shape on an accepted FAK (EXEC-17).
+/// FAK isolation case identity. Startup/resume exemption comes from the
+/// `auto_recoverable` flag set by `isolate_token`, not from this text.
 pub(crate) const ISOLATION_CASE: &str = "unknown_submission";
 pub(crate) const ISOLATION_DETAIL: &str =
     "accepted FAK has no venue terminal evidence after settlement wait; token isolated";

@@ -1365,6 +1365,18 @@ async fn isolated_delayed_fak(confirmed_member: bool) -> (TestDb, i64, i64) {
     .await
     .unwrap();
     assert_eq!(open, 1);
+    let auto_recoverable: i64 = sqlx::query_scalar(
+        "SELECT auto_recoverable FROM reconciliation_cases WHERE resolved_at IS NULL AND order_attempt_id=? AND detail=?",
+    )
+    .bind(attempt)
+    .bind(delayed_fak::ISOLATION_DETAIL)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        auto_recoverable, 1,
+        "token isolation must mark its case auto-recoverable for startup/resume"
+    );
     (db, id, attempt)
 }
 
