@@ -12,12 +12,20 @@ pub(in crate::copytrading) async fn load_policy_snapshot(
             .map_err(|error| ExecuteError::Database(error.to_string()))?;
     let mut policy: PolicySnapshot = serde_json::from_str(&json)
         .map_err(|_| ExecuteError::InvalidDecimal("copy_intents.config_snapshot_json"))?;
-    policy.maker_only = crate::copytrading::strategy::post_only(
-        policy.execution_strategy.as_deref(),
-        policy.maker_only,
-        Side::Buy,
-    )
-    .map_err(ExecuteError::Database)?;
+    // A retired strategy snapshot stays loadable so sizing can reject the
+    // intent with a recorded reason instead of looping on a parse error.
+    policy.maker_only =
+        if crate::copytrading::strategy::is_retired_post_only(policy.execution_strategy.as_deref())
+        {
+            false
+        } else {
+            crate::copytrading::strategy::post_only(
+                policy.execution_strategy.as_deref(),
+                policy.maker_only,
+                Side::Buy,
+            )
+            .map_err(ExecuteError::Database)?
+        };
     Ok(policy)
 }
 

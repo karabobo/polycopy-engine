@@ -148,8 +148,8 @@ rejections and financial recovery state after startup.
 
 `POLYCOPY_SIGNAL_RPC_URLS` is a comma-separated list of at least two distinct
 HTTPS Polygon RPC URLs. Use independent providers; distinct URL strings alone
-cannot establish independent infrastructure. This setting is separate from
-funding RPC configuration and is not installed or changed automatically.
+cannot establish independent infrastructure. This setting is not installed or
+changed automatically.
 
 The ingest supervisor owns a separate confirmation worker when configured.
 It polls durable open groups with completed snapshots, runs one bounded request

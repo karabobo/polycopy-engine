@@ -99,9 +99,8 @@ Set `max_inflight_orders` in the `account` block, not `runtime`. Positive intege
 are accepted; missing/null declaratively clears a previous setting. The preview
 shows old/new capacity (including return to legacy lanes), and the account view
 shows the stored value. Changes apply at the next engine start and do not alter
-shard mapping. Migration 0035 is additive; deployment is not funding activation.
-The option has effect only with an enabled venue cash cache. Existing cash
-limits and gates remain authoritative. This branch has not been deployed.
+shard mapping. Migration 0035 is additive. The option has effect only with an
+enabled venue cash cache. Existing cash limits and gates remain authoritative.
 
 ## FUND-10 venue cash configuration
 
@@ -109,7 +108,9 @@ The optional `account.venue_cash_cache` block round-trips through the unified
 configuration and its change preview. `enabled` defaults to false; refresh
 interval defaults to 1 second and maximum snapshot age to 2 seconds. Refresh is
 on-demand (startup, stale admission, submit reply, confirmed receipt), coalesced
-to at most one snapshot per refresh interval. Enable it through configuration apply and restart to load the new setting. Existing caps, budgets and fuse
+to at most one snapshot per refresh interval. Refresh and confirmation run
+independently; a slow trade-history query does not delay a snapshot, and
+confirmation retries back off up to 30 seconds while nothing is confirmed. Enable it through configuration apply and restart to load the new setting. Existing caps, budgets and fuse
 remain unchanged. Runtime cache diagnostics in the separate panel process are
 not included in this release; local process identity must not be interpreted
 as the engine's health.
@@ -126,7 +127,9 @@ JSON 格式、金额单位、上限及快照规则见 `@docs/LEADER_NOTIONAL_TIE
 每名 Leader 的 `policy.execution_strategy` 可以覆盖账户默认方式：
 
 - `fak_first_v1`：FAK优先，BUY明确无成交后沿用GTD后备流程；期限由该Leader的 `gtd_duration_seconds` 决定。
-- `post_only_gtd_v1`：直接使用post-only GTD。
+- `post_only_gtd_v1` 已退役：其改价替换随共享资金账本移除，配置解析会拒绝该值
+  （`execution strategy post_only_gtd_v1 is retired; use fak_first_v1`）。已有携带该快照的
+  意图在定额前拒绝并释放，已在途订单按既有查单/到期流程收尾。
 - 缺省或 `null`：沿用账户的 `execution_strategy`；账户也未指定时沿用原 `maker_only` 行为。
 
 明确设置的执行方式优先于 `maker_only`，BUY和SELL都按选定方式执行。FAK优先的SELL仍使用原FAK退出流程，没有新增SELL后备单。新配置只作用于之后规划的信号；已有意图及签名订单使用原策略快照。面板可显示、编辑、预览及导出该设置，清空后恢复继承账户方式。

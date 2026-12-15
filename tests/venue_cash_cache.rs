@@ -1781,7 +1781,7 @@ async fn worker_refreshes_on_demand_while_the_fuse_is_paused() {
     );
 
     // An explicit event wakes the worker for exactly one coalesced snapshot.
-    venue_cash_cache::request_refresh();
+    venue_cash_cache::request_refresh(1);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while venue.calls.load(Ordering::SeqCst) < after_startup + 2 {
         assert!(
@@ -1790,6 +1790,107 @@ async fn worker_refreshes_on_demand_while_the_fuse_is_paused() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    worker.abort();
+}
+
+/// A slow trade-history read must not hold snapshots back: the two loops are
+/// independent, so admission keeps seeing a fresh balance while a
+/// confirmation pass waits on the venue.
+struct SlowHistoryVenue {
+    balance: Decimal,
+    allowance: Decimal,
+    snapshots: AtomicU64,
+    history_calls: AtomicU64,
+}
+
+#[async_trait::async_trait]
+impl StrictTokenBalanceReader for SlowHistoryVenue {
+    async fn position_for_token_strict(
+        &self,
+        _: &OutcomeTokenId,
+    ) -> Result<Decimal, StrictPositionError> {
+        Ok(Decimal::ZERO)
+    }
+}
+
+#[async_trait::async_trait]
+impl StrictAccountBalanceReader for SlowHistoryVenue {
+    async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
+        self.snapshots.fetch_add(1, Ordering::SeqCst);
+        Ok(self.balance)
+    }
+
+    async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError> {
+        self.snapshots.fetch_add(1, Ordering::SeqCst);
+        Ok(self.allowance)
+    }
+}
+
+#[async_trait::async_trait]
+impl StrictTradeHistoryReader for SlowHistoryVenue {
+    async fn trades_for_token_between(
+        &self,
+        _: &OutcomeTokenId,
+        _: chrono::DateTime<chrono::Utc>,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<AccountTrade>, StrictTradeHistoryError> {
+        self.history_calls.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn worker_refreshes_while_a_confirmation_pass_is_blocked() {
+    let pool = temp_pool("decoupled-worker").await;
+    let intent = seed(&pool, true).await;
+    venue_cash_cache::bootstrap(&pool, 1, chrono::Utc::now().timestamp_millis())
+        .await
+        .expect("bootstrap");
+    let attempt: i64 = sqlx::query_scalar(
+        "INSERT INTO order_attempts(intent_id,attempt_number,envelope_json,status,requested_qty,venue_order_id) \
+         VALUES(?,1,'{\"order_type\":\"FAK\"}','accepted','40','slow-1') RETURNING id",
+    )
+    .bind(intent)
+    .fetch_one(&pool)
+    .await
+    .expect("attempt");
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.expect("tx");
+    venue_cash_cache::record_spend_with_conn(
+        &mut tx,
+        1,
+        attempt,
+        intent,
+        Some("slow-1"),
+        d("20"),
+        d("1"),
+    )
+    .await
+    .expect("spend");
+    tx.commit().await.expect("commit");
+
+    let venue = Arc::new(SlowHistoryVenue {
+        balance: d("100"),
+        allowance: d("100"),
+        snapshots: AtomicU64::new(0),
+        history_calls: AtomicU64::new(0),
+    });
+    let settings = venue_cash_cache::VenueCashCacheSettings {
+        refresh_interval_ms: 40,
+        max_age_ms: 10_000,
+    };
+    let worker =
+        venue_cash_cache::worker::spawn_venue_cash_worker(pool.clone(), 1, venue.clone(), settings);
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    assert!(
+        venue.history_calls.load(Ordering::SeqCst) >= 1,
+        "the confirmation pass must have started"
+    );
+    assert!(
+        venue.snapshots.load(Ordering::SeqCst) >= 4,
+        "snapshots must continue while a confirmation pass waits on trade history: {}",
+        venue.snapshots.load(Ordering::SeqCst)
+    );
     worker.abort();
 }
 

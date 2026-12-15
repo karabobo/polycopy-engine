@@ -213,13 +213,48 @@ never submits, cancels, replays or reads the chain; `resume` stays separate.
 
 The shared-funding ledger and the `funding_control` binary are retired. No
 production account was ever enrolled (zero registered rows), so no authoritative
-state was lost. The retired tables stay in place for rollback compatibility with
-the previous binary (its startup query reads `shared_funding_accounts`); a
-follow-up release will drop them by migration once the new binary is proven. The
-venue cash cache is
+state was lost. The retired tables stay in place for now; a follow-up release
+will drop them by migration once the new binary is proven.
+
+**Schema and rollback:** this release applies migrations 0049 and 0050, so the
+schema advances from 48 to 50 when the new binary starts. The previous binary
+(`8c6d727`) only embeds migrations through 0048; sqlx refuses a database with
+newer versions (`VersionMissing`), and 0049 permanently drops three tables. A
+binary rollback to the previous release is therefore not possible once the new
+binary has started — the pre-upgrade backup is the only rollback point.
+
+The `post_only_gtd_v1` execution strategy is retired with the ledger. The
+configuration parser refuses that name (`execution strategy post_only_gtd_v1 is
+retired; use fak_first_v1`); switch the account and any leader override to
+`fak_first_v1` before applying configuration. A planned signal that already
+carries the retired strategy in its snapshot is rejected before sizing with the
+same reason, and an order already accepted on the venue is finished by the
+normal venue lookup/expiry flow.
+
+The venue cash cache is
 the single funding authority: see [`@docs/VENUE_CASH_CACHE_IMPLEMENTATION.md` ·
 FUND-10: CLOB cash snapshots off the BUY hot path](VENUE_CASH_CACHE_IMPLEMENTATION.md#fund-10-clob-cash-snapshots-off-the-buy-hot-path)
 and [`@docs/adr/0003-venue-cash-authority-for-latency.md` · ADR 0003: Venue-authoritative cash snapshots for BUY latency](adr/0003-venue-cash-authority-for-latency.md#adr-0003-venue-authoritative-cash-snapshots-for-buy-latency).
+
+## Venue cash cache freshness (2026-12-15)
+
+The worker now refreshes on demand (startup, cold/stale admission, submission
+reply, confirmed receipt) with a 1 s default minimum spacing and a 2 s default
+maximum snapshot age. Configuration apply keeps any explicit
+`account.venue_cash_cache.refresh_interval_seconds` or
+`max_snapshot_age_seconds`; a binary upgrade alone does not rewrite an existing
+explicit value. To adopt the tighter freshness for the production account:
+
+1. Back up the database and unified config.
+2. Set `refresh_interval_seconds` to 1 and `max_snapshot_age_seconds` to 2 (or
+   remove both fields to take the defaults), then apply the configuration.
+3. Restart the engine so the worker loads the new settings; confirm the
+   startup line `venue cash cache enabled for account …` shows the expected
+   refresh and maximum-age values.
+4. Watch `venue cash cache is not ready` and `venue cash cache refresh failed`
+   lines and `persistent_control status` `admission: open`. A stale snapshot
+   means the interval is not shorter than the maximum age or snapshots are not
+   being adopted.
 
 ## Deploy a release
 
@@ -237,6 +272,9 @@ and [`@docs/adr/0003-venue-cash-authority-for-latency.md` · ADR 0003: Venue-aut
 **Rollback:** first verify that the previous binary supports the current schema.
 For a compatible schema, switch `current` to the previous release and apply the startup checks in step 4. A migration requires a recovery plan that preserves
 subsequent trades; do not overwrite newer ledger data with a pre-release backup.
+The 2026-12-15 release advances the schema from 48 to 50, so it cannot be rolled
+back to the previous binary; recovering from it means restoring the pre-upgrade
+backup and accepting the loss of any activity after the upgrade.
 
 ## Backups
 

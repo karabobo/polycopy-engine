@@ -46,7 +46,7 @@ where
         // FUND-10: see the fresh-path arm above. A cold or stale venue
         // cash cache defers this retry; it never becomes a venue request.
         SizingOutcome::CashCacheNotReady(reason) => {
-            crate::copytrading::venue_cash_cache::request_refresh();
+            crate::copytrading::venue_cash_cache::request_refresh(claimed.account_id);
             let intent_id = claimed.intent_id;
             eprintln!(
                 "intent {intent_id}: venue cash cache is not ready ({reason}); the retry stays \
@@ -176,6 +176,7 @@ pub(super) async fn submit_with_fallback_book<E: CopyExecution, F: EnvelopeFacto
         execution,
         marker,
         claimed.intent_id,
+        claimed.account_id,
         attempt,
         now,
         read,
@@ -190,6 +191,7 @@ pub(super) async fn submit_prepared<E: CopyExecution>(
     execution: &E,
     marker: &impl SubmitAttemptMarker,
     intent_id: i64,
+    account_id: i64,
     attempt: AttemptRow,
     now: DateTime<Utc>,
 ) -> Result<OrchestrateOutcome, OrchestrateError> {
@@ -198,6 +200,7 @@ pub(super) async fn submit_prepared<E: CopyExecution>(
         execution,
         marker,
         intent_id,
+        account_id,
         attempt,
         now,
         std::future::ready(None),
@@ -212,6 +215,7 @@ pub(super) async fn submit_prepared_with_book<E, R>(
     execution: &E,
     marker: &impl SubmitAttemptMarker,
     intent_id: i64,
+    account_id: i64,
     attempt: AttemptRow,
     _now: DateTime<Utc>,
     read: R,
@@ -304,7 +308,7 @@ where
                 crate::copytrading::persistent::PersistentError::AdmissionClosed
             )
         ) {
-            crate::copytrading::venue_cash_cache::request_refresh();
+            crate::copytrading::venue_cash_cache::request_refresh(account_id);
             release_pre_boundary_failure(pool, attempt.id, "submission admission is closed")
                 .await?;
             return Ok(OrchestrateOutcome::NotAdmitted);
@@ -399,7 +403,7 @@ where
     };
     // The venue reply changes balance/allowance visibility; wake the cash
     // cache so the next admission sees it without waiting for a poll.
-    crate::copytrading::venue_cash_cache::request_refresh();
+    crate::copytrading::venue_cash_cache::request_refresh(account_id);
     use crate::copytrading::feedback::{ExecutionState, Feedback};
     use crate::venue::execution_contract::SubmissionFeedback;
     match reply {

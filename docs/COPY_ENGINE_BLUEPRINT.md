@@ -72,8 +72,8 @@ application, reservations and final state commit or roll back together. See
 The [library graph](module-dependencies.dot) places an edge from the component
 that uses a function item to the component that defines it. It groups children
 under their first application or venue module. The `lib` node includes the
-build revision constant. The all-features macOS snapshot contains 54 nodes and
-137 edges. Function items include constructors and callbacks. SQL relationships,
+build revision constant. The all-features macOS snapshot contains 48 nodes and
+116 edges. Function items include constructors and callbacks. SQL relationships,
 type-only imports, re-exports and dynamic dispatch require the runtime and state
 maps above. The graph covers the library; the process entry points are mapped
 below.

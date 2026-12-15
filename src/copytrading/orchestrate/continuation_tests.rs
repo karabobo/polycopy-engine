@@ -522,6 +522,44 @@ async fn confirmed_zero_after_signal_deadline_keeps_continuation_and_140_second_
     assert!((expires.with_timezone(&Utc) - before).num_seconds() <= 201);
 }
 
+/// A two-sided book and a GTD signer for both sides, matching the production
+/// factory's SELL fallback path.
+struct SellFallbackFactory<'a> {
+    venue: &'a FakeVenue,
+}
+impl EnvelopeFactory for SellFallbackFactory<'_> {
+    async fn prepare(&self, d: &SizedDecision) -> Result<PreparedOrderEnvelope, String> {
+        self.venue.prepare(d).await
+    }
+    fn market_spec_for_gtd<'a>(
+        &'a self,
+        c: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<GtdMarketSpec, String>> + Send + 'a>> {
+        self.venue.market_spec_for_gtd(c)
+    }
+    fn fetch_best_ask_for_maker_only<'a>(
+        &'a self,
+        _: &'a str,
+        p: Decimal,
+    ) -> Pin<Box<dyn Future<Output = Result<BookObservation, String>> + Send + 'a>> {
+        Box::pin(async move {
+            observe_book(
+                [(Decimal::new(51, 2), Decimal::ONE)],
+                [(Decimal::new(55, 2), Decimal::ONE)],
+                p,
+                Utc::now(),
+            )
+        })
+    }
+    fn prepare_post_only_gtd<'a>(
+        &'a self,
+        d: &'a SizedDecision,
+        expiry: DateTime<Utc>,
+    ) -> Pin<Box<dyn Future<Output = Result<PreparedOrderEnvelope, String>> + Send + 'a>> {
+        self.venue.prepare_post_only_gtd_buy(d, expiry)
+    }
+}
+
 #[tokio::test]
 async fn delayed_sell_zero_continues_original_leader_position_as_gtd() {
     let db = TestDb::new().await;
@@ -536,11 +574,7 @@ async fn delayed_sell_zero_continues_original_leader_position_as_gtd() {
     let id = seed_pending_sell(&db).await;
     sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.execution_strategy','fak_first_v1','$.gtd_duration_seconds',140) WHERE id=?").bind(id).execute(&db.pool).await.unwrap();
     let venue = FakeVenue::succeeding(Decimal::ZERO);
-    let factory = VersionedFactory {
-        venue: &venue,
-        pool: &db.pool,
-        intent: id,
-    };
+    let factory = SellFallbackFactory { venue: &venue };
     *venue.submit_result.lock().unwrap() = Err(SubmitError::Delayed("pending".into()));
     execute_one_intent(
         &db,

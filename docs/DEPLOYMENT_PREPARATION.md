@@ -17,10 +17,12 @@ The server is x86_64, with approximately 16 GiB free disk, 1.6 GiB total memory,
 0.9 GiB available memory and 2 GiB unused swap at observation time. The Rust
 launcher exists. Check toolchain/build concurrency and available space again before building. No release binary was built or transferred during preparation.
 
-The inspected public service environment has no Activity connection-count
+The inspected public service environment had no Activity connection-count
 setting, no signal RPC list and no funding RPC list. Credential files were not
 read. Final rollout must also check any service drop-ins/other environment
-sources without exposing secrets.
+sources without exposing secrets. (The shared-funding ledger and its funding
+RPC settings were retired on 2026-12-15; `venue_cash_cache` is the only
+funding authority. See `@docs/OPERATIONS.md` — “Shared funding (retired 2026-12-15)”.)
 
 ## Candidate behavior and remaining activation prerequisites
 
@@ -31,11 +33,10 @@ sources without exposing secrets.
   A deployment may explicitly select 1–3 through
   `POLYCOPY_ACTIVITY_WS_CONNECTIONS`; do not alter financial policy for this.
 - Pending execution is not implemented or enabled by this release.
-- Shared funding has not been enrolled on the schema-26 server. Installing the
-  release does not activate it. Its separate activation needs correct account/
-  collateral/history binding, independent configured funding RPC providers,
-  complete-history dry-run evidence and verified adoption. Do not
-  skip history or release obligations to pass reconciliation.
+- Shared funding was never enrolled on the schema-26 server and was retired on
+  2026-12-15. No funding RPC provider, history bootstrap or adoption step is
+  required; the optional `venue_cash_cache` block is the single funding
+  authority. See `@docs/OPERATIONS.md` — “Shared funding (retired 2026-12-15)”.
 - Additional Activity member confirmation needs independent HTTPS signal RPCs
   via `POLYCOPY_SIGNAL_RPC_URLS`. Without it, existing first-credit ingestion and
   WS redundancy can operate, but extra member rights stay unconfirmed.
@@ -55,8 +56,7 @@ sources without exposing secrets.
 4. Keep the trading service stopped. Do not follow the generic restart command
    until the startup conditions in `@docs/OPERATIONS.md` — “Deploy a release”
    are met. The engine and writable operator tools can apply migrations.
-5. Validate the selected environment and any migration/activation using the corresponding operator workflow. Keep funding enrollment/adoption and strategy changes
-   distinct from binary installation. Do not automatically change strategy,
+5. Validate the selected environment and any migration/activation using the corresponding operator workflow. Keep configuration changes (execution strategy, venue cash cache freshness) distinct from binary installation. Do not automatically change strategy,
    clear a gate or place a canary order.
 6. Record installation in RELEASES only after it actually occurs. At startup, verify one engine process, migration status, 3 separate WS
    identities (or the configured count), reconnect isolation, group claims,

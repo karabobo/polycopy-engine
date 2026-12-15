@@ -167,7 +167,7 @@ where
         // stays runnable. The background worker refreshes the cache; the
         // executor never falls back to a synchronous venue read.
         SizingOutcome::CashCacheNotReady(reason) => {
-            crate::copytrading::venue_cash_cache::request_refresh();
+            crate::copytrading::venue_cash_cache::request_refresh(claimed.account_id);
             let intent_id = claimed.intent_id;
             eprintln!(
                 "intent {intent_id}: venue cash cache is not ready ({reason}); no order was \
@@ -194,7 +194,7 @@ where
                 crate::venue::telemetry::checkpoint("pending_cash_wait");
                 // A pending spend may already be confirmed by the venue; ask
                 // the worker to confirm it and retire the hold.
-                crate::copytrading::venue_cash_cache::request_refresh();
+                crate::copytrading::venue_cash_cache::request_refresh(claimed.account_id);
                 return Ok(OrchestrateOutcome::NotAdmitted);
             }
             reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
@@ -224,8 +224,16 @@ where
                 })?;
                 persist_expected_venue_order_id(pool, intent_id, attempt.id, &attempt.envelope)
                     .await?;
-                let outcome =
-                    submit_prepared(pool, execution, marker, intent_id, attempt, now).await;
+                let outcome = submit_prepared(
+                    pool,
+                    execution,
+                    marker,
+                    intent_id,
+                    claimed.account_id,
+                    attempt,
+                    now,
+                )
+                .await;
                 record_maker_book_best_effort(pool, intent_id, &maker.observation).await;
                 return outcome;
             }
@@ -447,7 +455,16 @@ where
                 })?;
             persist_expected_venue_order_id(pool, claimed.intent_id, attempt.id, &attempt.envelope)
                 .await?;
-            submit_prepared(pool, execution, marker, claimed.intent_id, attempt, now).await
+            submit_prepared(
+                pool,
+                execution,
+                marker,
+                claimed.intent_id,
+                claimed.account_id,
+                attempt,
+                now,
+            )
+            .await
         }
         RecoveryAction::Blocked(reason) => {
             open_reconciliation_case(

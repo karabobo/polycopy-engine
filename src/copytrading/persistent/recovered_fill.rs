@@ -326,6 +326,6 @@ pub async fn restore_reservation_and_finalize_recovered_fill_with_members(
         .await
         .map_err(PersistentError::Database)?;
     tx.commit().await.map_err(db_err)?;
-    crate::copytrading::venue_cash_cache::request_refresh();
+    crate::copytrading::venue_cash_cache::request_refresh(account_id);
     Ok(*case_id)
 }

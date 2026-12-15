@@ -144,7 +144,7 @@ where
     // The GTD limit builder accepts a two-decimal share size and a maker
     // amount with tick decimals + two places. Do not force the cost down to
     // whole cents by walking the price away from the leader's limit.
-    let maker_price = if !is_buy || policy.uses_direct_post_only() {
+    let maker_price = if !is_buy {
         let age = Utc::now() - book.fetched_at;
         if age < chrono::Duration::zero() || age > chrono::Duration::seconds(2) {
             return Err(MakerOnlyError::BestAsk("post-only book is stale".into()));

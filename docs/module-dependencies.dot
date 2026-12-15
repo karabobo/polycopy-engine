@@ -9,10 +9,6 @@ digraph module_dependencies {
   "copytrading::execute";
   "copytrading::execution_dependencies";
   "copytrading::feedback";
-  "copytrading::funding_activation";
-  "copytrading::funding_health";
-  "copytrading::funding_history";
-  "copytrading::funding_retention_plan";
   "copytrading::funds";
   "copytrading::gate";
   "copytrading::ingest";
@@ -29,7 +25,6 @@ digraph module_dependencies {
   "copytrading::runner";
   "copytrading::runner_batch";
   "copytrading::setup";
-  "copytrading::shared_funding";
   "copytrading::strategy";
   "copytrading::timing";
   "copytrading::user_feedback";
@@ -39,7 +34,6 @@ digraph module_dependencies {
   "venue::delayed_fak";
   "venue::execution_contract";
   "venue::fees";
-  "venue::funding_evidence";
   "venue::gtd_chain_evidence";
   "venue::gtd_settlement";
   "venue::gtd_signed_identity";
@@ -63,7 +57,6 @@ digraph module_dependencies {
   "copytrading::execute" -> "copytrading::notional_tiers";
   "copytrading::execute" -> "copytrading::plan";
   "copytrading::execute" -> "copytrading::registry";
-  "copytrading::execute" -> "copytrading::shared_funding";
   "copytrading::execute" -> "copytrading::strategy";
   "copytrading::execute" -> "copytrading::timing";
   "copytrading::execute" -> "copytrading::venue_cash_cache";
@@ -74,12 +67,6 @@ digraph module_dependencies {
   "copytrading::execute" -> "venue::telemetry";
   "copytrading::feedback" -> "venue::execution_contract";
   "copytrading::feedback" -> "venue::receipt";
-  "copytrading::funding_activation" -> "copytrading::funding_history";
-  "copytrading::funding_activation" -> "copytrading::shared_funding";
-  "copytrading::funding_activation" -> "venue::funding_evidence";
-  "copytrading::funding_health" -> "copytrading::shared_funding";
-  "copytrading::funding_health" -> "venue::funding_evidence";
-  "copytrading::funding_history" -> "copytrading::shared_funding";
   "copytrading::ingest" -> "copytrading::db";
   "copytrading::ingest" -> "copytrading::timing";
   "copytrading::ingest" -> "venue::gtd_chain_evidence";
@@ -102,7 +89,6 @@ digraph module_dependencies {
   "copytrading::orchestrate" -> "copytrading::plan";
   "copytrading::orchestrate" -> "copytrading::prepare";
   "copytrading::orchestrate" -> "copytrading::reconcile";
-  "copytrading::orchestrate" -> "copytrading::shared_funding";
   "copytrading::orchestrate" -> "copytrading::strategy";
   "copytrading::orchestrate" -> "copytrading::timing";
   "copytrading::orchestrate" -> "copytrading::venue_cash_cache";
@@ -118,7 +104,6 @@ digraph module_dependencies {
   "copytrading::persistent" -> "copytrading::feedback";
   "copytrading::persistent" -> "copytrading::gate";
   "copytrading::persistent" -> "copytrading::market_slots";
-  "copytrading::persistent" -> "copytrading::shared_funding";
   "copytrading::persistent" -> "copytrading::venue_cash_cache";
   "copytrading::persistent" -> "venue::execution_contract";
   "copytrading::persistent" -> "venue::gtd_chain_evidence";
@@ -132,7 +117,6 @@ digraph module_dependencies {
   "copytrading::prepare" -> "venue::order_hash";
   "copytrading::reconcile" -> "copytrading::feedback";
   "copytrading::reconcile" -> "copytrading::persistent";
-  "copytrading::reconcile" -> "copytrading::shared_funding";
   "copytrading::reconcile" -> "copytrading::venue_cash_cache";
   "copytrading::reconcile" -> "venue::trade_history_recovery";
   "copytrading::runner" -> "copytrading::db";
@@ -143,7 +127,6 @@ digraph module_dependencies {
   "copytrading::runner" -> "copytrading::plan";
   "copytrading::runner" -> "copytrading::registry";
   "copytrading::runner" -> "copytrading::runner_batch";
-  "copytrading::runner" -> "copytrading::shared_funding";
   "copytrading::runner" -> "copytrading::timing";
   "copytrading::runner" -> "copytrading::user_feedback";
   "copytrading::runner" -> "copytrading::venue_cash_cache";
@@ -153,10 +136,6 @@ digraph module_dependencies {
   "copytrading::setup" -> "copytrading::notional_tiers";
   "copytrading::setup" -> "copytrading::strategy";
   "copytrading::setup" -> "copytrading::venue_cash_cache";
-  "copytrading::shared_funding" -> "copytrading::attempt_eligibility";
-  "copytrading::shared_funding" -> "copytrading::execution_dependencies";
-  "copytrading::shared_funding" -> "venue::funding_evidence";
-  "copytrading::shared_funding" -> "venue::receipt";
   "copytrading::timing" -> "venue::telemetry";
   "copytrading::user_feedback" -> "copytrading::execute";
   "copytrading::user_feedback" -> "copytrading::feedback";
@@ -175,12 +154,6 @@ digraph module_dependencies {
   "copytrading::venue_cash_cache" -> "venue::receipt";
   "venue::delayed_fak" -> "venue::execution_contract";
   "venue::execution_contract" -> "venue::receipt";
-  "venue::funding_evidence" -> "venue::fees";
-  "venue::funding_evidence" -> "venue::gtd_chain_evidence";
-  "venue::funding_evidence" -> "venue::intl_clob";
-  "venue::funding_evidence" -> "venue::intl_clob_exec";
-  "venue::funding_evidence" -> "venue::order_hash";
-  "venue::funding_evidence" -> "venue::signed_order";
   "venue::gtd_signed_identity" -> "venue::order_hash";
   "venue::intl_clob_exec" -> "venue::delayed_fak";
   "venue::intl_clob_exec" -> "venue::execution_contract";
