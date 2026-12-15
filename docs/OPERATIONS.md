@@ -213,7 +213,10 @@ never submits, cancels, replays or reads the chain; `resume` stays separate.
 
 The shared-funding ledger and the `funding_control` binary are retired. No
 production account was ever enrolled (zero registered rows), so no authoritative
-state was lost; migration 0051 drops the retired tables. The venue cash cache is
+state was lost. The retired tables stay in place for rollback compatibility with
+the previous binary (its startup query reads `shared_funding_accounts`); a
+follow-up release will drop them by migration once the new binary is proven. The
+venue cash cache is
 the single funding authority: see [`@docs/VENUE_CASH_CACHE_IMPLEMENTATION.md` ·
 FUND-10: CLOB cash snapshots off the BUY hot path](VENUE_CASH_CACHE_IMPLEMENTATION.md#fund-10-clob-cash-snapshots-off-the-buy-hot-path)
 and [`@docs/adr/0003-venue-cash-authority-for-latency.md` · ADR 0003: Venue-authoritative cash snapshots for BUY latency](adr/0003-venue-cash-authority-for-latency.md#adr-0003-venue-authoritative-cash-snapshots-for-buy-latency).

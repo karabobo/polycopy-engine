@@ -150,7 +150,9 @@
   `orchestrate/post_only_repricing`（`post_only_gtd_v1` 改价替换依赖共享资金 hold，见 [`@docs/adr/0002-post-only-replacement-evidence.md` · 0002: Post-only replacement evidence and retained cash obligations](adr/0002-post-only-replacement-evidence.md#0002-post-only-replacement-evidence-and-retained-cash-obligations)）与
   `funding_control` 二进制全部删除；提交/回执/准入/定额/名额/启动只走
   `venue_cash_cache` 一条资金权威路径（未启用账户严格直读交易所）。新增迁移
-  `0051_drop_shared_funding.sql` 删除 10 张退役表。`admission_status` 汇总由 5 个闸门
+  退役表暂保留以兼容旧二进制回滚（`8c6d727` 启动查询 `shared_funding_accounts`），
+  删除这 10 张表的 `0051_drop_shared_funding.sql` 放在后续分支/发布（`codex/drop-shared-funding-tables`），
+  待新版稳定后再执行。`admission_status` 汇总由 5 个闸门
   减为 4 个（`persistent_fuse`、`reconciliation`、`venue_cash_cache`、`runtime_gate`），
   面板与 `OPERATIONS.md` 同步；`docs/SHARED_FUNDING.md` 删除。改动 82 个文件，
   +488 / -13672（净删除约 1.3 万行）。
