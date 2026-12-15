@@ -64,7 +64,7 @@ New member events preserve the earliest existing observation/time boundary and u
 the stricter of existing and complete-snapshot price constraints (BUY minimum,
 SELL maximum). The normal planner still applies activation, age, market-direction
 limits and fixed-share policy. Existing lane sizing, original price caps, budgets,
-shared-funding reservations, receipt debits and financial gates remain authoritative.
+cash reservations, receipt debits and financial gates remain authoritative.
 No member confirmation releases funds or submits an order directly. `realtime_observed`
 still means WS provenance, not receipt confirmation.
 

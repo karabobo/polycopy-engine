@@ -327,55 +327,6 @@ async fn a12_the_apply_refuses_an_invalid_block_atomically() {
 
 /// A12: an account that already holds shared (chain-funded) authority cannot
 /// be given the venue cash cache as well, and the refusal mutates nothing.
-#[tokio::test]
-async fn a12_a_chain_enrolled_account_cannot_gain_the_venue_cash_cache() {
-    let pool = temp_pool("conflict").await;
-    let unified = parse_unified(&unified_json("")).expect("an old config file must still parse");
-    apply_trading_config(
-        &pool,
-        &unified.trading_config(),
-        SIGNING_ADDRESS,
-        &ConfigApplyOptions::default(),
-    )
-    .await
-    .expect("apply");
-    sqlx::query(
-        "INSERT INTO shared_funding_accounts (account_id, epoch, gate, reason, binding_json, \
-         baseline, health_until_ms, process_session) \
-         VALUES (1, 1, 'ready', 'synthetic enrolment', '{}', '100', 0, '')",
-    )
-    .execute(&pool)
-    .await
-    .expect("enrolment");
-
-    let config = trading_config_with_cache(2, 10);
-    let outcome = apply_trading_config(
-        &pool,
-        &config,
-        SIGNING_ADDRESS,
-        &ConfigApplyOptions::default(),
-    )
-    .await;
-    assert!(
-        outcome.is_err(),
-        "an account with chain funding must not gain a second funding authority: {outcome:?}"
-    );
-    assert_eq!(
-        stored_cache(&pool).await,
-        (None, None, None),
-        "a refused conflict must not enable the cache"
-    );
-    let gate: String =
-        sqlx::query_scalar("SELECT gate FROM shared_funding_accounts WHERE account_id = 1")
-            .fetch_one(&pool)
-            .await
-            .expect("enrolment");
-    assert_eq!(
-        gate, "ready",
-        "the enrolled account must not be migrated or deregistered"
-    );
-}
-
 /// A12: the cache is not a schedule change. Applying it must leave the
 /// persisted shard schedule exactly as it was.
 #[tokio::test]

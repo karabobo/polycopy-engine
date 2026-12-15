@@ -16,8 +16,6 @@ Production commands; authorization and pause handling follow
 | `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
 | 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `8c6d727`（main，含 EXEC-29、EXEC-02）／schema 48；`previous=04eeb7a`。账本 `polycopy-33d0-fresh.sqlite`，`leader_config` 中 id 1、2 均启用（Address-01ced8 已取消首单过滤并允许同方向连续跟单）。2026-11-28 10:12 CST EXEC-29 误熔断停机，14:26:18 部署后以暂停状态启动并恢复。14:54 停机补记 case 1（intent 86 尝试 65 GTD 成交 27.00294 份、8.640941 USDC，`reconcile-fill` 入账），未结事项 0；重启为 PID 154410：`running-allowed`，引擎及通知 active、重启 0。needrestart 不自动重启引擎（OPS-08）。核验于 2026-11-28 14:55 CST |
 
-8.220.180.39 FUND-12 停机诊断记录见 `@docs/SHARED_FUNDING.md` — “零成交回执与预算读取的停机核对（FUND-12）”。
-
 本页通用 SSH 命令使用显式选择的 `TARGET_HOST`，例如：
 
 ```bash
@@ -156,8 +154,7 @@ ssh "$TARGET_HOST" 'systemd-run --wait --pipe -q -p User=polycopy-engine -p Envi
 
 `status` prints either `running-allowed` or `paused` with the time, actor and reason,
 followed by one read-only admission summary line: `admission: open (...)` with each gate
-(`persistent_fuse`, `shared_funding`, `reconciliation`, `venue_cash_cache`,
-`runtime_gate`) and its state, or `admission: closed (...)` listing every closed gate and
+(`persistent_fuse`, `reconciliation`, `venue_cash_cache`, `runtime_gate`) and its state, or `admission: closed (...)` listing every closed gate and
 its reason. `runtime_gate` is `not-observed` from this command because the in-memory
 supervisor gate only exists inside the trading process. When auto-recoverable open cases
 exist, a second line reports their count; they do not block startup.
@@ -166,12 +163,11 @@ exist, a second line reports their count; they do not block startup.
 
 `dump-trades <attempt-id>` 只读检查已提交的 FAK／GTD，包括已终结尝试，不迁移或获取引擎锁。
 FAK 查询精确订单状态与提交后 30 分钟的认证成交记录；空结果不等于无成交证明。
-设置 `POLYCOPY_GTD_CHAIN_RPCS` 后还运行独立 RPC 的精确哈希缺席检查，说明见
-`@docs/SHARED_FUNDING.md` — “FUND-12 修复行为”。
+设置 `POLYCOPY_GTD_CHAIN_RPCS` 后还运行独立 RPC 的精确哈希缺席检查。
 
 延迟 FAK 自动恢复同样读取引擎环境中的 `POLYCOPY_GTD_CHAIN_RPCS`；至少配置两个独立
 HTTPS Polygon RPC。部署后检查完整历史和链上读取是否成功；历史未决事项继续使用
-对账工具处理。证据与超时规则见 `@docs/SHARED_FUNDING.md` — “延迟 FAK 证据闭环（EXEC-07）”。
+对账工具处理。
 
 
 The `reconcile-*`, `resolve-isolated-fak`, `reconfigure` and `init-config` commands work differently from the fuse commands:
@@ -213,92 +209,14 @@ cancelled and releases its hold), a fill finalizes, and the isolation case is
 resolved with an operator resolution. Without `--apply` it writes nothing. It
 never submits, cancels, replays or reads the chain; `resume` stays separate.
 
-## Shared funding (opt-in, not yet activated)
+## Shared funding (retired 2026-12-15)
 
-No account uses the shared-funding ledger until the owner explicitly enrolls it.
-The module is inert for an account without a `shared_funding_accounts` row, so
-the current engine behaves exactly as before. `funding_control` is the operator
-entry point.
-
-`status` and the dry-run form of `rebase`/`health` open the database
-**read-only**: they take no engine lock, run no migration and write nothing, so
-they may run while the engine is running. They still perform read-only network
-evidence calls, so both need `POLYCOPY_FUNDING_RPC_URLS`. `enroll`,
-`maintenance`, `rebase --collect` and the `--apply` form of `rebase`/`health` take the engine lock
-and migrate first: **stop the engine before running those**.
-
-```bash
-export POLYCOPY_DB_PATH=/var/lib/polycopy-engine/polycopy.sqlite
-export POLYCOPY_FUNDING_RPC_URLS=https://rpc-a.example,https://rpc-b.example
-funding_control status
-funding_control enroll <account-id> --collateral <0x…> --history-start-block <block>
-funding_control maintenance <account-id>
-funding_control rebase <account-id>          # read-only proof; prints the result
-funding_control rebase <account-id> --collect # engine stopped; persists audit progress only
-funding_control rebase <account-id> --apply  # engine stopped; complete proof then atomic baseline
-funding_control health <account-id>          # read-only proof
-# Engine health renewal owns its process-bound lease. An independent CLI
-# health --apply cannot take over that session or revive an expired lease.
-```
-
-`status` includes both current holds and unretired canceled-order holds in
-`held`, `available` and `active_holds`; retired obligations and other accounts
-are excluded. These fields report ledger totals; the engine checks admission separately.
-
-A read-only `health` check can inspect a ready account owned by another process,
-even after its lease expires. It captures a consistent read snapshot and then
-runs the normal RPC/venue proof. It cannot transfer the session, renew a lease,
-change the baseline or open admission. A non-ready account still has no health
-request; use reconciliation diagnostics for that state. `health --apply`, the
-engine renewal loop and submission continue to require the existing session
-and unexpired lease. For a stopped/expired engine, recovery remains verified
-rebase/startup reconciliation; a successful dry run is not recovery approval.
-
-History collection never skips old orders or treats the latest venue balance as
-an imported baseline. It uses bounded cash and zero-fill segments; a checkpoint
-cannot release cash. `--collect` and `--apply` are mutually exclusive. Both take
-the engine lock and may install migrations; the plain dry run remains strictly
-read-only. Retry an interrupted collection with the same command. Saved segments
-are independently re-proved from both RPCs before continuing, so recovery can
-repeat historical RPC work. Invalid progress is discarded without modifying
-financial records. Changed ledger inventory requires a complete fresh audit.
-See [`@docs/SHARED_FUNDING.md` · Complete-history bootstrap and segmented reconciliation](SHARED_FUNDING.md#complete-history-bootstrap-and-segmented-reconciliation).
-
-Keep the configured start strictly before every uncovered order. Unsupported
-legacy payloads, contradictory fills, unavailable historical state, provider
-disagreement or missing receipts block collection; never advance the start to
-hide them. Reserve a no-manual-trading/transfer window for final proof/adoption.
-The actual account and configured providers still need a full dry run before
-activation. Migration 0032 is additive audit storage; back up before installing,
-and an older binary may require the pre-migration schema. Restoring that backup
-is safe only if no financial activity or ledger changes occurred after it;
-otherwise keep the current database and use a reviewed recovery that preserves
-all subsequent orders, fills and obligations. Never overwrite later financial
-history merely to make an old binary start.
-
-Activation order:
-
-1. Back up, then deploy the release (migrations 0027-0033 apply when the engine
-   starts).
-2. Stop the engine; `funding_control enroll …`; then `funding_control rebase …`
-   (dry run), optionally `--collect` for durable audit progress, and only then
-   `--apply` after the complete proof passes.
-3. **Start the engine.** Startup re-closes admission by design (the offline
-   proof came from another process), and the engine itself then runs the same
-   verified reconciliation under its own process session and reopens admission.
-   An offline `--apply` alone never opens trading. If an enrolled account is
-   started without `POLYCOPY_FUNDING_RPC_URLS`, startup fails with a config
-   error and admission stays closed. An operator `maintenance` gate is never
-   auto-reopened.
-   If unfinished work remains after the restart (for example an accepted GTD,
-   an expired never-submitted attempt or an open case), **startup does not
-   fail**: new-order admission stays closed, the runner polls/recovers/sweeps
-   that work, and a background retry proves and opens admission only once the
-   ledger is quiescent. The pre-existing startup refusals (open recovery case,
-   `submitting`/`uncertain` attempt) and any fuse still apply.
-4. The engine renews the 30 s lease when the RPC endpoints are configured
-   (interval `POLYCOPY_FUNDING_HEALTH_SECONDS`, default 10 s, clamped 1-20 s).
-   Without that variable the loop is inert.
+The shared-funding ledger and the `funding_control` binary are retired. No
+production account was ever enrolled (zero registered rows), so no authoritative
+state was lost; migration 0051 drops the retired tables. The venue cash cache is
+the single funding authority: see [`@docs/VENUE_CASH_CACHE_IMPLEMENTATION.md` ·
+FUND-10: CLOB cash snapshots off the BUY hot path](VENUE_CASH_CACHE_IMPLEMENTATION.md#fund-10-clob-cash-snapshots-off-the-buy-hot-path)
+and [`@docs/adr/0003-venue-cash-authority-for-latency.md` · ADR 0003: Venue-authoritative cash snapshots for BUY latency](adr/0003-venue-cash-authority-for-latency.md#adr-0003-venue-authoritative-cash-snapshots-for-buy-latency).
 
 ## Deploy a release
 
@@ -390,64 +308,6 @@ coverage/timing and refuses a complete-telemetry result on reported gaps or
 unprocessed observations. See [connection-pool behavior and evidence limits](
 DUAL_ACTIVITY_EXECUTION.md#official-activity-ws-connection-pool). Measure live connection coverage and latency in the observation window.
 
-### Read-only retained-funding feasibility
-
-With `POLYCOPY_DB_PATH` pointing to the desired ledger, run
-`funding_control retained-plan <account-id> --observed-balance <amount>`.
-This diagnostic also works on an isolated copy and with an engine lock held.
-It never migrates, enrolls, changes positions, releases obligations or sets a
-baseline. There is no `--apply` form. The observation is not authenticated by
-this command; do not interpret its headroom field as spendable funds. Malformed
-or unfinished work returns no headroom estimate. See [retained-history
-feasibility](SHARED_FUNDING.md#retained-history-feasibility-before-cash-activation).
-
-
-For a chain-only historical diagnostic on an already enrolled isolated copy,
-run `funding_control cash-audit <account-id>` with two independent endpoints in
-`POLYCOPY_FUNDING_RPC_URLS`. This command has no apply/collect mode, writes no
-progress and requires no venue credentials. Check historical RPC coverage and log
-range limits before launching a large scan; failures are not empty history.
-See [`@docs/SHARED_FUNDING.md` · Independent cash-history diagnostic](SHARED_FUNDING.md#independent-cash-history-diagnostic)
-for the distinction between matched cash evidence and release authority.
-
-
-## Opt-in cash cutover (migration 0034)
-
-`47.238.228.42` 的账户未登记共享资金，现金切换未启用；使用交易所资金缓存。
-详见 `@RELEASES.md` — “47.238.228.42 FUND-11 资金确认修复 — 2026-11-03 02:20 CST”。
-
-This is the FUND-06 alternative to a global historical cash bootstrap, with the
-same engine lock, account binding and independent safety gates. It does not
-correct historical position lots or enable an unenrolled account automatically.
-Back up the database before applying the cutover.
-For an already enrolled account, close admission and drain/stop the engine before
-applying; unresolved submissions/open cases remain blockers.
-
-```text
-funding_control cash-cutover <account-id>          # read-only capture/proof, no lock or migration
-funding_control cash-cutover <account-id> --apply  # stopped engine; lock, migration, atomic adoption
-```
-
-The dry run must use a database already migrated to 0034 (or a migrated isolated
-copy); it never migrates production. No `--collect` mode is supported. Included
-cash is not subtracted twice; unresolved BUYs retain their principal and verified
-fee ceiling. A missing fee snapshot is reported as a blocker when the order cannot
-otherwise be covered. Retained member amounts are included in `status` held cash.
-
-Successful apply opts this account into cash-mode restart/background recovery.
-The trading process still invalidates the offline session and re-proves before
-opening admission. After 60 seconds the background loop attempts a brief refresh boundary only
-when already quiescent; it does not interrupt a healthy busy account to wait
-for accepted GTD orders. Lease expiry
-or a cash-health failure also requests refresh. Explicit operator maintenance
-requires a stopped-engine, verified apply to clear. No manual balance number can
-install a baseline; a health observation alone cannot raise it.
-
-Migration 0034 is additive but changes the authority used by the new binary.
-Do not run an older binary against an activated cash-mode database: it does not
-understand retained members. Rollback requires the pre-activation backup and the
-existing financial reconciliation/rollback procedure, not just a binary switch.
-
 ## Local Linux artifact upload (FUND-10)
 
 以下命令在本地执行。构建机需要 Rust 的 `x86_64-unknown-linux-gnu` 目标、
@@ -465,7 +325,7 @@ python3 deploy/upload-linux-release.py "$BUILD_DIR" --check-only
 ```
 
 构建脚本使用该提交的 `git archive`，编译全部功能，并检查 Linux x86-64 ELF、
-glibc 版本要求、`copy_persistent` 内嵌的提交号及 9 个程序的 SHA256。产物目录在仓库外。
+glibc 版本要求、`copy_persistent` 内嵌的提交号及 8 个程序的 SHA256。产物目录在仓库外。
 
 上传脚本会核验 `COMMIT` 中的提交在 `origin/main` 上可达（禁止直接上传未合入 `main` 的分支提交），并沿用 `POLYCOPY_DEPLOY_HOST` 白名单（默认且仅允许 `aliyun-8-220-180-39`）。多服务器发布（例如 47.238.228.42 使用 `ali-47`）复用同一模块的打包、主分支校验与远端校验函数，明确传入 SSH 目标：
 
@@ -490,7 +350,7 @@ subprocess.run([
 PYUPLOAD
 ```
 
-上传将 `COMMIT`、`SHA256SUMS` 和 `target/release/` 下的 9 个程序写入新的
+上传将 `COMMIT`、`SHA256SUMS` 和 `target/release/` 下的 8 个程序写入新的
 `releases/<full-commit>` 目录。已有目录（包括未完成的上传）会被拒绝覆盖。
 上传不切换 `current`，不启动服务，不修改配置或数据库。
 

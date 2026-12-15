@@ -5,7 +5,7 @@ is tracked in `@PLAN.md` — “Current work”; deployment records are in
 `@RELEASES.md` — “Production releases”.
 
 `47.238.228.42` 已安装 `887b0b7`；增强调度未启用
-（`max_inflight_orders = NULL`，未登记共享资金）。详见
+（`max_inflight_orders = NULL`）。详见
 `@RELEASES.md` — “47.238.228.42 分段计时部署 — 2026-11-02 05:09 CST”。
 
 ## Objective and fixed boundaries
@@ -18,8 +18,7 @@ construction; venue RTT is measured separately.
 
 ## Execution steps and commits
 
-1. Read AGENTS, PLAN, docs/CONCURRENT_EXECUTION.md, docs/SHARED_FUNDING.md,
-   docs/OPS_PANEL.md. Trace runner dispatch/select/wait/complete, registry guards,
+1. Read AGENTS, PLAN, docs/CONCURRENT_EXECUTION.md, docs/OPS_PANEL.md. Trace runner dispatch/select/wait/complete, registry guards,
    configuration parse/apply/export/startup, and submission marking. Record exact
    affected symbols in the final handoff, not a generated planning tree.
 2. Write deterministic regression A01 first using the production Runner and
@@ -42,8 +41,8 @@ construction; venue RTT is measured separately.
    reacquire the same guards inside execute_owned after transferring them.
    Do not allow poll_owned to bypass the same registry. No DB transaction spans
    HTTP. Deadlines/admission/health remain checked at the submission boundary.
-5. Enable enhanced scheduling only for accounts with shared funding authority;
-   unenrolled accounts preserve legacy execution. Closed funding admission allows
+5. Enable enhanced scheduling only for accounts with an enabled venue cash
+   cache; other accounts preserve legacy execution. Closed funding admission allows
    existing recovery/polling but no new submissions. Capacity is per runner/account
    (one configured account per process), counts whole hot operations, and does
    not count resting accepted GTD orders as outstanding HTTP requests. Preserve

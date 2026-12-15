@@ -61,12 +61,16 @@ pub(crate) async fn cancel_expired_intent_with_conn(
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
 
-    // Only prepared-and-never-submitted attempts were rejected above. The
-    // funding helper retains any responsibility that could have crossed the
-    // boundary. Release and cancellation must roll back together.
-    crate::copytrading::shared_funding::release_unsent_with_conn(conn, intent_id)
+    if !attempt_eligibility::zero_still_valid(conn, intent_id)
         .await
-        .map_err(ExecuteError::Database)?;
+        .map_err(ExecuteError::Database)?
+    {
+        return Err(ExecuteError::Database(
+            attempt_eligibility::CONTINUATION_CONFLICT.to_owned(),
+        ));
+    }
+    // Only prepared-and-never-submitted attempts were rejected above.
+    // Release and cancellation must roll back together.
     crate::copytrading::market_slots::release_if_unused(conn, intent_id)
         .await
         .map_err(ExecuteError::Database)?;
@@ -103,9 +107,17 @@ pub async fn reject_pre_submit_intent(
     .execute(&mut *tx)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    crate::copytrading::shared_funding::release_unsent_with_conn(&mut tx, intent_id)
+    if !attempt_eligibility::zero_still_valid(&mut tx, intent_id)
         .await
-        .map_err(ExecuteError::Database)?;
+        .map_err(ExecuteError::Database)?
+    {
+        tx.rollback()
+            .await
+            .map_err(|error| ExecuteError::Database(error.to_string()))?;
+        return Err(ExecuteError::Database(
+            attempt_eligibility::CONTINUATION_CONFLICT.to_owned(),
+        ));
+    }
     crate::copytrading::market_slots::release_if_unused(&mut tx, intent_id)
         .await
         .map_err(ExecuteError::Database)?;
@@ -117,9 +129,8 @@ pub async fn reject_pre_submit_intent(
 
 /// Cancels one intent whose decision deadline expired while no attempt could
 /// have crossed the submission boundary, atomically rejecting its never-
-/// submitted prepared attempts and releasing the shared-funding hold. Returns
-/// false when the intent is not eligible (terminal, still fresh, or any
-/// attempt may have been submitted).
+/// submitted prepared attempts. Returns false when the intent is not eligible
+/// (terminal, still fresh, or any attempt may have been submitted).
 pub async fn cancel_expired_never_submitted_intent(
     pool: &SqlitePool,
     intent_id: i64,
@@ -176,9 +187,6 @@ pub async fn cancel_expired_never_submitted_intent(
     .execute(&mut *tx)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    crate::copytrading::shared_funding::release_unsent_with_conn(&mut tx, intent_id)
-        .await
-        .map_err(ExecuteError::Database)?;
     crate::copytrading::market_slots::release_if_unused(&mut tx, intent_id)
         .await
         .map_err(ExecuteError::Database)?;
@@ -239,99 +247,7 @@ pub async fn sweep_expired_never_submitted_unowned(
             cancelled += 1;
         }
     }
-    cancelled += sweep_expired_unsent_maker_replacements(pool, account_id, registry).await?;
     Ok(cancelled)
-}
-
-/// A replacement can be unsent even though a prior, confirmed-cancelled order
-/// crossed the boundary. Close only that unsent tail; retain all old cash.
-pub(super) async fn sweep_expired_unsent_maker_replacements(
-    pool: &SqlitePool,
-    account_id: i64,
-    registry: Option<&std::sync::Arc<crate::copytrading::registry::ExecutionRegistry>>,
-) -> Result<usize, ExecuteError> {
-    let err = |e: sqlx::Error| ExecuteError::Database(e.to_string());
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(err)?;
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT i.id FROM copy_intents i JOIN post_only_repricing p ON p.intent_id=i.id
-         WHERE i.account_id=? AND i.status='in_progress' AND i.decision_deadline_at<=?
-         AND p.replacements>0 AND p.phase IN ('ready','resting')
-         AND NOT EXISTS(SELECT 1 FROM order_attempts a WHERE a.intent_id=i.id
-           AND (a.status IN ('accepted','submitting','uncertain')
-             OR (a.status='prepared' AND a.submission_started_at IS NOT NULL)
-             OR (a.status='finalized' AND NOT EXISTS(SELECT 1 FROM post_only_cancel_holds h WHERE h.attempt_id=a.id))))
-         AND NOT EXISTS(SELECT 1 FROM reconciliation_cases c WHERE c.account_id=i.account_id AND c.token_id=i.token_id AND c.resolved_at IS NULL)")
-        .bind(account_id).bind(&now).fetch_all(&mut *tx).await.map_err(err)?;
-    // Same ownership rule as the plain sweep: an owned replacement expires in
-    // its owner's transaction. Owners are held until this commit.
-    let mut owners = Vec::new();
-    let ids: Vec<i64> = match registry {
-        None => ids,
-        Some(registry) => ids
-            .into_iter()
-            .filter(|id| match registry.try_claim_intent(*id) {
-                Some(owner) => {
-                    owners.push(owner);
-                    true
-                }
-                None => false,
-            })
-            .collect(),
-    };
-    for id in &ids {
-        sqlx::query("UPDATE order_attempts SET status='rejected',failure_detail='replacement expired before submission' WHERE intent_id=? AND status='prepared' AND submission_started_at IS NULL")
-            .bind(id).execute(&mut *tx).await.map_err(err)?;
-        let quantities: Vec<String> =
-            sqlx::query_scalar("SELECT accounted_filled_qty FROM order_attempts WHERE intent_id=?")
-                .bind(id)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(err)?;
-        let mut filled = Decimal::ZERO;
-        for qty in quantities {
-            filled += qty
-                .parse::<Decimal>()
-                .map_err(|_| ExecuteError::InvalidDecimal("accounted maker fills"))?;
-        }
-        let target: String =
-            sqlx::query_scalar("SELECT original_qty FROM post_only_repricing WHERE intent_id=?")
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(err)?;
-        let target = target
-            .parse::<Decimal>()
-            .map_err(|_| ExecuteError::InvalidDecimal("original maker target"))?;
-        let status = if filled == target {
-            "completed"
-        } else if filled > Decimal::ZERO {
-            "partially_filled"
-        } else {
-            "cancelled"
-        };
-        sqlx::query("UPDATE copy_intents SET status=?,reserved_qty='0',rejection_reason=CASE WHEN ?='completed' THEN NULL ELSE 'replacement expired before submission' END WHERE id=?")
-            .bind(status).bind(status).bind(id).execute(&mut *tx).await.map_err(err)?;
-        sqlx::query("UPDATE post_only_repricing SET phase='stopped' WHERE intent_id=?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(err)?;
-        sqlx::query("UPDATE shared_funding_holds SET amount='0',phase='released' WHERE intent_id=? AND phase='reserved'")
-            .bind(id).execute(&mut *tx).await.map_err(err)?;
-        crate::copytrading::market_slots::release_if_unused(&mut tx, *id)
-            .await
-            .map_err(ExecuteError::Database)?;
-    }
-    if !ids.is_empty() {
-        sqlx::query("UPDATE shared_funding_accounts SET revision=revision+1 WHERE account_id=?")
-            .bind(account_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(err)?;
-    }
-    tx.commit().await.map_err(err)?;
-    Ok(ids.len())
 }
 
 pub async fn next_attempt_number(pool: &SqlitePool, intent_id: i64) -> Result<i64, ExecuteError> {

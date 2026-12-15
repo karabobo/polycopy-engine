@@ -39,24 +39,6 @@ mod live {
         }
     }
 
-    /// Funding evidence endpoints. The same two hash-pinned providers serve
-    /// the startup activation bridge and the health-renewal loop.
-    fn funding_rpc_from_env(
-    ) -> Result<Option<Arc<polycopy_engine::venue::gtd_chain_evidence::Rpc>>, RunnerError> {
-        let Ok(raw) = env::var("POLYCOPY_FUNDING_RPC_URLS") else {
-            return Ok(None);
-        };
-        let endpoints: Vec<String> = raw
-            .split(',')
-            .map(str::trim)
-            .filter(|endpoint| !endpoint.is_empty())
-            .map(str::to_owned)
-            .collect();
-        let rpc = polycopy_engine::venue::gtd_chain_evidence::Rpc::new(endpoints)
-            .map_err(|error| RunnerError::Other(format!("funding RPC setup failed: {error}")))?;
-        Ok(Some(Arc::new(rpc)))
-    }
-
     /// Adapts the supervised ingest handle to the runner's wakeup seam.
     struct IngestWakeup(Arc<IngestSupervisor>);
 
@@ -146,10 +128,6 @@ mod live {
         let pool = polycopy_engine::copytrading::open_and_migrate(&db_path)
             .await
             .map_err(|error| RunnerError::Other(error.to_string()))?;
-        polycopy_engine::copytrading::shared_funding::recover_after_restart(&pool)
-            .await
-            .map_err(RunnerError::Other)?;
-
         polycopy_engine::copytrading::persistent::verify_config(&pool, &config)
             .await
             .map_err(RunnerError::Persistent)?;
@@ -197,148 +175,13 @@ mod live {
             .verify_account_identity(&pool, config.account_id)
             .await
             .map_err(RunnerError::Persistent)?;
-        let funding_rpc = funding_rpc_from_env()?;
-        // The restart check above deliberately cleared the process session,
-        // the health lease and the ready gate. The trading process must prove
-        // a fresh quiescent baseline itself before admission may reopen; this
-        // runs the same verifier and atomic apply as the operator rebase, but
-        // under the engine's own session. It is not a bypass: any failure
-        // leaves admission closed and fails startup with the reason.
-        if polycopy_engine::copytrading::shared_funding::is_enrolled(&pool, config.account_id)
-            .await
-            .map_err(RunnerError::Other)?
-        {
-            let Some(rpc) = funding_rpc.as_ref() else {
-                return Err(RunnerError::Persistent(PersistentError::Config(
-                    "shared funding is enrolled for this account but POLYCOPY_FUNDING_RPC_URLS                      is not configured; admission remains closed"
-                        .to_owned(),
-                )));
-            };
-            let prover =
-                polycopy_engine::copytrading::funding_activation::RpcReconciliationProver {
-                    rpc: rpc.as_ref(),
-                    venue: &adapter,
-                    pool: &pool,
-                };
-            let mut activation_retry: Option<tokio::task::JoinHandle<()>> = None;
-            match polycopy_engine::copytrading::funding_activation::activate_after_restart_with(
-                &pool,
-                config.account_id,
-                &prover,
-            )
-            .await
-            {
-                Ok(
-                    polycopy_engine::copytrading::funding_activation::ActivationOutcome::Activated {
-                        epoch,
-                        anchor_block,
-                        baseline,
-                    },
-                ) => eprintln!(
-                    "shared funding startup activation: verified epoch {epoch} anchor block \
-                     {anchor_block} baseline {baseline}"
-                ),
-                Ok(
-                    polycopy_engine::copytrading::funding_activation::ActivationOutcome::NotEnrolled,
-                )
-                | Ok(
-                    polycopy_engine::copytrading::funding_activation::ActivationOutcome::AlreadyOpen,
-                ) => {}
-                // A restart often leaves an accepted GTD, an expired prepared
-                // attempt or an open case behind. Reconciliation needs
-                // quiescence, and only the runner can recover that work, so
-                // refusing startup here would deadlock recovery. Start with
-                // new-order admission closed (the restart check already
-                // closed it), let the runner poll/recover/sweep, and retry
-                // this proof until the ledger is quiescent.
-                Ok(
-                    polycopy_engine::copytrading::funding_activation::ActivationOutcome::Deferred {
-                        reason,
-                    },
-                ) => {
-                    eprintln!(
-                        "shared funding admission stays closed while existing work is \
-                         recovered: {reason}"
-                    );
-                    let rpc = Arc::clone(rpc);
-                    let retry_pool = pool.clone();
-                    let retry_adapter = Arc::new(adapter.clone());
-                    let account_id = config.account_id;
-                    activation_retry = Some(tokio::spawn(async move {
-                        let mut ticker = tokio::time::interval(Duration::from_secs(5));
-                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                        loop {
-                            ticker.tick().await;
-                            let prover =
-                                polycopy_engine::copytrading::funding_activation::RpcReconciliationProver {
-                                    rpc: rpc.as_ref(),
-                                    venue: retry_adapter.as_ref(),
-                                    pool: &retry_pool,
-                                };
-                            match polycopy_engine::copytrading::funding_activation::activate_after_restart_with(
-                                &retry_pool, account_id, &prover,
-                            ).await {
-                                Ok(
-                                    polycopy_engine::copytrading::funding_activation::ActivationOutcome::Activated {
-                                        epoch, anchor_block, baseline,
-                                    },
-                                ) => {
-                                    eprintln!(
-                                        "shared funding admission opened after existing work \
-                                         recovered: epoch {epoch} anchor {anchor_block} baseline {baseline}"
-                                    );
-                                    break;
-                                }
-                                Ok(
-                                    polycopy_engine::copytrading::funding_activation::ActivationOutcome::AlreadyOpen,
-                                )
-                                | Ok(
-                                    polycopy_engine::copytrading::funding_activation::ActivationOutcome::NotEnrolled,
-                                ) => break,
-                                Ok(
-                                    polycopy_engine::copytrading::funding_activation::ActivationOutcome::Deferred {
-                                        reason,
-                                    },
-                                ) => eprintln!(
-                                    "shared funding activation still deferred: {reason}"
-                                ),
-                                Err(error) => {
-                                    // Only an explicit operator decision stops
-                                    // the retry. A transient capture error (for
-                                    // example SQLITE_BUSY while the runner
-                                    // recovers) must not leave admission closed
-                                    // forever without a retry.
-                                    if error.contains("operator maintenance") {
-                                        eprintln!(
-                                            "shared funding activation refused by operator \
-                                             maintenance; admission stays closed: {error}"
-                                        );
-                                        break;
-                                    }
-                                    eprintln!(
-                                        "shared funding activation retry failed (will retry): {error}"
-                                    );
-                                }
-                            }
-                        }
-                    }));
-                }
-                Err(error) => {
-                    return Err(RunnerError::Other(format!(
-                        "shared funding startup activation failed; admission remains closed: {error}"
-                    )))
-                }
-            }
-            let _activation_retry = activation_retry;
-        }
-        // FUND-10: the opt-in venue-authoritative cash cache.
+        // FUND-10: the venue-authoritative cash cache.
         //
         // The mode is off unless the unified trading configuration enabled
-        // it for this account, and it is mutually exclusive with shared
-        // (chain-funded) authority. A restart invalidates the previous
-        // process's cached observation -- every pending amount and every
-        // watermark survives -- and the background worker takes a fresh
-        // snapshot off the hot path before anything may be admitted.
+        // it for this account. A restart invalidates the previous process's
+        // cached observation -- every pending amount and every watermark
+        // survives -- and the background worker takes a fresh snapshot off
+        // the hot path before anything may be admitted.
         let _venue_cash_worker = polycopy_engine::copytrading::persistent::cash_startup::start(
             &pool,
             config.account_id,
@@ -358,60 +201,6 @@ mod live {
             adapter.clone(),
         );
         let _warmer_guard = WarmerGuard(ingest_warmer, window_warmer);
-        // Shared-funding health renewal runs off the signal-to-submit path and
-        // only when an operator configured the two evidence RPC providers. It
-        // renews the 30 s admission lease; it can never raise the baseline or
-        // reopen a closed gate. Without the configuration the module is inert
-        // (and an enrolled account fails startup above rather than trading on
-        // an unverifiable lease).
-        let _health_renewal = match funding_rpc {
-            Some(rpc) => {
-                let seconds = env::var("POLYCOPY_FUNDING_HEALTH_SECONDS")
-                    .ok()
-                    .and_then(|raw| raw.parse::<u64>().ok())
-                    .unwrap_or(
-                        polycopy_engine::copytrading::funding_health::DEFAULT_HEALTH_RENEWAL_SECONDS,
-                    );
-                // The lease is 30 s; renewing at or beyond it would flap
-                // admission, so the effective interval stays well inside it.
-                let interval = Duration::from_secs(seconds.clamp(1, 20));
-                let pool = pool.clone();
-                let account_id = config.account_id;
-                let adapter = Arc::new(adapter.clone());
-                Some(tokio::spawn(async move {
-                    let mut ticker = tokio::time::interval(interval);
-                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                    loop {
-                        ticker.tick().await;
-                        let cash_prover = polycopy_engine::copytrading::funding_activation::RpcReconciliationProver {
-                            rpc: rpc.as_ref(), venue: adapter.as_ref(), pool: &pool,
-                        };
-                        if let Err(error) = polycopy_engine::copytrading::funding_activation::refresh_cash_once_with(
-                            &pool, account_id, &cash_prover,
-                        ).await {
-                            eprintln!("shared funding cash refresh deferred for account {account_id}: {error}");
-                        }
-                        let prover =
-                            polycopy_engine::copytrading::funding_health::RpcHealthProver {
-                                rpc: rpc.as_ref(),
-                                reader: adapter.read_adapter(),
-                            };
-                        if let Err(error) =
-                            polycopy_engine::copytrading::funding_health::renew_once_with(
-                                &pool, account_id, &prover,
-                            )
-                            .await
-                        {
-                            eprintln!(
-                                "shared funding health renewal failed for account \
-                                 {account_id}: {error}"
-                            );
-                        }
-                    }
-                }))
-            }
-            None => None,
-        };
         let ingest = Arc::new(
             spawn_supervised_ingest_with_prefetch(
                 pool.clone(),

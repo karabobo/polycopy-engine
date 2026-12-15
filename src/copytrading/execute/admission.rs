@@ -123,13 +123,12 @@ pub(super) async fn read_collateral_atomically(
 /// The rules are deliberately refusals rather than resizes: silently shrinking
 /// a fixed-share or balancing order would reintroduce exactly the drift those
 /// policies exist to prevent, so the intent is rejected and recomputed on a
-/// later round against fresh state. A closed shared-funding gate is a third
-/// outcome: nothing may be written and the refusal is not a fault.
+/// later round against fresh state. A cold or stale venue cash cache is a
+/// second outcome: nothing may be written and the refusal is not a fault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AdmissionReverification {
     Admitted,
     Refused(&'static str),
-    AdmissionClosed,
     /// FUND-10: the venue cash cache could not admit right now. Nothing was
     /// written and the intent stays runnable; the background worker
     /// refreshes the cache. It is not a fault and must not latch the fuse.
@@ -151,69 +150,45 @@ pub(super) async fn reverify_admission(
 ) -> Result<AdmissionReverification, ExecuteError> {
     match claimed.side {
         Side::Buy => {
-            let local = match crate::copytrading::shared_funding::available_with_conn(
+            // FUND-10: the venue cash cache is re-derived *here*, inside the
+            // very transaction that persists the decision. Its freshness is
+            // re-checked after the write lock was acquired, so a lock wait
+            // that crosses the maximum snapshot age refuses the order
+            // instead of admitting it against an expired observation.
+            let state = match crate::copytrading::venue_cash_cache::admission_with_conn(
                 conn,
                 claimed.account_id,
                 Some(claimed.intent_id),
                 chrono::Utc::now().timestamp_millis(),
             )
             .await
+            .map_err(ExecuteError::Database)?
             {
-                Ok(view) => view,
-                Err(message) if message == crate::copytrading::shared_funding::ADMISSION_CLOSED => {
-                    return Ok(AdmissionReverification::AdmissionClosed);
+                Some(crate::copytrading::venue_cash_cache::CacheAdmission::Ready(view)) => {
+                    crate::copytrading::funds::CollateralState {
+                        snapshot_min: view.snapshot_min,
+                        reserved_by_others: view.held,
+                        available: view.available,
+                    }
                 }
-                Err(message) => return Err(ExecuteError::Database(message)),
-            };
-            let state = if let Some(view) = local {
-                crate::copytrading::funds::CollateralState {
-                    snapshot_min: view.baseline - view.debit,
-                    reserved_by_others: view.held,
-                    available: view.available,
+                Some(crate::copytrading::venue_cash_cache::CacheAdmission::NotReady(reason)) => {
+                    return Ok(AdmissionReverification::CashCacheNotReady(reason.as_str()));
                 }
-            } else {
-                // FUND-10: the venue cash cache is re-derived *here*, inside the
-                // very transaction that persists the decision. Its freshness is
-                // re-checked after the write lock was acquired, so a lock wait
-                // that crosses the maximum snapshot age refuses the order
-                // instead of admitting it against an expired observation.
-                match crate::copytrading::venue_cash_cache::admission_with_conn(
-                    conn,
-                    claimed.account_id,
-                    Some(claimed.intent_id),
-                    chrono::Utc::now().timestamp_millis(),
-                )
-                .await
-                .map_err(ExecuteError::Database)?
-                {
-                    Some(crate::copytrading::venue_cash_cache::CacheAdmission::Ready(view)) => {
-                        crate::copytrading::funds::CollateralState {
-                            snapshot_min: view.snapshot_min,
-                            reserved_by_others: view.held,
-                            available: view.available,
-                        }
-                    }
-                    Some(crate::copytrading::venue_cash_cache::CacheAdmission::NotReady(
-                        reason,
-                    )) => {
-                        return Ok(AdmissionReverification::CashCacheNotReady(reason.as_str()));
-                    }
-                    None => {
-                        let Some((balance, allowance, read_sequence)) = collateral_read else {
-                            return Err(ExecuteError::Database(
-                                "a BUY admission must carry its venue collateral read".to_owned(),
-                            ));
-                        };
-                        crate::copytrading::funds::record_snapshot_and_read_collateral(
-                            conn,
-                            claimed.account_id,
-                            balance,
-                            allowance,
-                            Some(claimed.intent_id),
-                            read_sequence,
-                        )
-                        .await?
-                    }
+                None => {
+                    let Some((balance, allowance, read_sequence)) = collateral_read else {
+                        return Err(ExecuteError::Database(
+                            "a BUY admission must carry its venue collateral read".to_owned(),
+                        ));
+                    };
+                    crate::copytrading::funds::record_snapshot_and_read_collateral(
+                        conn,
+                        claimed.account_id,
+                        balance,
+                        allowance,
+                        Some(claimed.intent_id),
+                        read_sequence,
+                    )
+                    .await?
                 }
             };
             let required = planned_principal + planned_fee;

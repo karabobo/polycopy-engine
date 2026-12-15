@@ -269,7 +269,6 @@ fn level_mark(level: Level) -> &'static str {
 fn admission_gate_zh(gate: &str) -> &str {
     match gate {
         "persistent_fuse" => "保险丝",
-        "shared_funding" => "共享资金",
         "reconciliation" => "异常单",
         "venue_cash_cache" => "余额缓存",
         "runtime_gate" => "运行期闸门",
@@ -1185,16 +1184,15 @@ mod tests {
         let mut state = state();
         state.admission = Some(AdmissionStatus {
             persistent_fuse: GateState::Open,
-            shared_funding: GateState::Closed("reconcile: restart".into()),
             reconciliation: GateState::Open,
-            venue_cash_cache: GateState::NotApplicable,
+            venue_cash_cache: GateState::Closed("stale: snapshot".into()),
             runtime_gate: GateState::NotObserved,
             auto_recoverable_cases: 2,
         });
         let rendered = render(&state);
         for text in [
             "新单准入:已关闭",
-            "共享资金:reconcile:restart",
+            "余额缓存:stale:snapshot",
             "自动恢复中的异常单:2个",
         ] {
             assert!(has(&rendered, text), "missing {text}: {rendered}");
@@ -1202,7 +1200,6 @@ mod tests {
 
         state.admission = Some(AdmissionStatus {
             persistent_fuse: GateState::Open,
-            shared_funding: GateState::Open,
             reconciliation: GateState::Open,
             venue_cash_cache: GateState::NotApplicable,
             runtime_gate: GateState::NotObserved,

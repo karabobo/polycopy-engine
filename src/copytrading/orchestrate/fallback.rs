@@ -300,7 +300,6 @@ pub(super) async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: Envel
             cancel_expired_intent(pool, claimed.intent_id).await?;
             return Ok(OrchestrateOutcome::Expired);
         }
-        SizingOutcome::AdmissionClosed => return Ok(OrchestrateOutcome::NotAdmitted),
         // FUND-10: a cold or stale venue cash cache refuses this order
         // for now. It is recoverable, it is not a fault, and the intent
         // stays runnable. The background worker refreshes the cache; the

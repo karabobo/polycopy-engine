@@ -9,7 +9,7 @@ async fn delayed_zero_fixture_mode(enrolled: bool) -> (TestDb, i64, FakeVenue) {
     seed_account_and_schedule(&db).await;
     seed_leader(&db, 1).await;
     if enrolled {
-        fallback_pricing_enroll(&db, "100").await;
+        enable_cash_cache(&db, "100").await;
     }
     let id = seed_pending_buy(&db).await;
     set_fixed_share_policy(&db, id).await;
@@ -215,7 +215,7 @@ async fn zero_continuation_transfers_one_hold_and_one_rolling_budget_in_both_fun
         seed_account_and_schedule(&db).await;
         seed_leader(&db, 1).await;
         if enrolled {
-            fallback_pricing_enroll(&db, "100").await;
+            enable_cash_cache(&db, "100").await;
         }
         let id = seed_pending_buy(&db).await;
         set_fixed_share_policy(&db, id).await;
@@ -255,16 +255,6 @@ async fn zero_continuation_transfers_one_hold_and_one_rolling_budget_in_both_fun
         .unwrap();
         let fetched = delayed_fak::fetch(&db, &venue, id).await.unwrap().unwrap();
         delayed_fak::apply(&db, fetched, Utc::now()).await.unwrap();
-        if enrolled {
-            let hold: (String, String) =
-                sqlx::query_as("SELECT phase,amount FROM shared_funding_holds WHERE intent_id=?")
-                    .bind(id)
-                    .fetch_one(&db.pool)
-                    .await
-                    .unwrap();
-            assert_eq!(hold.0, "reserved");
-            assert!(hold.1.parse::<Decimal>().unwrap() > Decimal::ZERO);
-        }
         let old = load_latest_attempt(&db, id).await.unwrap().unwrap().id;
         finalize_receipt(&db, id, old, &receipt).await.unwrap();
         *venue.submit_result.lock().unwrap() = Ok(receipt);
@@ -295,17 +285,6 @@ async fn zero_continuation_transfers_one_hold_and_one_rolling_budget_in_both_fun
         assert_eq!(gtd.envelope.order_type, "GTD");
         let spent = amounts[1].parse::<Decimal>().unwrap();
         assert!(spent > Decimal::ZERO && spent <= Decimal::from(3));
-        if enrolled {
-            let holds: Vec<(String, String)> =
-                sqlx::query_as("SELECT phase,amount FROM shared_funding_holds WHERE intent_id=?")
-                    .bind(id)
-                    .fetch_all(&db.pool)
-                    .await
-                    .unwrap();
-            assert_eq!(holds.len(), 1);
-            assert_eq!(holds[0].0, "submitting");
-            assert_eq!(holds[0].1.parse::<Decimal>().unwrap(), spent);
-        }
         assert_eq!(venue.submit_count.load(Ordering::SeqCst), 2);
     }
 }
@@ -414,13 +393,6 @@ async fn expired_continuation_releases_shared_hold_before_or_after_zero_commit()
                 1
             );
         }
-        let hold: (String, String) =
-            sqlx::query_as("SELECT phase,amount FROM shared_funding_holds WHERE intent_id=?")
-                .bind(id)
-                .fetch_one(&db.pool)
-                .await
-                .unwrap();
-        assert_eq!(hold, ("released".into(), "0".into()));
         assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
     }
 }

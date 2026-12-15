@@ -267,26 +267,15 @@ pub async fn reserve_budget_and_mark_submitting(
     crate::copytrading::venue_cash_cache::ensure_submit_with_conn(&mut tx, intent_id)
         .await
         .map_err(|message| {
-            if message == crate::copytrading::shared_funding::ADMISSION_CLOSED {
+            if message == crate::copytrading::venue_cash_cache::ADMISSION_CLOSED {
                 PersistentError::AdmissionClosed
             } else {
                 PersistentError::Database(message)
             }
         })?;
-    crate::copytrading::shared_funding::mark_submitting_with_conn(
-        &mut tx,
-        intent_id,
-        attempt_id,
-        Utc::now().timestamp_millis(),
-    )
-    .await
-    .map_err(|message| {
-        if message == crate::copytrading::shared_funding::ADMISSION_CLOSED {
-            PersistentError::AdmissionClosed
-        } else {
-            PersistentError::Database(message)
-        }
-    })?;
+    crate::copytrading::execution_dependencies::submission_predecessors(&mut tx, intent_id)
+        .await
+        .map_err(PersistentError::Database)?;
     let update = sqlx::query(
         "UPDATE order_attempts SET status = 'submitting', submission_started_at = ?, \
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \

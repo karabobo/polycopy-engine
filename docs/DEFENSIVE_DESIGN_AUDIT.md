@@ -20,7 +20,7 @@
 | A2 | 严格查询失败无瞬时/确定性分类 | `src/copytrading/orchestrate/settle.rs`、`gtd_poll.rs` | 中 | P0 |
 | A3 | 启动阻断依赖巨型精确形状 SQL | `src/copytrading/persistent/fuse.rs` | 中 | P1 |
 | A4 | 事故专用运维子命令与遗留修复模块 | `src/bin/persistent_control.rs`、`persistent/operator_cases.rs`、`persistent/stranded_cases.rs`（已删除） | 低-中 | P1 |
-| A5 | 多套并行准入状态 | `gate.rs`、`funding_activation.rs`、`funding_health.rs`、`shared_funding`、`venue_cash_cache` | 低 | P2 |
+| A5 | 多套并行准入状态 | `gate.rs`、`funding_activation.rs`、`funding_health.rs`、`shared_funding`、`venue_cash_cache`（后三套资金闸门已随资金权威收敛退役） | 低 | P2 |
 | A6 | 表、迁移与对账类型线性增长 | `migrations/`、`reconcile.rs` | 低 | P2 |
 | A7 | 退役功能残留 | `Cargo.toml`、`src/copytrading/mod.rs` | 低 | P2 |
 | A8 | 多层重复校验 | `execute/admission.rs`、`execute/pricing.rs`、prepare/submit/venue | 中 | P2 |
@@ -144,6 +144,16 @@
   `ops_panel` 总览页“安全状态”框新增“新单准入”一行，关闭时逐行列出闸门中文名与原因。
   测试：`admission_status` 6 项（空账户、保险丝、共享资金四种状态、对账阻断与
   auto-recoverable 计数、余额缓存 cold/stale/ready、运行期闸门）+ 面板渲染 1 项。
+- **2026-12-15 资金权威收敛**：生产从未登记共享资金（登记数 0），交易所余额是唯一
+  权威。整条 `shared_funding` 账本及其配套退役：`shared_funding*`、`funding_activation`、
+  `funding_health`、`funding_history`、`funding_retention_plan`、`venue/funding_evidence`、
+  `orchestrate/post_only_repricing`（`post_only_gtd_v1` 改价替换依赖共享资金 hold，见 [`@docs/adr/0002-post-only-replacement-evidence.md` · 0002: Post-only replacement evidence and retained cash obligations](adr/0002-post-only-replacement-evidence.md#0002-post-only-replacement-evidence-and-retained-cash-obligations)）与
+  `funding_control` 二进制全部删除；提交/回执/准入/定额/名额/启动只走
+  `venue_cash_cache` 一条资金权威路径（未启用账户严格直读交易所）。新增迁移
+  `0051_drop_shared_funding.sql` 删除 10 张退役表。`admission_status` 汇总由 5 个闸门
+  减为 4 个（`persistent_fuse`、`reconciliation`、`venue_cash_cache`、`runtime_gate`），
+  面板与 `OPERATIONS.md` 同步；`docs/SHARED_FUNDING.md` 删除。改动 82 个文件，
+  +488 / -13672（净删除约 1.3 万行）。
 
 ### A6 表、迁移与对账类型线性增长（P2，风险低）
 
@@ -193,10 +203,10 @@
 | --- | --- | --- | --- |
 | 定量 | `execute/sizing.rs` 的 `size_sell` / `buy_limit_price` | 策略绝对价格带 `clamp_to_policy_band`（要求 `min>0`、`max>min`、`max<1`，钳制后必在 `(0,1)`）；SELL 最小数量 `MIN_ORDER_QTY`；数量为正 | 保留，是持久化决策与签名前唯一的绝对价格护栏 |
 | 定量（已删） | `execute/pricing.rs` 的 `defensively_cap_below_one` | 价格 `>=1` / `<=0` | **删除**：两处调用都紧跟 `clamp_to_policy_band`，合法价格带下结果必在 `(0,1)`，检查不可达；`clamp_to_policy_band` 内不可达的 `clamped <= 0` 分支一并移除 |
-| 准入重验 | `execute/admission.rs` 的 `reverify_admission`（`persist_decision` 写事务内） | BUY 重读共享资金/现金缓存/抵押品快照并核对 `principal+fee <= available`；同市场对冲数量重算；SELL 重算 lot 与同 token 其他预留 | 保留：与定量不在同一把锁下，是决策落库的线性化点 |
+| 准入重验 | `execute/admission.rs` 的 `reverify_admission`（`persist_decision` 写事务内） | BUY 重读现金缓存/抵押品快照并核对 `principal+fee <= available`；同市场对冲数量重算；SELL 重算 lot 与同 token 其他预留 | 保留：与定量不在同一把锁下，是决策落库的线性化点 |
 | 签名前 | `prepare.rs` 的 `construction_amount`（`prepare()` 内） | 固定份额 BUY：`qty*price` 为正、至多两位小数且等于 `buy_budget`；普通 BUY：预算为正且至多两位小数；SELL 份额由 sizing 保证为正 | 保留：构建并签名订单前的最后一道本地校验 |
 | maker-only GTD | `orchestrate/maker_only.rs` 的 `prepare_maker_only_envelope` | `maker_price` 在 `(0,1)`；GTD 成本不超过已持久化预算；盘口新鲜度；策略底价 | 保留：GTD 价格由最优卖价重算，不经过 `clamp_to_policy_band` |
-| 提交标记（网络边界前最后一道） | `persistent/submit_budget.rs` 的 `reserve_budget_and_mark_submitting` | 运行期 `SupervisorGate`、熔断、写锁内截止时间、意图状态、单笔/Leader/账户预算、现金缓存 `ensure_submit_with_conn`、共享资金 `mark_submitting_with_conn` | 保留：锁等待后、POST 前唯一还能看到真实准入状态的位置 |
+| 提交标记（网络边界前最后一道） | `persistent/submit_budget.rs` 的 `reserve_budget_and_mark_submitting` | 运行期 `SupervisorGate`、熔断、写锁内截止时间、意图状态、单笔/Leader/账户预算、现金缓存 `ensure_submit_with_conn`、前序依赖 `submission_predecessors` | 保留：锁等待后、POST 前唯一还能看到真实准入状态的位置 |
 | 提交前预检 | `orchestrate/submit.rs` 的 `submit_prepared_with_book` | 截止时间（新鲜时钟）、GTD 订单 ID 校验 | 保留：为不查截止时间的 marker 与 GTD 提供统一预检；写锁内的截止时间检查仍是权威判定 |
 | venue 适配 | `venue/intl_clob_exec.rs` 的 `submit_feedback` | 从持久化 JSON 重建 `SignedOrder`（失败即本地错误） | 保留：只重建不重算价格/数量，不重复 sizing 校验 |
 
@@ -213,7 +223,7 @@
 1. **A4 + A6**：低风险纯清理，立即减少代码与心智负担。A4 两步与 A6 表级/case 级盘点已完成，A7 feature 改名已同步。
 2. **A1 + A2**：核心问题，改动资金路径，需先定错误分类矩阵并补故障注入回归。两项已按上述故障域与有界重试方案执行并补回归测试。
 3. **A3**：已以 `auto_recoverable` 显式列与迁移回填完成；`assert_startup_clear` 不再匹配精确形状文本。
-4. **A5**：已以只读 `admission_status` 汇总接入 `persistent_control status` 与面板。
+4. **A5**：已以只读 `admission_status` 汇总接入 `persistent_control status` 与面板；随后资金权威收敛为 `venue_cash_cache` 一条，`shared_funding` 整条退役（见 A5 末段）。
 5. **A8**：已列出校验矩阵，删除不可达的重复价格护栏并合并重复查询函数；其余层各有独立边界，保留。
 
 ## 验证范围
@@ -225,12 +235,13 @@
   `admission_status` 汇总接入 `status` 与面板）、A8（校验矩阵与删除不可达重复校验/合并
   重复查询）已改代码与配置（2026-12-15）。改动后已在本地 Rust 1.100.1（macOS arm64）验证：
   `cargo fmt --all -- --check`、`cargo clippy --all-targets --all-features --locked -- -D warnings`、
-  `cargo test --all-features --locked`（31 个测试目标、1153 项通过、0 失败；A1/A2 回归
-  7 项、A3 重写启动豁免测试并新增迁移回填测试 1 项、A5 新增 7 项、A8 新增价格带回归 1 项）、
+  `cargo test --all-features --locked`（27 个测试目标、1013 项通过、0 失败、1 项忽略；
+  退役共享资金后测试数相应减少）、
   无默认特性与 6 个独立 feature 的
   `cargo check --no-default-features --all-targets --locked` 全部通过；
-  `python3 tools/check_docs.py` 61 个文件 0 error / 0 unlinked，
+  `python3 tools/check_docs.py` 60 个文件 0 error / 0 unlinked，
   `python3 -m unittest tools/test_check_docs.py` 11 项通过。clippy 发现的 3 处
   删除测试后的死代码（`FillProof::fixture`、`HIST_ORDER_HASH`、`HIST_FUNDER`）已清理。
-- 统计口径：非测试 `src/**/*.rs` 约 5.5 万行；全量测试 1153 项；`fuse` 相关测试引用 53 处。
+- 统计口径：基线审计时非测试 `src/**/*.rs` 约 5.5 万行、全量测试 1153 项、`fuse` 相关测试引用 53 处；
+  2026-12-15 资金权威收敛后全量测试 1013 项。
   上述行号均对应基线提交 `965b197`，A4/A6/A7/A1/A2/A3/A5/A8 改动后部分行号已偏移。

@@ -111,7 +111,7 @@ pub struct AccountConfigInput {
     /// change the per-order cap, the rolling budgets or the fuse.
     ///
     /// The mode is mutually exclusive with the shared (chain-funded) ledger:
-    /// enabling it for an account that is already enrolled in shared funding
+    /// enabling it for an account that already uses the venue cash cache
     /// is refused without writing anything, and an enrolled account is never
     /// silently migrated.
     #[serde(default)]
@@ -406,10 +406,8 @@ pub async fn apply_trading_config(
                 let work_count: i64 = sqlx::query_scalar(
                     "SELECT (SELECT COUNT(*) FROM copy_intents WHERE account_id = ?) \
                      + (SELECT COUNT(*) FROM reconciliation_cases WHERE account_id = ?) \
-                     + (SELECT COUNT(*) FROM position_lots WHERE account_id = ?)
-                     + (SELECT COUNT(*) FROM shared_funding_accounts WHERE account_id = ?)",
+                     + (SELECT COUNT(*) FROM position_lots WHERE account_id = ?)",
                 )
-                .bind(id)
                 .bind(id)
                 .bind(id)
                 .bind(id)
@@ -450,25 +448,6 @@ pub async fn apply_trading_config(
         account_change = ChangeKind::Updated;
     }
 
-    // The venue cash cache is a second funding authority, so it may not be
-    // enabled for an account that already holds the shared (chain-funded)
-    // one. The check happens here, inside the transaction that would write
-    // it, and refuses before anything is committed: an enrolled account is
-    // never silently migrated or deregistered.
-    if let Some((enabled, _, _)) = venue_cash_cache {
-        if enabled {
-            let enrolled: i64 = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM shared_funding_accounts WHERE account_id=?)",
-            )
-            .bind(account_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(ConfigError::Database)?;
-            if enrolled != 0 {
-                return Err(ConfigError::VenueCashCacheConflictsWithSharedFunding);
-            }
-        }
-    }
     // Closing the cache is checked by the program, not left to the runbook:
     // the synchronous path it hands control back to ignores pending spends.
     let currently_enabled: Option<i64> =
@@ -1236,10 +1215,6 @@ pub enum ConfigError {
     /// The venue cash cache settings were rejected. The reason is shown to
     /// the operator verbatim.
     InvalidVenueCashCache(String),
-    /// The venue cash cache was requested for an account that already holds
-    /// shared (chain-funded) authority. Two funding authorities for one
-    /// account are refused; the enrolled account is never migrated.
-    VenueCashCacheConflictsWithSharedFunding,
     /// The cache still holds money, so it may not be closed yet.
     VenueCashCacheCloseBlocked(String),
 }
@@ -1287,12 +1262,6 @@ impl fmt::Display for ConfigError {
                 "venue_cash_cache cannot be turned off while it still holds {held} USDC \
                  (pending spends or in-flight BUY reservations). Drain open work and wait \
                  until a venue snapshot has covered every confirmed spend, then retry"
-            ),
-            Self::VenueCashCacheConflictsWithSharedFunding => write!(
-                formatter,
-                "venue_cash_cache cannot be enabled for an account that is enrolled in shared \
-                 funding: an account has exactly one funding authority. Convert the account \
-                 explicitly, or leave the venue cash cache off"
             ),
         }
     }

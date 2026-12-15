@@ -98,26 +98,37 @@ pub fn allowed_leaders() -> BTreeSet<i64> {
     BTreeSet::from([1])
 }
 
-/// Enrolls an account in the shared-funding ledger with a ready gate, a live
-/// health lease and the current process session.
+/// Enables the venue-authoritative cash cache and adopts a fresh snapshot.
 ///
-/// With the account enrolled, the shared ledger -- not the venue balance --
-/// is the authority for collateral, which is what makes several independent
+/// With the cache enabled, the venue snapshot minus pending spends is the
+/// authority for collateral, which is what makes several independent
 /// operations fundable at the same time. `baseline` is the synthetic
 /// spendable amount the account starts with.
-pub async fn enroll_shared_funding(pool: &SqlitePool, account_id: i64, baseline: &str) {
+pub async fn enable_venue_cash_cache(pool: &SqlitePool, account_id: i64, baseline: &str) {
+    use polycopy_engine::copytrading::venue_cash_cache;
+    let amount: rust_decimal::Decimal = baseline.parse().expect("baseline decimal");
     sqlx::query(
-        "INSERT INTO shared_funding_accounts \
-         (account_id, epoch, gate, reason, binding_json, baseline, health_until_ms, process_session) \
-         VALUES (?, 1, 'ready', 'synthetic test baseline', '{}', ?, ?, ?)",
+        "UPDATE accounts SET venue_cash_cache_enabled=1, \
+         venue_cash_cache_refresh_interval_ms=2000, \
+         venue_cash_cache_max_age_ms=3600000 WHERE id=?",
     )
     .bind(account_id)
-    .bind(baseline)
-    .bind(chrono::Utc::now().timestamp_millis() + 3_600_000)
-    .bind(polycopy_engine::copytrading::shared_funding::process_session())
     .execute(pool)
     .await
-    .expect("shared funding enrollment");
+    .expect("enable venue cash cache");
+    let request = venue_cash_cache::issue_snapshot_request(pool, account_id)
+        .await
+        .expect("issue snapshot request");
+    venue_cash_cache::adopt_snapshot(
+        pool,
+        account_id,
+        &request,
+        amount,
+        amount,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    .expect("adopt snapshot");
 }
 
 /// Inserts one canonical leader event and plans it into a copy intent.

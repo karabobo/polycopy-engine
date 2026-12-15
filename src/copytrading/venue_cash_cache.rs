@@ -1,19 +1,10 @@
 //! FUND-10: venue-authoritative cash snapshots for BUY admission.
 //!
-//! This module owns the *second* funding authority that the engine may use
-//! for an account, and it is deliberately a different kind of authority from
-//! the shared (chain-funded) ledger:
-//!
-//! * The shared ledger proves a cash baseline from chain evidence and debits
-//!   it with confirmed receipts. It needs RPC endpoints.
-//! * This module trusts the venue's own collateral balance/allowance. A BUY
-//!   sizes itself against an *account-wide durable snapshot* that a bounded
-//!   background worker keeps fresh, minus the spends that snapshot has not
-//!   yet been shown to contain.
-//!
-//! The two authorities are mutually exclusive for one account (see
-//! [`crate::copytrading::setup`], which refuses to enable this mode for an
-//! enrolled account). No account is migrated between them automatically.
+//! This module is the engine's venue-authoritative funding path. A BUY sizes
+//! itself against an *account-wide durable snapshot* that a bounded
+//! background worker keeps fresh, minus the spends that snapshot has not yet
+//! been shown to contain. Accounts without the mode enabled keep the strict
+//! synchronous venue read; there is no local chain-derived ledger.
 //!
 //! ## The trust boundary
 //!
@@ -77,6 +68,11 @@ pub const MAX_REFRESH_INTERVAL_MS: i64 = 3_600_000;
 
 /// Longest accepted maximum snapshot age (one day).
 pub const MAX_MAX_AGE_MS: i64 = 86_400_000;
+
+/// Refusal message when the cache cannot admit the submit right now. Callers
+/// classify it as a recoverable admission close, never a database fault.
+pub const ADMISSION_CLOSED: &str =
+    "venue cash cache admission closed: snapshot cold, stale or insufficient";
 
 /// The two freshness settings of the venue cash cache.
 ///
@@ -515,7 +511,7 @@ pub async fn ensure_submit_with_conn(
     match admission_with_conn(conn, account, None, chrono::Utc::now().timestamp_millis()).await? {
         None => Ok(()),
         Some(CacheAdmission::Ready(view)) if view.snapshot_min >= view.held => Ok(()),
-        _ => Err(super::shared_funding::ADMISSION_CLOSED.to_owned()),
+        _ => Err(ADMISSION_CLOSED.to_owned()),
     }
 }
 

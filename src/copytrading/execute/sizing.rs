@@ -607,39 +607,16 @@ fn buy_limit_price(
 }
 
 /// The collateral this BUY may size against, and the strict venue read it
-/// came from when neither shared funding nor the venue cash cache answered.
+/// came from when the venue cash cache could not answer.
 async fn available_collateral<B: StrictAccountBalanceReader>(
     pool: &SqlitePool,
     balance_reader: &B,
     claimed: &ClaimedIntent,
     collateral_read_sequence: i64,
 ) -> Step<(Decimal, Option<(Decimal, Decimal, i64)>)> {
-    let local_funds = match crate::copytrading::shared_funding::available_with_conn(
-        &mut *pool
-            .acquire()
-            .await
-            .map_err(|e| ExecuteError::Database(e.to_string()))?,
-        claimed.account_id,
-        Some(claimed.intent_id),
-        chrono::Utc::now().timestamp_millis(),
-    )
-    .await
-    {
-        Ok(view) => view,
-        // A closed gate is a refusal to act now, not a database fault:
-        // the caller must skip this signal without latching the fuse.
-        Err(message) if message == crate::copytrading::shared_funding::ADMISSION_CLOSED => {
-            return Ok(Err(SizingOutcome::AdmissionClosed));
-        }
-        Err(message) => return Err(ExecuteError::Database(message)),
-    };
-    if let Some(view) = local_funds {
-        return Ok(Ok((view.available, None)));
-    }
-    // FUND-10: the opt-in venue cash cache replaces the synchronous
-    // collateral read. A cold, stale or errored cache is a
-    // recoverable not-admitted outcome: the executor never falls
-    // back to a venue request on this path.
+    // FUND-10: the venue cash cache replaces the synchronous collateral read.
+    // A cold, stale or errored cache is a recoverable not-admitted outcome:
+    // the executor never falls back to a venue request on this path.
     let mut cash_conn = pool
         .acquire()
         .await
@@ -935,7 +912,6 @@ async fn persist_decision(
     .await?
     {
         AdmissionReverification::Admitted => None,
-        AdmissionReverification::AdmissionClosed => Some(SizingOutcome::AdmissionClosed),
         AdmissionReverification::CashCacheNotReady(reason) => {
             Some(SizingOutcome::CashCacheNotReady(reason))
         }
@@ -967,29 +943,6 @@ async fn persist_decision(
     .execute(&mut *tx)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    if updated.rows_affected() == 1 {
-        if let Err(message) = crate::copytrading::shared_funding::reserve_decision_with_conn(
-            &mut tx,
-            claimed.intent_id,
-            if claimed.side == Side::Buy {
-                planned_notional + planned_fee
-            } else {
-                Decimal::ZERO
-            },
-            chrono::Utc::now().timestamp_millis(),
-        )
-        .await
-        {
-            tx.rollback()
-                .await
-                .map_err(|error| ExecuteError::Database(error.to_string()))?;
-            drop(admission_span);
-            if message == crate::copytrading::shared_funding::ADMISSION_CLOSED {
-                return Ok(Err(SizingOutcome::AdmissionClosed));
-            }
-            return Err(ExecuteError::Database(message));
-        }
-    }
     tx.commit()
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
@@ -1135,78 +1088,55 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
             "GTD maker cost exceeds original FAK reservation",
         ));
     }
-    let local_funds = match crate::copytrading::shared_funding::available_with_conn(
-        &mut *pool
-            .acquire()
-            .await
-            .map_err(|e| ExecuteError::Database(e.to_string()))?,
+    // FUND-10: the no-FAK maker fallback uses the same venue cash cache as
+    // the first sizing pass, so it also makes no collateral request. A cold
+    // or stale cache refuses the fallback instead of falling back to a
+    // synchronous venue read.
+    let mut cash_conn = pool
+        .acquire()
+        .await
+        .map_err(|e| ExecuteError::Database(e.to_string()))?;
+    let cash_admission = crate::copytrading::venue_cash_cache::admission_with_conn(
+        &mut cash_conn,
         claimed.account_id,
         Some(claimed.intent_id),
         chrono::Utc::now().timestamp_millis(),
     )
     .await
-    {
-        Ok(view) => view,
-        Err(message) if message == crate::copytrading::shared_funding::ADMISSION_CLOSED => {
-            return Ok(SizingOutcome::AdmissionClosed);
+    .map_err(ExecuteError::Database)?;
+    drop(cash_conn);
+    let available = match cash_admission {
+        Some(crate::copytrading::venue_cash_cache::CacheAdmission::Ready(view)) => view.available,
+        Some(crate::copytrading::venue_cash_cache::CacheAdmission::NotReady(reason)) => {
+            return Ok(SizingOutcome::CashCacheNotReady(reason.as_str()));
         }
-        Err(message) => return Err(ExecuteError::Database(message)),
-    };
-    let available = if let Some(view) = local_funds {
-        view.available
-    } else {
-        // FUND-10: the no-FAK maker fallback uses the same venue cash cache as
-        // the first sizing pass, so it also makes no collateral request. A cold
-        // or stale cache refuses the fallback instead of falling back to a
-        // synchronous venue read.
-        let mut cash_conn = pool
-            .acquire()
-            .await
-            .map_err(|e| ExecuteError::Database(e.to_string()))?;
-        let cash_admission = crate::copytrading::venue_cash_cache::admission_with_conn(
-            &mut cash_conn,
-            claimed.account_id,
-            Some(claimed.intent_id),
-            chrono::Utc::now().timestamp_millis(),
-        )
-        .await
-        .map_err(ExecuteError::Database)?;
-        drop(cash_conn);
-        match cash_admission {
-            Some(crate::copytrading::venue_cash_cache::CacheAdmission::Ready(view)) => {
-                view.available
-            }
-            Some(crate::copytrading::venue_cash_cache::CacheAdmission::NotReady(reason)) => {
-                return Ok(SizingOutcome::CashCacheNotReady(reason.as_str()));
-            }
-            None => {
-                let balance_span =
-                    crate::copytrading::timing::span(crate::copytrading::timing::Stage::Balance);
-                let collateral = match balance_reader.collateral_balance_strict().await {
-                    Ok(value) => value,
-                    Err(_) => {
-                        return Ok(SizingOutcome::NeedsReconcile(
-                            "strict collateral balance query failed",
-                        ))
-                    }
-                };
-                let allowance = match balance_reader.collateral_allowance_strict().await {
-                    Ok(value) => value,
-                    Err(_) => {
-                        return Ok(SizingOutcome::NeedsReconcile(
-                            "strict collateral allowance query failed",
-                        ))
-                    }
-                };
-                drop(balance_span);
-                let other_reserved = sum_other_active_buy_reservation_notional(
-                    pool,
-                    claimed.account_id,
-                    claimed.intent_id,
-                )
-                .await?;
-                (collateral.min(allowance) - other_reserved).max(Decimal::ZERO)
-            }
+        None => {
+            let balance_span =
+                crate::copytrading::timing::span(crate::copytrading::timing::Stage::Balance);
+            let collateral = match balance_reader.collateral_balance_strict().await {
+                Ok(value) => value,
+                Err(_) => {
+                    return Ok(SizingOutcome::NeedsReconcile(
+                        "strict collateral balance query failed",
+                    ))
+                }
+            };
+            let allowance = match balance_reader.collateral_allowance_strict().await {
+                Ok(value) => value,
+                Err(_) => {
+                    return Ok(SizingOutcome::NeedsReconcile(
+                        "strict collateral allowance query failed",
+                    ))
+                }
+            };
+            drop(balance_span);
+            let other_reserved = sum_other_active_buy_reservation_notional(
+                pool,
+                claimed.account_id,
+                claimed.intent_id,
+            )
+            .await?;
+            (collateral.min(allowance) - other_reserved).max(Decimal::ZERO)
         }
     };
     if budget > available {
@@ -1247,22 +1177,6 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
             ));
         }
         _ => {}
-    }
-    if let Err(message) = crate::copytrading::shared_funding::reserve_decision_with_conn(
-        &mut tx,
-        claimed.intent_id,
-        budget,
-        chrono::Utc::now().timestamp_millis(),
-    )
-    .await
-    {
-        tx.rollback()
-            .await
-            .map_err(|e| ExecuteError::Database(e.to_string()))?;
-        if message == crate::copytrading::shared_funding::ADMISSION_CLOSED {
-            return Ok(SizingOutcome::AdmissionClosed);
-        }
-        return Err(ExecuteError::Database(message));
     }
     let updated = sqlx::query(
         "UPDATE copy_intents SET planned_qty = ?, planned_price = ?, reserved_qty = ?, \

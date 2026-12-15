@@ -6,7 +6,6 @@ pub(crate) mod continuation;
 pub(crate) mod delayed_fak;
 pub use delayed_fak::{resolve_isolated_fak, IsolatedFakResolution};
 mod gtd_eligibility;
-pub(crate) mod post_only_repricing;
 
 mod execute_flow;
 mod fallback;
@@ -214,7 +213,7 @@ impl SubmitAttemptMarker for StandardSubmitAttemptMarker {
                 .await
                 .map_err(|error| match error {
                     ReconcileError::Database(ref message)
-                        if message == super::shared_funding::ADMISSION_CLOSED =>
+                        if message == super::venue_cash_cache::ADMISSION_CLOSED =>
                     {
                         OrchestrateError::Persistent(
                             crate::copytrading::persistent::PersistentError::AdmissionClosed,
