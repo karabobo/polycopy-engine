@@ -127,13 +127,14 @@ pub(super) fn round_price(price: Decimal, tick_size: Decimal, side: Side) -> Dec
 /// the leader's event price (`apply_tolerance`) is not enough: a stale,
 /// manipulated, or near-zero/one event price would otherwise let a BUY
 /// request `>= 1.00` (no real fill exists there) or a SELL request `<= 0.00`
-/// (same on the other end). The band is the only absolute guard. Returns
-/// `Ok(clamped_price)` when the clamp leaves the price inside the open
-/// interval `(0, 1)`, and `Err(reason)` when clamping produces a price at
-/// or outside `(0, 1)` -- that combination means the policy band itself is
-/// unsafe or the tick alignment collapsed a positive number to exactly 0,
-/// and the caller must reject rather than submit a phantom-orderable
-/// price.
+/// (same on the other end). The band is the only absolute guard and the
+/// single price rail before a decision is persisted and signed.
+///
+/// Returns `Ok(clamped_price)` when the band is a strict subset of the open
+/// interval `(0, 1)`: the clamp then yields `min_price <= price <= max_price`,
+/// so the result is guaranteed to be in `(0, 1)` as well. Returns `Err` when
+/// the policy band itself is unsafe; the caller must reject rather than submit
+/// a phantom-orderable price.
 pub(super) fn clamp_to_policy_band(
     price: Decimal,
     min_price: Decimal,
@@ -142,31 +143,5 @@ pub(super) fn clamp_to_policy_band(
     if min_price <= Decimal::ZERO || max_price <= min_price || max_price >= Decimal::ONE {
         return Err("policy price band is not a strict subset of the open interval (0, 1)");
     }
-    let clamped = price.max(min_price).min(max_price);
-    // After the clamp the policy is still in charge: the maximum upper bound
-    // is the **tick strictly below max_price**, so even if max_price itself
-    // is mis-configured to land exactly on 0.99, a BUY ceil round cannot
-    // climb to 1.00. The strict `<= max - tick` check enforces this even
-    // when the operator-supplied band or input price is one cent from
-    // 1.00. The double `< 1.00` check is a defense in depth against any
-    // future refactor that bypasses tick alignment.
-    if clamped <= Decimal::ZERO {
-        return Err("clamped price is not in the open interval (0, 1)");
-    }
-    Ok(clamped)
-}
-
-/// Defensive upper bound for any limit price passed to the venue: the
-/// Polymarket CLOB rejects `1.00` outright (the only valid prices are
-/// strictly below 1). Returns `Err` when the price is already at or above
-/// this safety rail so the executor can refuse locally instead of crossing
-/// the network boundary with a value the venue is known to reject.
-pub(super) fn defensively_cap_below_one(price: Decimal) -> Result<Decimal, &'static str> {
-    if price >= Decimal::ONE {
-        Err("computed limit price reached the CLOB safety rail at 1.00")
-    } else if price <= Decimal::ZERO {
-        Err("computed limit price collapsed to zero or below")
-    } else {
-        Ok(price)
-    }
+    Ok(price.max(min_price).min(max_price))
 }
