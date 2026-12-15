@@ -160,6 +160,12 @@
   最大快照年龄默认由 10 s 降到 2 s；仅在仍有未确认在途支出时按间隔继续轮询确认，
   空闲账户不再产生场地请求；确认成功后立即补一份快照以退役已覆盖支出。`cash_may_be_released`
   的等待分支与 `mark_submitting` 的准入关闭分支也触发刷新。
+- **2026-12-15 异步执行流水线兼容核对**：CLOB 异步流水线下 `post_order` 响应不再带
+  `transactionsHashes`、撮合单返回 `tradeIDs`。引擎提交已使用 SDK 的
+  `post_order_ack_with_timing`（不轮询成交、不等待 30 s 回填），`feedback_from_post_response`
+  只依赖状态与金额，不读取交易哈希；回执入账与 `venue_cash_pending_spends` 退役依赖
+  认证成交历史（精确订单 ID + `CONFIRMED` 状态），与交易哈希无关。补充回归测试
+  `matched_async_response_with_trade_ids_and_no_hashes_is_complete_feedback`。
 
 ### A6 表、迁移与对账类型线性增长（P2，风险低）
 
@@ -241,12 +247,12 @@
   `admission_status` 汇总接入 `status` 与面板）、A8（校验矩阵与删除不可达重复校验/合并
   重复查询）已改代码与配置（2026-12-15）。改动后已在本地 Rust 1.100.1（macOS arm64）验证：
   `cargo fmt --all -- --check`、`cargo clippy --all-targets --all-features --locked -- -D warnings`、
-  `cargo test --all-features --locked`（27 个测试目标、1014 项通过、0 失败、1 项忽略）、
+  `cargo test --all-features --locked`（27 个测试目标、1015 项通过、0 失败、1 项忽略）、
   无默认特性与 6 个独立 feature 的
   `cargo check --no-default-features --all-targets --locked` 全部通过；
   `python3 tools/check_docs.py` 60 个文件 0 error / 0 unlinked，
   `python3 -m unittest tools/test_check_docs.py` 11 项通过。clippy 发现的 3 处
   删除测试后的死代码（`FillProof::fixture`、`HIST_ORDER_HASH`、`HIST_FUNDER`）已清理。
 - 统计口径：基线审计时非测试 `src/**/*.rs` 约 5.5 万行、全量测试 1153 项、`fuse` 相关测试引用 53 处；
-  2026-12-15 资金权威收敛与缓存收紧后全量测试 1014 项。
+  2026-12-15 资金权威收敛与缓存收紧后全量测试 1015 项。
   上述行号均对应基线提交 `965b197`，A4/A6/A7/A1/A2/A3/A5/A8 改动后部分行号已偏移。
