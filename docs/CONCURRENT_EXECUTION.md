@@ -49,9 +49,13 @@ interchangeable and none replaces another.
    the same rows. The resource is the confirmed-lot group, so every writer of
    that group takes it, whatever its own policy says.
 
-   The cost is throughput, not correctness: two intents for one Leader in one
-   market serialize even on different shards. Distinct-market work is what
-   `lane_count` actually buys.
+   PERF-11 makes it a read/write guard: only a `balance_within_market` BUY
+   reads both tokens' lots, so only it takes the guard exclusively. Every
+   other writer (BUY, SELL, poll apply, feedback accounting) takes it shared;
+   writers of different tokens touch disjoint lots and writers of one token
+   are already serialized by the token guard. The balancing decision is
+   re-derived inside the admission transaction. See
+   `@docs/NEX_PARALLELISM.md` — “放宽的限制”.
 
 Lock order is fixed and total: **ownership, then token, then market.**
 Nothing acquires them out of order, so no lane can hold one guard while
@@ -254,7 +258,7 @@ drops them. Preserve applied migration checksums.
 
 ## 用户回报后台补查（EXEC-09 C）
 
-常驻引擎的认证用户 WS 将回报写入收件箱，独立补查任务复用 runner 的意图所有权及 token/market 锁。先查网络，再加锁应用现有结算事务；收件箱投影不等待网络查询。此任务集合与原 GTD 查询集合分别受 `max_gtd_queries` 限制，合计容量是两组之和；热执行通道、同 token 提交串行规则和资金模式保持原配置。
+常驻引擎的认证用户 WS 将回报写入收件箱，独立补查任务复用 runner 的意图所有权及 token/market 锁。先查网络、归还查询许可，再加锁应用现有结算事务；收件箱投影不等待网络查询。补查与 GTD／延迟 FAK 轮询各有独立的查询许可（各 4 个，PERF-11），互不挤占；热执行容量、同 token 提交串行规则和资金模式不受影响。worker 的已确认记账不等待 token／市场锁：锁被占时跳过该意图，下一轮（≤250 ms）补记，记账提交后唤醒派发器。
 
 C 不解除后继任务依赖；D 将市场名额冲突区分为未决等待与确认成交拒绝，规则见 `@docs/EXECUTION_FEEDBACK.md` — “D：零成交续接与市场名额等待”。重连、迟到消息和终态比较细节见 `@docs/EXECUTION_FEEDBACK.md` — “连接与补查”；后续统一容量和派发工作见 `@specs/REFACTOR_LATEST.md` — “实施路径”。
 
@@ -269,8 +273,8 @@ observation for a superseded attempt is not discarded silently -- it stays
 with the existing attempt-scoped reconciliation path.
 
 Lookups run on a bounded pool separate from the hot lanes, holding a permit
-only across the venue call; the apply half takes the token and the same-market
-guard and is short. A resting order waiting for the venue therefore does not
+only across the venue call (released before the guards are awaited, PERF-11);
+the apply half takes the token and the same-market guard and is short. A resting order waiting for the venue therefore does not
 occupy an execution slot.
 
 The tick throttle is applied **before** a lookup is dispatched, never after.
@@ -386,7 +390,10 @@ guards the ledger invariant rather than a driver bug.
 
 ## Enabling concurrency
 
-`execution_schedule.lane_count` is the switch. Startup already refuses to run
+Since PERF-11 an account with an enabled venue cash cache runs the enhanced
+scheduler by default (capacity 8 when `max_inflight_orders` is unset), so
+`lane_count` only names shard identities and is not a concurrency switch.
+Without the cash cache, `execution_schedule.lane_count` is still the switch. Startup already refuses to run
 when the schedule changed while non-terminal work exists, so the change has
 to be made while the account is drained, and the engine restarted. Lane count
 cannot change mid-flight because that would strand shard assignments. The
@@ -396,8 +403,9 @@ existing intents; it is also read only at startup.
 ## PERF-03 opt-in bounded independent work
 
 `account.max_inflight_orders` in Trading Config is an optional positive integer
-(up to u32::MAX), persisted by additive migration 0035. Missing/null clears the
-option and restores legacy scheduling at the next start. Apply/export/panel
+(up to u32::MAX), persisted by additive migration 0035. Missing/null selects the
+PERF-11 default capacity (8) at the next start when the venue cash cache is
+enabled, and legacy scheduling otherwise. Apply/export/panel
 preview include it; the engine reads it only at startup. It is separate from
 persisted lane count and never changes existing shard identities. Enhanced
 scheduling requires an enabled venue cash cache.
@@ -408,8 +416,9 @@ Enhanced dispatch counts active hot operations, not busy shard IDs. It selects
 the oldest eligible ID per token, orders independent heads by deadline and skips
 contended token/market guards without spawning lock waiters. Guards transfer to
 the worker and remain through accounting. The same guards protect polling.
-Periodic lookups and user-feedback repair share one bound (`max_gtd_queries`,
-currently 2 in the binary); they are not charged against hot-operation capacity. A hot
+Periodic lookups and user-feedback repair each have their own bound
+(`max_gtd_queries` and `max_repair_queries`, 4 each in the binary since PERF-11);
+they are not charged against hot-operation capacity. A hot
 operation can internally overlap metadata/book requests, so the configured
 number is an operation bound, not a global HTTP semaphore. FAK fallback and
 post-only replacement remain sequential within an intent.
