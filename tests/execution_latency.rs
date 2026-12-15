@@ -1,6 +1,6 @@
 //! Offline wall-clock benchmark: real runner + WAL/FULL SQLite, synthetic venue.
 //! Run the ignored matrix with --nocapture --test-threads=1; no external sockets.
-#![cfg(feature = "copy_run")]
+#![cfg(feature = "persistent")]
 mod common;
 use common::{dec, FakeVenue, VenueScript};
 use polycopy_engine::{

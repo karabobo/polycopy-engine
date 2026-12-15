@@ -111,21 +111,6 @@ pub struct FillProof {
     detail: String,
 }
 impl FillProof {
-    #[cfg(test)]
-    pub(crate) fn fixture(
-        order_hash: &str,
-        maker: &str,
-        token: &str,
-        fills: Vec<ChainFill>,
-    ) -> Self {
-        Self {
-            order_hash: order_hash.to_owned(),
-            maker: maker.to_owned(),
-            token: token.to_owned(),
-            detail: format!("test-only two-node scan; fills={}", fills.len()),
-            fills,
-        }
-    }
     pub fn order_hash(&self) -> &str {
         &self.order_hash
     }
@@ -284,24 +269,6 @@ impl Rpc {
     /// `start` must be the first block that could contain a post-submission fill;
     /// `end` must contain all events through expiry plus settlement margin.
     pub async fn prove_zero(&self, request: ScanRequest<'_>) -> Result<ZeroProof, String> {
-        self.prove_zero_window(request, false).await
-    }
-
-    /// Funding history only: bounded segments form one complete absence proof.
-    /// Nonempty controls are required over the whole lifetime on each exchange;
-    /// no individual empty segment is a zero-fill proof.
-    pub(super) async fn prove_zero_segmented(
-        &self,
-        request: ScanRequest<'_>,
-    ) -> Result<ZeroProof, String> {
-        self.prove_zero_window(request, true).await
-    }
-
-    async fn prove_zero_window(
-        &self,
-        request: ScanRequest<'_>,
-        segmented: bool,
-    ) -> Result<ZeroProof, String> {
         let ScanRequest {
             order_hash,
             maker,
@@ -313,7 +280,7 @@ impl Rpc {
         } = request;
         if start == 0
             || end < start
-            || (!segmented && end - start >= MAX_BLOCKS)
+            || end - start >= MAX_BLOCKS
             || Utc::now() < settled
             || submitted.timestamp() < 0
             || settled.timestamp() < submitted.timestamp()

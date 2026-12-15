@@ -371,13 +371,6 @@ async fn entry_unused(
          ) \
          SELECT p.amount_usdc, p.state='reserved' FROM persistent_budget_reservations p \
            JOIN attempts a ON a.id=p.order_attempt_id \
-         UNION ALL SELECT h.amount, h.phase NOT IN ('released','retired') \
-           FROM shared_funding_holds h JOIN candidate c ON c.id=h.intent_id \
-         UNION ALL SELECT h.amount, h.retired=0 FROM post_only_cancel_holds h \
-           JOIN candidate c ON c.id=h.intent_id \
-         UNION ALL SELECT r.filled_qty, 1 FROM shared_funding_receipts r JOIN candidate c ON c.id=r.intent_id \
-         UNION ALL SELECT r.debit, 1 FROM shared_funding_receipts r JOIN candidate c ON c.id=r.intent_id \
-         UNION ALL SELECT r.pending_credit, 1 FROM shared_funding_receipts r JOIN candidate c ON c.id=r.intent_id \
          UNION ALL SELECT s.amount_usdc, 1 FROM unproven_collateral_spends s JOIN candidate c ON c.id=s.intent_id \
          UNION ALL SELECT s.retired_usdc, 1 FROM unproven_collateral_spends s JOIN candidate c ON c.id=s.intent_id \
          UNION ALL SELECT s.principal_usdc, 1 FROM venue_cash_pending_spends s JOIN candidate c ON c.id=s.intent_id \
@@ -400,61 +393,13 @@ async fn entry_unused(
         }
     }
     let blockers: i64 = sqlx::query_scalar(
-        "SELECT \
-           (SELECT COUNT(*) FROM post_only_repricing WHERE intent_id=? AND phase IN ('cancel_pending','ready')) + \
-           (SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id=? AND resolved_at IS NULL)",
+        "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id=? AND resolved_at IS NULL",
     )
-    .bind(intent_id)
     .bind(intent_id)
     .fetch_one(&mut *conn)
     .await
     .map_err(db_err)?;
-    if blockers != 0 {
-        return Ok(false);
-    }
-    cash_members_unused(conn, intent_id).await
-}
-
-#[derive(FromRow)]
-struct CashMember {
-    retained: String,
-    covered_qty: String,
-    covered_principal: String,
-    observed_qty: String,
-    observed_principal: String,
-    dirty: bool,
-}
-
-async fn cash_members_unused(conn: &mut SqliteConnection, intent_id: i64) -> Result<bool, String> {
-    // Cash cutover retires the legacy holds, but their obligations and receipt
-    // watermarks move to members and the designated owner; they do not vanish.
-    let members: Vec<CashMember> = sqlx::query_as(
-        "WITH attempts AS (SELECT id FROM order_attempts WHERE intent_id=?), related AS (
-           SELECT * FROM funding_cash_members WHERE attempt_id IN (SELECT id FROM attempts)
-             OR owner_attempt_id IN (SELECT id FROM attempts))
-         SELECT m.retained,m.covered_qty,m.covered_principal,m.observed_qty,m.observed_principal,
-           (m.dirty OR NOT EXISTS(SELECT 1 FROM funding_cash_members owner
-             WHERE owner.attempt_id=m.owner_attempt_id AND owner.owner_attempt_id=owner.attempt_id
-               AND owner.account_id=m.account_id)) AS dirty
-         FROM funding_cash_members m WHERE m.attempt_id IN (SELECT attempt_id FROM related)
-           OR m.attempt_id IN (SELECT owner_attempt_id FROM related)",
-    )
-    .bind(intent_id)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(db_err)?;
-    Ok(members.iter().all(|m| {
-        !m.dirty
-            && [
-                &m.retained,
-                &m.covered_qty,
-                &m.covered_principal,
-                &m.observed_qty,
-                &m.observed_principal,
-            ]
-            .into_iter()
-            .all(|s| exact_zero(s))
-    }))
+    Ok(blockers == 0)
 }
 
 fn exact_zero(value: &str) -> bool {
@@ -499,73 +444,6 @@ mod tests {
     async fn add_attempt(pool: &SqlitePool, id: i64, intent: i64, status: &str) {
         sqlx::query("INSERT INTO order_attempts(id,intent_id,attempt_number,envelope_json,status,requested_qty) VALUES(?,?,?,'{}',?,'5')")
             .bind(id).bind(intent).bind(id).bind(status).execute(pool).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn market_slot_cutover_obligations_survive_legacy_hold_retirement() {
-        let pool = fixture().await;
-        add_attempt(&pool, 1, 1, "finalized").await;
-        sqlx::query("UPDATE order_attempts SET filled_qty='0' WHERE id=1")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO shared_funding_accounts(account_id,gate,reason,binding_json,cash_cutover) VALUES(1,'maintenance','test','{}',1)").execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO shared_funding_holds(intent_id,account_id,epoch,amount,phase) VALUES(1,1,1,'0','retired')").execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO funding_cash_members(attempt_id,owner_attempt_id,account_id,epoch,included,retained,covered_qty,covered_principal,observed_qty,observed_principal) VALUES(1,1,1,1,1,'0','0','0','0','0')").execute(&pool).await.unwrap();
-        for column in [
-            "retained",
-            "covered_qty",
-            "covered_principal",
-            "observed_qty",
-            "observed_principal",
-            "dirty",
-        ] {
-            let mut tx = pool.begin().await.unwrap();
-            sqlx::query(&format!(
-                "UPDATE funding_cash_members SET {column}='1' WHERE attempt_id=1"
-            ))
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-            assert!(!release_if_unused(&mut tx, 1).await.unwrap(), "{column}");
-            tx.rollback().await.unwrap();
-        }
-        let mut tx = pool.begin().await.unwrap();
-        assert!(release_if_unused(&mut tx, 1).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn market_slot_cutover_owner_obligation_and_missing_owner_are_retained() {
-        let pool = fixture().await;
-        add_attempt(&pool, 1, 1, "rejected").await;
-        add_entry(
-            &pool,
-            2,
-            "BUY",
-            "rejected",
-            r#"{"allow_repeated_market_direction":true}"#,
-        )
-        .await;
-        add_attempt(&pool, 2, 2, "rejected").await;
-        sqlx::query("INSERT INTO shared_funding_accounts(account_id,gate,reason,binding_json,cash_cutover) VALUES(1,'maintenance','test','{}',1)").execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO funding_cash_members(attempt_id,owner_attempt_id,account_id,epoch,included,retained,covered_qty,covered_principal,observed_qty,observed_principal) VALUES(1,2,1,1,0,'0','0','0','0','0')").execute(&pool).await.unwrap();
-        let mut tx = pool.begin().await.unwrap();
-        assert!(
-            !release_if_unused(&mut tx, 1).await.unwrap(),
-            "missing owner"
-        );
-        tx.rollback().await.unwrap();
-        sqlx::query("INSERT INTO funding_cash_members(attempt_id,owner_attempt_id,account_id,epoch,included,retained,covered_qty,covered_principal,observed_qty,observed_principal) VALUES(2,2,1,1,0,'2','0','0','0','0')").execute(&pool).await.unwrap();
-        let mut tx = pool.begin().await.unwrap();
-        assert!(
-            !release_if_unused(&mut tx, 1).await.unwrap(),
-            "owner retained cash"
-        );
-        sqlx::query("UPDATE funding_cash_members SET retained='0' WHERE attempt_id=2")
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        assert!(release_if_unused(&mut tx, 1).await.unwrap());
     }
 
     #[tokio::test]
@@ -697,20 +575,14 @@ mod tests {
     async fn market_slot_attributable_cash_and_open_cases_retain_slot() {
         let pool = fixture().await;
         add_attempt(&pool, 1, 1, "rejected").await;
-        sqlx::query("INSERT INTO shared_funding_accounts(account_id,gate,reason,binding_json) VALUES(1,'maintenance','test','{}')")
-            .execute(&pool).await.unwrap();
         for statement in [
             "INSERT INTO reconciliation_cases(account_id,token_id,intent_id,case_type) VALUES(1,'123',1,'unknown_submission')",
             "INSERT INTO reconciliation_cases(account_id,token_id,case_type) VALUES(1,'123','balance_drift')",
             "INSERT INTO persistent_budget_reservations(order_attempt_id,account_id,amount_usdc,reserved_at) VALUES(1,1,'1','2026-01-01')",
             "INSERT INTO persistent_budget_reservations(order_attempt_id,account_id,amount_usdc,reserved_at,state) VALUES(1,1,'corrupt','2026-01-01','released_pre_boundary')",
-            "INSERT INTO shared_funding_holds(intent_id,account_id,epoch,amount,phase) VALUES(1,1,0,'1','submitting')",
-            "INSERT INTO shared_funding_receipts(attempt_id,intent_id,account_id,epoch,filled_qty,debit,pending_credit,retired) VALUES(1,1,1,0,'1','0','0',1)",
-            "INSERT INTO post_only_cancel_holds(attempt_id,intent_id,account_id,amount) VALUES(1,1,1,'1')",
             "INSERT INTO unproven_collateral_spends(account_id,intent_id,order_attempt_id,amount_usdc,retired_usdc,funds_epoch) VALUES(1,1,1,'1','1',0)",
             "INSERT INTO venue_cash_pending_spends(account_id,attempt_id,intent_id,order_identity,principal_usdc,covered_usdc) VALUES(1,1,1,'order-test','1','1')",
             "INSERT INTO venue_cash_receipt_watermarks(attempt_id,principal,fee) VALUES(1,'1','0')",
-            "INSERT INTO post_only_repricing(intent_id,original_qty,original_limit,original_budget,original_expiry,last_action_ms,phase) VALUES(1,'5','0.5','2.5','2026-01-01',0,'ready')",
         ] {
             let mut tx = pool.begin().await.unwrap();
             sqlx::query(statement).execute(&mut *tx).await.unwrap();
@@ -720,8 +592,6 @@ mod tests {
         for statement in [
             "INSERT INTO persistent_budget_reservations(order_attempt_id,account_id,amount_usdc,reserved_at) VALUES(1,1,'0','2026-01-01')",
             "INSERT INTO persistent_budget_reservations(order_attempt_id,account_id,amount_usdc,reserved_at,state) VALUES(1,1,'1','2026-01-01','released_operator_no_fill')",
-            "INSERT INTO shared_funding_holds(intent_id,account_id,epoch,amount,phase) VALUES(1,1,0,'1','released')",
-            "INSERT INTO post_only_cancel_holds(attempt_id,intent_id,account_id,amount,retired) VALUES(1,1,1,'1',1)",
         ] {
             let mut tx = pool.begin().await.unwrap();
             sqlx::query(statement).execute(&mut *tx).await.unwrap();

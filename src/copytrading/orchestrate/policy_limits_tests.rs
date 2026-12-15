@@ -29,7 +29,7 @@ async fn fixed_budget_and_two_cent_tolerance_survive_one_hour_fallback() {
         let (db, id) = fallback_pricing_fixture("0.29", "0.02", "0.99").await;
         sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.price_tolerance_bps',0,'$.max_order_shares',NULL,'$.max_order_notional','5','$.gtd_duration_seconds',3600,'$.selected_buy_tier',json(?)) WHERE id=?")
             .bind(r#"{"tier_index":0,"leader_notional_usdc":"10","sizing":{"mode":"fixed_usdc","amount_usdc":"5"}}"#).bind(id).execute(&db.pool).await.unwrap();
-        fallback_pricing_enroll(&db, "100").await;
+        enable_cash_cache(&db, "100").await;
         let venue = if fallback {
             FakeVenue::no_fak_then_fill(Decimal::ZERO)
         } else {
@@ -83,7 +83,7 @@ async fn explicit_fak_strategy_ignores_legacy_maker_flag_and_keeps_140s_budgeted
         let (db, id) = fallback_pricing_fixture("0.50", "0.005", "0.99").await;
         sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.execution_strategy','fak_first_v1','$.maker_only',json('true'),'$.price_tolerance_bps',0,'$.max_order_shares',NULL,'$.max_order_notional','5','$.gtd_duration_seconds',140,'$.selected_buy_tier',json(?)) WHERE id=?")
             .bind(r#"{"tier_index":0,"leader_notional_usdc":"10","sizing":{"mode":"fixed_usdc","amount_usdc":"5"}}"#).bind(id).execute(&db.pool).await.unwrap();
-        fallback_pricing_enroll(&db, "100").await;
+        enable_cash_cache(&db, "100").await;
         let venue = if fallback {
             FakeVenue::no_fak_then_fill(Decimal::ZERO)
         } else {
@@ -241,7 +241,7 @@ async fn pre_game_post_only_order_is_signed_to_expire_before_kickoff() {
     let (db, id) = fallback_pricing_fixture("0.29", "0.02", "0.99").await;
     sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.price_tolerance_bps',0,'$.max_order_shares',NULL,'$.max_order_notional','5','$.gtd_duration_seconds',1800,'$.selected_buy_tier',json(?)) WHERE id=?")
         .bind(r#"{"tier_index":0,"leader_notional_usdc":"10","sizing":{"mode":"fixed_usdc","amount_usdc":"5"}}"#).bind(id).execute(&db.pool).await.unwrap();
-    fallback_pricing_enroll(&db, "100").await;
+    enable_cash_cache(&db, "100").await;
     let venue = FakeVenue::no_fak_then_fill(Decimal::ZERO);
     *venue.best_ask_override.lock().unwrap() = Some(Ok(Decimal::new(33, 2)));
     let kickoff = Utc::now() + chrono::Duration::seconds(600);

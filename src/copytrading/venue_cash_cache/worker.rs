@@ -81,10 +81,14 @@ impl VenueCashWorker {
     }
 }
 
-/// Starts the bounded background worker for one account.
+/// Starts the bounded on-demand background worker for one account.
 ///
-/// At most one snapshot request is in flight at a time, the cadence is the
-/// configured refresh interval, and terminal events wake the worker early.
+/// The worker wakes on [`request_refresh`]: process startup, a stale or cold
+/// admission check, a submission reply and a confirmed receipt. Snapshot
+/// requests are coalesced to at most one per `refresh_interval_ms`. Each wake
+/// also runs one confirmation pass; while unconfirmed pending spends remain it
+/// keeps polling at that cadence so a spend is retired as soon as the venue
+/// confirms it. An idle account with nothing to confirm makes no venue calls.
 /// The worker holds no database writer lock across a network call.
 pub fn spawn_venue_cash_worker<B>(
     pool: SqlitePool,
@@ -97,12 +101,29 @@ where
 {
     let wake = Arc::clone(wake_signal());
     let handle = tokio::spawn(async move {
-        let interval = std::time::Duration::from_millis(settings.refresh_interval_ms.max(1) as u64);
+        let min_spacing =
+            std::time::Duration::from_millis(settings.refresh_interval_ms.max(1) as u64);
+        let mut last_refresh: Option<std::time::Instant> = None;
+        let mut first = true;
         loop {
-            tokio::select! {
-                _ = tokio::time::sleep(interval) => {}
-                _ = wake.notified() => {}
+            if !first {
+                if has_unconfirmed_pending(&pool, account_id).await {
+                    tokio::select! {
+                        _ = tokio::time::sleep(min_spacing) => {}
+                        _ = wake.notified() => {}
+                    }
+                } else {
+                    wake.notified().await;
+                }
             }
+            first = false;
+            if let Some(last) = last_refresh {
+                let elapsed = last.elapsed();
+                if elapsed < min_spacing {
+                    tokio::time::sleep(min_spacing - elapsed).await;
+                }
+            }
+            last_refresh = Some(std::time::Instant::now());
             if let Err(error) = refresh_once(&pool, account_id, reader.as_ref()).await {
                 eprintln!("venue cash cache refresh failed for account {account_id}: {error}");
             }
@@ -113,6 +134,15 @@ where
                     eprintln!(
                         "venue cash cache confirmed {confirmed} pending spend(s) for account {account_id}"
                     );
+                    // A confirmation only retires against a snapshot issued
+                    // strictly after it; take that snapshot now instead of
+                    // waiting for the next event.
+                    last_refresh = Some(std::time::Instant::now());
+                    if let Err(error) = refresh_once(&pool, account_id, reader.as_ref()).await {
+                        eprintln!(
+                            "venue cash cache refresh failed for account {account_id}: {error}"
+                        );
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -124,6 +154,22 @@ where
         }
     });
     VenueCashWorker { handle }
+}
+
+/// Whether this account still has a spend awaiting trade-history confirmation.
+///
+/// Only such a spend needs the worker to keep polling; a fully confirmed spend
+/// is retired by the next snapshot and an idle account stays quiet.
+async fn has_unconfirmed_pending(pool: &SqlitePool, account_id: i64) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM venue_cash_pending_spends \
+         WHERE account_id = ? AND fully_confirmed = 0 AND venue_order_id IS NOT NULL",
+    )
+    .bind(account_id)
+    .fetch_one(pool)
+    .await
+    .map(|count| count > 0)
+    .unwrap_or(false)
 }
 
 /// Takes one fresh venue snapshot and adopts it.

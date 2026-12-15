@@ -51,8 +51,8 @@ narrow, default-disabled order-writing adapter; see
 
 ## CLOB credentials
 
-Operator tools that authenticate to the CLOB (`persistent_control`,
-`funding_control`) use the signing key to derive an
+Operator tools that authenticate to the CLOB (`persistent_control`) use the
+signing key to derive an
 **existing** CLOB L2 credential; a failed derivation does not create one. They
 read these local process-environment variables, never a committed file:
 

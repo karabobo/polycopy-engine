@@ -48,8 +48,8 @@ sources without exposing secrets.
    `deploy/backup-db.sh` before any migration. Existing backups are not a fresh
    rollback point. No new backup was made in this preparation step.
 3. Build/verify the Linux release with bounded build resource usage. Verify the
-   embedded commit and required executables, including `funding_control` and
-   `ingest_latency_report`, before switching the installed release.
+   embedded commit and required executables, including `ingest_latency_report`,
+   before switching the installed release.
    `deploy/remote-release.sh` combines remote build and the `current` symlink
    switch: it is an installation action, not a read-only preparation command.
 4. Keep the trading service stopped. Do not follow the generic restart command

@@ -61,7 +61,7 @@ application, reservations and final state commit or roll back together. See
 | Activity identity and executable work | `ingest/` groups WS/REST evidence and queues planning in SQLite | Planner creates intents. Wakeups only trigger another read |
 | Dispatch ownership | Persisted lane schedule plus process-local `registry` intent, token and market guards | Runner, submit and feedback workers share ownership rules |
 | Signed attempt and network uncertainty | `prepare`, `reconcile` and `orchestrate/` persist the identity before submission | Venue lookup and authenticated feedback resolve that same attempt |
-| Confirmed positions and cash | `execute` receipt transaction updates lots and reservations. Config selects the funding authority | `shared_funding` tracks chain-backed obligations; `venue_cash_cache` tracks snapshot coverage (ADRs 0002–0003) |
+| Confirmed positions and cash | `execute` receipt transaction updates lots and reservations | `venue_cash_cache` is the single funding authority: snapshot coverage plus local pending spends (ADRs 0002–0003) |
 | Admission and recovery | Persistent account fuse, startup checks and unresolved ledger cases | Runner gates and explicit operator commands; process exits feed systemd |
 | Identity and permissions | Engine lock, account binding and service credentials at process startup | Venue receives signing capability; read-only reports open separate read-only connections |
 | Operator presentation | `ops/` maps engine state into labels and service actions, `control_tower` builds ledger views | Terminal panel and notification worker have distinct output contracts |
@@ -97,7 +97,6 @@ RUSTC_BOOTSTRAP=polycopy_engine cargo rustc --locked --all-features --lib -- -Zu
 | `book_observation.rs` | Maker and FAK retry callers share the first lowest ask, including ties and invalid size. The sampler owns its independent output database. |
 | `db.rs`, `persistent/cash_startup.rs` | Ledger connections share pool settings. Fuse controls preserve existing journal mode and schema. Process startup owns coordination of the fuse with the opt-in cash worker. |
 | `strategy.rs`, `plan::PolicySnapshot` | The versioned direct-maker predicate is shared by sizing and replacement. Panel labels read the same versions. An absent strategy retains the historical BUY-only rule. |
-| `venue/funding_evidence/` | Audit, cutover and adoptable proof share chain and hash-pinning checks. Each retains its own authority to release obligations or establish a baseline. |
 | `Cargo.toml`, CI | Required features own binary availability. CI builds each supported feature alone, runs offline execution report regressions and checks library component cycles. |
 | `tools/analyze_execution_pair.py` | Pair and benchmark reports share scope arithmetic on parsed records. The journal stage summary retains its numeric conversion and redaction contract. |
 

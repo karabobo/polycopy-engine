@@ -1,5 +1,26 @@
 use super::*;
 
+/// Runs one read-only strict venue query with the bounded retry budget.
+/// The closure is re-evaluated for every attempt so a retry starts a fresh
+/// request; nothing here writes or resubmits.
+macro_rules! strict_read {
+    ($query:expr) => {{
+        let mut attempts = 0usize;
+        loop {
+            match $query.await {
+                Ok(value) => break Ok(value),
+                Err(error) => match crate::copytrading::query_retry::retry_delay(attempts) {
+                    Some(delay) => {
+                        attempts += 1;
+                        tokio::time::sleep(delay).await;
+                    }
+                    None => break Err(error),
+                },
+            }
+        }
+    }};
+}
+
 pub(super) async fn query_first<E, H>(
     pool: &SqlitePool,
     execution: &E,
@@ -23,7 +44,7 @@ where
             if attempt.envelope.order_type == "FAK" && attempt.envelope.side == "SELL" {
                 // The adapter's GTD settlement marker does not describe a FAK.
                 // Use the exact signed envelope's confirmed trade receipt.
-                match execution.query_delayed_fak(&attempt.envelope).await {
+                match strict_read!(execution.query_delayed_fak(&attempt.envelope)) {
                     Ok(Some(receipt))
                         if receipt.filled_qty() >= matched_qty
                             && receipt.remaining_qty() == Decimal::ZERO =>
@@ -65,7 +86,7 @@ where
                     "FAK settlement unresolved",
                 ));
             }
-            let state = match execution.order_for_receipt(&order_id).await {
+            let state = match strict_read!(execution.order_for_receipt(&order_id)) {
                 Ok(state) => state,
                 Err(detail) => {
                     let detail_string = detail.to_string();
@@ -136,7 +157,7 @@ pub(super) async fn reconcile_or_finalize<E>(
 where
     E: CopyExecution,
 {
-    let receipt = match execution.query_prepared_envelope(&attempt.envelope).await {
+    let receipt = match strict_read!(execution.query_prepared_envelope(&attempt.envelope)) {
         Ok(receipt) => receipt,
         Err(detail) => {
             // P3-4: this query occurs after the submission boundary. A
@@ -227,7 +248,9 @@ pub(super) fn is_terminal_filled_order_status(status: &str) -> bool {
 /// EVIDENCE-02: an order without venue terminal evidence isolates only its
 /// account/token. The case blocks new work on the token (see
 /// `list_runnable_intents`) and stays visible; the intent keeps its accepted
-/// attempt, reservation and own polling, and no account fuse is latched.
+/// attempt, reservation and own polling, and no account fuse is latched. The
+/// case is marked `auto_recoverable`, so it does not block startup/resume
+/// while that polling can still resolve it.
 pub(in crate::copytrading) async fn isolate_token(
     pool: &SqlitePool,
     intent: i64,
@@ -235,7 +258,7 @@ pub(in crate::copytrading) async fn isolate_token(
     detail: &str,
 ) -> Result<(), OrchestrateError> {
     debug_assert!(detail.ends_with(ISOLATION_SUFFIX));
-    crate::copytrading::reconcile::open_superseded_attempt_case(
+    crate::copytrading::reconcile::open_auto_recoverable_attempt_case(
         pool,
         intent,
         attempt,
@@ -248,8 +271,8 @@ pub(in crate::copytrading) async fn isolate_token(
 
 pub(super) const ISOLATION_SUFFIX: &str = "; token isolated";
 
-/// Exact GTD isolation case detail; exempt from startup/resume only on an
-/// accepted GTD (EXEC-17 rule, extended by EVIDENCE-02 GTD).
+/// GTD isolation case detail. Startup/resume exemption comes from the
+/// `auto_recoverable` flag set by `isolate_token`, not from this text.
 pub(crate) const GTD_ISOLATION_DETAIL: &str =
     "accepted GTD has no venue terminal evidence after expiry margin; token isolated";
 

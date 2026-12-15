@@ -90,7 +90,6 @@ where
             cancel_expired_intent(pool, claimed.intent_id).await?;
             return Ok(Some(ExecutionOutcome::Expired));
         }
-        SizingOutcome::AdmissionClosed => return Ok(None),
         SizingOutcome::CashCacheNotReady(_) => {
             // The venue cash cache is cold or stale. The intent stays
             // runnable; the background worker refreshes it. This is not a
@@ -260,13 +259,7 @@ pub enum SizingOutcome {
     Decision(SizedDecision),
     NeedsReconcile(&'static str),
     Expired,
-    /// Shared-funding admission closed (health lease, maintenance or
-    /// reconciliation) between the runner's pre-check and the admission
-    /// transaction. This is a refusal to act now, not a fault: nothing was
-    /// persisted and the intent stays runnable for a later round. Callers
-    /// must return `NotAdmitted`, never a reason to latch the fuse.
-    AdmissionClosed,
-    /// The opt-in venue cash cache could not admit this order right now
+    /// The venue cash cache could not admit this order right now
     /// (cold, stale, or owned by a previous process generation).
     ///
     /// This is recoverable and it is *not* a fault: the background worker

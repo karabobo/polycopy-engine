@@ -47,6 +47,22 @@ const WS_BLOCKER: &str =
 
 pub(crate) const WAIT: &str = "earlier order execution evidence requires a wait";
 
+/// Durable predecessor checks run inside the submission-marker transaction:
+/// an earlier same-token order must not require a wait, and a proved
+/// zero-fill continuation must still be zero before it can be re-used.
+pub(crate) async fn submission_predecessors(
+    conn: &mut SqliteConnection,
+    intent: i64,
+) -> Result<(), String> {
+    if waiting_at_submit(conn, intent).await? {
+        return Err(WAIT.into());
+    }
+    if !super::attempt_eligibility::zero_still_valid(conn, intent).await? {
+        return Err(super::attempt_eligibility::CONTINUATION_CONFLICT.into());
+    }
+    Ok(())
+}
+
 pub async fn blocked_for_account(pool: &SqlitePool, account: i64) -> Result<HashSet<i64>, String> {
     // Unary `+` keeps the account term off the account-prefixed index so the
     // outer scan uses copy_intents_status: only live intents, not history.

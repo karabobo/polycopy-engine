@@ -101,10 +101,10 @@ pub struct RunnerSettings {
     /// Opt-in hot-operation capacity. `None` keeps the legacy lane
     /// scheduling: one hot operation per persisted shard at a time.
     ///
-    /// A value only takes effect for an account that has shared-funding
-    /// authority; an account without it keeps the legacy behaviour whatever
-    /// this says, because the shared ledger is what makes several
-    /// independent operations safe to fund at once.
+    /// A value only takes effect for an account with an enabled venue cash
+    /// cache; an account without it keeps the legacy behaviour whatever this
+    /// says, because the cash cache is what makes several independent
+    /// operations safe to fund at once.
     pub max_inflight_orders: Option<u32>,
     /// Hard upper bound on how long the runner will keep dispatching and
     /// waiting after a fuse has been latched. The deadline starts the first
@@ -790,12 +790,6 @@ where
         if state.stop.is_some()
             || !self.wakeup.execution_available()
             || !self.deps.gate.admission_is_open()
-            || !super::shared_funding::admission_open(
-                &self.deps.pool,
-                self.deps.settings.account_id,
-            )
-            .await
-            .map_err(RunnerError::Other)?
         {
             return Ok(false);
         }
@@ -871,16 +865,9 @@ where
             return Ok(false);
         }
 
-        let recovery_only =
-            !super::shared_funding::admission_open(&self.deps.pool, self.deps.settings.account_id)
-                .await
-                .map_err(RunnerError::Other)?;
-        // A closed admission only reopens after the ledger becomes quiescent,
-        // and quiescence refuses to proceed while any intent is in_progress.
         // Sweep intents whose decision expired before any attempt could have
         // crossed the boundary, releasing their holds in the same
-        // transaction. Without this the in_progress row left behind by a
-        // refused admission keeps reconciliation -- and the gate -- closed.
+        // transaction.
         match retry_local_busy("sweep_expired_pre_submit", || {
             super::execute::sweep_expired_never_submitted_unowned(
                 &self.deps.pool,
@@ -907,12 +894,7 @@ where
         }
         let scan_started = tokio::time::Instant::now();
         let selection = match retry_local_busy("list_runnable_intents", || {
-            select_work(
-                &self.deps.pool,
-                &self.deps.settings,
-                recovery_only,
-                state.enhanced,
-            )
+            select_work(&self.deps.pool, &self.deps.settings, state.enhanced)
         })
         .await
         {
@@ -1026,9 +1008,9 @@ where
 
     /// Whether the bounded enhanced scheduler applies to this account.
     ///
-    /// An explicit capacity requires atomic cash admission, supplied by either
-    /// venue cash cache or shared funding. Freshness is checked during sizing
-    /// and again at the submit marker; enabling scheduling does not warm cash.
+    /// An explicit capacity requires atomic cash admission, supplied by the
+    /// venue cash cache. Freshness is checked during sizing and again at the
+    /// submit marker; enabling scheduling does not warm cash.
     async fn enhanced_scheduling(&self) -> Result<bool, RunnerError> {
         let Some(capacity) = self.deps.settings.max_inflight_orders else {
             return Ok(false);
@@ -1043,9 +1025,7 @@ where
         {
             return Ok(true);
         }
-        super::shared_funding::is_enrolled(&self.deps.pool, self.deps.settings.account_id)
-            .await
-            .map_err(RunnerError::Other)
+        Ok(false)
     }
 
     /// Starts as many independent operations as the hot capacity allows.
@@ -1308,11 +1288,21 @@ where
             }
             Ok(OrchestrateOutcome::Blocked(reason))
             | Ok(OrchestrateOutcome::NeedsReconcile(reason)) => {
+                // Token/intent-scoped: the orchestrator already opened a
+                // reconciliation case and moved the intent to
+                // `needs_reconcile`, which blocks only this account/token.
+                // Other tokens keep trading; no account fuse is latched.
                 state.events.push(RunnerEvent::Blocked {
                     intent_id,
                     reason: reason.to_owned(),
                 });
+            }
+            Ok(OrchestrateOutcome::AccountFundsUncertain(reason)) => {
                 open_runtime_fuse(&self.deps.pool, self.deps.settings.account_id, reason).await?;
+                state.events.push(RunnerEvent::FuseLatched {
+                    intent_id: Some(intent_id),
+                    reason: reason.to_owned(),
+                });
                 self.deps.gate.latch_breaker();
                 state.stop = Some(StopReason::FuseOpen);
             }
@@ -1691,12 +1681,8 @@ where
                                 .await
                             }
                             super::orchestrate::delayed_fak::AcceptedFetch::Gtd(fetched) => {
-                                super::orchestrate::post_only_repricing::apply_with_repricing(
+                                super::orchestrate::apply_gtd_status(
                                     &deps.pool,
-                                    deps.balance.as_ref(),
-                                    deps.execution.as_ref(),
-                                    deps.envelopes.as_ref(),
-                                    deps.marker.as_ref(),
                                     fetched,
                                     Utc::now(),
                                 )
@@ -1765,28 +1751,11 @@ struct WorkSelection {
 async fn select_work(
     pool: &SqlitePool,
     settings: &RunnerSettings,
-    recovery_only: bool,
     enhanced: bool,
 ) -> Result<WorkSelection, PersistentError> {
-    let (poll_ids, mut work_ids) = list_runnable_intents_by_phase(pool, settings.account_id)
+    let (poll_ids, work_ids) = list_runnable_intents_by_phase(pool, settings.account_id)
         .await
         .map_err(|error| PersistentError::Database(error.to_string()))?;
-
-    if recovery_only {
-        // Filter before choosing lane heads: an earlier pending signal must
-        // not starve read-only recovery on the same lane.
-        let recoverable: std::collections::HashSet<i64> = sqlx::query_scalar::<_, i64>(
-            "SELECT a.intent_id FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id
-             WHERE i.account_id=? AND a.status IN ('submitting','uncertain','accepted','finalized')
-             AND a.attempt_number=(SELECT MAX(latest.attempt_number) FROM order_attempts latest WHERE latest.intent_id=i.id)",
-        )
-        .bind(settings.account_id)
-        .fetch_all(pool)
-        .await
-        .map(std::collections::HashSet::from_iter)
-        .map_err(|error| PersistentError::Database(error.to_string()))?;
-        work_ids.retain(|id| recoverable.contains(id));
-    }
     let polls = hydrate(pool, settings, &poll_ids).await?;
     let work = hydrate(pool, settings, &work_ids).await?;
     let hot_work = if enhanced {

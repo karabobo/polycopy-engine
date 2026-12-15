@@ -13,14 +13,8 @@ mod gtd_chain_scan;
 #[path = "persistent_control/gtd_chain_no_fill.rs"]
 mod gtd_chain_no_fill;
 
-#[path = "persistent_control/gtd_chain_historical_fill.rs"]
-mod gtd_chain_historical_fill;
-
 #[path = "persistent_control/dump_trades.rs"]
 mod dump_trades;
-
-#[path = "persistent_control/restore_stranded_gtd.rs"]
-mod restore_stranded_gtd;
 
 #[path = "persistent_control/reconcile_uncertain.rs"]
 mod reconcile_uncertain;
@@ -31,22 +25,16 @@ mod reconcile_fill;
 #[path = "persistent_control/reconcile_preflight.rs"]
 mod reconcile_preflight;
 
-#[path = "persistent_control/mark_attempt_gtd_uncertain.rs"]
-mod mark_attempt_gtd_uncertain;
-
-const USAGE: &str = "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|cancel-overdue-pre-submit <intent-id>|release-definitive-rejection <attempt-id>|resolve-exhausted-fak-no-match <intent-id>|resolve-exhausted-maker-only-crossing <intent-id>|resolve-no-virtual-lot-sell <intent-id>|resolve-dust-lot-sell <intent-id>|resolve-reserved-sell <intent-id>|resolve-expired-sizing-race <intent-id>|requeue-gtd-ws-terminal <attempt-id>|resolve-isolated-fak <attempt-id> [--apply]|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]|reconcile-fill <attempt-id>|reconcile-preflight|mark-attempt-gtd-uncertain <attempt-id>|restore-stranded-gtd [<intent-id> --reason <text> [--apply]]";
+const USAGE: &str = "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|dump-trades <attempt-id>|resolve-isolated-fak <attempt-id> [--apply]|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-fill <attempt-id>|reconcile-preflight";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     use std::process;
 
     use polycopy_engine::copytrading::{
-        cancel_overdue_pre_submit_intent, init_persistent_config, open_and_migrate,
-        pause_persistent_fuse, persistent_fuse_status, reconfigure_persistent_config,
-        release_definitive_rejection, requeue_gtd_ws_terminal, resolve_dust_lot_sell_case,
-        resolve_exhausted_fak_no_match, resolve_exhausted_maker_only_crossing,
-        resolve_expired_sizing_race_case, resolve_isolated_fak, resolve_no_virtual_lot_sell_case,
-        resume_persistent_fuse, PersistentRuntimeConfig,
+        init_persistent_config, open_and_migrate, pause_persistent_fuse, persistent_fuse_status,
+        reconfigure_persistent_config, resolve_isolated_fak, resume_persistent_fuse,
+        PersistentRuntimeConfig,
     };
     use polycopy_engine::{engine_lock::EngineLock, venue::intl_clob_exec::IntlClobCopyAdapter};
 
@@ -118,6 +106,18 @@ async fn main() {
                     }
                     None => println!("persistent status: running-allowed account_id={account_id}"),
                 }
+                let admission = polycopy_engine::copytrading::admission_status::load(
+                    &pool, account_id,
+                )
+                .await
+                .map_err(polycopy_engine::copytrading::PersistentError::Database)?;
+                println!("{}", admission.summary_line());
+                if admission.auto_recoverable_cases > 0 {
+                    println!(
+                        "auto-recoverable open cases: {} (the running engine resolves them; they do not block startup)",
+                        admission.auto_recoverable_cases
+                    );
+                }
             }
             "pause" => {
                 let account_id = account_id_from_env()?;
@@ -130,151 +130,6 @@ async fn main() {
                 let reason = required_reason()?;
                 resume_persistent_fuse(&pool, account_id, &reason).await?;
                 println!("persistent fuse resumed: account_id={account_id} reason={reason}");
-            }
-            "cancel-overdue-pre-submit" => {
-                let account_id = account_id_from_env()?;
-                let intent_id = std::env::args()
-                    .nth(2)
-                    .ok_or_else(|| {
-                        polycopy_engine::copytrading::PersistentError::Config(
-                            "cancel-overdue-pre-submit requires an intent id".to_owned(),
-                        )
-                    })?
-                    .parse()
-                    .map_err(|_| {
-                        polycopy_engine::copytrading::PersistentError::Config(
-                            "invalid intent id".to_owned(),
-                        )
-                    })?;
-                cancel_overdue_pre_submit_intent(&pool, account_id, intent_id)
-                    .await
-                    .map_err(|error| {
-                        polycopy_engine::copytrading::PersistentError::Config(format!(
-                            "refusing overdue pre-submit cancellation: {error}"
-                        ))
-                    })?;
-                println!(
-                    "overdue pre-submit intent cancelled locally: account_id={account_id} intent_id={intent_id}"
-                );
-            }
-            "release-definitive-rejection" => {
-                let account_id = account_id_from_env()?;
-                let attempt_id = std::env::args()
-                    .nth(2)
-                    .ok_or_else(|| {
-                        polycopy_engine::copytrading::PersistentError::Config(
-                            "release-definitive-rejection requires an attempt id".to_owned(),
-                        )
-                    })?
-                    .parse()
-                    .map_err(|_| {
-                        polycopy_engine::copytrading::PersistentError::Config(
-                            "invalid attempt id".to_owned(),
-                        )
-                    })?;
-                release_definitive_rejection(&pool, account_id, attempt_id).await?;
-                println!(
-                    "definitive rejection reservation released: account_id={account_id} attempt_id={attempt_id}"
-                );
-            }
-            "resolve-exhausted-fak-no-match" => {
-                let account_id = account_id_from_env()?;
-                let intent_id = std::env::args()
-                    .nth(2)
-                    .ok_or_else(|| polycopy_engine::copytrading::PersistentError::Config(
-                        "resolve-exhausted-fak-no-match requires an intent id".to_owned(),
-                    ))?
-                    .parse()
-                    .map_err(|_| polycopy_engine::copytrading::PersistentError::Config(
-                        "invalid intent id".to_owned(),
-                    ))?;
-                let case_id = resolve_exhausted_fak_no_match(&pool, account_id, intent_id).await?;
-                println!(
-                    "exhausted FAK no-match retries resolved: account_id={account_id} intent_id={intent_id} case_id={case_id}; no order was submitted or replayed. Review status and use persistent_control resume <reason> separately."
-                );
-            }
-            "resolve-exhausted-maker-only-crossing" => {
-                let account_id = account_id_from_env()?;
-                let intent_id = std::env::args()
-                    .nth(2)
-                    .ok_or_else(|| polycopy_engine::copytrading::PersistentError::Config(
-                        "resolve-exhausted-maker-only-crossing requires an intent id".to_owned(),
-                    ))?
-                    .parse()
-                    .map_err(|_| polycopy_engine::copytrading::PersistentError::Config(
-                        "invalid intent id".to_owned(),
-                    ))?;
-                let case_id = resolve_exhausted_maker_only_crossing(&pool, account_id, intent_id).await?;
-                println!(
-                    "exhausted maker-only crossing retries resolved: account_id={account_id} intent_id={intent_id} case_id={case_id}; no order was submitted or replayed. Review status and use persistent_control resume <reason> separately."
-                );
-            }
-            "resolve-no-virtual-lot-sell" => {
-                let account_id = account_id_from_env()?;
-                let intent_id = std::env::args()
-                    .nth(2)
-                    .ok_or_else(|| {
-                        polycopy_engine::copytrading::PersistentError::Config(
-                            "resolve-no-virtual-lot-sell requires an intent id".to_owned(),
-                        )
-                    })?
-                    .parse()
-                    .map_err(|_| {
-                        polycopy_engine::copytrading::PersistentError::Config(
-                            "invalid intent id".to_owned(),
-                        )
-                    })?;
-                let case_id = resolve_no_virtual_lot_sell_case(&pool, account_id, intent_id).await?;
-                println!(
-                    "no-virtual-lot sell case resolved locally: account_id={account_id} intent_id={intent_id} case_id={case_id}"
-                );
-            }
-            "resolve-dust-lot-sell" => {
-                let account_id = account_id_from_env()?;
-                let intent_id = std::env::args()
-                    .nth(2)
-                    .ok_or_else(|| {
-                        polycopy_engine::copytrading::PersistentError::Config(
-                            "resolve-dust-lot-sell requires an intent id".to_owned(),
-                        )
-                    })?
-                    .parse()
-                    .map_err(|_| {
-                        polycopy_engine::copytrading::PersistentError::Config(
-                            "invalid intent id".to_owned(),
-                        )
-                    })?;
-                let case_id = resolve_dust_lot_sell_case(&pool, account_id, intent_id).await?;
-                println!(
-                    "dust-lot sell case resolved locally: account_id={account_id} intent_id={intent_id} case_id={case_id}; the lot is unchanged and no order was submitted or replayed. Review status and use persistent_control resume <reason> separately."
-                );
-            }
-            "resolve-reserved-sell" => {
-                let account_id=account_id_from_env()?;
-                let intent_id=std::env::args().nth(2).ok_or_else(||polycopy_engine::copytrading::PersistentError::Config("resolve-reserved-sell requires an intent id".into()))?
-                    .parse().map_err(|_|polycopy_engine::copytrading::PersistentError::Config("invalid intent id".into()))?;
-                let case_id=polycopy_engine::copytrading::persistent::resolve_reserved_sell_case(&pool,account_id,intent_id).await?;
-                println!("reserved SELL repeat resolved: intent_id={intent_id} case_id={case_id}; prior order and lot unchanged, signal not replayed");
-            }
-            "resolve-expired-sizing-race" => {
-                let account_id = account_id_from_env()?;
-                let intent_id = std::env::args()
-                    .nth(2)
-                    .ok_or_else(|| {
-                        polycopy_engine::copytrading::PersistentError::Config(
-                            "resolve-expired-sizing-race requires an intent id".to_owned(),
-                        )
-                    })?
-                    .parse()
-                    .map_err(|_| {
-                        polycopy_engine::copytrading::PersistentError::Config(
-                            "invalid intent id".to_owned(),
-                        )
-                    })?;
-                let case_id = resolve_expired_sizing_race_case(&pool, account_id, intent_id).await?;
-                println!(
-                    "expired sizing-race case resolved locally: account_id={account_id} intent_id={intent_id} case_id={case_id}; the intent is cancelled as expired and no order was submitted or replayed. Review status and use persistent_control resume <reason> separately."
-                );
             }
             "resolve-isolated-fak" => {
                 let account_id = account_id_from_env()?;
@@ -317,27 +172,6 @@ async fn main() {
                     ),
                 }
             }
-            "requeue-gtd-ws-terminal" => {
-                let account_id = account_id_from_env()?;
-                let attempt_id = std::env::args()
-                    .nth(2)
-                    .ok_or_else(|| {
-                        polycopy_engine::copytrading::PersistentError::Config(
-                            "requeue-gtd-ws-terminal requires an attempt id".to_owned(),
-                        )
-                    })?
-                    .parse()
-                    .map_err(|_| {
-                        polycopy_engine::copytrading::PersistentError::Config(
-                            "invalid attempt id".to_owned(),
-                        )
-                    })?;
-                let case_id = requeue_gtd_ws_terminal(&pool, account_id, attempt_id).await?;
-                println!(
-                    "GTD returned to its terminal path: account_id={account_id} attempt_id={attempt_id} case_id={case_id}; the next poll finalizes from the authenticated user-channel terminal. Nothing was submitted or replayed. Review status and use persistent_control resume <reason> separately."
-                );
-            }
-            "restore-stranded-gtd" => restore_stranded_gtd::run(&pool).await?,
             "reconcile-gtd-chain-no-fill" => {
                 let account_id=account_id_from_env()?;
                 let args=std::env::args().skip(2).collect::<Vec<_>>();
@@ -347,15 +181,9 @@ async fn main() {
                     "invalid attempt id".to_owned()))?;
                 gtd_chain_no_fill::run(&pool,account_id,attempt_id).await?;
             }
-            "reconcile-gtd-chain-historical-fill" => {
-                let account_id=account_id_from_env()?;
-                let (attempt_id,reason,apply)=historical_fill_arguments()?;
-                gtd_chain_historical_fill::run(&pool,account_id,attempt_id,&reason,apply).await?;
-            }
             "reconcile-uncertain" => reconcile_uncertain::run(&pool).await?,
             "reconcile-fill" => reconcile_fill::run(&pool).await?,
             "reconcile-preflight" => reconcile_preflight::run(&pool).await?,
-            "mark-attempt-gtd-uncertain" => mark_attempt_gtd_uncertain::run(&pool).await?,
             _ => {
                 return Err(polycopy_engine::copytrading::PersistentError::Config(
                     USAGE.to_owned(),
@@ -428,54 +256,4 @@ fn reconcile_uncertain_arguments(
                 .to_owned(),
         )),
     }
-}
-
-/// `reconcile-gtd-chain-historical-fill <attempt-id> --reason <text> [--apply]`.
-/// `--reason` is mandatory: an unattributed ledger correction is not auditable.
-/// Without `--apply` the command only prints what it would change.
-fn historical_fill_arguments(
-) -> Result<(i64, String, bool), polycopy_engine::copytrading::PersistentError> {
-    let args = std::env::args().skip(2).collect::<Vec<_>>();
-    let attempt_id = args
-        .first()
-        .ok_or_else(|| {
-            polycopy_engine::copytrading::PersistentError::Config(
-                "reconcile-gtd-chain-historical-fill requires an attempt id".to_owned(),
-            )
-        })?
-        .parse()
-        .map_err(|_| {
-            polycopy_engine::copytrading::PersistentError::Config("invalid attempt id".to_owned())
-        })?;
-    let mut reason_parts: Vec<String> = Vec::new();
-    let mut apply = false;
-    let mut index = 1;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--apply" => {
-                apply = true;
-                index += 1;
-            }
-            "--reason" => {
-                index += 1;
-                while index < args.len() && args[index] != "--apply" {
-                    reason_parts.push(args[index].clone());
-                    index += 1;
-                }
-            }
-            _ => {
-                return Err(polycopy_engine::copytrading::PersistentError::Config(
-                    "reconcile-gtd-chain-historical-fill accepts only --reason <text> and --apply"
-                        .to_owned(),
-                ))
-            }
-        }
-    }
-    let reason = reason_parts.join(" ");
-    if reason.trim().is_empty() {
-        return Err(polycopy_engine::copytrading::PersistentError::Config(
-            "--reason <text> is required so the correction is attributed".to_owned(),
-        ));
-    }
-    Ok((attempt_id, reason, apply))
 }

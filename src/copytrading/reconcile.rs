@@ -178,14 +178,9 @@ pub async fn mark_attempt_submitting(
     super::venue_cash_cache::ensure_submit_with_conn(&mut tx, intent_id)
         .await
         .map_err(ReconcileError::Database)?;
-    super::shared_funding::mark_submitting_with_conn(
-        &mut tx,
-        intent_id,
-        attempt_id,
-        Utc::now().timestamp_millis(),
-    )
-    .await
-    .map_err(ReconcileError::Database)?;
+    super::execution_dependencies::submission_predecessors(&mut tx, intent_id)
+        .await
+        .map_err(ReconcileError::Database)?;
     let result = sqlx::query(
         "UPDATE order_attempts \
          SET status = 'submitting', submission_started_at = ?, \
@@ -307,9 +302,6 @@ pub async fn mark_attempt_rejected(
     if result.rows_affected() != 1 {
         return Err(ReconcileError::InvalidAttemptTransition);
     }
-    super::shared_funding::rejected_with_conn(&mut tx, intent_id, attempt_id)
-        .await
-        .map_err(ReconcileError::Database)?;
     super::feedback::record_with_conn(
         &mut tx,
         intent_id,
@@ -621,7 +613,26 @@ where
             }
         };
 
-    match lookup_prepared_fak_in_trade_history(reader, &pending.envelope, pending.window).await {
+    // A read-only trade-history lookup gets the bounded retry budget before a
+    // query failure opens a reconciliation case. Local validation errors are
+    // deterministic and are not retried.
+    let mut attempts = 0usize;
+    let lookup = loop {
+        match lookup_prepared_fak_in_trade_history(reader, &pending.envelope, pending.window).await
+        {
+            Err(error @ TradeHistoryRecoveryError::Query(_)) => {
+                match super::query_retry::retry_delay(attempts) {
+                    Some(delay) => {
+                        attempts += 1;
+                        tokio::time::sleep(delay).await;
+                    }
+                    None => break Err(error),
+                }
+            }
+            other => break other,
+        }
+    };
+    match lookup {
         Ok(TradeHistoryLookup::Recovered {
             order_id,
             filled_qty,
@@ -779,9 +790,35 @@ pub async fn open_superseded_attempt_case(
     case_type: &str,
     detail: &str,
 ) -> Result<(), ReconcileError> {
+    insert_superseded_attempt_case(pool, intent_id, order_attempt_id, case_type, detail, false)
+        .await
+}
+
+/// Opens a superseded-attempt case that blocks only its account/token and is
+/// resolved by the engine's own polling once venue terminal evidence arrives.
+/// `auto_recoverable` keeps it from blocking startup or `resume`; only
+/// token-isolation cases may use this path.
+pub async fn open_auto_recoverable_attempt_case(
+    pool: &SqlitePool,
+    intent_id: i64,
+    order_attempt_id: i64,
+    case_type: &str,
+    detail: &str,
+) -> Result<(), ReconcileError> {
+    insert_superseded_attempt_case(pool, intent_id, order_attempt_id, case_type, detail, true).await
+}
+
+async fn insert_superseded_attempt_case(
+    pool: &SqlitePool,
+    intent_id: i64,
+    order_attempt_id: i64,
+    case_type: &str,
+    detail: &str,
+    auto_recoverable: bool,
+) -> Result<(), ReconcileError> {
     sqlx::query(
-        "INSERT INTO reconciliation_cases (account_id, token_id, intent_id, order_attempt_id, case_type, detail) \
-         SELECT account_id, token_id, id, ?, ?, ? FROM copy_intents WHERE id = ? \
+        "INSERT INTO reconciliation_cases (account_id, token_id, intent_id, order_attempt_id, case_type, detail, auto_recoverable) \
+         SELECT account_id, token_id, id, ?, ?, ?, ? FROM copy_intents WHERE id = ? \
          AND NOT EXISTS ( \
              SELECT 1 FROM reconciliation_cases \
              WHERE intent_id = ? AND order_attempt_id IS ? AND case_type = ? AND resolved_at IS NULL \
@@ -790,6 +827,7 @@ pub async fn open_superseded_attempt_case(
     .bind(order_attempt_id)
     .bind(case_type)
     .bind(detail)
+    .bind(auto_recoverable)
     .bind(intent_id)
     .bind(intent_id)
     .bind(order_attempt_id)

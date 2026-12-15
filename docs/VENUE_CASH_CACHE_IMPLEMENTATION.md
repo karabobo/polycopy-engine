@@ -81,15 +81,14 @@ Add an explicit optional venue-cash-cache setting in unified trading configurati
 absent/disabled preserves current behavior. Choose concrete names consistent with
 existing runtime fields. Persist and round-trip enablement, refresh cadence and
 maximum snapshot age; validation rejects zero, invalid/overflow values and a
-cadence that cannot refresh before the maximum age. Suggested defaults when enabled:
-2 s refresh, 10 s maximum age. These are freshness settings, not financial limits.
+cadence that cannot refresh before the maximum age. Current defaults when enabled:
+1 s minimum refresh spacing, 2 s maximum snapshot age (refresh is on-demand). These
+are freshness settings, not financial limits.
 Do not introduce a hidden env-only enable switch or edit existing risk limits.
 
-This mode does not require a shared_funding_accounts row. Reject conflicting
-simultaneous venue-cache and enrolled chain-funding authority explicitly. Do not
-silently deregister or migrate an already enrolled account. Keep existing chain
-funding accounts operating under their existing rules unless separately converted.
-Only code/config validation is implemented now; no actual account is enabled.
+This mode is the single funding authority; the retired shared-funding ledger was
+never enrolled in production. Only code/config validation is implemented now; no
+actual account is enabled.
 
 ### 2. Durable observation and request sequencing
 
@@ -209,8 +208,10 @@ recent. No full-history audit and no RPC on startup for this mode.
 
 ### 6. Background loop and hot path
 
-One bounded refresh/confirmation worker per account, coalescing terminal events with
-timer ticks. At most one snapshot request in flight per account; preserve test seams
+One bounded refresh/confirmation worker per account, woken on demand (startup,
+stale/cold admission, submission reply, confirmed receipt) and coalesced to at most
+one snapshot per refresh interval. It keeps polling only while unconfirmed pending
+spends remain, so an idle account makes no venue calls. At most one snapshot request in flight per account; preserve test seams
 for out-of-order stale completions. Bound network deadlines and batch size, cancel
 workers on shutdown, release no money on cancellation/error. Busy trading need not
 reach global quiescence to refresh a snapshot; ledger transactions reconcile races.
@@ -240,7 +241,7 @@ symbol compile error). Reuse actual integration seams and scripted venue respons
 
 | ID | Acceptance scenario and required observation |
 |---|---|
-| A01 | Healthy opted-in BUY, FAK fallback and submit validation use zero collateral balance/allowance/snapshot calls; panic-on-call reader proves it. Local account has no shared-funding row and RPC is unconfigured. |
+| A01 | Healthy opted-in BUY, FAK fallback and submit validation use zero collateral balance/allowance/snapshot calls; panic-on-call reader proves it. No chain RPC is configured. |
 | A02 | Snapshot seq 11 issued but not applied, then a spend/confirmation arrives while last-applied=10; seq 11 returns and cannot retire it. New eligible seq 12 may. Also reverse two replies; older response cannot replace newer balance or resurrect authority. |
 | A03 | Initial 100, confirmed BUY 20: pending amount protects the request-overlap window. Under the explicit venue-authority contract, eligible post-confirmation balance 80 retires only the covered 20 and leaves available 80, never 100 or 60. Repeated adoption/receipt is unchanged. |
 | A04 | MATCHED/MINED/RETRYING/FAILED, missing/foreign trade, incomplete pagination and unknown fee do not prematurely retire spend or change confirmed lots. Multiple confirmed trade members must cover the exact retired amount. |
@@ -323,9 +324,8 @@ Remaining limits: the venue freshness trust boundary in ADR 0003 still applies.
 Trade-history responses do not carry an exact paid-fee field. Known FAK fees
 are computed from the authenticated confirmed members using the intent's pinned
 fee rate and exponent, as detailed below. Unknown fee evidence remains held.
-Measure live latency savings during rollout. Direct maker replacement still requires
-existing shared-funding enrollment; this work does not enable it under venue
-cash authority.
+Measure live latency savings during rollout. Direct maker replacement
+(post_only_gtd_v1 repricing) is retired with the shared-funding ledger.
 
 ## Confirmation follow-up (2026-10-31)
 

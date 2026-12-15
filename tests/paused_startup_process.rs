@@ -1,5 +1,5 @@
 //! Real process acceptance: synthetic account, isolated SQLite and loopback CLOB.
-#![cfg(all(feature = "copy_run", debug_assertions))]
+#![cfg(all(feature = "persistent", debug_assertions))]
 use polycopy_engine::{
     copytrading::{
         open_and_migrate,
@@ -169,7 +169,7 @@ async fn paused_fixture(name: &str) -> Fixture {
 }
 
 #[tokio::test]
-async fn real_paused_process_refreshes_without_orders_and_releases_lock_on_stop() {
+async fn real_paused_process_warms_cache_without_orders_and_releases_lock_on_stop() {
     let fixture = paused_fixture("warmup").await;
     let (dir, db, pool, requests) = (
         fixture.dir.clone(),
@@ -193,14 +193,14 @@ async fn real_paused_process_refreshes_without_orders_and_releases_lock_on_stop(
             .fetch_optional(&pool)
             .await
             .unwrap();
-            if seq.unwrap_or(0) >= 3 && requests.lock().unwrap().len() >= 3 {
+            if seq.unwrap_or(0) >= 1 && !requests.lock().unwrap().is_empty() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("real process must refresh repeatedly");
+    .expect("real process must warm the cache on demand");
     assert!(
         EngineLock::acquire_for_database(&db).is_err(),
         "child must own engine lock"
@@ -239,7 +239,7 @@ async fn real_paused_process_refreshes_without_orders_and_releases_lock_on_stop(
         .unwrap()
         .contains("ingestion and execution wait for explicit resume"));
     let calls = requests.lock().unwrap().clone();
-    assert!(calls.len() >= 3);
+    assert!(!calls.is_empty());
     assert!(
         calls
             .iter()

@@ -267,26 +267,15 @@ pub async fn reserve_budget_and_mark_submitting(
     crate::copytrading::venue_cash_cache::ensure_submit_with_conn(&mut tx, intent_id)
         .await
         .map_err(|message| {
-            if message == crate::copytrading::shared_funding::ADMISSION_CLOSED {
+            if message == crate::copytrading::venue_cash_cache::ADMISSION_CLOSED {
                 PersistentError::AdmissionClosed
             } else {
                 PersistentError::Database(message)
             }
         })?;
-    crate::copytrading::shared_funding::mark_submitting_with_conn(
-        &mut tx,
-        intent_id,
-        attempt_id,
-        Utc::now().timestamp_millis(),
-    )
-    .await
-    .map_err(|message| {
-        if message == crate::copytrading::shared_funding::ADMISSION_CLOSED {
-            PersistentError::AdmissionClosed
-        } else {
-            PersistentError::Database(message)
-        }
-    })?;
+    crate::copytrading::execution_dependencies::submission_predecessors(&mut tx, intent_id)
+        .await
+        .map_err(PersistentError::Database)?;
     let update = sqlx::query(
         "UPDATE order_attempts SET status = 'submitting', submission_started_at = ?, \
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
@@ -353,35 +342,4 @@ pub async fn release_pre_boundary_failure_with_conn(
     .await
     .map(|_| ())
     .map_err(db_err)
-}
-
-/// Releases a rolling-budget reservation only for an attempt with a durable,
-/// definitive venue rejection. It is intentionally unavailable for uncertain
-/// or merely prepared attempts, which could still require reconciliation.
-pub async fn release_definitive_rejection(
-    pool: &SqlitePool,
-    account_id: i64,
-    attempt_id: i64,
-) -> Result<(), PersistentError> {
-    let definitive: i64 = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM order_attempts oa \
-         JOIN copy_intents ci ON ci.id = oa.intent_id \
-         WHERE oa.id = ? AND ci.account_id = ? AND oa.status = 'rejected' \
-           AND oa.submission_started_at IS NOT NULL \
-           AND oa.failure_detail IS NOT NULL AND trim(oa.failure_detail) <> '')",
-    )
-    .bind(attempt_id)
-    .bind(account_id)
-    .fetch_one(pool)
-    .await
-    .map_err(db_err)?;
-    if definitive == 0 {
-        return Err(PersistentError::UnresolvedRecovery);
-    }
-    release_pre_boundary_failure(
-        pool,
-        attempt_id,
-        "operator verified definitive venue rejection",
-    )
-    .await
 }

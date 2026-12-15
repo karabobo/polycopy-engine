@@ -12,7 +12,8 @@ ssh -t <服务器别名> /opt/polycopy-engine/current/target/release/ops_panel
 
 **1 总览**
 - 三个服务(交易服务、盘口采样、飞书通知)的状态、运行版本和启动时间。
-- 保险丝、待处理的异常单、配置检查结果、磁盘空间、最新一条 leader 信号的时间。面板里的时间都是服务器本地时间(北京时间);数据库里存的是 UTC,面板已自动换算。
+- 保险丝、待处理的异常单、新单准入汇总、配置检查结果、磁盘空间、最新一条 leader 信号的时间。面板里的时间都是服务器本地时间(北京时间);数据库里存的是 UTC,面板已自动换算。
+- “新单准入”一行显示开放或已关闭;关闭时逐行列出是哪个闸门(保险丝、异常单、余额缓存)及原因,自动恢复中的异常单只报数量、不阻断启动。
 - 窗口较窄时,服务表格会自动隐藏"说明"列,状态和启动时间始终完整显示。
 - 账户额度:按配置的 `runtime.budget_window_seconds` 显示窗口内已占用的额度和上限，复用引擎的 `rolling_reserved_total`。统计窗口内仍为 `reserved` 的预算记录；窗口长度不是固定 24 小时。用到 80% 变黄、90% 变红,并显示最早的占用什么时候开始释放。
 - 最近 24 小时的跟单情况:收到的信号、成交、挂单没成交、超时取消、被拒。
@@ -99,14 +100,16 @@ are accepted; missing/null declaratively clears a previous setting. The preview
 shows old/new capacity (including return to legacy lanes), and the account view
 shows the stored value. Changes apply at the next engine start and do not alter
 shard mapping. Migration 0035 is additive; deployment is not funding activation.
-The option has effect only with shared funding. Existing cash limits and gates
-remain authoritative. This branch has not been deployed.
+The option has effect only with an enabled venue cash cache. Existing cash
+limits and gates remain authoritative. This branch has not been deployed.
 
 ## FUND-10 venue cash configuration
 
 The optional `account.venue_cash_cache` block round-trips through the unified
 configuration and its change preview. `enabled` defaults to false; refresh
-interval defaults to 2 seconds and maximum snapshot age to 10 seconds. Enable it through configuration apply and restart to load the new setting. Existing caps, budgets and fuse
+interval defaults to 1 second and maximum snapshot age to 2 seconds. Refresh is
+on-demand (startup, stale admission, submit reply, confirmed receipt), coalesced
+to at most one snapshot per refresh interval. Enable it through configuration apply and restart to load the new setting. Existing caps, budgets and fuse
 remain unchanged. Runtime cache diagnostics in the separate panel process are
 not included in this release; local process identity must not be interpreted
 as the engine's health.

@@ -113,6 +113,7 @@ pub(super) async fn finalize_receipt_transaction(
     tx.commit()
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    crate::copytrading::venue_cash_cache::request_refresh();
     crate::venue::telemetry::record(
         "settlement_commit",
         started.elapsed(),
@@ -224,11 +225,6 @@ pub(crate) async fn record_confirmed_receipt(
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
     let (account_id, leader_id, token_id, side, accounted_so_far) = row;
-    crate::copytrading::shared_funding::apply_receipt_with_conn(
-        conn, intent_id, attempt_id, receipt,
-    )
-    .await
-    .map_err(ExecuteError::Database)?;
     let side = Side::from_str(&side).ok_or(ExecuteError::InvalidSide)?;
     let accounted_so_far: Decimal = accounted_so_far
         .parse()
@@ -359,11 +355,10 @@ pub(crate) async fn record_confirmed_receipt(
         "completed"
     };
     sqlx::query(
-        "UPDATE copy_intents SET status = ?, reserved_qty = '0', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND NOT EXISTS (SELECT 1 FROM order_attempts newer WHERE newer.intent_id=copy_intents.id AND newer.id>?) AND NOT EXISTS (SELECT 1 FROM post_only_repricing p WHERE p.intent_id=copy_intents.id AND p.phase='ready' AND p.cancel_attempt_id=?) AND NOT EXISTS(SELECT 1 FROM fak_gtd_continuations c WHERE c.intent_id=copy_intents.id AND c.fak_attempt_id=?)",
+        "UPDATE copy_intents SET status = ?, reserved_qty = '0', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND NOT EXISTS (SELECT 1 FROM order_attempts newer WHERE newer.intent_id=copy_intents.id AND newer.id>?) AND NOT EXISTS(SELECT 1 FROM fak_gtd_continuations c WHERE c.intent_id=copy_intents.id AND c.fak_attempt_id=?)",
     )
     .bind(intent_status)
     .bind(intent_id)
-    .bind(attempt_id)
     .bind(attempt_id)
     .bind(attempt_id)
     .execute(&mut *conn)

@@ -1758,7 +1758,9 @@ async fn reconciliation_locked_gtd_still_enters_poll_phase_and_blocks_new_work()
         .await
         .unwrap();
     assert!(matches!(outcome, OrchestrateOutcome::Blocked(_)));
-    assert!(gtd_poll_requires_fuse(&outcome));
+    // A token lock is token-scoped: it blocks this account/token, never the
+    // account fuse.
+    assert!(!gtd_poll_requires_fuse(&outcome));
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
     let fresh_status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ?")
         .bind(fresh)
@@ -1769,7 +1771,7 @@ async fn reconciliation_locked_gtd_still_enters_poll_phase_and_blocks_new_work()
 }
 
 #[test]
-fn unsafe_gtd_poll_outcomes_stop_the_tick_but_retry_does_not() {
+fn account_funds_uncertainty_keeps_the_fuse_but_token_scoped_outcomes_do_not() {
     assert!(!gtd_poll_requires_fuse(
         &OrchestrateOutcome::GtdLookupRetry {
             detail: "temporary 404".into(),
@@ -1777,12 +1779,52 @@ fn unsafe_gtd_poll_outcomes_stop_the_tick_but_retry_does_not() {
         }
     ));
     assert!(gtd_poll_requires_fuse(&OrchestrateOutcome::Uncertain));
-    assert!(gtd_poll_requires_fuse(&OrchestrateOutcome::NeedsReconcile(
-        "unknown"
-    )));
-    assert!(gtd_poll_requires_fuse(&OrchestrateOutcome::Blocked(
+    assert!(gtd_poll_requires_fuse(
+        &OrchestrateOutcome::AccountFundsUncertain("strict collateral balance query failed")
+    ));
+    assert_eq!(
+        OrchestrateOutcome::Uncertain.fault_domain(),
+        FaultDomain::Account
+    );
+    assert_eq!(
+        OrchestrateOutcome::AccountFundsUncertain("strict collateral allowance query failed")
+            .fault_domain(),
+        FaultDomain::Account
+    );
+    // Token/intent-scoped outcomes are isolated by their reconciliation case
+    // and token lock, never by the account fuse.
+    assert_eq!(
+        OrchestrateOutcome::NeedsReconcile("unknown").fault_domain(),
+        FaultDomain::Token
+    );
+    assert_eq!(
+        OrchestrateOutcome::Blocked("locked").fault_domain(),
+        FaultDomain::Token
+    );
+    assert!(!gtd_poll_requires_fuse(
+        &OrchestrateOutcome::NeedsReconcile("unknown")
+    ));
+    assert!(!gtd_poll_requires_fuse(&OrchestrateOutcome::Blocked(
         "locked"
     )));
+    // Sizing: account cash/allowance reads keep the account domain; token
+    // position and policy snapshots stay token-scoped.
+    assert_eq!(
+        sizing_failure_outcome("strict collateral balance query failed"),
+        OrchestrateOutcome::AccountFundsUncertain("strict collateral balance query failed")
+    );
+    assert_eq!(
+        sizing_failure_outcome("strict collateral allowance query failed"),
+        OrchestrateOutcome::AccountFundsUncertain("strict collateral allowance query failed")
+    );
+    assert_eq!(
+        sizing_failure_outcome("strict token balance query failed"),
+        OrchestrateOutcome::NeedsReconcile("strict token balance query failed")
+    );
+    assert_eq!(
+        sizing_failure_outcome("computed sell quantity is not positive"),
+        OrchestrateOutcome::NeedsReconcile("computed sell quantity is not positive")
+    );
 }
 
 #[tokio::test]
@@ -3064,140 +3106,6 @@ async fn explicit_fak_version_keeps_fak_first_even_with_legacy_maker_flag() {
 }
 
 #[tokio::test]
-async fn funding_regression_closed_admission_still_allows_read_only_fak_recovery() {
-    let db = TestDb::new().await;
-    seed_account_and_schedule(&db).await;
-    seed_leader(&db, 1).await;
-    let intent = seed_pending_buy(&db).await;
-    let venue = FakeVenue::succeeding(Decimal::from(5));
-    execute_one_intent(
-        &db,
-        &FixedBalance(Decimal::from(100)),
-        &venue,
-        &venue,
-        &EmptyHistory,
-        intent,
-        Utc::now(),
-    )
-    .await
-    .unwrap();
-    sqlx::query("DELETE FROM position_lots")
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    sqlx::query(
-        "UPDATE order_attempts SET status='accepted',accounted_filled_qty='0' WHERE intent_id=?",
-    )
-    .bind(intent)
-    .execute(&db.pool)
-    .await
-    .unwrap();
-    sqlx::query("UPDATE copy_intents SET status='in_progress' WHERE id=?")
-        .bind(intent)
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO shared_funding_accounts(account_id,gate,reason,binding_json,baseline) VALUES(1,'ready','synthetic fixture','{}','100')").execute(&db.pool).await.unwrap();
-    crate::copytrading::shared_funding::recover_after_restart(&db.pool)
-        .await
-        .unwrap();
-    let receipt =
-        OrderReceipt::from_fak_buy_budget(Decimal::from(5), Decimal::from(5), Decimal::from(5))
-            .unwrap();
-    let recovered = FakeVenue::pre_accepted_with_receipt(receipt);
-    let outcome = execute_one_intent(
-        &db,
-        &FixedBalance(Decimal::from(100)),
-        &recovered,
-        &recovered,
-        &EmptyHistory,
-        intent,
-        Utc::now(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(recovered.prepare_count.load(Ordering::SeqCst), 0);
-    assert_eq!(recovered.submit_count.load(Ordering::SeqCst), 0);
-    assert!(
-        !crate::copytrading::shared_funding::admission_open(&db.pool, 1)
-            .await
-            .unwrap()
-    );
-    let qty: String = sqlx::query_scalar(
-        "SELECT qty FROM position_lots WHERE account_id=1 AND token_id='123456'",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(qty.parse::<Decimal>().unwrap(), Decimal::from(5));
-    assert_eq!(
-        outcome,
-        OrchestrateOutcome::Filled {
-            filled_qty: Decimal::from(5)
-        },
-        "closed admission must not block read-only recovery"
-    );
-}
-
-#[tokio::test]
-async fn funding_regression_closed_gate_never_prepares_or_resubmits() {
-    for status in ["pending", "prepared", "rejected"] {
-        let db = TestDb::new().await;
-        seed_account_and_schedule(&db).await;
-        seed_leader(&db, 1).await;
-        let intent = seed_pending_buy(&db).await;
-        let venue = FakeVenue::succeeding(Decimal::from(5));
-        if status != "pending" {
-            execute_one_intent(
-                &db,
-                &FixedBalance(Decimal::from(100)),
-                &venue,
-                &venue,
-                &EmptyHistory,
-                intent,
-                Utc::now(),
-            )
-            .await
-            .unwrap();
-            sqlx::query("UPDATE order_attempts SET status=? WHERE intent_id=?")
-                .bind(status)
-                .bind(intent)
-                .execute(&db.pool)
-                .await
-                .unwrap();
-            sqlx::query("UPDATE copy_intents SET status='in_progress' WHERE id=?")
-                .bind(intent)
-                .execute(&db.pool)
-                .await
-                .unwrap();
-        }
-        sqlx::query("INSERT INTO shared_funding_accounts(account_id,gate,reason,binding_json) VALUES(1,'maintenance','test gate','{}')").execute(&db.pool).await.unwrap();
-        let fresh = FakeVenue::succeeding(Decimal::from(5));
-        let outcome = execute_one_intent(
-            &db,
-            &FixedBalance(Decimal::from(100)),
-            &fresh,
-            &fresh,
-            &EmptyHistory,
-            intent,
-            Utc::now(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(outcome, OrchestrateOutcome::NotAdmitted, "{status}");
-        assert_eq!(fresh.prepare_count.load(Ordering::SeqCst), 0);
-        assert_eq!(fresh.submit_count.load(Ordering::SeqCst), 0);
-    }
-}
-
-/// PR #18 regression: the maker-only GTD path wrote the executed maker price
-/// into `copy_intents.planned_price`, which `claim_or_resume_intent` later
-/// reads back as the retry's price ceiling. After a post-only crossing
-/// rejection the retry could therefore only price at or below the previous
-/// maker price, so a book that moved up was never re-priced toward. The
-/// executed price belongs in the audit column; the sizing decision (and its
-/// ceiling) must survive the attempt.
-#[tokio::test]
 async fn maker_only_crossing_retry_reprices_up_after_book_moves_above_previous_maker_price() {
     let (db, id, cfg) = ratio_fak_fixture_with_price("38.46", "0.55").await;
     set_maker_only_policy(&db, id).await;
@@ -3281,7 +3189,7 @@ async fn maker_only_crossing_retry_reprices_up_after_book_moves_above_previous_m
 }
 
 /// A marker that refuses at the venue boundary exactly like a closed
-/// shared-funding admission (the durable submit marker maps ADMISSION_CLOSED
+/// closed cash-cache admission (the durable submit marker maps ADMISSION_CLOSED
 /// to `PersistentError::AdmissionClosed`).
 struct AdmissionClosedMarker;
 
@@ -3376,45 +3284,27 @@ async fn fallback_pricing_orders(db: &TestDb, id: i64) -> Vec<PreparedOrderEnvel
         .collect()
 }
 
-async fn fallback_pricing_enroll(db: &TestDb, baseline: &str) {
-    use crate::copytrading::shared_funding::{
-        apply_reconciliation_evidence, capture_reconciliation, enroll,
-    };
-    use crate::venue::funding_evidence::{Anchor, FundingBinding, VerifiedReconciliation};
-    let binding = FundingBinding {
-        chain_id: 137,
-        signer: format!("0x{}", "a".repeat(40)),
-        holder: format!("0x{}", "a".repeat(40)),
-        signature_type: "eoa".into(),
-        collateral: format!("0x{}", "b".repeat(40)),
-        history_start_block: 100,
-    };
-    sqlx::query(
-        "UPDATE accounts SET signing_address=?,funder_address=NULL,signature_type='eoa' WHERE id=1",
-    )
-    .bind(&binding.signer)
-    .execute(&db.pool)
-    .await
-    .unwrap();
-    enroll(&db.pool, 1, &binding).await.unwrap();
-    let request = capture_reconciliation(&db.pool, 1).await.unwrap();
-    let proof = VerifiedReconciliation::fixture(
-        request,
-        baseline,
-        Anchor {
-            number: 200,
-            hash: format!("0x{}", "c".repeat(64)),
-            timestamp_ms: Utc::now().timestamp_millis(),
-        },
-        vec![],
-    );
-    apply_reconciliation_evidence(&db.pool, &proof)
+async fn enable_cash_cache(db: &TestDb, balance: &str) {
+    use crate::copytrading::venue_cash_cache;
+    sqlx::query("UPDATE accounts SET venue_cash_cache_enabled=1 WHERE id=1")
+        .execute(&db.pool)
         .await
         .unwrap();
+    let request = venue_cash_cache::issue_snapshot_request(&db.pool, 1)
+        .await
+        .unwrap();
+    let amount: Decimal = balance.parse().unwrap();
+    venue_cash_cache::adopt_snapshot(
+        &db.pool,
+        1,
+        &request,
+        amount,
+        amount,
+        Utc::now().timestamp_millis(),
+    )
+    .await
+    .unwrap();
 }
-
-#[path = "post_only_repricing_tests.rs"]
-mod post_only_repricing_tests;
 
 struct NoHotPathCollateral;
 #[async_trait]
@@ -3455,7 +3345,7 @@ async fn cutover_goal_both_buy_routes_and_fak_fallback_use_no_balance_rpc() {
         };
         sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.execution_strategy',?) WHERE id=?")
             .bind(strategy).bind(id).execute(&db.pool).await.unwrap();
-        fallback_pricing_enroll(&db, "100").await;
+        enable_cash_cache(&db, "100").await;
         let venue = if mode == "fak-fallback" {
             FakeVenue::no_fak_then_fill(Decimal::ZERO)
         } else if mode == "fak-fill" {
@@ -3515,77 +3405,6 @@ mod policy_limits_tests;
 
 #[path = "gtd_eligibility_tests.rs"]
 mod gtd_eligibility_tests;
-
-#[tokio::test]
-async fn market_slot_gtd_zero_retains_shared_hold_until_evidence_retires_it() {
-    let db = TestDb::new().await;
-    seed_account_and_schedule(&db).await;
-    seed_leader(&db, 1).await;
-    fallback_pricing_enroll(&db, "100").await;
-    let id = seed_pending_buy(&db).await;
-    set_maker_only_policy(&db, id).await;
-    sqlx::query("INSERT INTO market_direction_order_locks(account_id,condition_id,token_id,intent_id) SELECT ci.account_id,e.condition_id,ci.token_id,ci.id FROM copy_intents ci JOIN leader_events e ON e.id=ci.event_id WHERE ci.id=?")
-        .bind(id).execute(&db.pool).await.unwrap();
-    let venue = FakeVenue::succeeding(Decimal::ZERO);
-    let cfg = PersistentRuntimeConfig::from_values(1, true, "1", "5", "5", 86400, 1, 60).unwrap();
-    init_config(&db, &cfg).await.unwrap();
-    assert_eq!(
-        execute_one_intent_with_marker(
-            &db,
-            &FixedBalance(Decimal::from(100)),
-            &venue,
-            &venue,
-            &EmptyHistory,
-            &PersistentSubmitMarker {
-                config: &cfg,
-                gate: None
-            },
-            id,
-            Utc::now()
-        )
-        .await
-        .unwrap(),
-        OrchestrateOutcome::Resting
-    );
-    venue.set_order_status("EXPIRED");
-    *venue.size_matched_override.lock().unwrap() = Some(Decimal::ZERO);
-    assert_eq!(
-        poll_accepted_gtd_intent(&db, &venue, id, Utc::now())
-            .await
-            .unwrap(),
-        OrchestrateOutcome::Expired
-    );
-    let slot: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM market_direction_order_locks WHERE intent_id=?")
-            .bind(id)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        slot, 1,
-        "terminal venue zero must not erase retained funding obligations"
-    );
-    let amount: String =
-        sqlx::query_scalar("SELECT amount FROM shared_funding_holds WHERE intent_id=?")
-            .bind(id)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    assert!(amount.parse::<Decimal>().unwrap() > Decimal::ZERO);
-    // Synthetic post-reconciliation state: the actual funding verifier owns this
-    // transition. Slot code may only observe it, never clear the hold itself.
-    let mut tx = db.pool.begin().await.unwrap();
-    sqlx::query("UPDATE shared_funding_holds SET phase='retired',amount='0' WHERE intent_id=?")
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    assert!(
-        crate::copytrading::market_slots::release_if_unused(&mut tx, id)
-            .await
-            .unwrap()
-    );
-}
 
 #[path = "feedback_tests.rs"]
 mod feedback_tests;
@@ -3718,107 +3537,4 @@ async fn expired_gtd_404_isolates_its_token_then_settles_from_ws_cancellation() 
         .await
         .unwrap();
     assert_eq!(lots, 0);
-}
-
-#[tokio::test]
-async fn requeue_gtd_ws_terminal_needs_the_exact_cancellation_and_then_closes_normally() {
-    use crate::copytrading::persistent::requeue_gtd_ws_terminal;
-    use crate::copytrading::PersistentError;
-    use crate::venue::user_stream::{EventKind, UserEvent};
-    let db = TestDb::new().await;
-    seed_account_and_schedule(&db).await;
-    seed_leader(&db, 1).await;
-    let intent_id = seed_pending_buy(&db).await;
-    set_maker_only_policy(&db, intent_id).await;
-    let venue = FakeVenue::succeeding(Decimal::ZERO);
-    execute_one_intent(
-        &db,
-        &FixedBalance(Decimal::new(100, 0)),
-        &venue,
-        &venue,
-        &EmptyHistory,
-        intent_id,
-        Utc::now(),
-    )
-    .await
-    .unwrap();
-    let attempt: i64 = sqlx::query_scalar("SELECT id FROM order_attempts WHERE intent_id=?")
-        .bind(intent_id)
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-    // The pre-EVIDENCE-02 escalation that fused production (case 5).
-    assert!(crate::copytrading::mark_attempt_gtd_lookup_failed(
-        &db.pool,
-        intent_id,
-        attempt,
-        "GTD live-order lookup failed after expiry margin or without a valid expires_at: 404"
-    )
-    .await
-    .unwrap());
-    assert!(
-        matches!(
-            requeue_gtd_ws_terminal(&db.pool, 1, attempt).await,
-            Err(PersistentError::UnresolvedRecovery)
-        ),
-        "no terminal evidence: refuse"
-    );
-    let (raw, market): (String, String) = sqlx::query_as(
-        "SELECT a.envelope_json,e.condition_id FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id \
-         JOIN leader_events e ON e.id=i.event_id WHERE a.id=?",
-    ).bind(attempt).fetch_one(&db.pool).await.unwrap();
-    let envelope: PreparedOrderEnvelope = serde_json::from_str(&raw).unwrap();
-    let cancel = UserEvent {
-        order_id: envelope.expected_taker_order_id.clone(),
-        market,
-        token: envelope.token_id.clone(),
-        side: envelope.side.clone(),
-        price: envelope.price.parse().unwrap(),
-        event: EventKind::Order {
-            state: "cancellation".into(),
-            matched: Some(Decimal::ZERO),
-            original: None,
-        },
-    };
-    crate::copytrading::user_feedback::enqueue(&db.pool, 1, &[cancel])
-        .await
-        .unwrap();
-    crate::copytrading::user_feedback::apply_pending(&db.pool, 1)
-        .await
-        .unwrap();
-    requeue_gtd_ws_terminal(&db.pool, 1, attempt).await.unwrap();
-    let open: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE resolved_at IS NULL")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    assert_eq!(open, 0);
-    let failing = FakeVenue::order_lookup_failure("404 Not Found");
-    let outcome = execute_one_intent(
-        &db,
-        &FixedBalance(Decimal::new(100, 0)),
-        &failing,
-        &failing,
-        &EmptyHistory,
-        intent_id,
-        Utc::now(),
-    )
-    .await
-    .unwrap();
-    assert!(
-        !matches!(
-            outcome,
-            OrchestrateOutcome::Uncertain
-                | OrchestrateOutcome::Blocked(_)
-                | OrchestrateOutcome::NeedsReconcile(_)
-        ),
-        "{outcome:?}"
-    );
-    let status: String = sqlx::query_scalar("SELECT status FROM order_attempts WHERE id=?")
-        .bind(attempt)
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-    assert_ne!(status, "accepted");
-    assert_eq!(failing.submit_count.load(Ordering::SeqCst), 0);
 }

@@ -209,7 +209,7 @@ BUY 定量可能在另一笔订单预留完现金后读到零可用资金，也�
 `@tests/bounded_inflight/funding_exhaustion.rs` 使用生产定量函数先完成第一笔预留，
 在信封准备阶段用信号量固定交错顺序，复现相同的 `Blocked` 和零提交结果。
 回归覆盖已获资金的订单完成、另一笔拒绝、无对账或熔断、实际扣款与剩余保留
-不超出单份预留，以及共享资金和交易所余额路径中的零余额／不足一分余额。
+不超出单份预留，以及交易所余额路径中的零余额／不足一分余额。
 
 ### Venue-authoritative funding (owner accepted 2026-10-16)
 
@@ -248,9 +248,9 @@ balance task is spawned to retire shadow spends. Migrations 0023–0025 are reta
 `unproven_collateral_spends` holds legacy shadow rows and is not deducted from
 funding. `account_funds_state` remains active for stored balance/allowance and
 read-sequence watermarks in `@src/copytrading/funds.rs`
-(`record_snapshot_and_read_collateral`). `runner_events_log` is retained, but
-the current source has no reader/writer for that table. Preserve the tables
-and applied migration checksums.
+(`record_snapshot_and_read_collateral`). `runner_events_log`, `market_order_locks`
+and `intent_wait_observations` had no current reader/writer; migration 0049
+drops them. Preserve applied migration checksums.
 
 ## 用户回报后台补查（EXEC-09 C）
 
@@ -400,7 +400,7 @@ existing intents; it is also read only at startup.
 option and restores legacy scheduling at the next start. Apply/export/panel
 preview include it; the engine reads it only at startup. It is separate from
 persisted lane count and never changes existing shard identities. Enhanced
-scheduling requires shared-funding authority or an enabled venue cash cache.
+scheduling requires an enabled venue cash cache.
 Accounts using neither keep the legacy scheduler. Configuration does not enroll
 or activate funding; cache freshness remains an admission check.
 

@@ -2131,6 +2131,38 @@ async fn a_single_pending_intent_can_only_be_claimed_once() {
     assert_eq!(decision.qty, Decimal::new(5, 0));
 }
 
+#[test]
+fn policy_price_band_is_the_single_absolute_rail_and_rejects_unsafe_bands() {
+    let min = Decimal::new(1, 2);
+    let max = Decimal::new(99, 2);
+    // Clamping keeps the price inside [min, max], which is a strict subset of
+    // the CLOB's open (0, 1) interval by construction -- no separate cap is
+    // needed after this point.
+    assert_eq!(
+        clamp_to_policy_band(Decimal::new(5, 3), min, max).unwrap(),
+        min
+    );
+    assert_eq!(
+        clamp_to_policy_band(Decimal::new(120, 2), min, max).unwrap(),
+        max
+    );
+    assert_eq!(
+        clamp_to_policy_band(Decimal::new(50, 2), min, max).unwrap(),
+        Decimal::new(50, 2)
+    );
+    // A band that is not a strict subset of (0, 1) is refused outright.
+    for (min, max) in [
+        (Decimal::ZERO, Decimal::new(99, 2)),
+        (Decimal::new(5, 1), Decimal::ONE),
+        (Decimal::new(6, 1), Decimal::new(5, 1)),
+    ] {
+        assert!(
+            clamp_to_policy_band(Decimal::new(50, 2), min, max).is_err(),
+            "band ({min}, {max}) must be refused"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_buy_with_event_price_close_to_one_does_not_produce_a_ge_one_limit() {
     // Live failure mode: a BUY whose leader event price + tolerance +
@@ -2191,9 +2223,7 @@ async fn an_expired_persisted_decision_is_never_resumed_or_left_reserved() {
             .unwrap(),
         SizingOutcome::Expired
     ));
-    cancel_overdue_pre_submit_intent(&db, 1, intent)
-        .await
-        .unwrap();
+    cancel_expired_intent(&db, intent).await.unwrap();
 
     let (status, reserved): (String, String) =
         sqlx::query_as("SELECT status, reserved_qty FROM copy_intents WHERE id = ?")

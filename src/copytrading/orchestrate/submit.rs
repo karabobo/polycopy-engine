@@ -21,9 +21,10 @@ where
         {
             None => Ok(RetryPreparation::Prepared),
             Some(OrchestrateOutcome::Expired) => Ok(RetryPreparation::Expired),
-            Some(OrchestrateOutcome::NeedsReconcile(reason)) => {
-                Err(OrchestrateError::Prepare(reason.into()))
-            }
+            Some(
+                outcome @ (OrchestrateOutcome::NeedsReconcile(_)
+                | OrchestrateOutcome::AccountFundsUncertain(_)),
+            ) => Ok(RetryPreparation::Outcome(outcome)),
             Some(OrchestrateOutcome::NotAdmitted) => Ok(RetryPreparation::NotAdmitted),
             Some(_) => Ok(RetryPreparation::Rejected),
         };
@@ -36,15 +37,12 @@ where
         SizingOutcome::Decision(decision) => decision,
         SizingOutcome::NeedsReconcile(reason) => {
             open_execute_case(pool, claimed, reason).await?;
-            return Err(OrchestrateError::Execute(ExecuteError::Database(
-                reason.to_owned(),
-            )));
+            return Ok(RetryPreparation::Outcome(sizing_failure_outcome(reason)));
         }
         SizingOutcome::Expired => {
             cancel_expired_intent(pool, claimed.intent_id).await?;
             return Ok(RetryPreparation::Expired);
         }
-        SizingOutcome::AdmissionClosed => return Ok(RetryPreparation::NotAdmitted),
         // FUND-10: see the fresh-path arm above. A cold or stale venue
         // cash cache defers this retry; it never becomes a venue request.
         SizingOutcome::CashCacheNotReady(reason) => {
@@ -94,7 +92,6 @@ where
                 cancel_expired_intent(pool, claimed.intent_id).await?;
                 return Ok(RetryPreparation::Expired);
             }
-            Err(MakerOnlyError::AdmissionClosed) => return Ok(RetryPreparation::NotAdmitted),
             Err(MakerOnlyError::MarketSpec(detail)) => {
                 reject_pre_submit_intent(
                     pool,
@@ -276,35 +273,20 @@ where
         if reason == crate::copytrading::execution_dependencies::WAIT {
             return Ok(OrchestrateOutcome::NotAdmitted);
         }
-        if matches!(
-            reason,
-            attempt_eligibility::CONTINUATION_CONFLICT | attempt_eligibility::REPLACEMENT_CONFLICT
-        ) {
-            let (conflicting_attempt, detail) =
-                if reason == attempt_eligibility::REPLACEMENT_CONFLICT {
-                    let mut conn = pool
-                        .acquire()
-                        .await
-                        .map_err(|e| ExecuteError::Database(e.to_string()))?;
-                    let old_attempt =
-                        attempt_eligibility::conflicting_canceled_attempt(&mut conn, intent_id)
-                            .await
-                            .map_err(ExecuteError::Database)?;
-                    (old_attempt, attempt_eligibility::REPLACEMENT_CONFLICT)
-                } else {
-                    (Some(attempt.id), attempt_eligibility::CONTINUATION_CONFLICT)
-                };
+        if reason == attempt_eligibility::CONTINUATION_CONFLICT {
             open_reconciliation_case(
                 pool,
                 intent_id,
-                conflicting_attempt,
+                Some(attempt.id),
                 "unknown_submission",
-                detail,
+                attempt_eligibility::CONTINUATION_CONFLICT,
             )
             .await?;
-            return Ok(OrchestrateOutcome::NeedsReconcile(detail));
+            return Ok(OrchestrateOutcome::NeedsReconcile(
+                attempt_eligibility::CONTINUATION_CONFLICT,
+            ));
         }
-        // The supervisor or the funding ledger closed admission while this
+        // The supervisor or the cash cache closed admission while this
         // intent was in flight -- most often because the realtime link dropped,
         // the circuit breaker opened, the health lease expired, or another
         // lane's reconciliation closed the gate while this order was waiting
@@ -322,6 +304,7 @@ where
                 crate::copytrading::persistent::PersistentError::AdmissionClosed
             )
         ) {
+            crate::copytrading::venue_cash_cache::request_refresh();
             release_pre_boundary_failure(pool, attempt.id, "submission admission is closed")
                 .await?;
             return Ok(OrchestrateOutcome::NotAdmitted);
@@ -414,6 +397,9 @@ where
             submit.await
         }
     };
+    // The venue reply changes balance/allowance visibility; wake the cash
+    // cache so the next admission sees it without waiting for a poll.
+    crate::copytrading::venue_cash_cache::request_refresh();
     use crate::copytrading::feedback::{ExecutionState, Feedback};
     use crate::venue::execution_contract::SubmissionFeedback;
     match reply {

@@ -26,7 +26,7 @@ out="${2:-$PWD/../polycopy-linux-build/$commit}"
 glibc_floor="2.35"
 target="x86_64-unknown-linux-gnu"
 objdump="${LLVM_OBJDUMP:-$(command -v llvm-objdump || echo /opt/homebrew/opt/llvm@22/bin/llvm-objdump)}"
-bins=(copy_persistent copy_config_apply persistent_control funding_control
+bins=(copy_persistent copy_config_apply persistent_control
       ops_panel lock_probe
       ingest_observe ingest_latency_report book_sampler)
 

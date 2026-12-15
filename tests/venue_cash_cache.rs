@@ -1737,11 +1737,12 @@ async fn unknown_fee_policy_never_retires_the_fee_ceiling() {
     assert_eq!(view.available, d("77"));
 }
 
-/// The background refresh must keep running while the fuse is paused, so an
+/// The background refresh must keep working while the fuse is paused, so an
 /// owner can start the engine with the fuse paused and see a healthy cache
-/// before resuming trading. The worker never consults the fuse.
+/// before resuming trading. The worker never consults the fuse, refreshes on
+/// demand only, and an idle account makes no further venue calls.
 #[tokio::test]
-async fn worker_keeps_refreshing_while_the_fuse_is_paused() {
+async fn worker_refreshes_on_demand_while_the_fuse_is_paused() {
     let pool = temp_pool("fuse-paused").await;
     seed(&pool, true).await;
     polycopy_engine::copytrading::pause_persistent_fuse(&pool, 1, "paused for test", "test")
@@ -1762,13 +1763,43 @@ async fn worker_keeps_refreshing_while_the_fuse_is_paused() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     };
-    worker.abort();
     assert_eq!(
         adopted,
         Some(d("100")),
         "the paused fuse must not stop the refresh"
     );
-    assert!(venue.calls.load(Ordering::SeqCst) >= 2);
+    let after_startup = venue.calls.load(Ordering::SeqCst);
+    assert_eq!(after_startup, 2, "one snapshot asks balance and allowance");
+
+    // Idle: no unconfirmed pending spend and no event, so the worker must not
+    // keep polling the venue on a timer.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert_eq!(
+        venue.calls.load(Ordering::SeqCst),
+        after_startup,
+        "an idle account must not poll the venue"
+    );
+
+    // An explicit event wakes the worker for exactly one coalesced snapshot.
+    venue_cash_cache::request_refresh();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while venue.calls.load(Ordering::SeqCst) < after_startup + 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "an on-demand refresh must reach the venue"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    worker.abort();
+}
+
+/// The defaults are tightened for on-demand refresh: at most one snapshot per
+/// second and a two-second maximum snapshot age.
+#[tokio::test]
+async fn resolve_settings_defaults_tighten_freshness() {
+    let settings = venue_cash_cache::resolve_settings(None, None).expect("defaults");
+    assert_eq!(settings.refresh_interval_ms, 1_000);
+    assert_eq!(settings.max_age_ms, 2_000);
 }
 
 #[async_trait::async_trait]

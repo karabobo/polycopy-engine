@@ -73,38 +73,18 @@ pub(super) async fn load_same_market_lot_quantities(
     pool: &SqlitePool,
     claimed: &ClaimedIntent,
 ) -> Result<(Decimal, Decimal), ExecuteError> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT pl.token_id, pl.qty \
-         FROM position_lots pl \
-         WHERE pl.account_id = ? AND pl.leader_id = ? \
-           AND pl.token_id IN ( \
-             SELECT DISTINCT sibling.token_id FROM leader_events sibling \
-             JOIN copy_intents current_intent ON current_intent.event_id = ? \
-             JOIN leader_events current_event ON current_event.id = current_intent.event_id \
-             WHERE sibling.leader_id = ? AND sibling.condition_id = current_event.condition_id \
-           )",
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    same_market_lot_quantities_with_conn(
+        &mut conn,
+        claimed.account_id,
+        claimed.leader_id,
+        &claimed.token_id,
+        claimed.intent_id,
     )
-    .bind(claimed.account_id)
-    .bind(claimed.leader_id)
-    .bind(claimed.intent_id)
-    .bind(claimed.leader_id)
-    .fetch_all(pool)
     .await
-    .map_err(|error| ExecuteError::Database(error.to_string()))?;
-
-    let mut sibling_qty = Decimal::ZERO;
-    let mut this_qty = Decimal::ZERO;
-    for (token_id, raw_qty) in rows {
-        let qty = raw_qty
-            .parse::<Decimal>()
-            .map_err(|_| ExecuteError::InvalidDecimal("position_lots.qty"))?;
-        if token_id == claimed.token_id {
-            this_qty += qty;
-        } else {
-            sibling_qty += qty;
-        }
-    }
-    Ok((sibling_qty, this_qty))
 }
 
 /// Records the venue read and returns what may be committed against it, in
@@ -143,13 +123,12 @@ pub(super) async fn read_collateral_atomically(
 /// The rules are deliberately refusals rather than resizes: silently shrinking
 /// a fixed-share or balancing order would reintroduce exactly the drift those
 /// policies exist to prevent, so the intent is rejected and recomputed on a
-/// later round against fresh state. A closed shared-funding gate is a third
-/// outcome: nothing may be written and the refusal is not a fault.
+/// later round against fresh state. A cold or stale venue cash cache is a
+/// second outcome: nothing may be written and the refusal is not a fault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AdmissionReverification {
     Admitted,
     Refused(&'static str),
-    AdmissionClosed,
     /// FUND-10: the venue cash cache could not admit right now. Nothing was
     /// written and the intent stays runnable; the background worker
     /// refreshes the cache. It is not a fault and must not latch the fuse.
@@ -171,69 +150,45 @@ pub(super) async fn reverify_admission(
 ) -> Result<AdmissionReverification, ExecuteError> {
     match claimed.side {
         Side::Buy => {
-            let local = match crate::copytrading::shared_funding::available_with_conn(
+            // FUND-10: the venue cash cache is re-derived *here*, inside the
+            // very transaction that persists the decision. Its freshness is
+            // re-checked after the write lock was acquired, so a lock wait
+            // that crosses the maximum snapshot age refuses the order
+            // instead of admitting it against an expired observation.
+            let state = match crate::copytrading::venue_cash_cache::admission_with_conn(
                 conn,
                 claimed.account_id,
                 Some(claimed.intent_id),
                 chrono::Utc::now().timestamp_millis(),
             )
             .await
+            .map_err(ExecuteError::Database)?
             {
-                Ok(view) => view,
-                Err(message) if message == crate::copytrading::shared_funding::ADMISSION_CLOSED => {
-                    return Ok(AdmissionReverification::AdmissionClosed);
+                Some(crate::copytrading::venue_cash_cache::CacheAdmission::Ready(view)) => {
+                    crate::copytrading::funds::CollateralState {
+                        snapshot_min: view.snapshot_min,
+                        reserved_by_others: view.held,
+                        available: view.available,
+                    }
                 }
-                Err(message) => return Err(ExecuteError::Database(message)),
-            };
-            let state = if let Some(view) = local {
-                crate::copytrading::funds::CollateralState {
-                    snapshot_min: view.baseline - view.debit,
-                    reserved_by_others: view.held,
-                    available: view.available,
+                Some(crate::copytrading::venue_cash_cache::CacheAdmission::NotReady(reason)) => {
+                    return Ok(AdmissionReverification::CashCacheNotReady(reason.as_str()));
                 }
-            } else {
-                // FUND-10: the venue cash cache is re-derived *here*, inside the
-                // very transaction that persists the decision. Its freshness is
-                // re-checked after the write lock was acquired, so a lock wait
-                // that crosses the maximum snapshot age refuses the order
-                // instead of admitting it against an expired observation.
-                match crate::copytrading::venue_cash_cache::admission_with_conn(
-                    conn,
-                    claimed.account_id,
-                    Some(claimed.intent_id),
-                    chrono::Utc::now().timestamp_millis(),
-                )
-                .await
-                .map_err(ExecuteError::Database)?
-                {
-                    Some(crate::copytrading::venue_cash_cache::CacheAdmission::Ready(view)) => {
-                        crate::copytrading::funds::CollateralState {
-                            snapshot_min: view.snapshot_min,
-                            reserved_by_others: view.held,
-                            available: view.available,
-                        }
-                    }
-                    Some(crate::copytrading::venue_cash_cache::CacheAdmission::NotReady(
-                        reason,
-                    )) => {
-                        return Ok(AdmissionReverification::CashCacheNotReady(reason.as_str()));
-                    }
-                    None => {
-                        let Some((balance, allowance, read_sequence)) = collateral_read else {
-                            return Err(ExecuteError::Database(
-                                "a BUY admission must carry its venue collateral read".to_owned(),
-                            ));
-                        };
-                        crate::copytrading::funds::record_snapshot_and_read_collateral(
-                            conn,
-                            claimed.account_id,
-                            balance,
-                            allowance,
-                            Some(claimed.intent_id),
-                            read_sequence,
-                        )
-                        .await?
-                    }
+                None => {
+                    let Some((balance, allowance, read_sequence)) = collateral_read else {
+                        return Err(ExecuteError::Database(
+                            "a BUY admission must carry its venue collateral read".to_owned(),
+                        ));
+                    };
+                    crate::copytrading::funds::record_snapshot_and_read_collateral(
+                        conn,
+                        claimed.account_id,
+                        balance,
+                        allowance,
+                        Some(claimed.intent_id),
+                        read_sequence,
+                    )
+                    .await?
                 }
             };
             let required = planned_principal + planned_fee;
@@ -310,7 +265,7 @@ pub(super) async fn reverify_admission(
                 &claimed.token_id,
             )
             .await?;
-            let reserved = active_token_reservation(
+            let reserved = sum_other_active_reservations_with_conn(
                 conn,
                 claimed.account_id,
                 &claimed.token_id,
@@ -356,36 +311,11 @@ pub(super) async fn position_lot_quantity(
     }
 }
 
-pub(super) async fn active_token_reservation(
-    conn: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    account_id: i64,
-    token_id: &str,
-    exclude_intent_id: i64,
-) -> Result<Decimal, ExecuteError> {
-    let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT reserved_qty FROM copy_intents WHERE account_id = ? AND token_id = ? AND id != ? \
-         AND side = 'SELL' AND status = 'in_progress'",
-    )
-    .bind(account_id)
-    .bind(token_id)
-    .bind(exclude_intent_id)
-    .fetch_all(&mut **conn)
-    .await
-    .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    let mut total = Decimal::ZERO;
-    for row in rows {
-        total += row
-            .parse::<Decimal>()
-            .map_err(|_| ExecuteError::InvalidDecimal("copy_intents.reserved_qty"))?;
-    }
-    Ok(total)
-}
-
 /// Connection-scoped form of [`load_same_market_lot_quantities`], used at the
 /// admission point where the read must see the same snapshot the decision is
 /// written against.
 pub(super) async fn same_market_lot_quantities_with_conn(
-    conn: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    conn: &mut sqlx::SqliteConnection,
     account_id: i64,
     leader_id: i64,
     token_id: &str,
@@ -406,7 +336,7 @@ pub(super) async fn same_market_lot_quantities_with_conn(
     .bind(leader_id)
     .bind(intent_id)
     .bind(leader_id)
-    .fetch_all(&mut **conn)
+    .fetch_all(&mut *conn)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
 
@@ -489,6 +419,23 @@ pub(crate) async fn sum_other_active_reservations(
     token_id: &str,
     exclude_intent_id: i64,
 ) -> Result<Decimal, ExecuteError> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    sum_other_active_reservations_with_conn(&mut conn, account_id, token_id, exclude_intent_id)
+        .await
+}
+
+/// Connection-scoped form of [`sum_other_active_reservations`], used by the
+/// admission reverification that runs inside the decision's write
+/// transaction.
+pub(super) async fn sum_other_active_reservations_with_conn(
+    conn: &mut sqlx::SqliteConnection,
+    account_id: i64,
+    token_id: &str,
+    exclude_intent_id: i64,
+) -> Result<Decimal, ExecuteError> {
     // Terminal partial fills hold nothing to protect: finalization zeroes
     // `reserved_qty` on the same statement that writes the status, so only
     // genuinely in-flight work can still commit shares to this token.
@@ -500,7 +447,7 @@ pub(crate) async fn sum_other_active_reservations(
     .bind(account_id)
     .bind(token_id)
     .bind(exclude_intent_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
 

@@ -20,7 +20,7 @@
 | 实时回报 | [user_stream.rs](../src/venue/user_stream.rs)、[user_feedback.rs](../src/copytrading/user_feedback.rs) 的 `enqueue`、`apply_pending` | CONFIRMED 成员已落盘，但只触发严格 REST 补查；订单事件要求价格等于 envelope.price，并要求 matched≤original，存在同类精度口径风险。日志已观察到身份冲突拒收，尚不能唯一归因至某一字段或订单。 |
 | 补查与恢复 | `query_delayed_fak`、`recover_delayed_fak`、[delayed_fak.rs](../src/venue/delayed_fak.rs)、[runner 轮询](../src/copytrading/orchestrate/delayed_fak.rs) | WS 补查与 runner 的证据路径不同。订单 404 时仍需 30 分钟窗口及链上核对；本次两笔确认成交因此延后，违背新 ADR。错误常被折成继续等待，主表没有可直接解释的缺失证据。 |
 | 持仓记账 | `finalize_receipt_transaction`、`record_confirmed_receipt` | 已有事务化增量入账、`receipt_json` 和 `accounted_filled_qty`；应复用。WS 成员、执行状态、订单终态和入账结果需有明确职责，不用一个 pending/accepted 掩盖不同阶段。 |
-| 资金覆盖 | [venue_cash_cache/worker.rs](../src/copytrading/venue_cash_cache/worker.rs)、[venue_cash_cache.rs](../src/copytrading/venue_cash_cache.rs) | 当前账户已启用交易所现金缓存、未加入 shared funding。确认成交后的新鲜余额覆盖已有支出，不需要链上；旧 shared funding 自动 RPC 激活路径仍需从正常默认入口隔离。 |
+| 资金覆盖 | [venue_cash_cache/worker.rs](../src/copytrading/venue_cash_cache/worker.rs)、[venue_cash_cache.rs](../src/copytrading/venue_cash_cache.rs) | 共享资金账本已退役（2026-12-15），`venue_cash_cache` 是唯一资金权威。确认成交后的新鲜余额覆盖已有支出，不需要链上。 |
 | 后备单与调度 | [continuation.rs](../src/copytrading/orchestrate/continuation.rs)、`registry`、`runner` | 明确零成交可续接，已有正成交不追加 GTD；目前续接必须仍在最初 3 秒截止内，因此 DELAYED 后常无机会续接。所有权、token/market 串行化和查询许可可继续复用。 |
 | 运维和通知 | `persistent_control dump-trades`、[notify.py](../tools/notify/notify.py) | 诊断因 RPC 环境变量会自动扫描链上；通知按 attempt.status=accepted 统称“FAK 已受理”，没有读取已存在的 delayed/matched 区别。通知成交数量实际读取 accounted_filled_qty，并非空的 filled_qty。 |
 
@@ -101,8 +101,8 @@ flowchart TD
 | `IntlClobCopyAdapter::recover_delayed_fak` → `delayed_fak::recover_chain` | 当前目标服务器启用；404 后自动等待并调用 RPC | WS 与 runner 使用同一交易所证据判定；删除自动链上依赖、30 分钟成熟门槛和与之绑定的扫描等待。未知不伪造零成交。 |
 | `persistent_control dump-trades` | 存在 RPC 配置就自动做链上缺席扫描 | 默认仅交易所诊断；链上工具必须明确选择审计命令或显式选项，环境变量不触发。 |
 | `ingest/group_worker` → `groups::confirm` | RPC 可补充可执行信号槽；目标服务器未启用 | 移出自动交易信号链；先核实交易所接口逐笔粒度与 WS/REST 去重契约，保留分批与重复入场语义。 |
-| `copy_persistent` shared-funding 激活/续租 | 旧 RPC 资金模式仍存在；目标账户未加入 | 不因 RPC 配置自动启用或成为当前缓存模式的准入门槛；旧工具保持明确人工审计属性。若别的账户仍实际采用旧模式，先清点再单独迁移，不能静默切换资金权威。 |
-| `reconcile-gtd-chain-*`、`funding_control`、`verify_gtd_chain_fill.py` | 显式链上操作工具 | 保留为用户明确要求时的独立审计入口；不在默认排障步骤或自动恢复中调用。 |
+| `copy_persistent` shared-funding 激活/续租 | 已退役（2026-12-15）：共享资金账本与 `funding_control` 已删除 | 无自动激活或续租路径；RPC 配置不再参与资金准入。 |
+| `reconcile-gtd-chain-no-fill`、`verify_gtd_chain_fill.py` | 显式链上操作工具 | 保留为用户明确要求时的独立审计入口；不在默认排障步骤或自动恢复中调用。 |
 
 **信号粒度待验证**：锁定 SDK 的 Data API `Activity`/`Trade` 结构没有账户认证成交那样的稳定 `trade_id`，不能假设 Leader 公共 Activity 能直接使用本账户用户通道的 ID。先离线重放真实脱敏 WS/REST 多行、聚合与重复快照，核实可区分粒度。不能用“每个 tx 只跟一次”悄悄替换用户的分批跟单，也不能改用链上补槽。接口粒度若不足，列明具体差异后再决定替代方案，不把该子问题捆绑到 FAK 结算修复。
 

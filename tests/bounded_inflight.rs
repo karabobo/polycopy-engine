@@ -14,7 +14,7 @@
 //! same-market lot group) overlap.
 //!
 //! Enhanced mode requires atomic cash admission. The original PERF-03 tests
-//! enroll shared funding; EXEC-09 E also covers the existing venue cash cache.
+//! enable the venue cash cache, the single funding authority.
 //! Accounts with neither authority keep legacy lane scheduling.
 //!
 //! Test groups:
@@ -33,7 +33,7 @@
 //! a13_  queueing and round-trip time are reported separately
 //! ```
 
-#![cfg(feature = "copy_run")]
+#![cfg(feature = "persistent")]
 
 mod common;
 #[path = "bounded_inflight/funding_exhaustion.rs"]
@@ -158,7 +158,7 @@ fn arrivals_of(log: &common::VenueLog, token: &str) -> Vec<Instant> {
 async fn a01_enhanced_scheduling_starts_independent_work_before_the_held_response() {
     let pool = common::open_temp_db("a01-enhanced").await;
     seed_account_and_schedule(&pool, 1).await;
-    common::enroll_shared_funding(&pool, 1, "1000").await;
+    common::enable_venue_cash_cache(&pool, 1, "1000").await;
     let first = seed_intent_in_condition(
         &pool,
         "900001",
@@ -226,7 +226,7 @@ async fn a01_enhanced_scheduling_starts_independent_work_before_the_held_respons
 async fn a01_legacy_single_shard_keeps_one_hot_operation_at_a_time() {
     let pool = common::open_temp_db("a01-legacy").await;
     seed_account_and_schedule(&pool, 1).await;
-    common::enroll_shared_funding(&pool, 1, "1000").await;
+    common::enable_venue_cash_cache(&pool, 1, "1000").await;
     seed_intent_in_condition(
         &pool,
         "900001",
@@ -282,15 +282,15 @@ async fn a01_legacy_single_shard_keeps_one_hot_operation_at_a_time() {
     );
 }
 
-/// A01 (authority half): the enhanced scheduler is a property of shared
-/// funding authority. An account that has no shared-funding row keeps the
-/// legacy schedule even when a capacity is configured, because the shared
-/// ledger is what makes several independent operations safe to fund at once.
+/// A01 (authority half): the enhanced scheduler is a property of venue cash
+/// cache authority. An account that has no cash cache keeps the legacy
+/// schedule even when a capacity is configured, because the venue snapshot is
+/// what makes several independent operations safe to fund at once.
 #[tokio::test]
-async fn a01_an_account_without_shared_funding_authority_keeps_the_legacy_schedule() {
+async fn a01_an_account_without_venue_cash_authority_keeps_the_legacy_schedule() {
     let pool = common::open_temp_db("a01-no-authority").await;
     seed_account_and_schedule(&pool, 1).await;
-    // Deliberately *not* enrolled in the shared-funding ledger.
+    // Deliberately *not* using the venue cash cache.
     seed_intent_in_condition(
         &pool,
         "900001",
@@ -331,7 +331,7 @@ async fn a01_an_account_without_shared_funding_authority_keeps_the_legacy_schedu
     assert_eq!(
         log.max_live_submits.load(Ordering::SeqCst),
         1,
-        "an account without shared funding or a cash cache keeps one operation per shard"
+        "an account without a cash cache keeps one operation per shard"
     );
 }
 
@@ -346,7 +346,7 @@ async fn a01_an_account_without_shared_funding_authority_keeps_the_legacy_schedu
 async fn a02_the_hot_capacity_is_a_hard_bound() {
     let pool = common::open_temp_db("a02-capacity").await;
     seed_account_and_schedule(&pool, 1).await;
-    common::enroll_shared_funding(&pool, 1, "1000").await;
+    common::enable_venue_cash_cache(&pool, 1, "1000").await;
     for (index, token) in ["900001", "900002", "900003"].iter().enumerate() {
         seed_intent_in_condition(
             &pool,
@@ -428,7 +428,7 @@ async fn a02_the_hot_capacity_is_a_hard_bound() {
 async fn a03_dependent_work_never_overlaps_and_independent_work_still_runs() {
     let pool = common::open_temp_db("a03-dependent").await;
     seed_account_and_schedule(&pool, 1).await;
-    common::enroll_shared_funding(&pool, 1, "1000").await;
+    common::enable_venue_cash_cache(&pool, 1, "1000").await;
     common::add_second_leader(&pool).await;
     common::set_allow_repeated_market_direction(&pool).await;
 
@@ -559,7 +559,7 @@ async fn a03_dependent_work_never_overlaps_and_independent_work_still_runs() {
 async fn a04_the_earliest_eligible_heads_start_first() {
     let pool = common::open_temp_db("a04-order").await;
     seed_account_and_schedule(&pool, 1).await;
-    common::enroll_shared_funding(&pool, 1, "1000").await;
+    common::enable_venue_cash_cache(&pool, 1, "1000").await;
     for (index, token) in ["900001", "900002", "900003"].iter().enumerate() {
         seed_intent_in_condition(
             &pool,
@@ -613,7 +613,7 @@ async fn a04_the_earliest_eligible_heads_start_first() {
 async fn a04_an_intent_persisted_outside_the_schedule_is_never_executed() {
     let pool = common::open_temp_db("a04-shard").await;
     seed_account_and_schedule(&pool, 1).await;
-    common::enroll_shared_funding(&pool, 1, "1000").await;
+    common::enable_venue_cash_cache(&pool, 1, "1000").await;
     let inside = seed_intent_in_condition(
         &pool,
         "900001",
@@ -677,7 +677,7 @@ async fn a05_shared_cash_cannot_be_spent_twice() {
     let pool = common::open_temp_db("a05-funds").await;
     seed_account_and_schedule(&pool, 1).await;
     // Exactly one order's worth of shared cash: 10 shares at 0.50 is 5 USDC.
-    common::enroll_shared_funding(&pool, 1, "5").await;
+    common::enable_venue_cash_cache(&pool, 1, "5").await;
     let first = seed_intent_in_condition(
         &pool,
         "900001",
@@ -737,29 +737,31 @@ async fn a05_shared_cash_cannot_be_spent_twice() {
     );
 
     // The shared cash is spent exactly once.
-    let debit: String = sqlx::query_scalar("SELECT CAST(COALESCE(SUM(CAST(debit AS NUMERIC)),0) AS TEXT) FROM shared_funding_receipts WHERE account_id = 1 AND retired=0")
-        .fetch_one(&pool)
-        .await
-        .expect("shared funding row");
-    assert!(
-        dec(&debit) > dec("0") && dec(&debit) <= dec("5"),
-        "only funded cash is spent: {debit}"
-    );
-    let receipts: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM shared_funding_receipts WHERE retired=0")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(receipts, 1, "one funded order, one debit receipt");
-    let held: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM shared_funding_holds WHERE account_id = 1 AND phase NOT IN ('released','retired')",
+    let spend: String = sqlx::query_scalar(
+        "SELECT CAST(COALESCE(SUM(CAST(principal_usdc AS NUMERIC)),0) AS TEXT) \
+         FROM venue_cash_pending_spends WHERE account_id = 1",
     )
     .fetch_one(&pool)
     .await
-    .expect("holds");
+    .expect("pending spend row");
     assert!(
-        held <= 1,
-        "a refused reservation leaves no live hold behind"
+        dec(&spend) > dec("0") && dec(&spend) <= dec("5"),
+        "only funded cash is spent: {spend}"
+    );
+    let spends: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM venue_cash_pending_spends WHERE account_id = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(spends, 1, "one funded order, one pending spend");
+    let live: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM order_attempts WHERE status != 'rejected'")
+            .fetch_one(&pool)
+            .await
+            .expect("attempts");
+    assert!(
+        live <= 1,
+        "a refused reservation leaves no live attempt behind"
     );
 
     // A refusal is the limit working. It must not latch the runtime fuse.
@@ -781,7 +783,7 @@ async fn a05_shared_cash_cannot_be_spent_twice() {
 async fn a06_out_of_order_responses_are_attributed_exactly_once() {
     let pool = common::open_temp_db("a06-order").await;
     seed_account_and_schedule(&pool, 1).await;
-    common::enroll_shared_funding(&pool, 1, "1000").await;
+    common::enable_venue_cash_cache(&pool, 1, "1000").await;
     let held = seed_intent_in_condition(
         &pool,
         "900001",
@@ -834,28 +836,31 @@ async fn a06_out_of_order_responses_are_attributed_exactly_once() {
         "the held intent is still in flight"
     );
 
-    // The early receipt must not release the other operation's hold.
-    let (phase, amount): (String, String) =
-        sqlx::query_as("SELECT phase, amount FROM shared_funding_holds WHERE intent_id = ?")
+    // The early receipt must not release the other operation's reservation.
+    let (held_status, held_notional): (String, Option<String>) =
+        sqlx::query_as("SELECT status, planned_notional_usdc FROM copy_intents WHERE id = ?")
             .bind(held)
             .fetch_one(&pool)
             .await
             .expect("the held operation's reservation");
-    assert_eq!(
-        phase, "submitting",
-        "another operation's receipt must not settle this hold"
+    assert_ne!(
+        held_status, "completed",
+        "another operation's receipt must not complete this intent"
     );
     assert_eq!(
-        dec(&amount),
+        dec(held_notional.as_deref().unwrap_or("0")),
         dec("5.00"),
         "the held reservation keeps its amount"
     );
-    let debit: String = sqlx::query_scalar("SELECT CAST(COALESCE(SUM(CAST(debit AS NUMERIC)),0) AS TEXT) FROM shared_funding_receipts WHERE account_id = 1 AND retired=0")
-        .fetch_one(&pool)
-        .await
-        .expect("shared funding row");
+    let booked: String = sqlx::query_scalar(
+        "SELECT CAST(COALESCE(SUM(CAST(principal_usdc AS NUMERIC)),0) AS TEXT) \
+         FROM venue_cash_pending_spends WHERE account_id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("pending spend row");
     assert_eq!(
-        dec(&debit),
+        dec(&booked),
         dec("5.00"),
         "only the early receipt is booked so far"
     );
@@ -899,17 +904,21 @@ async fn a06_out_of_order_responses_are_attributed_exactly_once() {
         .await
         .expect("attempts");
     assert_eq!(attempts, 2, "one envelope per intent, never a second one");
-    let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shared_funding_receipts")
-        .fetch_one(&pool)
-        .await
-        .expect("receipts");
-    assert_eq!(receipts, 2, "one receipt per intent");
-    let debit: String = sqlx::query_scalar("SELECT CAST(COALESCE(SUM(CAST(debit AS NUMERIC)),0) AS TEXT) FROM shared_funding_receipts WHERE account_id = 1 AND retired=0")
-        .fetch_one(&pool)
-        .await
-        .expect("shared funding row");
+    let spends: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM venue_cash_pending_spends WHERE account_id = 1")
+            .fetch_one(&pool)
+            .await
+            .expect("pending spends");
+    assert_eq!(spends, 2, "one pending spend per intent");
+    let booked: String = sqlx::query_scalar(
+        "SELECT CAST(COALESCE(SUM(CAST(principal_usdc AS NUMERIC)),0) AS TEXT) \
+         FROM venue_cash_pending_spends WHERE account_id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("pending spend row");
     assert_eq!(
-        dec(&debit),
+        dec(&booked),
         dec("10.00"),
         "the shared cash is spent exactly once per intent"
     );
@@ -926,7 +935,7 @@ async fn a06_out_of_order_responses_are_attributed_exactly_once() {
 async fn a07_a_failure_after_the_submit_marker_keeps_the_obligation() {
     let pool = common::open_temp_db("a07-marker").await;
     seed_account_and_schedule(&pool, 1).await;
-    common::enroll_shared_funding(&pool, 1, "1000").await;
+    common::enable_venue_cash_cache(&pool, 1, "1000").await;
     let parked = seed_intent_in_condition(
         &pool,
         "900001",
@@ -986,14 +995,15 @@ async fn a07_a_failure_after_the_submit_marker_keeps_the_obligation() {
         intent_status != "completed" && intent_status != "rejected",
         "the obligation stays recoverable, not terminal: {intent_status}"
     );
-    let (phase, _amount): (String, String) =
-        sqlx::query_as("SELECT phase, amount FROM shared_funding_holds WHERE intent_id = ?")
+    let notional: Option<String> =
+        sqlx::query_scalar("SELECT planned_notional_usdc FROM copy_intents WHERE id = ?")
             .bind(parked)
             .fetch_one(&pool)
             .await
             .expect("the reservation of the unfinished attempt");
     assert_eq!(
-        phase, "submitting",
+        dec(notional.as_deref().unwrap_or("0")),
+        dec("5.00"),
         "an unfinished attempt keeps its reservation"
     );
 }
@@ -1016,7 +1026,7 @@ async fn a08_a_reopened_database_keeps_its_durable_state() {
         .await
         .expect("migrations must apply");
     seed_account_and_schedule(&pool, 1).await;
-    common::enroll_shared_funding(&pool, 1, "1000").await;
+    common::enable_venue_cash_cache(&pool, 1, "1000").await;
     let intent = seed_intent_in_condition(
         &pool,
         "900001",
@@ -1082,28 +1092,24 @@ async fn a08_a_reopened_database_keeps_its_durable_state() {
         reopened_attempt, "submitting",
         "the durable marker survives the restart"
     );
-    let (phase, amount): (String, String) =
-        sqlx::query_as("SELECT phase, amount FROM shared_funding_holds WHERE intent_id = ?")
+    let notional: Option<String> =
+        sqlx::query_scalar("SELECT planned_notional_usdc FROM copy_intents WHERE id = ?")
             .bind(intent)
             .fetch_one(&reopened)
             .await
             .expect("reservation row");
     assert_eq!(
-        phase, "submitting",
+        dec(notional.as_deref().unwrap_or("0")),
+        dec("5.00"),
         "the reservation is not released by a restart"
     );
+    let spends: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM venue_cash_pending_spends WHERE account_id = 1")
+            .fetch_one(&reopened)
+            .await
+            .expect("pending spends");
     assert_eq!(
-        dec(&amount),
-        dec("5.00"),
-        "the reservation keeps its amount"
-    );
-    let debit: String = sqlx::query_scalar("SELECT CAST(COALESCE(SUM(CAST(debit AS NUMERIC)),0) AS TEXT) FROM shared_funding_receipts WHERE account_id = 1 AND retired=0")
-        .fetch_one(&reopened)
-        .await
-        .expect("shared funding row");
-    assert_eq!(
-        debit.trim(),
-        "0",
+        spends, 0,
         "a restart must not book a spend that never happened"
     );
     let intents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM copy_intents")
@@ -1128,7 +1134,7 @@ async fn a08_a_reopened_database_keeps_its_durable_state() {
 async fn a09_a_due_poll_still_gets_its_bounded_opportunity() {
     let pool = common::open_temp_db("a09-poll").await;
     seed_account_and_schedule(&pool, 1).await;
-    common::enroll_shared_funding(&pool, 1, "1000").await;
+    common::enable_venue_cash_cache(&pool, 1, "1000").await;
 
     // Two hot intents that saturate the capacity, and one resting GTD whose
     // lookup is due.
@@ -1195,7 +1201,7 @@ async fn a09_a_due_poll_still_gets_its_bounded_opportunity() {
 async fn a10_a_closed_gate_stops_the_work_that_waited_for_capacity() {
     let pool = common::open_temp_db("a10-gate").await;
     seed_account_and_schedule(&pool, 1).await;
-    common::enroll_shared_funding(&pool, 1, "1000").await;
+    common::enable_venue_cash_cache(&pool, 1, "1000").await;
     let first = seed_intent_in_condition(
         &pool,
         "900001",
@@ -1261,7 +1267,7 @@ async fn a10_a_closed_gate_stops_the_work_that_waited_for_capacity() {
 async fn a10_a_stale_deadline_stops_the_work_that_waited_for_capacity() {
     let pool = common::open_temp_db("a10-deadline").await;
     seed_account_and_schedule(&pool, 1).await;
-    common::enroll_shared_funding(&pool, 1, "1000").await;
+    common::enable_venue_cash_cache(&pool, 1, "1000").await;
     seed_intent_in_condition(
         &pool,
         "900001",
@@ -1337,7 +1343,7 @@ async fn a13_the_enhanced_schedule_starts_independent_work_earlier() {
     async fn run(capacity: Option<u32>) -> (Vec<(String, Instant, Instant)>, usize) {
         let pool = common::open_temp_db(&format!("a13-{}", capacity.unwrap_or(0))).await;
         seed_account_and_schedule(&pool, 1).await;
-        common::enroll_shared_funding(&pool, 1, "1000").await;
+        common::enable_venue_cash_cache(&pool, 1, "1000").await;
         seed_intent_in_condition(
             &pool,
             "900001",
@@ -1426,7 +1432,7 @@ async fn a13_the_enhanced_schedule_starts_independent_work_earlier() {
 async fn harness_the_submit_log_can_tell_overlap_from_sequence() {
     let pool = common::open_temp_db("harness-overlap").await;
     seed_account_and_schedule(&pool, 1).await;
-    common::enroll_shared_funding(&pool, 1, "1000").await;
+    common::enable_venue_cash_cache(&pool, 1, "1000").await;
     seed_intent_in_condition(
         &pool,
         "900001",
@@ -1470,7 +1476,7 @@ async fn harness_the_submit_log_can_tell_overlap_from_sequence() {
 async fn harness_an_idle_run_reports_no_submits() {
     let pool = common::open_temp_db("harness-idle").await;
     seed_account_and_schedule(&pool, 1).await;
-    common::enroll_shared_funding(&pool, 1, "1000").await;
+    common::enable_venue_cash_cache(&pool, 1, "1000").await;
     let (venue, log) = FakeVenue::new(VenueScript::new("1000"));
     let runner = Runner::new_standard(
         pool.clone(),

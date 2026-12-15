@@ -104,26 +104,7 @@ where
         return Ok(OrchestrateOutcome::NotAdmitted);
     }
 
-    let account: i64 = sqlx::query_scalar("SELECT account_id FROM copy_intents WHERE id=?")
-        .bind(intent_id)
-        .fetch_one(pool)
-        .await
-        .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
     let attempt = load_latest_attempt(pool, intent_id).await?;
-    if !crate::copytrading::shared_funding::admission_open(pool, account)
-        .await
-        .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error)))?
-        && !attempt.as_ref().is_some_and(|attempt| {
-            matches!(
-                attempt.status.as_str(),
-                "submitting" | "uncertain" | "accepted" | "finalized"
-            )
-        })
-    {
-        return Ok(OrchestrateOutcome::NotAdmitted);
-    }
-    // Closed funding admission permits only the query/finalize arms of the
-    // recovery matrix. Prepared and rejected attempts cannot reach a writer.
 
     let Some(claimed) = claim_or_resume_intent(pool, intent_id).await? else {
         return Ok(OrchestrateOutcome::NotClaimed);
@@ -175,13 +156,12 @@ where
         SizingOutcome::Decision(decision) => decision,
         SizingOutcome::NeedsReconcile(reason) => {
             open_execute_case(pool, &claimed, reason).await?;
-            return Ok(OrchestrateOutcome::NeedsReconcile(reason));
+            return Ok(sizing_failure_outcome(reason));
         }
         SizingOutcome::Expired => {
             cancel_expired_intent(pool, claimed.intent_id).await?;
             return Ok(OrchestrateOutcome::Expired);
         }
-        SizingOutcome::AdmissionClosed => return Ok(OrchestrateOutcome::NotAdmitted),
         // FUND-10: a cold or stale venue cash cache refuses this order
         // for now. It is recoverable, it is not a fault, and the intent
         // stays runnable. The background worker refreshes the cache; the
@@ -212,6 +192,9 @@ where
             .map_err(ExecuteError::Database)?
             {
                 crate::venue::telemetry::checkpoint("pending_cash_wait");
+                // A pending spend may already be confirmed by the venue; ask
+                // the worker to confirm it and retire the hold.
+                crate::copytrading::venue_cash_cache::request_refresh();
                 return Ok(OrchestrateOutcome::NotAdmitted);
             }
             reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
@@ -250,7 +233,6 @@ where
                 cancel_expired_intent(pool, claimed.intent_id).await?;
                 return Ok(OrchestrateOutcome::Expired);
             }
-            Err(MakerOnlyError::AdmissionClosed) => return Ok(OrchestrateOutcome::NotAdmitted),
             Err(MakerOnlyError::MarketSpec(detail)) => {
                 reject_pre_submit_intent(
                     pool,
@@ -354,12 +336,6 @@ where
         && attempt.status == "finalized"
         && continuation::scheduled(pool, claimed.intent_id).await?
     {
-        if !crate::copytrading::shared_funding::admission_open(pool, claimed.account_id)
-            .await
-            .map_err(ExecuteError::Database)?
-        {
-            return Ok(OrchestrateOutcome::NotAdmitted);
-        }
         return submit_post_only_gtd_after_initial_no_fak(
             pool,
             balance_reader,
@@ -385,12 +361,8 @@ where
         let observation = execution
             .order_for_receipt(&crate::venue::types::OrderId(order_id.clone()))
             .await;
-        return post_only_repricing::apply_with_repricing(
+        return apply_gtd_status(
             pool,
-            balance_reader,
-            execution,
-            envelopes,
-            marker,
             GtdStatusFetch {
                 intent_id: claimed.intent_id,
                 attempt_id: attempt.id,
@@ -401,19 +373,6 @@ where
             now,
         )
         .await;
-    }
-    if let Some(outcome) = post_only_repricing::resume_ready(
-        pool,
-        balance_reader,
-        execution,
-        envelopes,
-        marker,
-        claimed,
-        now,
-    )
-    .await?
-    {
-        return Ok(outcome);
     }
     let window_count = attempts_in_window(pool, claimed.intent_id).await?;
     match permitted_recovery_action(&attempt.status, true, window_count) {
@@ -477,6 +436,7 @@ where
                 RetryPreparation::Expired => return Ok(OrchestrateOutcome::Expired),
                 RetryPreparation::Rejected => return Ok(OrchestrateOutcome::Rejected),
                 RetryPreparation::NotAdmitted => return Ok(OrchestrateOutcome::NotAdmitted),
+                RetryPreparation::Outcome(outcome) => return Ok(outcome),
             }
             let attempt = load_latest_attempt(pool, claimed.intent_id)
                 .await?

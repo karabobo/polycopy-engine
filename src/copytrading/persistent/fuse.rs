@@ -118,39 +118,46 @@ pub async fn assert_startup_clear(
     pool: &SqlitePool,
     account_id: i64,
 ) -> Result<(), PersistentError> {
-    // A delayed-FAK isolation case blocks only its own token and is resolved
-    // by the engine's own polling once venue terminal evidence arrives, so it
-    // must not block startup. The exemption is exact: same case type and
-    // detail, linked to that intent's latest attempt, which is still an
-    // accepted FAK on an in-progress intent. Every other open case blocks.
+    let (open_cases, nonterminal) = blocking_recovery_counts(pool, account_id)
+        .await
+        .map_err(db_err)?;
+    if open_cases != 0 || nonterminal != 0 {
+        return Err(PersistentError::UnresolvedRecovery);
+    }
+    Ok(())
+}
+
+/// Counts the recovery work that blocks startup and `resume`: open cases that
+/// are not auto-recoverable (or no longer point at a live accepted attempt),
+/// and attempts left `submitting`/`uncertain`. Shared with `admission_status`
+/// so the operator view and the startup gate use the same predicate.
+pub(crate) async fn blocking_recovery_counts(
+    pool: &SqlitePool,
+    account_id: i64,
+) -> Result<(i64, i64), sqlx::Error> {
+    // Every open case blocks startup unless it is explicitly marked
+    // `auto_recoverable` AND still points at an accepted latest attempt of an
+    // in-progress intent -- the only shape the engine's own polling can
+    // resolve. New auto-recoverable case types only need the flag at insert
+    // time; this query never matches case_type, detail or order_type text.
     let open_cases: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM reconciliation_cases rc \
          WHERE rc.account_id = ? AND rc.resolved_at IS NULL \
-           AND NOT ( \
-               rc.case_type IS ? AND rc.order_attempt_id IS NOT NULL \
-               AND EXISTS ( \
-                   SELECT 1 FROM order_attempts oa \
-                   JOIN copy_intents ci ON ci.id = oa.intent_id \
-                   WHERE oa.id = rc.order_attempt_id AND oa.intent_id = rc.intent_id \
-                     AND ci.account_id = rc.account_id AND ci.token_id = rc.token_id \
-                     AND oa.status = 'accepted' AND ci.status = 'in_progress' \
-                     AND ((rc.detail IS ? \
-                           AND COALESCE(json_extract(oa.envelope_json, '$.order_type'), 'FAK') = 'FAK') \
-                       OR (rc.detail IS ? \
-                           AND json_extract(oa.envelope_json, '$.order_type') = 'GTD')) \
-                     AND oa.attempt_number = ( \
-                         SELECT MAX(latest.attempt_number) FROM order_attempts latest \
-                         WHERE latest.intent_id = oa.intent_id) \
-               ) \
-           )",
+           AND (rc.auto_recoverable = 0 OR NOT EXISTS ( \
+               SELECT 1 FROM order_attempts oa \
+               JOIN copy_intents ci ON ci.id = oa.intent_id \
+               WHERE oa.id = rc.order_attempt_id \
+                 AND oa.intent_id = rc.intent_id \
+                 AND ci.account_id = rc.account_id AND ci.token_id = rc.token_id \
+                 AND oa.status = 'accepted' AND ci.status = 'in_progress' \
+                 AND oa.attempt_number = ( \
+                     SELECT MAX(latest.attempt_number) FROM order_attempts latest \
+                     WHERE latest.intent_id = oa.intent_id) \
+           ))",
     )
     .bind(account_id)
-    .bind(crate::copytrading::orchestrate::delayed_fak::ISOLATION_CASE)
-    .bind(crate::copytrading::orchestrate::delayed_fak::ISOLATION_DETAIL)
-    .bind(crate::copytrading::orchestrate::GTD_ISOLATION_DETAIL)
     .fetch_one(pool)
-    .await
-    .map_err(db_err)?;
+    .await?;
     let nonterminal: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM order_attempts oa \
          JOIN copy_intents ci ON ci.id = oa.intent_id \
@@ -158,12 +165,8 @@ pub async fn assert_startup_clear(
     )
     .bind(account_id)
     .fetch_one(pool)
-    .await
-    .map_err(db_err)?;
-    if open_cases != 0 || nonterminal != 0 {
-        return Err(PersistentError::UnresolvedRecovery);
-    }
-    Ok(())
+    .await?;
+    Ok((open_cases, nonterminal))
 }
 
 pub async fn pause_fuse(
