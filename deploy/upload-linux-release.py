@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tarfile
 
-BINS = ('copy_persistent copy_config_apply persistent_control ops_panel '
+BINS = ('copy_persistent copy_config_apply persistent_control ops_panel ops_apply web_panel '
         'lock_probe ingest_observe '
         'ingest_latency_report book_sampler').split()
 APPROVED_HOST = 'aliyun-8-220-180-39'

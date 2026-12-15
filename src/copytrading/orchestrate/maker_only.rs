@@ -216,6 +216,8 @@ where
     let mut priced_decision = decision.clone();
     priced_decision.limit_price = maker_price;
     priced_decision.buy_budget = is_buy.then_some(exact_cost);
+    // The tick persisted below with this price; the preparer validates against it.
+    priced_decision.tick_size = Some(market.tick_size);
     // Persist the exact GTD decision before signing. The reserve and decision
     // update share one transaction; no network call runs under this lock.
     // The executed price is audit data: `planned_price` stays the sizing
@@ -250,7 +252,6 @@ where
     Ok(MakerOnlyEnvelope {
         envelope,
         observation,
-        market_expires_at: market.expires_at,
     })
 }
 
@@ -294,15 +295,10 @@ pub(super) async fn record_maker_book_best_effort(
     }
 }
 
-/// The successful output of `prepare_maker_only_envelope`. Carries the
-/// envelope plus the market-end expiry that drove it (so the caller's
-/// `persist_expected_venue_order_id` step doesn't have to re-derive the
-/// same value from a second market lookup).
+/// Signed order and the book observation used for its price.
 pub(super) struct MakerOnlyEnvelope {
     pub(super) envelope: PreparedOrderEnvelope,
     pub(super) observation: MakerBookSnapshot,
-    #[allow(dead_code)]
-    pub(super) market_expires_at: DateTime<Utc>,
 }
 
 #[derive(Debug)]

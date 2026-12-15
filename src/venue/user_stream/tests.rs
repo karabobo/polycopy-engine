@@ -338,3 +338,20 @@ fn rejections_report_the_value_kind_not_the_value() {
         .to_string()
         .contains("kind=empty string"));
 }
+
+/// V2-market identifiers: the asset is a PositionManager position ID and the
+/// market is that ID with the outcome byte cleared, the same condition string
+/// Activity REST and the Exchange V3 signal source store for the event. Both
+/// survive decoding unchanged, so feedback matching needs no V2 special case.
+#[test]
+fn v2_market_position_ids_decode_to_the_ledger_token_and_condition() {
+    let position: U256 =
+        (U256::from(2u8) << 248usize) | (U256::from(0x5eedu64) << 8usize) | U256::from(1u8);
+    let condition = format!("0x{:064x}", position & !U256::from(0xffu8));
+    let raw = serde_json::json!({"event_type":"trade","id":"synthetic-trade","market":condition,
+        "asset_id":position.to_string(),"side":"BUY","size":"2","price":"0.5","status":"CONFIRMED",
+        "trader_side":"TAKER","taker_order_id":"synthetic-order"});
+    let event = &decode(&raw.to_string()).unwrap()[0];
+    assert_eq!(event.token, position.to_string());
+    assert_eq!(event.market, condition);
+}

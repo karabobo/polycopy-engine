@@ -249,7 +249,7 @@ balance task is spawned to retire shadow spends. Migrations 0023–0025 are reta
 funding. `account_funds_state` remains active for stored balance/allowance and
 read-sequence watermarks in `@src/copytrading/funds.rs`
 (`record_snapshot_and_read_collateral`). `runner_events_log`, `market_order_locks`
-and `intent_wait_observations` had no current reader/writer; migration 0049
+and `intent_wait_observations` had no current reader/writer; migration 0051
 drops them. Preserve applied migration checksums.
 
 ## 用户回报后台补查（EXEC-09 C）

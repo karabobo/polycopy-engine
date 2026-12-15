@@ -1,36 +1,5 @@
 use super::*;
 
-pub(super) async fn record_attempt(
-    pool: &SqlitePool,
-    decision: &SizedDecision,
-    attempt_number: i64,
-    receipt: &OrderReceipt,
-) -> Result<i64, ExecuteError> {
-    let envelope_json = format!(
-        "{{\"token_id\":\"{}\",\"side\":\"{}\",\"qty\":\"{}\",\"limit_price\":\"{}\"}}",
-        decision.token_id,
-        decision.side.as_str(),
-        decision.qty,
-        decision.limit_price
-    );
-    sqlx::query_scalar(
-        "INSERT INTO order_attempts \
-         (intent_id, attempt_number, envelope_json, status, requested_qty, accepted_qty, \
-          filled_qty, remaining_qty) \
-         VALUES (?, ?, ?, 'finalized', ?, ?, ?, ?) RETURNING id",
-    )
-    .bind(decision.intent_id)
-    .bind(attempt_number)
-    .bind(envelope_json)
-    .bind(receipt.requested_qty().to_string())
-    .bind(receipt.accepted_qty().to_string())
-    .bind(receipt.filled_qty().to_string())
-    .bind(receipt.remaining_qty().to_string())
-    .fetch_one(pool)
-    .await
-    .map_err(|error| ExecuteError::Database(error.to_string()))
-}
-
 /// Applies only the *newly confirmed* fill delta to `position_lots`,
 /// updates `accounted_filled_qty`, releases the reservation, and finalizes
 /// the intent and attempt in one short transaction. Idempotent: replaying the same

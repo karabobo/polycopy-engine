@@ -58,6 +58,43 @@ const API_PASSPHRASE_ENV: &str = "POLYCOPY_CLOB_L2_API_PASSPHRASE";
 const API_NONCE_ENV: &str = "POLYCOPY_CLOB_L2_NONCE";
 const SIGNATURE_TYPE_ENV: &str = "POLYCOPY_CLOB_SIGNATURE_TYPE";
 const FUNDER_ENV: &str = "POLYCOPY_CLOB_FUNDER";
+/// EXEC-31 phase 3: `refuse` (default) or `sign` for Polymarket V2 markets.
+pub const V2_MARKETS_ENV: &str = "POLYCOPY_V2_MARKETS";
+/// Per-order USDC cap for V2-market BUYs; required when V2 orders are signed.
+pub const V2_MAX_ORDER_USDC_ENV: &str = "POLYCOPY_V2_MAX_ORDER_USDC";
+/// Sanity ceiling for the V2 cap: the cap exists to keep first V2 orders small.
+const V2_MAX_ORDER_USDC_CEILING: i64 = 1_000;
+
+/// `None` while V2 markets are refused; `Some(cap)` when V2 position orders
+/// are signed with a per-order BUY cap. Fails closed on any other value, and
+/// signing without a cap is a configuration error.
+pub fn v2_order_cap_from_values(
+    markets: Option<&str>,
+    cap: Option<&str>,
+) -> Result<Option<Decimal>, String> {
+    match markets.map(str::trim).filter(|v| !v.is_empty()) {
+        None | Some("refuse") => Ok(None),
+        Some("sign") => {
+            let raw = cap
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("{V2_MARKETS_ENV}=sign requires {V2_MAX_ORDER_USDC_ENV}"))?;
+            let cap: Decimal = raw
+                .parse()
+                .map_err(|_| format!("{V2_MAX_ORDER_USDC_ENV} must be a decimal"))?;
+            if cap < Decimal::ONE
+                || cap > Decimal::from(V2_MAX_ORDER_USDC_CEILING)
+                || cap.round_dp(2) != cap
+            {
+                return Err(format!(
+                    "{V2_MAX_ORDER_USDC_ENV} must be a cent amount from 1 to {V2_MAX_ORDER_USDC_CEILING}"
+                ));
+            }
+            Ok(Some(cap.normalize()))
+        }
+        Some(_) => Err(format!("{V2_MARKETS_ENV} must be refuse or sign")),
+    }
+}
 const SYSTEMD_CREDENTIALS_DIRECTORY_ENV: &str = "CREDENTIALS_DIRECTORY";
 const SYSTEMD_SECRET_CREDENTIAL_NAME: &str = "polycopy-copy-secrets";
 
@@ -70,6 +107,8 @@ pub struct IntlClobCopyAdapter {
     signer: PrivateKeySigner,
     funder: Option<Address>,
     signature_type: SignatureType,
+    /// `Some(cap)` when V2-market position orders are signed (EXEC-31).
+    v2_order_cap: Option<Decimal>,
     markets: std::sync::Arc<
         tokio::sync::Mutex<
             HashMap<
@@ -160,6 +199,25 @@ impl IntlClobCopyAdapter {
             _ => {}
         }
 
+        // Validated before authenticating so a bad value fails closed early.
+        // Positions live with the funder for proxy/safe accounts (ADR 0006).
+        let v2_positions = crate::venue::v2_position::V2PositionReader::from_env(
+            funder.unwrap_or_else(|| signer.address()),
+        )
+        .map_err(CopyAdapterError::V2PositionConfig)?;
+        let v2_order_cap = v2_order_cap_from_values(
+            optional(&lookup, V2_MARKETS_ENV).as_deref(),
+            optional(&lookup, V2_MAX_ORDER_USDC_ENV).as_deref(),
+        )
+        .map_err(CopyAdapterError::V2PositionConfig)?;
+        if v2_order_cap.is_some() && v2_positions.is_none() {
+            // Signing V2 orders without a strict V2 position source would
+            // leave every V2 SELL unsizeable.
+            return Err(CopyAdapterError::V2PositionConfig(format!(
+                "{V2_MARKETS_ENV}=sign requires {}",
+                crate::venue::v2_position::RPCS_ENV
+            )));
+        }
         let builder = unauthenticated
             .authentication_builder(&signer)
             .credentials(credentials)
@@ -172,13 +230,20 @@ impl IntlClobCopyAdapter {
             .authenticate()
             .await
             .map_err(CopyAdapterError::Authentication)?;
-        let read = IntlClobReadAdapter::new(client.clone());
+        let mut read = IntlClobReadAdapter::new(client.clone());
+        if let Some(reader) = v2_positions {
+            read = read.with_v2_positions(reader);
+        }
+        if let Some(cap) = v2_order_cap {
+            read = read.with_v2_order_cap(cap);
+        }
         Ok(Self {
             client,
             read,
             signer,
             funder,
             signature_type,
+            v2_order_cap,
             markets: Default::default(),
         })
     }
@@ -366,6 +431,11 @@ impl IntlClobCopyAdapter {
 
     pub fn signer(&self) -> &PrivateKeySigner {
         &self.signer
+    }
+
+    /// True when V2-market position orders may be signed (EXEC-31 phase 3).
+    pub fn v2_orders_enabled(&self) -> bool {
+        self.v2_order_cap.is_some()
     }
 }
 
@@ -890,6 +960,8 @@ pub enum CopyAdapterError {
     ClientInitialization(polymarket_client_sdk_v2::error::Error),
     CredentialDerivation(polymarket_client_sdk_v2::error::Error),
     Authentication(polymarket_client_sdk_v2::error::Error),
+    /// `POLYCOPY_POSITION_RPCS` is set but invalid (ADR 0006).
+    V2PositionConfig(String),
 }
 
 impl std::fmt::Display for CopyAdapterError {
@@ -952,6 +1024,7 @@ impl std::fmt::Display for CopyAdapterError {
                     "unable to construct an authenticated CLOB client: {source}"
                 )
             }
+            Self::V2PositionConfig(reason) => write!(formatter, "{reason}"),
         }
     }
 }

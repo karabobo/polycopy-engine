@@ -50,7 +50,10 @@
 //! This module writes configuration rows only. It has no venue client and
 //! no order-submission surface.
 
-use std::{collections::BTreeSet, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use chrono::{SecondsFormat, Utc};
 use rust_decimal::Decimal;
@@ -166,6 +169,11 @@ pub struct LeaderConfigInput {
     pub label: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// CONFIG-02: removed from the active roster, history kept. Must be
+    /// disabled; archiving is refused while the leader still has open
+    /// intents or unresolved reconciliation cases.
+    #[serde(default)]
+    pub archived: bool,
     pub addresses: Vec<String>,
     pub policy: LeaderPolicyInput,
 }
@@ -330,6 +338,13 @@ pub async fn apply_trading_config(
         config.account.funder_address.as_deref(),
         &config.account.signature_type,
     )?;
+    // `fak_only_v1` is a per-leader choice; the account column keeps its
+    // original two-version contract.
+    if config.account.execution_strategy == Some(super::strategy::ExecutionStrategy::FakOnlyV1) {
+        return Err(ConfigError::InvalidPolicyField(
+            "account execution_strategy (fak_only_v1 is set per leader)",
+        ));
+    }
     // Refused before the transaction opens, so an invalid capacity writes
     // nothing at all -- not the account, not a leader, not a policy.
     validate_max_inflight_orders(config.account.max_inflight_orders).map_err(|_| {
@@ -367,8 +382,26 @@ pub async fn apply_trading_config(
         for address in &leader.addresses {
             addresses.push(normalize_address(address, "leader address")?);
         }
+        if leader.archived && leader.enabled {
+            return Err(ConfigError::ArchivedLeaderEnabled(label));
+        }
         let policy = normalize_policy(&leader.policy, &label, options)?;
-        normalized_leaders.push((label, leader.enabled, addresses, policy));
+        normalized_leaders.push((label, leader.enabled, leader.archived, addresses, policy));
+    }
+    // One address may be an active copying source for one leader only.
+    let mut address_owner: BTreeMap<&str, &str> = BTreeMap::new();
+    for (label, _, _, addresses, _) in &normalized_leaders {
+        for address in addresses {
+            if let Some(other) = address_owner.insert(address.as_str(), label.as_str()) {
+                if other != label.as_str() {
+                    return Err(ConfigError::AddressInUse {
+                        address: address.clone(),
+                        leader_label: label.clone(),
+                        other_label: other.to_owned(),
+                    });
+                }
+            }
+        }
     }
 
     let mut tx = pool.begin().await.map_err(ConfigError::Database)?;
@@ -520,9 +553,10 @@ pub async fn apply_trading_config(
     .map_err(ConfigError::Database)?;
 
     let mut leader_summaries = Vec::with_capacity(normalized_leaders.len());
-    for (label, enabled, addresses, policy) in normalized_leaders {
+    for (label, enabled, archived, addresses, policy) in &normalized_leaders {
+        ensure_addresses_free(&mut tx, label, addresses, &seen_labels).await?;
         leader_summaries
-            .push(apply_one_leader(&mut tx, &label, enabled, &addresses, &policy).await?);
+            .push(apply_one_leader(&mut tx, label, *enabled, *archived, addresses, policy).await?);
     }
 
     // A Trading Config is declarative (docs/adr/0001-trading-config-apply-is-declarative.md):
@@ -573,10 +607,60 @@ pub async fn apply_trading_config(
     })
 }
 
+/// Refuses an address that is still an active (enabled alias) copying
+/// source of a leader this config does not name: that leader keeps its
+/// aliases while disabled, so the address cannot move silently.
+async fn ensure_addresses_free(
+    tx: &mut Transaction<'_, Sqlite>,
+    label: &str,
+    addresses: &[String],
+    named: &BTreeSet<&str>,
+) -> Result<(), ConfigError> {
+    for address in addresses {
+        let owners: Vec<String> = sqlx::query_scalar(
+            "SELECT lc.label FROM leader_wallet_aliases lwa \
+             JOIN leader_config lc ON lc.id = lwa.leader_id \
+             WHERE lwa.address = ? AND lwa.enabled = 1 AND lc.label <> ?",
+        )
+        .bind(address)
+        .bind(label)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(ConfigError::Database)?;
+        if let Some(other) = owners.into_iter().find(|o| !named.contains(o.as_str())) {
+            return Err(ConfigError::AddressInUse {
+                address: address.clone(),
+                leader_label: label.to_owned(),
+                other_label: other,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Open work that must finish before a leader may be archived.
+async fn open_leader_work(
+    tx: &mut Transaction<'_, Sqlite>,
+    leader_id: i64,
+) -> Result<(i64, i64), ConfigError> {
+    sqlx::query_as(
+        "SELECT \
+         (SELECT COUNT(*) FROM copy_intents WHERE leader_id = ?1 \
+            AND status IN ('pending', 'in_progress', 'needs_reconcile')), \
+         (SELECT COUNT(*) FROM reconciliation_cases rc JOIN copy_intents ci ON ci.id = rc.intent_id \
+            WHERE ci.leader_id = ?1 AND rc.resolved_at IS NULL)",
+    )
+    .bind(leader_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ConfigError::Database)
+}
+
 async fn apply_one_leader(
     tx: &mut Transaction<'_, Sqlite>,
     label: &str,
     enabled: bool,
+    archived: bool,
     addresses: &[String],
     policy: &NormalizedPolicy,
 ) -> Result<LeaderApplySummary, ConfigError> {
@@ -616,12 +700,25 @@ async fn apply_one_leader(
         }
         Some((leader_id, stored_enabled)) => {
             let enabled_changed = stored_enabled != enabled;
-            if enabled_changed {
+            if enabled_changed && enabled {
+                // Re-enabling starts following from now: trades made while
+                // the leader was disabled are not backfilled or copied (the
+                // REST backfill never starts before activation_at).
+                let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
                 sqlx::query(
-                    "UPDATE leader_config SET enabled = ?, \
+                    "UPDATE leader_config SET enabled = 1, activation_at = ?, \
                      updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
                 )
-                .bind(enabled)
+                .bind(&now)
+                .bind(leader_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(ConfigError::Database)?;
+            } else if enabled_changed {
+                sqlx::query(
+                    "UPDATE leader_config SET enabled = 0, \
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+                )
                 .bind(leader_id)
                 .execute(&mut **tx)
                 .await
@@ -630,6 +727,36 @@ async fn apply_one_leader(
             (leader_id, false, enabled_changed)
         }
     };
+
+    let stored_archived: bool =
+        sqlx::query_scalar("SELECT archived_at IS NOT NULL FROM leader_config WHERE id = ?")
+            .bind(leader_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(ConfigError::Database)?;
+    let archive_changed = stored_archived != archived;
+    if archive_changed {
+        if archived {
+            let (open_intents, open_cases) = open_leader_work(tx, leader_id).await?;
+            if open_intents > 0 || open_cases > 0 {
+                return Err(ConfigError::ArchiveBlocked {
+                    leader_label: label.to_owned(),
+                    open_intents,
+                    open_cases,
+                });
+            }
+        }
+        sqlx::query(
+            "UPDATE leader_config SET archived_at = CASE WHEN ? THEN \
+             strftime('%Y-%m-%dT%H:%M:%fZ', 'now') ELSE NULL END, \
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+        )
+        .bind(archived)
+        .bind(leader_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(ConfigError::Database)?;
+    }
 
     let (aliases_added, aliases_disabled) = if created {
         (addresses.len(), 0)
@@ -645,7 +772,12 @@ async fn apply_one_leader(
 
     let change = if created {
         ChangeKind::Created
-    } else if enabled_changed || aliases_added > 0 || aliases_disabled > 0 || policy_changed {
+    } else if enabled_changed
+        || archive_changed
+        || aliases_added > 0
+        || aliases_disabled > 0
+        || policy_changed
+    {
         ChangeKind::Updated
     } else {
         ChangeKind::Unchanged
@@ -1217,6 +1349,20 @@ pub enum ConfigError {
     InvalidVenueCashCache(String),
     /// The cache still holds money, so it may not be closed yet.
     VenueCashCacheCloseBlocked(String),
+    /// CONFIG-02: an archived leader must be disabled.
+    ArchivedLeaderEnabled(String),
+    /// CONFIG-02: archiving waits for open work to finish.
+    ArchiveBlocked {
+        leader_label: String,
+        open_intents: i64,
+        open_cases: i64,
+    },
+    /// The address is already an active copying source of another leader.
+    AddressInUse {
+        address: String,
+        leader_label: String,
+        other_label: String,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -1257,6 +1403,30 @@ impl fmt::Display for ConfigError {
             Self::InvalidVenueCashCache(reason) => {
                 write!(formatter, "invalid venue_cash_cache settings: {reason}")
             }
+            Self::ArchivedLeaderEnabled(label) => write!(
+                formatter,
+                "leader \"{label}\": an archived leader must have \"enabled\": false"
+            ),
+            Self::ArchiveBlocked {
+                leader_label,
+                open_intents,
+                open_cases,
+            } => write!(
+                formatter,
+                "leader \"{leader_label}\" cannot be archived yet: {open_intents} open intent(s) \
+                 and {open_cases} unresolved reconciliation case(s) must finish first \
+                 (disable it now and archive later)"
+            ),
+            Self::AddressInUse {
+                address,
+                leader_label,
+                other_label,
+            } => write!(
+                formatter,
+                "leader \"{leader_label}\": address {address} is already an active copying \
+                 source of leader \"{other_label}\"; remove it there first (an archived or \
+                 omitted leader keeps its addresses)"
+            ),
             Self::VenueCashCacheCloseBlocked(held) => write!(
                 formatter,
                 "venue_cash_cache cannot be turned off while it still holds {held} USDC \
@@ -1359,6 +1529,7 @@ mod tests {
             leaders: vec![LeaderConfigInput {
                 label: "leader-a".to_owned(),
                 enabled: true,
+                archived: false,
                 addresses: vec!["0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()],
                 policy: policy(max_order_notional),
             }],
@@ -1613,6 +1784,7 @@ mod tests {
         config.leaders.push(LeaderConfigInput {
             label: "leader-b".to_owned(),
             enabled: true,
+            archived: false,
             addresses: vec!["0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned()],
             policy: policy("1"),
         });
@@ -1641,6 +1813,7 @@ mod tests {
         config.leaders.push(LeaderConfigInput {
             label: "leader-b".to_owned(),
             enabled: true,
+            archived: false,
             addresses: vec!["0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned()],
             policy: policy("1"),
         });
@@ -1713,6 +1886,7 @@ mod tests {
         config.leaders.push(LeaderConfigInput {
             label: "leader-b".to_owned(),
             enabled: false,
+            archived: false,
             addresses: vec!["0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned()],
             policy: policy("1"),
         });
@@ -2018,6 +2192,7 @@ mod tests {
         config.leaders.push(LeaderConfigInput {
             label: "leader-b".to_owned(),
             enabled: true,
+            archived: false,
             addresses: vec!["0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned()],
             policy: policy("5"), // exceeds the default ceiling
         });
@@ -2471,6 +2646,159 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(accounts, 0);
+        }
+    }
+
+    // ---- CONFIG-02: leader roster (archive, restore, address ownership) ----
+
+    async fn apply(
+        db: &SqlitePool,
+        config: &TradingConfig,
+    ) -> Result<ConfigApplySummary, ConfigError> {
+        apply_trading_config(db, config, SIGNING_ADDRESS, &ConfigApplyOptions::default()).await
+    }
+
+    async fn leader_row(db: &SqlitePool) -> (bool, Option<String>, Option<String>) {
+        sqlx::query_as("SELECT enabled, activation_at, archived_at FROM leader_config WHERE label = 'leader-a'")
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn re_enabling_a_leader_restarts_its_activation_at_now() {
+        let db = TestDb::new().await;
+        let mut config = config_with_one_leader("1");
+        apply(&db, &config).await.unwrap();
+        sqlx::query("UPDATE leader_config SET activation_at = '2020-01-01T00:00:00.000Z'")
+            .execute(&*db)
+            .await
+            .unwrap();
+        config.leaders[0].enabled = false;
+        apply(&db, &config).await.unwrap();
+        assert_eq!(
+            leader_row(&db).await.1.as_deref(),
+            Some("2020-01-01T00:00:00.000Z"),
+            "disabling keeps the old activation"
+        );
+        config.leaders[0].enabled = true;
+        let summary = apply(&db, &config).await.unwrap();
+        assert_eq!(summary.leaders[0].change, ChangeKind::Updated);
+        let (enabled, activation, _) = leader_row(&db).await;
+        assert!(enabled);
+        assert!(
+            activation.unwrap().as_str() > "2026-01-01",
+            "re-enabling must not backfill trades made while disabled"
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_and_restore_keep_the_leader_and_require_it_disabled() {
+        let db = TestDb::new().await;
+        let mut config = config_with_one_leader("1");
+        apply(&db, &config).await.unwrap();
+
+        config.leaders[0].archived = true;
+        assert!(matches!(
+            apply(&db, &config).await,
+            Err(ConfigError::ArchivedLeaderEnabled(_))
+        ));
+
+        config.leaders[0].enabled = false;
+        let summary = apply(&db, &config).await.unwrap();
+        assert_eq!(summary.leaders[0].change, ChangeKind::Updated);
+        let (enabled, _, archived_at) = leader_row(&db).await;
+        assert!(!enabled);
+        assert!(archived_at.is_some());
+        assert_eq!(
+            apply(&db, &config).await.unwrap().leaders[0].change,
+            ChangeKind::Unchanged,
+            "re-applying an archived roster is a no-op"
+        );
+
+        config.leaders[0].archived = false;
+        apply(&db, &config).await.unwrap();
+        let (enabled, _, archived_at) = leader_row(&db).await;
+        assert!(!enabled, "restoring does not enable");
+        assert!(archived_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn archiving_waits_for_open_intents_and_cases() {
+        let db = TestDb::new().await;
+        let mut config = config_with_one_leader("1");
+        let summary = apply(&db, &config).await.unwrap();
+        let (account_id, leader_id) = (summary.account_id, summary.leaders[0].leader_id);
+        sqlx::query(
+            "INSERT INTO leader_events (id, canonical_event_key, leader_id, condition_id, token_id, \
+             outcome_index, side, size, price, occurred_at, observed_at) VALUES \
+             (1, 'activity:t1', ?, 'c', 'tok', 0, 'BUY', '1', '0.5', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(leader_id)
+        .execute(&*db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO copy_intents (id, event_id, account_id, leader_id, token_id, side, \
+             config_snapshot_json, config_snapshot_hash, shard_scheme_version, lane_count, shard_id, status) \
+             VALUES (1, 1, ?, ?, 'tok', 'BUY', '{}', 'h', 1, 1, 0, 'in_progress')",
+        )
+        .bind(account_id)
+        .bind(leader_id)
+        .execute(&*db)
+        .await
+        .unwrap();
+
+        config.leaders[0].enabled = false;
+        config.leaders[0].archived = true;
+        match apply(&db, &config).await {
+            Err(ConfigError::ArchiveBlocked {
+                open_intents,
+                open_cases,
+                ..
+            }) => {
+                assert_eq!((open_intents, open_cases), (1, 0));
+            }
+            other => panic!("archiving with open work must be refused: {other:?}"),
+        }
+        assert!(leader_row(&db).await.0, "a refused apply writes nothing");
+
+        config.leaders[0].archived = false;
+        apply(&db, &config)
+            .await
+            .expect("disabling is allowed with open work");
+
+        sqlx::query("UPDATE copy_intents SET status = 'completed'")
+            .execute(&*db)
+            .await
+            .unwrap();
+        config.leaders[0].archived = true;
+        apply(&db, &config)
+            .await
+            .expect("archiving after the work finished");
+    }
+
+    #[tokio::test]
+    async fn an_address_cannot_belong_to_two_leaders() {
+        let db = TestDb::new().await;
+        let mut config = config_with_one_leader("1");
+        apply(&db, &config).await.unwrap();
+
+        let mut second = config.leaders[0].clone();
+        second.label = "leader-b".to_owned();
+        config.leaders.push(second.clone());
+        assert!(matches!(
+            apply(&db, &config).await,
+            Err(ConfigError::AddressInUse { .. })
+        ));
+
+        // Omitting leader-a keeps its address active: still refused.
+        config.leaders = vec![second];
+        match apply(&db, &config).await {
+            Err(ConfigError::AddressInUse { other_label, .. }) => {
+                assert_eq!(other_label, "leader-a")
+            }
+            other => panic!("expected AddressInUse, got {other:?}"),
         }
     }
 }

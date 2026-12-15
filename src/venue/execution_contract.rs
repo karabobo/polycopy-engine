@@ -103,6 +103,12 @@ pub struct SizedDecision {
     /// so the branch point in orchestrate is a single in-scope field read,
     /// not a second policy round-trip. See migrations/0019 + docs/leader2-strategy-redesign-handoff.md Part 3.
     pub maker_only: bool,
+    /// The market tick `limit_price` was rounded to, as persisted on
+    /// `copy_intents.tick_size` before signing. When present the preparer
+    /// validates the price against it instead of the signing client's cached
+    /// tick, which is filled once per token and can predate a venue tick
+    /// change. `None` keeps the client's own tick.
+    pub tick_size: Option<Decimal>,
 }
 
 /// The exact, plainly-serializable fields of one signed order attempt.

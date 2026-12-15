@@ -16,6 +16,12 @@ mod gtd_chain_no_fill;
 #[path = "persistent_control/dump_trades.rs"]
 mod dump_trades;
 
+#[path = "persistent_control/venue_probe.rs"]
+mod venue_probe;
+
+#[path = "persistent_control/external_exit.rs"]
+mod external_exit;
+
 #[path = "persistent_control/reconcile_uncertain.rs"]
 mod reconcile_uncertain;
 
@@ -25,7 +31,7 @@ mod reconcile_fill;
 #[path = "persistent_control/reconcile_preflight.rs"]
 mod reconcile_preflight;
 
-const USAGE: &str = "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|dump-trades <attempt-id>|resolve-isolated-fak <attempt-id> [--apply]|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-fill <attempt-id>|reconcile-preflight";
+const USAGE: &str = "usage: persistent_control init-config|reconfigure|status|pause|resume [reason]|dump-trades <attempt-id>|resolve-isolated-fak <attempt-id> [--apply]|reconcile-uncertain <attempt-id> [--confirm-no-fill <reason>]|reconcile-gtd-chain-no-fill <attempt-id>|reconcile-fill <attempt-id>|reconcile-preflight|resolve-external-exit-sell <intent-id> [--apply]|clear-external-exit-lot <token-id> [--apply]|venue-probe <token-id>...";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -55,13 +61,13 @@ async fn main() {
         }
         // Keep this guard alive through the complete command. Migration is
         // itself a write and must never precede the engine ownership check.
-        let _command_lock = if matches!(command.as_str(), "status" | "dump-trades" | "pause" | "resume") {
+        let _command_lock = if matches!(command.as_str(), "status" | "dump-trades" | "venue-probe" | "pause" | "resume") {
             None
         } else {
             Some(EngineLock::acquire_for_database(&db_path).map_err(|error|
                 polycopy_engine::copytrading::PersistentError::Config(format!("cannot acquire engine lock: {error}")))?)
         };
-        let pool = if matches!(command.as_str(), "status" | "dump-trades") {
+        let pool = if matches!(command.as_str(), "status" | "dump-trades" | "venue-probe") {
             polycopy_engine::copytrading::open_read_only(&db_path).await
         } else if matches!(command.as_str(), "pause" | "resume") {
             // Emergency fuse controls must work without loading migrations.
@@ -74,6 +80,7 @@ async fn main() {
             })?;
         match command.as_str() {
             "dump-trades" => dump_trades::run(&pool).await?,
+            "venue-probe" => venue_probe::run().await?,
             "init-config" => {
                 let config = PersistentRuntimeConfig::from_env()?;
                 init_persistent_config(&pool, &config).await?;
@@ -130,6 +137,12 @@ async fn main() {
                 let reason = required_reason()?;
                 resume_persistent_fuse(&pool, account_id, &reason).await?;
                 println!("persistent fuse resumed: account_id={account_id} reason={reason}");
+            }
+            "resolve-external-exit-sell" => {
+                external_exit::resolve_sell(&pool, account_id_from_env()?).await?
+            }
+            "clear-external-exit-lot" => {
+                external_exit::clear_lot(&pool, account_id_from_env()?).await?
             }
             "resolve-isolated-fak" => {
                 let account_id = account_id_from_env()?;

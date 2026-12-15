@@ -116,10 +116,9 @@ async fn has_unaccounted_confirmed(pool: &SqlitePool, intent: i64) -> Result<boo
         .fetch_all(pool)
         .await
         .map_err(db_err)?;
-        if members
-            .iter()
-            .any(|(_, confirmed, failed, conflict)| *conflict || (*confirmed && *failed))
-        {
+        // CONFIRMED is final on NEX even if FAILED was also seen (EXEC-37);
+        // only a changed identity is contradictory.
+        if members.iter().any(|(_, _, _, conflict)| *conflict) {
             continue;
         }
         let Ok(accounted) = decimal(&accounted) else {
@@ -186,11 +185,10 @@ pub(crate) async fn account_confirmed_owned(
         let members: Vec<(String, bool, bool, bool)> = sqlx::query_as(
             "SELECT identity_json,confirmed,failed,conflict FROM user_trade_members WHERE attempt_id=?",
         ).bind(attempt).fetch_all(&mut *tx).await.map_err(db_err)?;
-        // Contradictory lifecycle/identity facts require the existing repair.
-        if members
-            .iter()
-            .any(|(_, confirmed, failed, conflict)| *conflict || (*confirmed && *failed))
-        {
+        // A contradictory identity requires the existing repair. CONFIRMED and
+        // FAILED on the same member is not contradictory on NEX: FAILED is
+        // not final and CONFIRMED is (EXEC-37).
+        if members.iter().any(|(_, _, _, conflict)| *conflict) {
             continue;
         }
         let limit = decimal(&envelope.price)?;

@@ -326,6 +326,35 @@ impl EnvelopeFactory for UnavailablePrefetch {
 }
 
 #[tokio::test]
+async fn latency_expired_buy_cancels_advisory_warm() {
+    let (db, id, _) = ratio_fak_fixture("38.46").await;
+    sqlx::query("UPDATE copy_intents SET decision_deadline_at='2020-01-01T00:00:00Z' WHERE id=?")
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let venue = FakeVenue::succeeding(Decimal::ZERO);
+    let factory = DelayedMetadataFactory {
+        venue: FakeVenue::succeeding(Decimal::ZERO),
+        warmed: Default::default(),
+        started: Default::default(),
+    };
+    let outcome = execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::ZERO),
+        &venue,
+        &factory,
+        &EmptyHistory,
+        id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome, OrchestrateOutcome::Expired));
+    assert!(!factory.warmed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
 async fn prefetch_error_or_timeout_still_uses_normal_preparation() {
     for timeout in [false, true] {
         let (db, id, _) = ratio_fak_fixture("38.46").await;
@@ -827,6 +856,19 @@ impl EnvelopeFactory for FakeVenue {
         decision: &'a SizedDecision,
         expires_at: chrono::DateTime<Utc>,
     ) -> Pin<Box<dyn Future<Output = Result<PreparedOrderEnvelope, String>> + Send + 'a>> {
+        // Every post-only GTD decision carries the market tick it was priced
+        // and persisted with, so signing never validates against a stale
+        // client tick cache (intents 238/256, 2026-12-04/05).
+        let market_tick = (*self
+            .minimum_tick_size_override
+            .lock()
+            .expect("minimum_tick_size_override lock"))
+        .unwrap_or(Decimal::new(1, 2));
+        assert_eq!(
+            decision.tick_size,
+            Some(market_tick),
+            "post-only GTD decision must carry the persisted market tick"
+        );
         let count = self.prepare_count.fetch_add(1, Ordering::SeqCst);
         let envelope = PreparedOrderEnvelope {
             token_id: decision.token_id.clone(),
@@ -1362,6 +1404,9 @@ async fn legacy_prepared_gtd_backfills_original_id_before_submit_marker() {
     else {
         panic!("decision");
     };
+    let mut decision = decision;
+    // As the production post-only path does: the persisted market tick.
+    decision.tick_size = Some(Decimal::new(1, 2));
     let envelope = venue
         .prepare_post_only_gtd_buy(&decision, Utc::now() + chrono::Duration::minutes(5))
         .await
@@ -1418,6 +1463,9 @@ async fn gtd_id_backfill_replays_without_resigning_after_pre_marker_crash() {
     else {
         panic!("decision");
     };
+    let mut decision = decision;
+    // As the production post-only path does: the persisted market tick.
+    decision.tick_size = Some(Decimal::new(1, 2));
     let envelope = venue
         .prepare_post_only_gtd_buy(&decision, Utc::now() + chrono::Duration::minutes(5))
         .await
@@ -1500,6 +1548,9 @@ async fn conflicting_prepared_gtd_order_id_blocks_before_marker_and_venue() {
     else {
         panic!("decision");
     };
+    let mut decision = decision;
+    // As the production post-only path does: the persisted market tick.
+    decision.tick_size = Some(Decimal::new(1, 2));
     let envelope = venue
         .prepare_post_only_gtd_buy(&decision, Utc::now() + chrono::Duration::minutes(5))
         .await

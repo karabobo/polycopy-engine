@@ -1,13 +1,4 @@
-//! Phase 4: fixed-lane account/token executor and virtual lots. See
-//! `docs/COPY_ENGINE_BLUEPRINT.md` section 9.
-//!
-//! Only this module's functions may read or write `position_lots` and
-//! reservations (`copy_intents.reserved_qty`). Order submission itself is
-//! Phase 5, which does not exist yet -- [`OrderSubmitter`] is a generic
-//! seam so this phase's claim/size/reserve/finalize logic can be built and
-//! tested now, against a fake submitter in tests, without any code that
-//! could place a live order. There is no implementation of this trait
-//! anywhere in this crate outside test code.
+//! Intent claiming, sizing, reservations and confirmed receipt accounting.
 
 use std::{fmt, str::FromStr as _};
 
@@ -46,88 +37,6 @@ pub use lifecycle::*;
 pub(crate) use pricing::*;
 pub use receipt::*;
 pub use sizing::*;
-
-/// What Phase 4 needs from Phase 5: submit one already-decided order and
-/// return its receipt, or fail. **No implementation of this trait exists
-/// in this crate's non-test code.** A real implementation would construct,
-/// sign, and submit a live order -- exactly the action this project's
-/// assistant will never perform; that code is Phase 5's, written and run
-/// only by the account owner when they choose to.
-pub trait OrderSubmitter {
-    fn submit(
-        &self,
-        decision: &SizedDecision,
-    ) -> impl std::future::Future<Output = Result<OrderReceipt, String>> + Send;
-}
-
-/// Runs one intent all the way through: claim (or resume), size and
-/// reserve, submit via `submitter`, then finalize from the receipt.
-/// Returns `Ok(None)` if the intent could not be claimed (already claimed
-/// by another lane, not pending, or does not exist) -- not an error, since
-/// that is the expected outcome of the "single-in-flight" race this
-/// function is itself part of protecting.
-pub async fn execute_intent<B, S>(
-    pool: &SqlitePool,
-    balance_reader: &B,
-    submitter: &S,
-    intent_id: i64,
-) -> Result<Option<ExecutionOutcome>, ExecuteError>
-where
-    B: StrictAccountBalanceReader,
-    S: OrderSubmitter,
-{
-    let Some(claimed) = claim_or_resume_intent(pool, intent_id).await? else {
-        return Ok(None);
-    };
-
-    let decision = match size_and_reserve(pool, balance_reader, &claimed).await? {
-        SizingOutcome::Decision(decision) => decision,
-        SizingOutcome::NeedsReconcile(reason) => {
-            open_reconciliation_case(pool, &claimed, reason).await?;
-            return Ok(Some(ExecutionOutcome::NeedsReconcile(reason)));
-        }
-        SizingOutcome::Expired => {
-            cancel_expired_intent(pool, claimed.intent_id).await?;
-            return Ok(Some(ExecutionOutcome::Expired));
-        }
-        SizingOutcome::CashCacheNotReady(_) => {
-            // The venue cash cache is cold or stale. The intent stays
-            // runnable; the background worker refreshes it. This is not a
-            // rejection and it must not become a fuse.
-            return Ok(None);
-        }
-        SizingOutcome::Rejected(reason) => {
-            reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
-            return Ok(Some(ExecutionOutcome::Rejected(reason)));
-        }
-        SizingOutcome::RejectedDetail(reason) => {
-            reject_pre_submit_intent(pool, claimed.intent_id, &reason).await?;
-            return Ok(Some(ExecutionOutcome::RejectedDetail(reason)));
-        }
-    };
-
-    let receipt = submitter
-        .submit(&decision)
-        .await
-        .map_err(ExecuteError::Submission)?;
-
-    let next_attempt_number = next_attempt_number(pool, decision.intent_id).await?;
-    let attempt_id = record_attempt(pool, &decision, next_attempt_number, &receipt).await?;
-    finalize_receipt(pool, decision.intent_id, attempt_id, &receipt).await?;
-
-    Ok(Some(ExecutionOutcome::Filled {
-        filled_qty: receipt.filled_qty(),
-    }))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ExecutionOutcome {
-    Filled { filled_qty: Decimal },
-    NeedsReconcile(&'static str),
-    Expired,
-    Rejected(&'static str),
-    RejectedDetail(String),
-}
 
 pub struct ClaimedIntent {
     pub intent_id: i64,

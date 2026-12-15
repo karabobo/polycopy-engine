@@ -164,6 +164,9 @@ where
     .await
 }
 
+/// Rejection reason when a `fak_only_v1` BUY FAK finds no match.
+pub(crate) const FAK_ONLY_NO_MATCH: &str = "FAK found no match; fak_only_v1 does not rest a GTD";
+
 /// Rejection reason when a FAK-to-GTD fallback has no fresh best ask.
 pub(crate) const FALLBACK_NEEDS_FRESH_ASK: &str = "post-only GTD fallback needs a fresh best ask";
 
@@ -196,6 +199,18 @@ pub(super) async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: Envel
     }
     if retry_claimed.side == crate::copytrading::execute::Side::Sell {
         return prepare_sell_fallback(pool, balance_reader, envelopes, &retry_claimed, now).await;
+    }
+    // fak_only_v1: the BUY no-match is final. Its zero-fill FAK is already a
+    // definitive rejection, so nothing crossed the venue boundary and the
+    // reservation is released with the intent.
+    if crate::copytrading::execute::load_policy_snapshot(pool, claimed.intent_id)
+        .await?
+        .execution_strategy
+        .as_deref()
+        == Some(crate::copytrading::strategy::ExecutionStrategy::FakOnlyV1.as_str())
+    {
+        reject_pre_submit_intent(pool, claimed.intent_id, FAK_ONLY_NO_MATCH).await?;
+        return Ok(Some(OrchestrateOutcome::Rejected));
     }
     let outcome = async {
     let Some((target_qty, _, _)) = retry_claimed.existing_decision else {
@@ -358,6 +373,9 @@ pub(super) async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: Envel
     if changed.rows_affected()!=1 {return Ok(OrchestrateOutcome::Expired);}
     tx.commit().await.map_err(|e|ExecuteError::Database(e.to_string()))?;
     let build_span = crate::copytrading::timing::span(crate::copytrading::timing::Stage::FallbackBuild);
+    // Validate against the tick persisted above, not a stale client cache.
+    let mut decision = decision.clone();
+    decision.tick_size = Some(market.tick_size);
     let prepared = envelopes.prepare_post_only_gtd_buy(&decision, market.expires_at).await;
     drop(build_span);
     let envelope = match prepared {
@@ -440,6 +458,7 @@ pub(super) async fn prepare_sell_fallback<B: StrictAccountBalanceReader, F: Enve
         buy_budget: None,
         buy_shares_exact: false,
         maker_only: true,
+        tick_size: None,
     };
     let maker =
         match prepare_maker_only_envelope(envelopes, pool, claimed, &decision, now, None).await {

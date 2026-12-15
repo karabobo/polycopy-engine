@@ -81,7 +81,7 @@
 - 影响：每新增一种“可自动恢复”的 case 形状都要改这段 SQL，否则阻断启动。
 - 建议：在 `reconciliation_cases` 上增加显式的“是否阻断启动/是否可自动恢复”分类列，
   SQL 只查标志。
-- **2026-12-15 已执行**：新增迁移 `0050_reconciliation_case_auto_recoverable.sql`，为
+- **2026-12-15 已执行**：新增迁移 `0052_reconciliation_case_auto_recoverable.sql`，为
   `reconciliation_cases` 增加 `auto_recoverable INTEGER NOT NULL DEFAULT 0 CHECK (0/1)`；
   迁移同时按旧精确形状回填已有未结隔离事项（避免部署后旧库新阻断启动）。新增
   `reconcile::open_auto_recoverable_attempt_case`，仅 `isolate_token`（FAK/GTD 代币隔离）
@@ -151,7 +151,7 @@
   `orchestrate/post_only_repricing`（`post_only_gtd_v1` 改价替换依赖共享资金 hold，见 [`@docs/adr/0002-post-only-replacement-evidence.md` · 0002: Post-only replacement evidence and retained cash obligations](adr/0002-post-only-replacement-evidence.md#0002-post-only-replacement-evidence-and-retained-cash-obligations)）与
   `funding_control` 二进制全部删除；提交/回执/准入/定额/名额/启动只走
   `venue_cash_cache` 一条资金权威路径（未启用账户严格直读交易所）。新增迁移
-  退役表暂保留，删除这 10 张表的 `0051_drop_shared_funding.sql` 放在后续分支/发布
+  退役表暂保留，删除这 10 张表的 `0053_drop_shared_funding.sql` 放在后续分支/发布
   （`codex/drop-shared-funding-tables`），待新版稳定后再执行。注意本发布同时应用
   0049/0050，schema 由 48 升至 50；旧二进制 `8c6d727` 只内嵌到 0048，sqlx 会因
   `VersionMissing` 拒绝启动，因此升级后无法二进制回滚，升级前备份是唯一回退点
@@ -203,7 +203,7 @@
   `ops/stats.rs` 的 `case_type_zh` 只映射前四类，`balance_drift` 落入 `other` 未翻译。
   **2026-12-15 已补**：`case_type_zh` 增加 `balance_drift` → “余额或持仓不一致”。
   3 张孤立表经确认无源码、测试、工具或部署脚本读写（`runner_events_log` 的写入方已在
-  `96ffa7d` 移除），新增迁移 `0049_drop_unused_tables.sql` 以 `DROP TABLE IF EXISTS`
+  `96ffa7d` 移除），新增迁移 `0051_drop_unused_tables.sql` 以 `DROP TABLE IF EXISTS`
   删除；部署前仍应按运维流程备份数据库。
 
 ### A7 退役功能残留（P2，风险低）
@@ -259,9 +259,9 @@
 ## 验证范围
 
 - 审计阶段为只读：静态阅读与关键词统计。A4（两步，12 个命令）、A6（迁移
-  `0049_drop_unused_tables.sql` 与 `case_type_zh` 补映射）、A7（feature 改名 `persistent`）、
+  `0051_drop_unused_tables.sql` 与 `case_type_zh` 补映射）、A7（feature 改名 `persistent`）、
   A1（按故障域收敛熔断）、A2（只读严格查询有界重试）、A3（迁移
-  `0050_reconciliation_case_auto_recoverable.sql` 与显式启动豁免标记）、A5（只读
+  `0052_reconciliation_case_auto_recoverable.sql` 与显式启动豁免标记）、A5（只读
   `admission_status` 汇总接入 `status` 与面板）、A8（校验矩阵与删除不可达重复校验/合并
   重复查询）已改代码与配置（2026-12-15）。改动后已在本地 Rust 1.100.1（macOS arm64）验证：
   `cargo fmt --all -- --check`、`cargo clippy --all-targets --all-features --locked -- -D warnings`、

@@ -1095,6 +1095,7 @@ mod tests {
                 id: 2,
                 label: "leader2-fixed-5-shares".into(),
                 enabled: true,
+                archived: false,
                 addresses: vec!["0x00000000000000000000000000000000000000c2".into()],
                 disabled_address_count: 0,
                 policy: Some(LivePolicy {

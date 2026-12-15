@@ -48,10 +48,12 @@ pub const BACKFILL_SECONDS_ENV: &str = "POLYCOPY_PERSISTENT_BACKFILL_EVERY_SECON
 pub use super::setup::{MAX_BUDGET_WINDOW_SECONDS, MIN_BUDGET_WINDOW_SECONDS};
 
 pub mod cash_startup;
+mod external_exit;
 mod fuse;
 mod operator_cases;
 mod recovered_fill;
 mod submit_budget;
+pub use external_exit::*;
 pub use fuse::*;
 pub use operator_cases::*;
 pub use recovered_fill::*;

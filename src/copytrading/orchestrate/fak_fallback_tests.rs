@@ -2170,3 +2170,75 @@ impl StrictAccountBalanceReader for FallbackCash {
         Ok(self.allowance)
     }
 }
+#[tokio::test]
+async fn fak_only_buy_no_match_rejects_without_resting_a_gtd() {
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    let intent_id = seed_pending_buy(&db).await;
+    set_fixed_share_policy(&db, intent_id).await;
+    sqlx::query("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json,'$.execution_strategy','fak_only_v1') WHERE id=?")
+        .bind(intent_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let venue = FakeVenue::no_fak_then_fill(Decimal::new(5, 0));
+
+    let outcome = execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::new(100, 0)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        intent_id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, OrchestrateOutcome::Rejected, "{outcome:?}");
+    assert_eq!(
+        venue.submit_count.load(Ordering::SeqCst),
+        1,
+        "only the FAK reaches the venue"
+    );
+    let attempts: Vec<(String, String)> = sqlx::query_as(
+        "SELECT status, json_extract(envelope_json, '$.order_type') FROM order_attempts \
+         WHERE intent_id = ? ORDER BY attempt_number",
+    )
+    .bind(intent_id)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(attempts, vec![("rejected".to_owned(), "FAK".to_owned())]);
+    let intent: (String, String, String) = sqlx::query_as(
+        "SELECT status, rejection_reason, reserved_qty FROM copy_intents WHERE id = ?",
+    )
+    .bind(intent_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(intent.0, "rejected");
+    assert_eq!(intent.1, super::fallback::FAK_ONLY_NO_MATCH);
+    assert_eq!(intent.2, "0", "the reservation is released");
+    let cases: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NULL",
+    )
+    .bind(intent_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(cases, 0);
+
+    // A later round finds a terminal intent and submits nothing more.
+    let _ = execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::new(100, 0)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        intent_id,
+        Utc::now(),
+    )
+    .await;
+    assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
+}

@@ -1,4 +1,4 @@
--- 0049: drop tables that no current source, test, tool or deployment script
+-- 0051: drop tables that no current source, test, tool or deployment script
 -- reads or writes.
 --   market_order_locks: superseded by market_direction_order_locks (0016).
 --   intent_wait_observations: diagnostic table with no writer or reader.

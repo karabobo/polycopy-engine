@@ -809,7 +809,7 @@ mod tests {
         old.migrations = std::borrow::Cow::Owned(
             migrations
                 .iter()
-                .filter(|m| m.version <= 49)
+                .filter(|m| m.version <= 51)
                 .cloned()
                 .collect(),
         );

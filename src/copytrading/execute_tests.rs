@@ -4,6 +4,113 @@ use sqlx::Row as _;
 
 use super::*;
 
+trait OrderSubmitter {
+    fn submit(
+        &self,
+        decision: &SizedDecision,
+    ) -> impl std::future::Future<Output = Result<OrderReceipt, String>> + Send;
+}
+
+/// Runs one intent all the way through: claim (or resume), size and
+/// reserve, submit via `submitter`, then finalize from the receipt.
+/// Returns `Ok(None)` if the intent could not be claimed (already claimed
+/// by another lane, not pending, or does not exist) -- not an error, since
+/// that is the expected outcome of the "single-in-flight" race this
+/// function is itself part of protecting.
+async fn execute_intent<B, S>(
+    pool: &SqlitePool,
+    balance_reader: &B,
+    submitter: &S,
+    intent_id: i64,
+) -> Result<Option<ExecutionOutcome>, ExecuteError>
+where
+    B: StrictAccountBalanceReader,
+    S: OrderSubmitter,
+{
+    let Some(claimed) = claim_or_resume_intent(pool, intent_id).await? else {
+        return Ok(None);
+    };
+
+    let decision = match size_and_reserve(pool, balance_reader, &claimed).await? {
+        SizingOutcome::Decision(decision) => decision,
+        SizingOutcome::NeedsReconcile(reason) => {
+            open_reconciliation_case(pool, &claimed, reason).await?;
+            return Ok(Some(ExecutionOutcome::NeedsReconcile(reason)));
+        }
+        SizingOutcome::Expired => {
+            cancel_expired_intent(pool, claimed.intent_id).await?;
+            return Ok(Some(ExecutionOutcome::Expired));
+        }
+        SizingOutcome::CashCacheNotReady(_) => {
+            // The venue cash cache is cold or stale. The intent stays
+            // runnable; the background worker refreshes it. This is not a
+            // rejection and it must not become a fuse.
+            return Ok(None);
+        }
+        SizingOutcome::Rejected(reason) => {
+            reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
+            return Ok(Some(ExecutionOutcome::Rejected(reason)));
+        }
+        SizingOutcome::RejectedDetail(reason) => {
+            reject_pre_submit_intent(pool, claimed.intent_id, &reason).await?;
+            return Ok(Some(ExecutionOutcome::RejectedDetail(reason)));
+        }
+    };
+
+    let receipt = submitter
+        .submit(&decision)
+        .await
+        .map_err(ExecuteError::Submission)?;
+
+    let next_attempt_number = next_attempt_number(pool, decision.intent_id).await?;
+    let attempt_id = record_attempt(pool, &decision, next_attempt_number, &receipt).await?;
+    finalize_receipt(pool, decision.intent_id, attempt_id, &receipt).await?;
+
+    Ok(Some(ExecutionOutcome::Filled {
+        filled_qty: receipt.filled_qty(),
+    }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExecutionOutcome {
+    Filled { filled_qty: Decimal },
+    NeedsReconcile(&'static str),
+    Expired,
+    Rejected(&'static str),
+    RejectedDetail(String),
+}
+
+async fn record_attempt(
+    pool: &SqlitePool,
+    decision: &SizedDecision,
+    attempt_number: i64,
+    receipt: &OrderReceipt,
+) -> Result<i64, ExecuteError> {
+    let envelope_json = format!(
+        "{{\"token_id\":\"{}\",\"side\":\"{}\",\"qty\":\"{}\",\"limit_price\":\"{}\"}}",
+        decision.token_id,
+        decision.side.as_str(),
+        decision.qty,
+        decision.limit_price
+    );
+    sqlx::query_scalar(
+        "INSERT INTO order_attempts \
+         (intent_id, attempt_number, envelope_json, status, requested_qty, accepted_qty, \
+          filled_qty, remaining_qty) \
+         VALUES (?, ?, ?, 'finalized', ?, ?, ?, ?) RETURNING id",
+    )
+    .bind(decision.intent_id)
+    .bind(attempt_number)
+    .bind(envelope_json)
+    .bind(receipt.requested_qty().to_string())
+    .bind(receipt.accepted_qty().to_string())
+    .bind(receipt.filled_qty().to_string())
+    .bind(receipt.remaining_qty().to_string())
+    .fetch_one(pool)
+    .await
+    .map_err(|error| ExecuteError::Database(error.to_string()))
+}
+
 #[tokio::test]
 async fn strict_buy_tolerance_survives_tick_alignment() {
     for (leader, abs, bps, expected) in [
@@ -2594,5 +2701,131 @@ async fn reserved_sell_repeated_signal_does_not_open_balance_drift() {
             .await
             .unwrap(),
         "10.20"
+    );
+}
+
+/// EXEC-31 phase 3: a reader that reports the token as a V2 market under a
+/// per-order BUY cap (or an unknown market version).
+struct V2CapReader {
+    inner: FixedBalanceReader,
+    cap: Result<Option<Decimal>, String>,
+}
+
+#[async_trait]
+impl StrictTokenBalanceReader for V2CapReader {
+    async fn position_for_token_strict(
+        &self,
+        token: &OutcomeTokenId,
+    ) -> Result<Decimal, StrictPositionError> {
+        self.inner.position_for_token_strict(token).await
+    }
+}
+
+#[async_trait]
+impl StrictAccountBalanceReader for V2CapReader {
+    fn cached_market_tick(&self, token: &str) -> Option<Decimal> {
+        self.inner.cached_market_tick(token)
+    }
+    async fn taker_fees(&self, token: &str) -> Result<crate::venue::fees::TakerFees, String> {
+        self.inner.taker_fees(token).await
+    }
+    async fn v2_buy_cap(&self, _: &str) -> Result<Option<Decimal>, String> {
+        self.cap.clone()
+    }
+    async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
+        self.inner.collateral_balance_strict().await
+    }
+    async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError> {
+        self.inner.collateral_allowance_strict().await
+    }
+}
+
+async fn v2_buy(
+    cap: Result<Option<Decimal>, String>,
+    edit: impl FnOnce(&mut PolicySnapshot),
+) -> SizingOutcome {
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    let intent = seed_pending_intent(&db, 1, "123456", "BUY", "300", "0.50").await;
+    let raw: String =
+        sqlx::query_scalar("SELECT config_snapshot_json FROM copy_intents WHERE id = ?")
+            .bind(intent)
+            .fetch_one(&*db)
+            .await
+            .unwrap();
+    let mut policy: PolicySnapshot = serde_json::from_str(&raw).unwrap();
+    policy.max_order_notional = "100".to_owned();
+    edit(&mut policy);
+    sqlx::query("UPDATE copy_intents SET config_snapshot_json = ? WHERE id = ?")
+        .bind(serde_json::to_string(&policy).unwrap())
+        .bind(intent)
+        .execute(&*db)
+        .await
+        .unwrap();
+    let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+    let reader = V2CapReader {
+        inner: FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0)),
+        cap,
+    };
+    size_and_reserve(&db, &reader, &claimed).await.unwrap()
+}
+
+/// Proportional sizing shrinks to the V2 cap: 300 x 0.2 = 60 shares at 0.50
+/// would cost 30 USDC, the policy allows 100, the V2 cap allows 2.
+#[tokio::test]
+async fn a_v2_market_ratio_buy_shrinks_to_the_v2_per_order_cap() {
+    let outcome = v2_buy(Ok(Some(Decimal::from(2))), |policy| {
+        policy.size_ratio = Some("0.2".to_owned());
+    })
+    .await;
+    let SizingOutcome::Decision(decision) = outcome else {
+        panic!("capped V2 ratio sizing must produce a decision: {outcome:?}");
+    };
+    // A ratio FAK signs only its cent-rounded USDC budget; the share target
+    // is attribution, exactly as under the policy's own notional cap.
+    assert_eq!(decision.buy_budget, Some(Decimal::from(2)));
+    assert!(!decision.buy_shares_exact);
+
+    // The same intent on a V1 market keeps the policy's sizing.
+    let outcome = v2_buy(Ok(None), |policy| {
+        policy.size_ratio = Some("0.2".to_owned());
+    })
+    .await;
+    let SizingOutcome::Decision(decision) = outcome else {
+        panic!("V1 ratio sizing must produce a decision: {outcome:?}");
+    };
+    assert_eq!(decision.buy_budget, Some(Decimal::from(30)));
+}
+
+/// Fixed-share sizing never shrinks, so above the V2 cap it makes no trade.
+#[tokio::test]
+async fn a_v2_market_fixed_share_buy_above_the_cap_is_rejected() {
+    let outcome = v2_buy(Ok(Some(Decimal::from(2))), |policy| {
+        policy.size_ratio = None;
+        policy.max_order_shares = Some("20".to_owned());
+    })
+    .await;
+    assert!(
+        matches!(
+            outcome,
+            SizingOutcome::Rejected("V2 market buy budget exceeds the V2 per-order cap")
+        ),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_market_version_rejects_the_buy_instead_of_skipping_the_cap() {
+    let outcome = v2_buy(Err("market lookup failed".into()), |policy| {
+        policy.size_ratio = Some("0.2".to_owned());
+    })
+    .await;
+    assert!(
+        matches!(
+            outcome,
+            SizingOutcome::Rejected("market version unavailable for V2 BUY cap")
+        ),
+        "{outcome:?}"
     );
 }

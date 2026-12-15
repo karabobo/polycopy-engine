@@ -25,6 +25,8 @@ use polymarket_client_sdk_v2::{
     types::{Decimal, U256},
 };
 
+use crate::venue::v2_position::{has_v2_position_shape, V2PositionReader};
+
 /// CLOB balance-allowance responses use the collateral/token's six-decimal
 /// atomic units even though the SDK deserializes them into `Decimal`. Every
 /// ledger, policy, and GHOST value in this project is expressed in human
@@ -117,6 +119,15 @@ pub trait StrictAccountBalanceReader: StrictTokenBalanceReader {
         Err("taker fee parameters unavailable".into())
     }
 
+    /// EXEC-31 phase 3: `Some(cap)` when `token_id` is a V2 market and V2
+    /// orders are enabled with this per-order USDC cap. `None` for V1
+    /// markets, or while V2 orders are refused (signing refuses them anyway).
+    /// An error means the market version is unknown; BUY sizing then rejects.
+    /// Wrappers must forward this: a default `None` would drop the cap.
+    async fn v2_buy_cap(&self, _token_id: &str) -> Result<Option<Decimal>, String> {
+        Ok(None)
+    }
+
     async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError>;
 
     /// Conservative usable collateral allowance.  The venue returns one or
@@ -168,11 +179,37 @@ pub trait StrictTradeHistoryReader: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct IntlClobReadAdapter {
     client: Client<Authenticated<Normal>>,
+    /// Strict PositionManager reader for V2-market tokens (ADR 0006). `None`
+    /// makes every V2 position read fail rather than fall back to the CLOB.
+    v2_positions: Option<std::sync::Arc<V2PositionReader>>,
+    /// Per-order USDC cap for V2-market BUYs; `Some` only while V2 orders are
+    /// enabled (`POLYCOPY_V2_MARKETS=sign`).
+    v2_order_cap: Option<Decimal>,
 }
 
 impl IntlClobReadAdapter {
     pub fn new(client: Client<Authenticated<Normal>>) -> Self {
-        Self { client }
+        Self {
+            client,
+            v2_positions: None,
+            v2_order_cap: None,
+        }
+    }
+
+    /// Enable the V2-market BUY cap (EXEC-31 phase 3).
+    pub fn with_v2_order_cap(mut self, cap: Decimal) -> Self {
+        self.v2_order_cap = Some(cap);
+        self
+    }
+
+    /// Route V2-market position reads to the PositionManager (ADR 0006).
+    pub fn with_v2_positions(mut self, reader: V2PositionReader) -> Self {
+        self.v2_positions = Some(std::sync::Arc::new(reader));
+        self
+    }
+
+    pub fn has_v2_positions(&self) -> bool {
+        self.v2_positions.is_some()
     }
 
     /// Returns every authenticated-account trade for one token in the supplied
@@ -321,7 +358,8 @@ impl From<TradeResponse> for AccountTrade {
             TradeStatusType::Confirmed => AccountTradeStatus::Confirmed,
             TradeStatusType::Retrying => AccountTradeStatus::Retrying,
             TradeStatusType::Failed => AccountTradeStatus::Failed,
-            TradeStatusType::Unknown(_) | _ => AccountTradeStatus::Unknown,
+            TradeStatusType::Unknown(raw) => prefixed_trade_status(&raw),
+            _ => AccountTradeStatus::Unknown,
         };
         let maker_orders = trade
             .maker_orders
@@ -351,6 +389,22 @@ impl From<TradeResponse> for AccountTrade {
             status,
             maker_orders,
         }
+    }
+}
+
+/// The trade-history reference lists statuses with a `TRADE_STATUS_` prefix
+/// (`TRADE_STATUS_CONFIRMED`), while production currently returns the bare
+/// names the SDK parses. Accept the prefixed form so a NEX-era change of
+/// spelling is not read as an unknown status (EXEC-37). Anything else stays
+/// unknown and is never evidence of a fill.
+fn prefixed_trade_status(raw: &str) -> AccountTradeStatus {
+    match raw.strip_prefix("TRADE_STATUS_") {
+        Some("MATCHED") => AccountTradeStatus::Matched,
+        Some("MINED") => AccountTradeStatus::Mined,
+        Some("CONFIRMED") => AccountTradeStatus::Confirmed,
+        Some("RETRYING") => AccountTradeStatus::Retrying,
+        Some("FAILED") => AccountTradeStatus::Failed,
+        _ => AccountTradeStatus::Unknown,
     }
 }
 
@@ -443,9 +497,44 @@ impl StrictTokenBalanceReader for IntlClobReadAdapter {
         &self,
         token_id: &OutcomeTokenId,
     ) -> Result<Decimal, StrictPositionError> {
+        let token = token_id.as_sdk_token_id();
+        // The CLOB balance endpoint returns zero for assets it does not track,
+        // including PositionManager positions, so a V2-market token must never
+        // reach it. Only V2-shaped IDs pay for the (cached) version lookup.
+        if has_v2_position_shape(token) {
+            let version = self.client.market_version(token).await.map_err(|source| {
+                StrictPositionError::MarketVersion {
+                    token_id: token_id.clone(),
+                    source,
+                }
+            })?;
+            match version.as_deref() {
+                None => {}
+                Some(v) if v.eq_ignore_ascii_case("v1") => {}
+                Some(v) if v.eq_ignore_ascii_case("v2") => {
+                    let reader = self.v2_positions.as_ref().ok_or_else(|| {
+                        StrictPositionError::V2SourceUnavailable {
+                            token_id: token_id.clone(),
+                        }
+                    })?;
+                    return reader.balance(token).await.map_err(|reason| {
+                        StrictPositionError::V2Query {
+                            token_id: token_id.clone(),
+                            reason,
+                        }
+                    });
+                }
+                Some(v) => {
+                    return Err(StrictPositionError::UnsupportedMarketVersion {
+                        token_id: token_id.clone(),
+                        version: v.to_owned(),
+                    })
+                }
+            }
+        }
         let request = BalanceAllowanceRequest::builder()
             .asset_type(AssetType::Conditional)
-            .token_id(token_id.as_sdk_token_id())
+            .token_id(token)
             .build();
 
         self.client
@@ -491,6 +580,32 @@ impl StrictAccountBalanceReader for IntlClobReadAdapter {
             rate: fee.rate,
             exponent: fee.exponent,
         })
+    }
+
+    async fn v2_buy_cap(&self, token_id: &str) -> Result<Option<Decimal>, String> {
+        let Some(cap) = self.v2_order_cap else {
+            return Ok(None);
+        };
+        let token: U256 = token_id
+            .parse()
+            .map_err(|_| "invalid token for market version".to_owned())?;
+        // Same routing as the strict position read: only V2-shaped IDs can
+        // be V2 markets, and the (cached) venue version decides.
+        if !has_v2_position_shape(token) {
+            return Ok(None);
+        }
+        match self
+            .client
+            .market_version(token)
+            .await
+            .map_err(|error| error.to_string())?
+            .as_deref()
+        {
+            None => Ok(None),
+            Some(v) if v.eq_ignore_ascii_case("v1") => Ok(None),
+            Some(v) if v.eq_ignore_ascii_case("v2") => Ok(Some(cap)),
+            Some(v) => Err(format!("unsupported market version {v}")),
+        }
     }
 
     async fn collateral_snapshot_strict(
@@ -562,6 +677,21 @@ pub enum StrictPositionError {
         token_id: OutcomeTokenId,
         source: SdkError,
     },
+    /// The market version decides which contract holds the position.
+    MarketVersion {
+        token_id: OutcomeTokenId,
+        source: SdkError,
+    },
+    UnsupportedMarketVersion {
+        token_id: OutcomeTokenId,
+        version: String,
+    },
+    /// A V2-market token with no PositionManager reader configured.
+    V2SourceUnavailable { token_id: OutcomeTokenId },
+    V2Query {
+        token_id: OutcomeTokenId,
+        reason: String,
+    },
 }
 
 impl fmt::Display for StrictPositionError {
@@ -571,6 +701,22 @@ impl fmt::Display for StrictPositionError {
                 formatter,
                 "strict conditional-token balance query failed for {token_id}: {source}"
             ),
+            Self::MarketVersion { token_id, source } => write!(
+                formatter,
+                "market version lookup for strict position failed for {token_id}: {source}"
+            ),
+            Self::UnsupportedMarketVersion { token_id, version } => write!(
+                formatter,
+                "no strict position source for market version {version} ({token_id})"
+            ),
+            Self::V2SourceUnavailable { token_id } => write!(
+                formatter,
+                "V2-market position source not configured for {token_id}"
+            ),
+            Self::V2Query { token_id, reason } => write!(
+                formatter,
+                "strict V2 position query failed for {token_id}: {reason}"
+            ),
         }
     }
 }
@@ -578,7 +724,8 @@ impl fmt::Display for StrictPositionError {
 impl Error for StrictPositionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Query { source, .. } => Some(source),
+            Self::Query { source, .. } | Self::MarketVersion { source, .. } => Some(source),
+            _ => None,
         }
     }
 }
@@ -623,6 +770,21 @@ impl Error for StrictCollateralError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prefixed_trade_statuses_map_and_others_stay_unknown() {
+        for (raw, status) in [
+            ("TRADE_STATUS_MATCHED", AccountTradeStatus::Matched),
+            ("TRADE_STATUS_MINED", AccountTradeStatus::Mined),
+            ("TRADE_STATUS_CONFIRMED", AccountTradeStatus::Confirmed),
+            ("TRADE_STATUS_RETRYING", AccountTradeStatus::Retrying),
+            ("TRADE_STATUS_FAILED", AccountTradeStatus::Failed),
+            ("TRADE_STATUS_SETTLED", AccountTradeStatus::Unknown),
+            ("SETTLED", AccountTradeStatus::Unknown),
+        ] {
+            assert_eq!(super::prefixed_trade_status(raw), status, "{raw}");
+        }
+    }
+
     use std::{
         io::{Read as _, Write as _},
         net::TcpListener,
@@ -846,6 +1008,10 @@ impl<B: StrictAccountBalanceReader> StrictAccountBalanceReader for TickCollatera
 
     async fn taker_fees(&self, token_id: &str) -> Result<crate::venue::fees::TakerFees, String> {
         self.inner.taker_fees(token_id).await
+    }
+
+    async fn v2_buy_cap(&self, token_id: &str) -> Result<Option<Decimal>, String> {
+        self.inner.v2_buy_cap(token_id).await
     }
 
     async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {

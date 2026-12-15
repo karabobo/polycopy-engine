@@ -350,11 +350,10 @@ pub enum TradeConfirmation {
         /// The confirmed member count. A partial order needs every member.
         members: usize,
     },
-    /// The venue has seen the order but has not confirmed it yet.
+    /// The venue has seen the order but has not confirmed it yet. A FAILED
+    /// trade is pending too: on NEX it can still confirm (EXEC-37), and it
+    /// never adds a virtual holding or confirms a deduction.
     Pending,
-    /// The venue reported the order as failed. A failed trade never adds a
-    /// virtual holding and never confirms a deduction.
-    Failed,
     /// No trade of this exact order was found in the queried window.
     NotFound,
 }
@@ -366,8 +365,9 @@ pub enum TradeConfirmation {
 /// * only trades that carry this exact order id count, whether the account
 ///   was the taker (`taker_order_id`) or the maker (one `maker_orders` entry
 ///   with this `order_id`);
-/// * only `CONFIRMED` trades confirm. `MATCHED`, `MINED` and `RETRYING` are
-///   pending, `FAILED` fails and `UNKNOWN` is not evidence at all;
+/// * only `CONFIRMED` trades confirm. `MATCHED`, `MINED`, `RETRYING` and
+///   `FAILED` are pending (FAILED is not final on NEX, EXEC-37) and
+///   `UNKNOWN` is not evidence at all;
 /// * a trade of a different order, or of another account's member, is
 ///   foreign and is ignored;
 /// * the confirmed amount is the sum of the confirmed members' own prices
@@ -414,7 +414,6 @@ pub fn evaluate_bounded_confirmation(
     let mut quantity = Decimal::ZERO;
     let mut members = 0usize;
     let mut pending = false;
-    let mut failed = false;
     let mut price_conflict = false;
     let mut seen = std::collections::BTreeMap::new();
     for trade in trades {
@@ -485,17 +484,15 @@ pub fn evaluate_bounded_confirmation(
                 quantity += matched_amount;
                 members += 1;
             }
+            // FAILED is not final on NEX and may still confirm (EXEC-37).
             AccountTradeStatus::Matched
             | AccountTradeStatus::Mined
-            | AccountTradeStatus::Retrying => pending = true,
-            AccountTradeStatus::Failed => failed = true,
+            | AccountTradeStatus::Retrying
+            | AccountTradeStatus::Failed => pending = true,
             AccountTradeStatus::Unknown => {
                 return outcome(TradeConfirmation::NotFound, Decimal::ZERO, price_conflict)
             }
         }
-    }
-    if failed {
-        return outcome(TradeConfirmation::Failed, quantity, price_conflict);
     }
     if members == 0 {
         let verdict = if pending {

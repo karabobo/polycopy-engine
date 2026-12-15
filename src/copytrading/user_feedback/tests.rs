@@ -77,11 +77,15 @@ async fn duplicate_failed_and_out_of_order_members_do_not_release_or_create_mone
         .await
         .unwrap();
     apply_pending(&f.pool, 1).await.unwrap();
-    let conflict: bool = sqlx::query_scalar("SELECT conflict FROM user_trade_members")
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
-    assert!(conflict);
+    // EXEC-37: on NEX a FAILED trade can still be followed by CONFIRMED, so
+    // the later confirmation is recorded and is not a conflict.
+    let (conflict, confirmed): (bool, bool) =
+        sqlx::query_as("SELECT conflict, confirmed FROM user_trade_members")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert!(!conflict);
+    assert!(confirmed);
 }
 #[tokio::test]
 async fn inbox_survives_restart_and_apply_failure_rolls_back_projection_and_ack() {
@@ -643,12 +647,45 @@ async fn confirmed_stream_rejects_conflicts_and_keeps_provisional_members_unbook
         .unwrap();
     apply_pending(&f.pool, 1).await.unwrap();
     // Conflicting event durable but not yet projected: do not book through it.
-    enqueue(&f.pool, 1, &[trade(TradeState::Failed)])
-        .await
-        .unwrap();
+    // The same trade ID with a different quantity is a changed identity.
+    let mut changed = trade(TradeState::Confirmed);
+    changed.event = EventKind::Trade {
+        trade_id: "trade-1".into(),
+        state: TradeState::Confirmed,
+        quantity: Decimal::from(3),
+    };
+    enqueue(&f.pool, 1, &[changed]).await.unwrap();
     assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 0);
     apply_pending(&f.pool, 1).await.unwrap();
     assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 0);
+}
+
+/// EXEC-37: NEX events can arrive out of order and FAILED is not final, so a
+/// FAILED that arrives after CONFIRMED does not block booking the confirmed
+/// fill.
+#[tokio::test]
+async fn confirmed_stream_books_through_a_late_failed_event() {
+    let f = fixture().await;
+    let registry = Arc::new(ExecutionRegistry::new());
+    enqueue(&f.pool, 1, &[trade(TradeState::Confirmed)])
+        .await
+        .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    enqueue(&f.pool, 1, &[trade(TradeState::Failed)])
+        .await
+        .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    let conflict: bool = sqlx::query_scalar("SELECT conflict FROM user_trade_members")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(!conflict);
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 1);
+    let lot: String = sqlx::query_scalar("SELECT qty FROM position_lots")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(lot, "2");
 }
 
 #[tokio::test]

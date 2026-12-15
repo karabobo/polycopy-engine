@@ -172,11 +172,12 @@ pub async fn apply_pending(pool: &SqlitePool, account: i64) -> Result<u64, Strin
             .map_err(|_| "trade identity encoding failed")?;
             let old:Option<(String,bool,bool)>=sqlx::query_as("SELECT identity_json,confirmed,failed FROM user_trade_members WHERE attempt_id=? AND trade_id=?")
                 .bind(attempt).bind(&trade_id).fetch_optional(&mut *tx).await.map_err(db_err)?;
-            conflict = old.as_ref().is_some_and(|(original, confirmed, failed)| {
-                original != &identity
-                    || (*confirmed && state == TradeState::Failed)
-                    || (*failed && state == TradeState::Confirmed)
-            });
+            // On NEX a FAILED trade can still be followed by CONFIRMED, and
+            // events can arrive out of order (EXEC-37). Seeing both states is
+            // not a conflict; CONFIRMED is final. A changed identity is.
+            conflict = old
+                .as_ref()
+                .is_some_and(|(original, _, _)| original != &identity);
             let flags = [
                 matches!(
                     state,
@@ -214,7 +215,11 @@ async fn project_execution(conn: &mut SqliteConnection, attempt: i64) -> Result<
     if !matches!(status.as_str(), "accepted" | "submitting" | "uncertain") {
         return Ok(());
     }
-    let (known, conflict): (bool, bool) = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM user_trade_members WHERE attempt_id=? AND (matched=1 OR mined=1 OR confirmed=1)),EXISTS(SELECT 1 FROM user_trade_members WHERE attempt_id=? AND (failed=1 OR conflict=1))")
+    // A member seen only as FAILED is unresolved (on NEX it may still
+    // confirm, EXEC-37), so the attempt's state is re-checked at the venue.
+    // CONFIRMED is final: a confirmed member that was also seen as FAILED is
+    // a confirmed fill.
+    let (known, conflict): (bool, bool) = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM user_trade_members WHERE attempt_id=? AND (matched=1 OR mined=1 OR confirmed=1)),EXISTS(SELECT 1 FROM user_trade_members WHERE attempt_id=? AND (conflict=1 OR (failed=1 AND confirmed=0)))")
         .bind(attempt).bind(attempt).fetch_one(&mut *conn).await.map_err(db_err)?;
     if conflict {
         sqlx::query("UPDATE order_execution_state SET execution_state='unknown',source='user_ws',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE attempt_id=? AND settlement_state!='confirmed'")

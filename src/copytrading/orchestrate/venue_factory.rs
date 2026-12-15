@@ -1,5 +1,38 @@
 use super::*;
 
+async fn fetch_market_close_rows(
+    url: &str,
+    condition_id: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    static HTTP: tokio::sync::OnceCell<reqwest::Client> = tokio::sync::OnceCell::const_new();
+    HTTP.get_or_try_init(|| async { reqwest::Client::builder().build() })
+        .await
+        .map_err(|e| e.to_string())?
+        .get(url)
+        .timeout(std::time::Duration::from_secs(5))
+        .query(&[("condition_ids", condition_id)])
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Signing follows the adapter's `POLYCOPY_V2_MARKETS` setting; it defaults to
+/// refusing V2 markets (EXEC-30) and is enabled only with a V2 BUY cap.
+fn v2_market_policy(
+    adapter: &crate::venue::intl_clob_exec::IntlClobCopyAdapter,
+) -> crate::copytrading::prepare::V2MarketPolicy {
+    if adapter.v2_orders_enabled() {
+        crate::copytrading::prepare::V2MarketPolicy::SignPositionOrders
+    } else {
+        crate::copytrading::prepare::V2MarketPolicy::Refuse
+    }
+}
+
 #[allow(clippy::manual_async_fn)]
 impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
     fn prepare_post_only_gtd<'a>(
@@ -15,6 +48,7 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
                 client: self.client(),
                 signer: self.signer(),
                 neg_risk_resolver: &resolver,
+                v2_markets: v2_market_policy(self),
             };
             preparer
                 .prepare_post_only_gtd(decision, expires_at)
@@ -44,6 +78,7 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
                 client: &client,
                 signer: &signer,
                 neg_risk_resolver: &resolver,
+                v2_markets: v2_market_policy(self),
             };
             preparer
                 .prepare(&decision)
@@ -91,24 +126,11 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
         Box::pin(async move {
             let market = self.cached_market(condition_id).await?;
             let mut spec = derive_gtd_market_spec(&market, Utc::now())?;
-            let rows: Vec<serde_json::Value> =
-                crate::venue::telemetry::measure("gtd_market_close_fetch", async {
-                    reqwest::Client::builder()
-                        .timeout(std::time::Duration::from_secs(5))
-                        .build()
-                        .map_err(|e| e.to_string())?
-                        .get("https://gamma-api.polymarket.com/markets")
-                        .query(&[("condition_ids", condition_id)])
-                        .send()
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .error_for_status()
-                        .map_err(|e| e.to_string())?
-                        .json()
-                        .await
-                        .map_err(|e| e.to_string())
-                })
-                .await?;
+            let rows = crate::venue::telemetry::measure(
+                "gtd_market_close_fetch",
+                fetch_market_close_rows("https://gamma-api.polymarket.com/markets", condition_id),
+            )
+            .await?;
             spec.expires_at = crate::venue::market_close::expiration(
                 &rows,
                 condition_id,
@@ -143,6 +165,7 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
                 client: &client,
                 signer: &signer,
                 neg_risk_resolver: &resolver,
+                v2_markets: v2_market_policy(self),
             };
             preparer
                 .prepare_post_only_gtd_buy(&decision, expires_at)
@@ -178,5 +201,40 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
                 Utc::now(),
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fetch_market_close_rows;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn market_close_refresh_uses_one_connection_and_reads_each_response() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/markets", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            for value in [1, 2] {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n[{value}]");
+                stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        for value in [1, 2] {
+            assert_eq!(
+                fetch_market_close_rows(&url, "synthetic").await.unwrap(),
+                vec![serde_json::json!(value)]
+            );
+        }
+        server.await.unwrap();
     }
 }

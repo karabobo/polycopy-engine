@@ -74,6 +74,8 @@ pub struct LiveLeader {
     pub id: i64,
     pub label: String,
     pub enabled: bool,
+    /// CONFIG-02: removed from the active roster (always disabled).
+    pub archived: bool,
     /// Addresses currently used as copying sources (enabled aliases), in
     /// insertion order.
     pub addresses: Vec<String>,
@@ -192,12 +194,23 @@ pub async fn load_live_config(pool: &SqlitePool) -> Result<LiveConfig, sqlx::Err
         )
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
 
-    let leader_rows: Vec<(i64, String, bool)> =
-        sqlx::query_as("SELECT id, label, enabled FROM leader_config ORDER BY id")
-            .fetch_all(pool)
-            .await?;
+    // `archived_at` arrives with migration 0049; a panel started on a new
+    // release before the engine has migrated the ledger still reads the
+    // roster (nothing can be archived before the column exists).
+    let has_archive: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('leader_config') WHERE name = 'archived_at')",
+    )
+    .fetch_one(pool)
+    .await?;
+    let leader_rows: Vec<(i64, String, bool, bool)> = sqlx::query_as(if has_archive {
+        "SELECT id, label, enabled, archived_at IS NOT NULL FROM leader_config ORDER BY id"
+    } else {
+        "SELECT id, label, enabled, 0 FROM leader_config ORDER BY id"
+    })
+    .fetch_all(pool)
+    .await?;
     let mut leaders = Vec::with_capacity(leader_rows.len());
-    for (id, label, enabled) in leader_rows {
+    for (id, label, enabled, archived) in leader_rows {
         let aliases: Vec<(String, bool)> = sqlx::query_as(
             "SELECT address, enabled FROM leader_wallet_aliases WHERE leader_id = ? ORDER BY id",
         )
@@ -224,6 +237,7 @@ pub async fn load_live_config(pool: &SqlitePool) -> Result<LiveConfig, sqlx::Err
             id,
             label,
             enabled,
+            archived,
             addresses,
             disabled_address_count,
             policy,
@@ -293,6 +307,10 @@ struct LeaderOut<'a> {
     label: &'a str,
     display_name: &'a str,
     enabled: bool,
+    /// Written only when true, so exports of an unarchived roster are
+    /// unchanged by CONFIG-02.
+    #[serde(skip_serializing_if = "is_false")]
+    archived: bool,
     addresses: &'a [String],
     policy: PolicyOut<'a>,
 }
@@ -337,6 +355,10 @@ struct PolicyOut<'a> {
 /// `display_names` maps leader label to the owner's display name (kept only
 /// in this file, never in the database); a leader without one shows its
 /// label. Fails rather than emitting a file that could not round-trip.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 pub fn export_unified_json(
     live: &LiveConfig,
     display_names: &BTreeMap<String, String>,
@@ -363,6 +385,7 @@ pub fn export_unified_json(
                 .map(String::as_str)
                 .unwrap_or(&leader.label),
             enabled: leader.enabled,
+            archived: leader.archived,
             addresses: &leader.addresses,
             policy: PolicyOut {
                 execution_strategy: policy.execution_strategy.as_deref(),
@@ -534,12 +557,14 @@ mod tests {
                 LeaderConfigInput {
                     label: "leader-plain".to_owned(),
                     enabled: false,
+                    archived: false,
                     addresses: vec!["0x00000000000000000000000000000000000000c1".to_owned()],
                     policy: plain,
                 },
                 LeaderConfigInput {
                     label: "leader-ratio".to_owned(),
                     enabled: true,
+                    archived: false,
                     addresses: vec![
                         "0x00000000000000000000000000000000000000d1".to_owned(),
                         "0x00000000000000000000000000000000000000d2".to_owned(),
@@ -664,6 +689,48 @@ mod tests {
             .unwrap();
         assert_eq!(applied.leaders[0].change, ChangeKind::Unchanged);
         assert!(crate::copytrading::ops::edit::parse_unified(&exported).is_ok());
+    }
+
+    #[tokio::test]
+    async fn fak_only_is_a_leader_strategy_and_refused_on_the_account() {
+        let db = TestDb::new().await;
+        apply_trading_config(&db.pool, &config(), SIGNER, &options())
+            .await
+            .unwrap();
+        let exported =
+            export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new())
+                .unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        json["leaders"][1]["policy"]["execution_strategy"] = serde_json::json!("fak_only_v1");
+        let input: TradingConfig = serde_json::from_value(json.clone()).unwrap();
+        apply_trading_config(&db.pool, &input, SIGNER, &options())
+            .await
+            .unwrap();
+        let stored: String = sqlx::query_scalar(
+            "SELECT execution_strategy FROM leader_policy WHERE execution_strategy IS NOT NULL",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, "fak_only_v1");
+        let reexported =
+            export_unified_json(&load_live_config(&db.pool).await.unwrap(), &BTreeMap::new())
+                .unwrap();
+        assert!(crate::copytrading::ops::edit::parse_unified(&reexported).is_ok());
+
+        json["account"]["execution_strategy"] = serde_json::json!("fak_only_v1");
+        let input: TradingConfig = serde_json::from_value(json).unwrap();
+        assert!(matches!(
+            apply_trading_config(&db.pool, &input, SIGNER, &options()).await,
+            Err(crate::copytrading::setup::ConfigError::InvalidPolicyField(
+                _
+            ))
+        ));
+        let account: Option<String> = sqlx::query_scalar("SELECT execution_strategy FROM accounts")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(account, None, "a refused config writes nothing");
     }
 
     #[tokio::test]

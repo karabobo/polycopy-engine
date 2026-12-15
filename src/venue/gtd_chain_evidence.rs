@@ -4,10 +4,36 @@ use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 
-pub const EXCHANGES: [&str; 2] = [
+/// Every exchange whose `OrderFilled` can settle an order this engine signs:
+/// CTF Exchange V2, neg-risk CTF Exchange V2 and Exchange V3 (V2-market
+/// position orders, EXEC-31). All three emit the same `OrderFilled` ABI.
+pub const EXCHANGES: [&str; 3] = [
     "0xe111180000d2663c0091e4f400237545b87b996b",
     "0xe2222d279d744050d28e00520010520000310f59",
+    EXCHANGE_V3,
 ];
+pub const EXCHANGE_V3: &str = "0xe3333700ca9d93003f00f0f71f8515005f6c00aa";
+/// Exchange V3 emitted sparse fills from 2026-06 and is continuously active
+/// since at least 2026-11-18; from this block (about 2026-12-01 12:00 UTC,
+/// ~600 fills per 100 blocks) an empty V3 control stream means a provider
+/// dropped logs. Earlier windows are still scanned for the exact hash.
+pub(super) const V3_CONTROLS_FROM_BLOCK: u64 = 98_280_000;
+
+/// Whether an empty control stream for `exchange` over a window ending at
+/// `end` must fail the proof.
+pub(super) fn controls_required(exchange: &str, end: u64) -> bool {
+    !exchange.eq_ignore_ascii_case(EXCHANGE_V3) || end >= V3_CONTROLS_FROM_BLOCK
+}
+
+/// The collateral getter differs: V2 exchanges expose `getCollateral()`,
+/// Exchange V3 the immutable `COLLATERAL_TOKEN()`.
+pub fn collateral_getter(exchange: &str) -> &'static str {
+    if exchange.eq_ignore_ascii_case(EXCHANGE_V3) {
+        "COLLATERAL_TOKEN()"
+    } else {
+        "getCollateral()"
+    }
+}
 pub(super) const TOPIC: &str = "0xd543adfd945773f1a62f74f0ee55a5e3b9b1a28262980ba90b1a89f2ea84d8ee";
 const FINALITY: u64 = 128;
 const MAX_BLOCKS: u64 = 5001;
@@ -313,7 +339,7 @@ impl Rpc {
             {
                 return Err(invalid("scan does not cover submission through settlement"));
             }
-            let mut controls = vec![Vec::<String>::new(); 2];
+            let mut controls = vec![Vec::<String>::new(); EXCHANGES.len()];
             for segment_start in (start..=end).step_by(MAX_BLOCKS as usize) {
                 let segment_end = segment_start.saturating_add(MAX_BLOCKS - 1).min(end);
                 blocks.push(self.block(url, segment_start).await?);
@@ -412,7 +438,11 @@ impl Rpc {
                     }
                 }
             }
-            if controls.iter().any(Vec::is_empty) {
+            if controls
+                .iter()
+                .zip(EXCHANGES)
+                .any(|(stream, exchange)| stream.is_empty() && controls_required(exchange, end))
+            {
                 return Err(invalid(
                     "control query found no OrderFilled on a scanned exchange",
                 ));

@@ -2135,6 +2135,50 @@ async fn restore_reservation_and_finalize_recovered_fill_buy_fee_bearing_succeed
     assert_eq!(case_count, 1);
 }
 
+async fn seed_zero_sell_case(db: &TestDb, key: &str, lot: &str) -> i64 {
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let event_id: i64 = sqlx::query_scalar(
+        "INSERT INTO leader_events \
+         (canonical_event_key, leader_id, condition_id, token_id, outcome_index, side, size, price, occurred_at, observed_at) \
+         VALUES (?, 1, '0xcond', '123456', 0, 'SELL', '578.21', '0.61', ?, ?) RETURNING id",
+    )
+    .bind(key)
+    .bind(&now)
+    .bind(&now)
+    .fetch_one(&db.pool)
+    .await
+    .expect("event");
+    let intent_id: i64 = sqlx::query_scalar(
+        "INSERT INTO copy_intents \
+         (event_id, account_id, leader_id, token_id, side, config_snapshot_json, config_snapshot_hash, \
+          shard_scheme_version, lane_count, shard_id, status) \
+         VALUES (?, 1, 1, '123456', 'SELL', '{}', 'hash', 1, 1, 0, 'needs_reconcile') RETURNING id",
+    )
+    .bind(event_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("intent");
+    sqlx::query(
+        "INSERT INTO reconciliation_cases (account_id, token_id, intent_id, case_type, detail) \
+         VALUES (1, '123456', ?, 'balance_drift', 'computed sell quantity is not positive')",
+    )
+    .bind(intent_id)
+    .execute(&db.pool)
+    .await
+    .expect("case");
+    sqlx::query(
+        "INSERT INTO position_lots (account_id, leader_id, token_id, qty, updated_at) \
+         VALUES (1, 1, '123456', ?, ?) \
+         ON CONFLICT(account_id, leader_id, token_id) DO UPDATE SET qty = excluded.qty",
+    )
+    .bind(lot)
+    .bind(&now)
+    .execute(&db.pool)
+    .await
+    .expect("lot");
+    intent_id
+}
+
 #[test]
 fn fixed_exit_code_mapping_is_stable() {
     assert_eq!(PersistentError::FuseOpen.exit_code(), EXIT_FUSE_OPEN);
@@ -2147,4 +2191,185 @@ fn fixed_exit_code_mapping_is_stable() {
         PersistentError::MalformedBudgetState.exit_code(),
         EXIT_BUDGET_STATE
     );
+}
+async fn lot_and_case_state(db: &TestDb, intent_id: i64) -> (String, String, i64) {
+    sqlx::query_as(
+        "SELECT i.status, (SELECT qty FROM position_lots WHERE token_id='123456'), \
+         (SELECT COUNT(*) FROM reconciliation_cases WHERE resolved_at IS NULL) \
+         FROM copy_intents i WHERE i.id = ?",
+    )
+    .bind(intent_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("state")
+}
+
+#[tokio::test]
+async fn external_exit_sell_case_zeroes_the_lot_and_rejects_the_signal() {
+    let db = TestDb::new().await;
+    seed_base(&db).await;
+    let intent_id = seed_zero_sell_case(&db, "external-exit", "11.36").await;
+    let resolved = resolve_external_exit_sell_case(&db, 1, intent_id, Decimal::ZERO)
+        .await
+        .expect("a lot sold outside the engine can close");
+    assert_eq!(resolved.cleared, vec![(1, "11.36".parse().unwrap())]);
+    assert!(resolved.case_id.is_some());
+    let (status, lot, open) = lot_and_case_state(&db, intent_id).await;
+    assert_eq!((status.as_str(), lot.as_str(), open), ("rejected", "0", 0));
+    let attempts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM order_attempts")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, 0, "nothing is signed or replayed");
+    assert!(matches!(
+        resolve_external_exit_sell_case(&db, 1, intent_id, Decimal::ZERO).await,
+        Err(PersistentError::UnresolvedRecovery)
+    ));
+}
+
+#[tokio::test]
+async fn external_exit_refuses_a_held_balance_an_attempt_or_another_open_intent() {
+    // Tokens still on the venue: genuine drift, not an outside exit.
+    let db = TestDb::new().await;
+    seed_base(&db).await;
+    let intent_id = seed_zero_sell_case(&db, "still-held", "11.36").await;
+    assert!(matches!(
+        resolve_external_exit_sell_case(&db, 1, intent_id, "0.5".parse().unwrap()).await,
+        Err(PersistentError::UnresolvedRecovery)
+    ));
+    assert_eq!(
+        lot_and_case_state(&db, intent_id).await,
+        ("needs_reconcile".into(), "11.36".into(), 1)
+    );
+
+    // Another intent on the same token is still in flight.
+    let db = TestDb::new().await;
+    seed_base(&db).await;
+    let intent_id = seed_zero_sell_case(&db, "busy-token", "11.36").await;
+    let other_event: i64 = sqlx::query_scalar(
+        "INSERT INTO leader_events (canonical_event_key, leader_id, condition_id, token_id, outcome_index, side, size, price, occurred_at, observed_at) \
+         VALUES ('busy-other', 1, '0xcond', '123456', 0, 'BUY', '1', '0.5', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z') RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO copy_intents (event_id, account_id, leader_id, token_id, side, config_snapshot_json, config_snapshot_hash, \
+         shard_scheme_version, lane_count, shard_id, status) VALUES (?, 1, 1, '123456', 'BUY', '{}', 'hash', 1, 1, 0, 'in_progress')",
+    )
+    .bind(other_event)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        resolve_external_exit_sell_case(&db, 1, intent_id, Decimal::ZERO).await,
+        Err(PersistentError::UnresolvedRecovery)
+    ));
+    assert_eq!(
+        lot_and_case_state(&db, intent_id).await,
+        ("needs_reconcile".into(), "11.36".into(), 1)
+    );
+
+    // A zero lot is the no-virtual-lot case, not this one.
+    let db = TestDb::new().await;
+    seed_base(&db).await;
+    let intent_id = seed_zero_sell_case(&db, "no-lot", "0").await;
+    assert!(matches!(
+        resolve_external_exit_sell_case(&db, 1, intent_id, Decimal::ZERO).await,
+        Err(PersistentError::UnresolvedRecovery)
+    ));
+}
+
+#[tokio::test]
+async fn external_exit_lot_clears_ahead_of_a_leader_sell() {
+    let db = TestDb::new().await;
+    seed_base(&db).await;
+    let intent_id = seed_zero_sell_case(&db, "pre-clear", "100").await;
+    // Close the seeded case's intent as if it never existed, leaving only the lot.
+    sqlx::query("UPDATE copy_intents SET status='rejected' WHERE id=?")
+        .bind(intent_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        clear_external_exit_lot(&db, 1, "123456", "100".parse().unwrap()).await,
+        Err(PersistentError::UnresolvedRecovery)
+    ));
+    let cleared = clear_external_exit_lot(&db, 1, "123456", Decimal::ZERO)
+        .await
+        .expect("clears");
+    assert_eq!(cleared.cleared, vec![(1, "100".parse().unwrap())]);
+    assert_eq!(cleared.case_id, None);
+    assert!(matches!(
+        clear_external_exit_lot(&db, 1, "123456", Decimal::ZERO).await,
+        Err(PersistentError::UnresolvedRecovery)
+    ));
+}
+
+#[tokio::test]
+async fn external_exit_keeps_an_unsellable_dust_remainder_on_the_single_lot() {
+    let db = TestDb::new().await;
+    seed_base(&db).await;
+    let intent_id = seed_zero_sell_case(&db, "dust-remainder", "101.851852").await;
+    sqlx::query("UPDATE copy_intents SET status='rejected' WHERE id=?")
+        .bind(intent_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // Sellable remainder: genuine drift, refused.
+    assert!(matches!(
+        clear_external_exit_lot(&db, 1, "123456", "0.01".parse().unwrap()).await,
+        Err(PersistentError::UnresolvedRecovery)
+    ));
+    let cleared = clear_external_exit_lot(&db, 1, "123456", "0.001852".parse().unwrap())
+        .await
+        .expect("dust remainder clears");
+    assert_eq!(cleared.cleared, vec![(1, "101.851852".parse().unwrap())]);
+    assert_eq!(cleared.kept, "0.001852".parse::<Decimal>().unwrap());
+    let lot: String = sqlx::query_scalar("SELECT qty FROM position_lots WHERE token_id='123456'")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(lot, "0.001852");
+    // The lot is now the dust itself; nothing is left to clear.
+    assert!(matches!(
+        clear_external_exit_lot(&db, 1, "123456", "0.001852".parse().unwrap()).await,
+        Err(PersistentError::UnresolvedRecovery)
+    ));
+}
+
+#[tokio::test]
+async fn external_exit_refuses_dust_shared_by_two_leaders() {
+    let db = TestDb::new().await;
+    seed_base(&db).await;
+    let intent_id = seed_zero_sell_case(&db, "dust-shared", "50").await;
+    sqlx::query("UPDATE copy_intents SET status='rejected' WHERE id=?")
+        .bind(intent_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO leader_config (id, label) VALUES (2, 'synthetic-second')")
+        .execute(&db.pool)
+        .await
+        .ok();
+    sqlx::query("INSERT INTO position_lots (account_id, leader_id, token_id, qty) VALUES (1, 2, '123456', '20')")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        clear_external_exit_lot(&db, 1, "123456", "0.005".parse().unwrap()).await,
+        Err(PersistentError::UnresolvedRecovery)
+    ));
+    let lots: Vec<String> = sqlx::query_scalar(
+        "SELECT qty FROM position_lots WHERE token_id='123456' ORDER BY leader_id",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(lots, vec!["50".to_owned(), "20".to_owned()]);
+    // Zero is still provable for both.
+    let cleared = clear_external_exit_lot(&db, 1, "123456", Decimal::ZERO)
+        .await
+        .expect("zero clears both");
+    assert_eq!(cleared.cleared.len(), 2);
 }

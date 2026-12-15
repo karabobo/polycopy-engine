@@ -2,9 +2,13 @@
 
 ## `polymarket_client_sdk_v2`
 
-This repository vendors the official `polymarket_client_sdk_v2` 0.7.0 source
-at upstream commit `222143d321eba97d5711a848265eb9aab3bc7ff4`.  It is an
-archive-only source import: the upstream Git history is not carried here.
+This repository vendors the official `polymarket_client_sdk_v2` 0.9.1 source
+at upstream commit `e28d8b77a37aa435f7f5e2cb4e68ac641ce0ef46` (crates.io
+archive SHA-256 `3123e93f…69c1e2f`).  It is an archive-only source import: the
+upstream Git history is not carried here.  Line endings are normalized to LF
+and `Cargo.toml` is the crate's original manifest (`Cargo.toml.orig`), as for
+the earlier 0.7.0 import.  Upgrade procedure and what changed are in
+“0.7.0 → 0.9.1 升级（EXEC-31）” below.
 
 The local patch is on `TradeResponse.fee_rate_bps` and the nested
 `MakerOrder.fee_rate_bps`: it deserializes an empty-string response as zero.
@@ -54,3 +58,28 @@ SDK `clob::ws::types::response` 补充 `TradeMessageStatus::MatchedNotBroadcaste
 `execute` 启用 SDK `ws` 及引擎已有 `tokio-tungstenite` 依赖；锁文件新增 backoff 0.4.0、instant 0.1.13 和 SDK 所需 tokio-tungstenite/tungstenite 0.29.0。引擎 socket 仍使用已有 0.24 版本，复用 SDK 认证和消息类型，不运行 SDK 后台连接任务。没有改动签名、下单响应或资金字段兼容规则。
 
 SDK clob/ws 库测试 132 项通过；引擎另用本机模拟 socket 验证鉴权、心跳和重接，合成消息验证缺字段及 maker 身份。运行方式和补查范围见 `@docs/EXECUTION_FEEDBACK.md` — “认证实时回报（阶段 C）”。
+
+## 市场协议版本（EXEC-30）
+
+2026-12-02 Polymarket 开始上线新一代 V2 市场（`/clob-markets/{condition}` 返回 `"v":"v2"`）。这类市场按 Exchange V3 的持仓订单结算，用 0.7.0 的旧交易合约签名会被交易所以 `invalid POLY_PROXY signature` 拒绝。
+
+本地补丁：`ClobMarketInfoResponse` 新增可选字段 `version`（JSON 字段 `v`，缺失时为 `None`）；`clob_market_info` 按 token 缓存版本（未返回版本时缓存为空字符串，只查一次）；新增 `Client::market_version(token)`，命中缓存时不发请求，否则沿用 `ensure_market_info_cached` 的同一次 `/clob-markets` 读取。签名、下单和资金字段都没有改动。
+
+引擎在签名前检查版本（`copytrading::prepare::ensure_supported_market`）：`v1` 或未返回版本时照旧，其他版本作为准备阶段错误，在提交前拒绝该意图，不消耗重试次数，也不熔断。正常情况下，构建订单时已经预热了市场信息，这次检查不增加网络请求，由 `v2_markets_are_refused_before_signing_without_extra_requests` 验证。
+
+官方 SDK 0.8.0 起通过 `OrderBuilder::position_id` 支持 Exchange V3 持仓订单，但 0.9.1 仍不解析 `v` 字段。支持 V2 市场时一并升级 SDK 并保留本补丁，见 PLAN 的 EXEC-31。验证：仓库内 SDK 的 clob/ws 库测试 132 项通过，引擎全量测试通过。
+
+## 0.7.0 → 0.9.1 升级（EXEC-31）
+
+做法：取 crates.io 上原版 0.7.0 与 0.9.1 归档，统一为 LF 后，把“原版 0.7.0 → 本仓库”的差异（即上面各节的本地补丁，含测试）三方合并到原版 0.9.1。只有 `clob_market_info` 缓存版本和 `market_version` 两处因上游把 `token_id` 改名为 `asset_id` 而需手工合并，内容不变；合并后本地补丁的差异行数与升级前一致。`fee_info` 仍按 EXEC-30 公开。
+
+上游变化（0.8.0–0.9.1）与对引擎的影响：
+
+- **Exchange V3 持仓订单（0.8.0）：** `ContractConfig.exchange_v3`（Polygon 为 `0xe3333700cA9d93003F00f0F71f8515005F6c00Aa`，neg-risk 与否相同）；`OrderBuilder::position_id` 生成 `OrderPayload::V3`，结构与 V2 相同，按域名 `Polymarket CTF Exchange`、域版本 `"3"`、验证合约 `exchange_v3` 签名，签名时不查 neg-risk。请求和订单里的字段名仍是 `tokenId`/`token_id`。
+- **份额按手数向下取整（0.9.0）：** `Amount::shares` 和限价单 `size` 小数超过 2 位时改为向零取整，0.7.0 是报错。引擎在 `construction_amount` 和 GTD 准备中保留原来的拒绝（`SubLotShareQuantity`），保证签名份额与持久化的决策一致。该检查只对签份数的订单（SELL、固定份数 BUY）生效：按 USDC 预算下单的 BUY（`Amount::usdc`）只签预算，份数是按步长加两位小数的估算值，订单并不携带。最初的实现对所有订单检查，误拒了份数估算不是两位小数的预算 BUY，见 PLAN EXEC-36。
+- 其余为文档、Amoy 测试网地址和测试补充；依赖和锁文件版本不变。
+
+引擎侧：`order_hash` 支持 V3 载荷（`ExchangeAddresses.v3`，缺失时报 `MissingV3ExchangeAddress`）。`prepare` 在构建订单前按 `/clob-markets` 的 `v` 决定资产类型（`MarketProtocol`），V2 市场只有在 `V2MarketPolicy::SignPositionOrders` 时才用 `position_id` 构建 V3 订单；生产 `venue_factory` 固定为 `Refuse`，行为与 EXEC-30 相同。版本检查从签名前移到构建前，请求总数不变（仍命中预热缓存）。GTD 签名身份核验与资金证据只接受 V2 载荷，V3 订单在那里失败关闭。
+
+验证：SDK 库测试 135 项、`tests/clob.rs` 69 项、`tests/data.rs` 65 项、`tests/order.rs` 119 项通过（含本地补丁的回归测试）；引擎全量测试、Clippy 与各独立功能组合检查通过。新增 `v2_markets_sign_exchange_v3_position_orders_when_enabled`：四种构建方式都得到 V3 载荷，持久化的 `expected_taker_order_id` 就是 SDK 实际签名的摘要（签名可恢复出签名者），且不发起预热之外的请求。
+

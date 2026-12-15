@@ -101,10 +101,7 @@ pub use setup::{
 };
 
 #[cfg(feature = "execute")]
-pub use execute::{
-    execute_intent, finalize_receipt, finalize_receipt_replay, ExecuteError, ExecutionOutcome,
-    OrderSubmitter, Side, SizedDecision,
-};
+pub use execute::{finalize_receipt, finalize_receipt_replay, ExecuteError, Side, SizedDecision};
 
 #[cfg(feature = "execute")]
 pub use reconcile::{

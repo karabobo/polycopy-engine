@@ -1,4 +1,4 @@
--- 0050: explicit auto-recoverable classification for reconciliation cases.
+-- 0052: explicit auto-recoverable classification for reconciliation cases.
 --
 -- Token-isolation cases (delayed FAK / expired GTD with no terminal venue
 -- evidence) block only their account/token and are resolved by the engine's

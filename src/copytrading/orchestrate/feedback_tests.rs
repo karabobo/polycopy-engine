@@ -333,6 +333,7 @@ async fn feedback_migration_preserves_legacy_ledger_without_inventing_confirmati
         buy_budget: Some(Decimal::new(25, 1)),
         buy_shares_exact: true,
         maker_only: false,
+        tick_size: None,
     };
     let envelope = venue.prepare(&decision).await.unwrap();
     load_or_prepare_attempt(&old, id, 1, &envelope)

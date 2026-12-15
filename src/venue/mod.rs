@@ -32,6 +32,9 @@ pub mod gtd_signed_identity;
 pub mod intl_clob;
 
 #[cfg(feature = "intl_clob")]
+pub mod v2_position;
+
+#[cfg(feature = "intl_clob")]
 pub mod order_hash;
 
 #[cfg(feature = "intl_clob")]

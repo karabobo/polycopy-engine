@@ -162,7 +162,9 @@ async fn terminal_from(
     let mut quantity = Decimal::ZERO;
     let mut members = Vec::with_capacity(rows.len());
     for (trade_id, identity, confirmed, failed, conflict) in rows {
-        if (history.is_none() && !confirmed) || failed || conflict {
+        // CONFIRMED is final on NEX even if FAILED was also seen (EXEC-37);
+        // a member seen only as FAILED cannot be booked.
+        if (history.is_none() && !confirmed) || (failed && !confirmed) || conflict {
             return Ok(None);
         }
         let (order, condition, asset, side, price, size): (

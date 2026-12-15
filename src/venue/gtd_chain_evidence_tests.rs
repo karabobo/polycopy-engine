@@ -38,9 +38,14 @@ impl RpcTransport for FakeRpc {
                 }
                 let address = params[0]["address"].as_str().unwrap();
                 let exact = params[0]["topics"].as_array().unwrap().len() > 1;
-                if !exact && self.failure == Some("empty-control") {
+                let is_v3 = address == EXCHANGE_V3;
+                let empty_control = self.failure == Some("empty-control")
+                    || (self.failure == Some("empty-v3-control") && is_v3);
+                let target_fill = self.failure == Some("hash-fill")
+                    || (self.failure == Some("v3-hash-fill") && is_v3);
+                if !exact && empty_control {
                     json!([])
-                } else if exact && self.failure == Some("hash-fill") {
+                } else if exact && target_fill {
                     json!([log(address, true)])
                 } else if exact {
                     json!([])
@@ -99,12 +104,13 @@ async fn zero_requires_two_nodes_two_exchanges_and_unfiltered_controls() {
         .iter()
         .filter(|(_, method, _)| method == "eth_getLogs")
         .collect();
-    assert_eq!(logs.len(), 8);
+    // Two nodes x three exchanges x (exact hash, control).
+    assert_eq!(logs.len(), 12);
     assert_eq!(
         logs.iter()
             .filter(|(_, _, p)| p[0]["topics"].as_array().unwrap().len() == 1)
             .count(),
-        4
+        6
     );
     assert!(EXCHANGES
         .iter()
@@ -432,4 +438,68 @@ async fn a_fill_for_another_maker_is_refused() {
 async fn a_single_endpoint_can_never_produce_a_fill_proof() {
     assert!(Rpc::new(vec!["https://rpc-a".into()]).is_err());
     assert!(Rpc::new(vec!["https://rpc-a".into(), "https://rpc-a".into()]).is_err());
+}
+
+/// Exchange V3 was sparse before it became the V2-market venue, so an empty
+/// V3 control stream before the activation block is not a provider gap. The
+/// exact-hash scan still covers V3, and from the activation block on an empty
+/// V3 control stream fails like any other.
+#[tokio::test]
+async fn v3_is_always_scanned_but_its_controls_are_required_only_once_active() {
+    let (result, _) = scan(Some("empty-v3-control")).await;
+    assert!(result.is_ok(), "{result:?}");
+    let (result, _) = scan(Some("v3-hash-fill")).await;
+    assert!(
+        result.is_err(),
+        "an exact-hash V3 fill became zero evidence"
+    );
+
+    assert!(!controls_required(EXCHANGE_V3, V3_CONTROLS_FROM_BLOCK - 1));
+    assert!(controls_required(EXCHANGE_V3, V3_CONTROLS_FROM_BLOCK));
+    for exchange in &EXCHANGES[..2] {
+        assert!(controls_required(exchange, 0));
+    }
+}
+
+#[test]
+fn exchange_table_and_collateral_getters_match_the_deployed_contracts() {
+    let config = polymarket_client_sdk_v2::contract_config(137, false).unwrap();
+    let neg_risk = polymarket_client_sdk_v2::contract_config(137, true).unwrap();
+    let lower = |a: Option<alloy::primitives::Address>| format!("{:#x}", a.unwrap());
+    assert_eq!(EXCHANGES[0], lower(config.exchange_v2));
+    assert_eq!(EXCHANGES[1], lower(neg_risk.exchange_v2));
+    assert_eq!(EXCHANGE_V3, lower(config.exchange_v3));
+    assert_eq!(EXCHANGE_V3, lower(neg_risk.exchange_v3));
+    assert_eq!(collateral_getter(EXCHANGES[0]), "getCollateral()");
+    assert_eq!(collateral_getter(EXCHANGES[1]), "getCollateral()");
+    assert_eq!(
+        collateral_getter(&EXCHANGE_V3.to_ascii_uppercase().replace("0X", "0x")),
+        "COLLATERAL_TOKEN()"
+    );
+}
+
+/// A V2-market position order settles on Exchange V3 with the same
+/// `OrderFilled` ABI; its fills are proven exactly like V2-exchange fills.
+#[tokio::test]
+async fn an_exchange_v3_fill_is_proven_like_a_v2_fill() {
+    let mut fake = filled_rpc();
+    fake.logs = vec![fill_log(
+        EXCHANGE_V3,
+        123456,
+        3_240_000,
+        6_000_000,
+        &format!("0x{}", "1".repeat(64)),
+        0,
+        0,
+    )];
+    let (result, calls) = fill_scan(fake).await;
+    let proof = result.expect("V3 fill");
+    assert_eq!(proof.shares(), Decimal::from(6));
+    assert_eq!(proof.usdc(), Decimal::new(324, 2));
+    assert!(calls
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, method, p)| method == "eth_getLogs" && p[0]["address"] == EXCHANGE_V3));
 }

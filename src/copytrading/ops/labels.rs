@@ -148,6 +148,8 @@ pub fn strategy_summary(policy: &LivePolicy) -> String {
             "直接挂单(GTD)(已退役)"
         } else if execution_strategy(policy).is_none() && policy.maker_only {
             "只挂 maker 单(不吃单)"
+        } else if execution_strategy(policy) == Some(ExecutionStrategy::FakOnlyV1) {
+            "只吃单(FAK),吃不到就放弃"
         } else {
             "先吃单(FAK),吃不到再挂单"
         };
@@ -182,10 +184,11 @@ pub fn leader_field_rows(policy: &LivePolicy) -> Vec<FieldRow> {
         "执行方式",
         if crate::copytrading::strategy::is_retired_post_only(policy.execution_strategy.as_deref())
         {
-            "直接挂单 GTD（已退役，需改为 FAK 优先）"
+            "直接挂单 GTD（已退役，需改为 FAK 优先或只用 FAK）"
         } else {
             match execution_strategy(policy) {
                 Some(ExecutionStrategy::FakFirstV1) => "FAK 优先，未成交再挂 GTD",
+                Some(ExecutionStrategy::FakOnlyV1) => "只用 FAK，买入未成交即放弃",
                 None => "沿用账户设置",
             }
         },

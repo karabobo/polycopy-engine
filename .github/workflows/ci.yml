@@ -49,7 +49,7 @@ jobs:
       - name: Check standalone feature boundaries
         run: |
           cargo check --no-default-features --all-targets --locked
-          for feature in db intl_clob ingest execute persistent ops_panel; do
+          for feature in db intl_clob ingest execute persistent ops_panel web_panel; do
             cargo check --no-default-features --features "$feature" --all-targets --locked
           done
 
@@ -107,7 +107,7 @@ jobs:
           # verify checks absolute ExecStart paths. Provide inert executable
           # placeholders inside --root, never host /opt paths. Every binary a
           # unit in deploy/systemd starts must be listed here.
-          for bin in copy_persistent persistent_control book_sampler; do
+          for bin in copy_persistent persistent_control book_sampler web_panel ops_apply; do
             printf '#!/bin/sh\nexit 0\n' > "$bin_dir/$bin"
             chmod 0755 "$bin_dir/$bin"
           done
@@ -120,7 +120,7 @@ jobs:
           # nullglob: verify every shipped unit type even when none of a
           # type (e.g. timers) currently exists.
           shopt -s nullglob
-          units=("$unit_dir"/*.service "$unit_dir"/*.timer)
+          units=("$unit_dir"/*.service "$unit_dir"/*.timer "$unit_dir"/*.socket)
           shopt -u nullglob
           systemd-analyze verify --root="$root" "${units[@]}"
 
@@ -130,10 +130,14 @@ jobs:
           # Every unit that needs a secret must take it via LoadCredential.
           # The book sampler is read-only and credential-free by design: it is
           # the one named exemption, and it must stay credential-free.
-          credential_free="polycopy-engine-book-sampler.service"
-          missing=$(grep -RL '^LoadCredential=' deploy/systemd/*.service | xargs -n1 basename | grep -vx "$credential_free" || true)
+          # ops-apply@ runs as root like the terminal panel; its operator
+          # tools source the root-only secret file in their own child process.
+          credential_free="polycopy-engine-book-sampler.service polycopy-engine-ops-apply@.service"
+          missing=$(grep -RL '^LoadCredential=' deploy/systemd/*.service | xargs -n1 basename | grep -vxF -e polycopy-engine-book-sampler.service -e polycopy-engine-ops-apply@.service || true)
           test -z "$missing" || { echo "units without LoadCredential: $missing"; exit 1; }
-          ! grep -q '^LoadCredential=\|^EnvironmentFile=' "deploy/systemd/$credential_free"
+          for unit in $credential_free; do
+            ! grep -q '^LoadCredential=\|^EnvironmentFile=' "deploy/systemd/$unit"
+          done
           ! grep -RE '^Environment(File)?=.*POLYCOPY_CLOB_' deploy/systemd/*.service
 
   blueprint_gate:

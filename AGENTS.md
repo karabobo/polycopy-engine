@@ -9,6 +9,7 @@
 3. 按任务在 [`docs/README.md`](docs/README.md) 找主题文档；部署记录见 [`RELEASES.md`](RELEASES.md)，运维入口见 `@docs/OPERATIONS.md`。
 4. 行为变更同步更新对应主题文档；`PLAN.md` 里完成的任务行及时移除，避免状态表堆积。
 
+
 ## 项目与代码导航
 
 独立的 Polymarket 跟单执行引擎：一个部署对应一个账户，可跟随多名交易者。使用 Rust 2021、Tokio、SQLx/SQLite、`rust_decimal`，并内嵌官方 CLOB SDK 源码（`vendor/`）。
@@ -49,6 +50,8 @@ cargo check --no-default-features --all-targets --locked
 cargo check --no-default-features --features <feature> --all-targets --locked
 ```
 
+生产发布在本地构建 Linux 程序，服务器只接收、校验产物并切换版本，流程见 `@docs/OPERATIONS.md` — “Local Linux artifact upload (FUND-10)”。
+
 测试按改动范围选择：改到哪条路径就测哪条路径，资金与恢复路径优先补回归测试。测试使用合成标识、临时数据库和模拟交易所，不访问真实交易所或发送通知。纯文档改动至少运行 `check_docs.py`。
 
 ## 资金正确性底线
@@ -64,18 +67,29 @@ cargo check --no-default-features --features <feature> --all-targets --locked
 ## 架构边界
 
 - `venue` 不向上依赖 `copytrading`；交易所协议细节留在适配器边界。
-- 跟随事件只来自 Activity WS 与 REST 回填的规范事件；链上数据只用于确认和审计。
+- 跟随事件只来自 Activity WS 与 REST 回填的规范事件；唯一例外是 V2 市场的 Exchange V3 `OrderFilled`（maker 为跟随地址），与 Activity 共用信号分组身份，同一笔成交只有一个执行名额，见 `@docs/adr/0005-exchange-v3-fill-signals.md`。其余链上数据只用于确认和审计。
+- 仓位使用严格查询并显式返回失败；V2 市场持仓在 PositionManager，改读链上 `balanceOf`，见 `@docs/adr/0006-v2-position-manager-balances.md`。
 - 按 `(account_id, token_id)` 串行执行；跟随对象身份只用于归属和策略判断。
 - 数据库账本是决策输入；内存通道只负责唤醒。
 - 从跟随信号到提交的关键路径对延迟敏感，新增同步网络调用需说明原因。
 
+
 ## 安全与操作权限
 
-- 本地阅读、修改、离线测试和生产只读诊断可直接进行。
-- 生产服务、配置、数据库、部署和真实交易操作，按用户明确授权的范围执行；数据库写入前先备份，优先使用事务化运维工具。禁止手改生产数据库文件或用旧备份覆盖之后的交易；部署不自动恢复交易，暂停与熔断按各自恢复流程处理。
-- 私钥、API 凭证和可重放签名材料不进入 Git、日志或交付文本。
+- 本地阅读、修改、离线验证及生产只读诊断可按任务直接进行。生产服务、配置、数据库、部署和真实交易操作按用户明确授权的范围执行；已有授权无需重复确认。已授权的部署或配置变更在核验通过后恢复变更前的运行状态，不另行确认，见 `@docs/OPERATIONS.md` — “Deploy a release”；变更前已暂停、熔断或有未决对账的，保持暂停，按各自恢复流程处理，恢复交易需用户单独授权。
+- 获准生产写入后遵循 `@docs/OPERATIONS.md`：数据库写入前备份；离线修改使用已审查的事务化运维工具并持有引擎锁；完成后核验和报告结果。禁止手改生产数据库文件或用旧备份覆盖之后的交易。
+- 私钥、API 凭证和可重放签名材料不进入 Git、日志或交付文本；运行数据库及含真实账户信息的配置不提交。systemd 凭证沿用 `LoadCredential` 与现有非 root 服务配置。
+- 测试和示例使用合成账户、订单、交易及 token 标识；诊断报告按需要脱敏。保留已有原始数据及备份。
+- SDK 修改或升级时，在 `@docs/VENDORED_DEPENDENCIES.md` 记录补丁及原因，并运行受影响的引擎和 SDK 测试。价格、数量和状态等执行关键字段使用严格校验。
 
 ## Git 工作流与交付
 
-- 新分支默认 `codex/` 前缀；推送 `main`、`release/*`、合并或删除远端引用需用户明确要求；不强推或改写远端历史。
-- 交付说明写清：改了什么与行为影响、分支/提交、实际跑过的检查与结果、未验证范围。
+- 优先使用合适的当前工作区；需要隔离已有工作或并行任务时再建独立工作树。基于任务指定提交开发；新分支默认使用 `codex/` 前缀。
+- 可推送自己的 feature 分支。自己开的 PR 在 `gh pr checks` 全部通过后可直接合并；不用 `gh pr merge --auto`，仓库没有分支保护，`--auto` 会在检查完成前立即合入。涉及资金流、迁移或执行关键路径的代码 PR，合并前向用户报告并等确认。推送 `main` 或 `release/*`、删除远端引用按用户明确要求执行。未经明确授权不强推或改写远端历史。
+- 修复或新增工作项时同步更新 `PLAN.md`；实际发布或生产配置操作才按事实更新 `RELEASES.md`。保持变更聚焦，避免顺带改写历史报告和用户数据。
+- 交付报告列出：变更与行为影响、分支/提交（未提交则明确）、实际执行的检查与结果、未验证范围；涉及资金流、迁移、第三方源码或关键路径网络调用时逐项说明影响。
+- 环境缺失、网络或平台限制导致检查未运行时，明确报告阻碍；区分编译、离线行为测试和实盘验证的结论。
+
+文档引用写明仓库根目录相对路径及实际章节名，例如 `@docs/OPERATIONS.md` — “Backups”；可点击链接定位到对应章节锚点。
+
+维护本文件时，对照 `@Cargo.toml`、`@.github/workflows/ci.yml`、`@src/bin/` 和 `@docs/OPERATIONS.md` 核验命令与链接；[编写参考](https://yeasy.gitbook.io/agentic_ai_guide/di-wu-bu-fen-fu-lu/12_appendix/12.3_agents_md)提供结构建议。

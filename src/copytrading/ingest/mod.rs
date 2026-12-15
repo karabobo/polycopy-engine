@@ -10,6 +10,7 @@ pub mod activity_ws;
 pub mod address_resolver;
 pub mod apply;
 pub mod backfill;
+pub mod chain_signal;
 #[cfg(feature = "execute")]
 mod group_worker;
 pub mod groups;

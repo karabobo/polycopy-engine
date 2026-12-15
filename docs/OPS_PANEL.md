@@ -6,6 +6,8 @@
 ssh -t <服务器别名> /opt/polycopy-engine/current/target/release/ops_panel
 ```
 
+浏览器只读版本（Leader 跟单链路、单笔追溯、持仓）见 [`@docs/WEB_PANEL_DESIGN.md` · 使用方法（已实现）](WEB_PANEL_DESIGN.md#使用方法已实现)；修改配置和启停服务仍在本终端面板中进行。
+
 面板的查询使用只读数据库连接，不会下单、签名或撤单。应用配置时会调用操作工具写库和管理服务，执行权限遵循 [`@AGENTS.md` · polycopy-engine：代理工作指南](../AGENTS.md#polycopy-engine代理工作指南) 和 [`@docs/OPERATIONS.md` · Operations](OPERATIONS.md#operations)。私钥文件只检查是否存在,面板本身从不读取它的内容。
 
 ## 三个页面(按 1 / 2 / 3 切换,q 退出)
@@ -48,6 +50,8 @@ ssh -t <服务器别名> /opt/polycopy-engine/current/target/release/ops_panel
 4. 重新生成 `persistent-public.env`,并执行 `persistent_control reconfigure` 同步运行参数。
 5. 复查三处是否一致。
 6. 问你是否启动交易服务:y 启动,n 暂不启动。
+
+重新启用一个停用的 leader 时,它的生效时间会重设为应用时刻:只跟随此后的成交,不会补进停用期间的历史成交。leader 也可以在配置里标记 `"archived": true` 归档(必须同时停用,且没有未完成的意图和异常单),详见 [`@docs/WEB_PANEL_DESIGN.md` · Leader 名单管理（CONFIG-02，已实现）](WEB_PANEL_DESIGN.md#leader-名单管理config-02已实现)。
 
 如果中途出错,交易服务会保持停止,这时可以按 r 回滚:恢复到修改前数据库里的真实配置,然后再决定是否启动。
 
@@ -130,6 +134,8 @@ JSON 格式、金额单位、上限及快照规则见 `@docs/LEADER_NOTIONAL_TIE
 - `post_only_gtd_v1` 已退役：其改价替换随共享资金账本移除，配置解析会拒绝该值
   （`execution strategy post_only_gtd_v1 is retired; use fak_first_v1`）。已有携带该快照的
   意图在定额前拒绝并释放，已在途订单按既有查单/到期流程收尾。
+
+- `fak_only_v1`：BUY 只发一次 FAK，明确无成交即拒绝该意图并释放预留，不挂 GTD；SELL 与 `fak_first_v1` 相同。只能按 Leader 设置，账户级设置会被配置校验拒绝（迁移 0050）。
 - 缺省或 `null`：沿用账户的 `execution_strategy`；账户也未指定时沿用原 `maker_only` 行为。
 
 明确设置的执行方式优先于 `maker_only`，BUY和SELL都按选定方式执行。FAK优先的SELL仍使用原FAK退出流程，没有新增SELL后备单。新配置只作用于之后规划的信号；已有意图及签名订单使用原策略快照。面板可显示、编辑、预览及导出该设置，清空后恢复继承账户方式。

@@ -21,6 +21,10 @@ pub fn is_retired_post_only(value: Option<&str>) -> bool {
 pub enum ExecutionStrategy {
     #[serde(rename = "fak_first_v1")]
     FakFirstV1,
+    /// A BUY is a single FAK: an explicit no-match rejects the intent instead
+    /// of resting a post-only GTD. SELL keeps the `fak_first_v1` exit path.
+    #[serde(rename = "fak_only_v1")]
+    FakOnlyV1,
 }
 
 impl<'de> serde::Deserialize<'de> for ExecutionStrategy {
@@ -37,14 +41,17 @@ impl ExecutionStrategy {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::FakFirstV1 => "fak_first_v1",
+            Self::FakOnlyV1 => "fak_only_v1",
         }
     }
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "fak_first_v1" => Ok(Self::FakFirstV1),
-            RETIRED_POST_ONLY_STRATEGY => {
-                Err("execution strategy post_only_gtd_v1 is retired; use fak_first_v1".into())
-            }
+            "fak_only_v1" => Ok(Self::FakOnlyV1),
+            RETIRED_POST_ONLY_STRATEGY => Err(
+                "execution strategy post_only_gtd_v1 is retired; use fak_first_v1 or fak_only_v1"
+                    .into(),
+            ),
             _ => Err("unknown execution strategy version".into()),
         }
     }
@@ -114,15 +121,19 @@ mod tests {
     use super::*;
     #[test]
     fn config_and_persisted_strategy_names_round_trip() {
-        let strategy = ExecutionStrategy::FakFirstV1;
-        let wire = serde_json::json!("fak_first_v1");
-        assert_eq!(serde_json::to_value(strategy).unwrap(), wire);
-        assert_eq!(
-            serde_json::from_value::<ExecutionStrategy>(wire).unwrap(),
-            strategy
-        );
-        assert_eq!(strategy.as_str(), "fak_first_v1");
-        assert_eq!(ExecutionStrategy::parse("fak_first_v1"), Ok(strategy));
+        for (strategy, name) in [
+            (ExecutionStrategy::FakFirstV1, "fak_first_v1"),
+            (ExecutionStrategy::FakOnlyV1, "fak_only_v1"),
+        ] {
+            let wire = serde_json::json!(name);
+            assert_eq!(serde_json::to_value(strategy).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<ExecutionStrategy>(wire).unwrap(),
+                strategy
+            );
+            assert_eq!(strategy.as_str(), name);
+            assert_eq!(ExecutionStrategy::parse(name), Ok(strategy));
+        }
     }
 
     #[test]
@@ -142,6 +153,7 @@ mod tests {
     fn explicit_versions_override_legacy_policy_for_both_sides() {
         for side in [Side::Buy, Side::Sell] {
             assert!(!post_only(Some("fak_first_v1"), true, side).unwrap());
+            assert!(!post_only(Some("fak_only_v1"), true, side).unwrap());
             assert!(post_only(Some("post_only_gtd_v1"), false, side).is_err());
         }
         assert!(post_only(None, true, Side::Buy).unwrap());

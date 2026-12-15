@@ -13,18 +13,19 @@ Production commands; authorization and pause handling follow
 
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
-| `47.238.228.42` | `ali-47` | `014e62a`，schema 40；2026-11-03 13:10 CST 按用户要求暂停并停止引擎，paused=1；leader1 绝对滑点 0.02、比例滑点 0，等待取整修复部署 |
-| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `8c6d727`（main，含 EXEC-29、EXEC-02）／schema 48；`previous=04eeb7a`。账本 `polycopy-33d0-fresh.sqlite`，`leader_config` 中 id 1、2 均启用（Address-01ced8 已取消首单过滤并允许同方向连续跟单）。2026-11-28 10:12 CST EXEC-29 误熔断停机，14:26:18 部署后以暂停状态启动并恢复。14:54 停机补记 case 1（intent 86 尝试 65 GTD 成交 27.00294 份、8.640941 USDC，`reconcile-fill` 入账），未结事项 0；重启为 PID 154410：`running-allowed`，引擎及通知 active、重启 0。needrestart 不自动重启引擎（OPS-08）。核验于 2026-11-28 14:55 CST |
+| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `current=caaa11e`，`previous=81797be`。2026-12-16 01:02 CST 起无跟单对象、无活动账本：旧账本 `polycopy-33d0-fresh.sqlite`（schema 50）已归档到 `/var/lib/polycopy-engine/retired-20261215-leaders/`，`trading-config.json` 已归档，引擎为 failed（熔断退出），Web 面板和通知已停止，ops-apply 套接字仍在监听。下次部署需新配置并从空账本开始，见 `@RELEASES.md` — “8.220.180.39 停用全部跟单对象并归档账本 — 2026-12-16 01:01–01:02 CST”。needrestart 不自动重启引擎（OPS-08）。 |
+
+`47.238.228.42`（`ali-47`）已于 2026-12-05 按用户决定停用并移出本表，停用前为 `014e62a`、schema 40、已暂停并停止引擎；历史记录见 `@docs/releases/2026-11.md` — “Production releases — 2026-11”。
 
 本页通用 SSH 命令使用显式选择的 `TARGET_HOST`，例如：
 
 ```bash
-export TARGET_HOST=ali-47  # 选择 47.238.228.42；另一台使用 aliyun-8-220-180-39
+export TARGET_HOST=aliyun-8-220-180-39  # 新增服务器时改为其 SSH 别名
 ```
 
 已登录目标服务器时只执行引号内命令。
 `deploy/` 中的远程发布、备份、工具链及安装脚本仍固定指向
-`aliyun-8-220-180-39`，尚未适配 `ali-47`；下文这些本地脚本示例仍使用该固定目标。
+`aliyun-8-220-180-39`，尚未适配其他服务器；下文这些本地脚本示例仍使用该固定目标。
 运行本地命令时使用对应版本的仓库检出。SSH 使用密钥登录。
 
 ## Layout
@@ -35,7 +36,7 @@ export TARGET_HOST=ali-47  # 选择 47.238.228.42；另一台使用 aliyun-8-220
 | Binaries | `/opt/polycopy-engine/current/target/release/` |
 | Public environment | `/etc/polycopy-engine/persistent-public.env` |
 | Credentials | `/etc/polycopy-engine/credentials/` (systemd `LoadCredential`, root-only) |
-| Database | 以目标服务器 `persistent-public.env` 的 `POLYCOPY_DB_PATH` 为准；8.220.180.39 当前账本为 `polycopy-leader-new-20261112T180504Z.sqlite`，此前的 `polycopy-20261103.sqlite` 与 `polycopy.sqlite` 归档保留 |
+| Database | 以目标服务器 `persistent-public.env` 的 `POLYCOPY_DB_PATH` 为准；8.220.180.39 自 2026-12-16 起没有活动账本，上一账本 `polycopy-33d0-fresh.sqlite`（2026-11-26 至 2026-12-16）已归档到 `/var/lib/polycopy-engine/retired-20261215-leaders/`。2026-11-29 核对：数据目录只有这一个账本，根分区上已找不到更早的 `polycopy-leader-new-20261112T180504Z.sqlite`、`polycopy-20261103.sqlite`、`polycopy.sqlite`，`backups/` 中也没有它们的备份 |
 | Backups | `/var/lib/polycopy-engine/backups/` |
 
 **Services:**
@@ -161,6 +162,8 @@ exist, a second line reports their count; they do not block startup.
 
 ## Other `persistent_control` commands
 
+`venue-probe <token-id>...`（1–10 个十进制 token）只读查询交易所对每个 token 的返回：市场版本、价格步长、negRisk、手续费参数，以及认证账户的条件资产余额和授权（EXEC-31），并输出引擎实际使用的严格持仓 `strict_position`（V2 市场读 PositionManager，见 ADR 0006）和 `v2_position_source` 是否已配置，以及 V2 市场下单开关 `v2_orders`（`refuse`／`sign`）。不迁移、不获取引擎锁、不写数据库、没有下单路径，引擎运行时也可以用；每项单独报告，查询失败显示为 ERROR，不会显示成 0。
+
 `dump-trades <attempt-id>` 只读检查已提交的 FAK／GTD，包括已终结尝试，不迁移或获取引擎锁。
 FAK 查询精确订单状态与提交后 30 分钟的认证成交记录；空结果不等于无成交证明。
 设置 `POLYCOPY_GTD_CHAIN_RPCS` 后还运行独立 RPC 的精确哈希缺席检查。
@@ -183,7 +186,7 @@ command queries the venue first and never resubmits.
 Incident-specific one-shot resolvers from earlier phases (`resolve-no-virtual-lot-sell`,
 `resolve-dust-lot-sell`, `resolve-reserved-sell`, `resolve-expired-sizing-race`,
 `requeue-gtd-ws-terminal`, `resolve-exhausted-fak-no-match`,
-`resolve-exhausted-maker-only-crossing`, `restore-stranded-gtd`) were retired on
+`resolve-exhausted-maker-only-crossing`, `restore-stranded-gtd`, `resolve-exhausted-signature-rejection`) were retired on
 2026-12-15; the states they repaired are no longer produced by current code
 (EXEC-13/15/22, EVIDENCE-02). Their history is in Git and the archived diagnoses.
 Also retired on 2026-12-15: `cancel-overdue-pre-submit` (the runner sweeps expired
@@ -192,6 +195,32 @@ never-submitted intents automatically), `release-definitive-rejection`
 `mark-attempt-gtd-uncertain` (only repaired the fixed poll-resting-gtd-404
 startup deadlock), and `reconcile-gtd-chain-historical-fill` (used once for
 intent 723 / attempt 537).
+
+When the lot's tokens left the account outside the engine (sold by hand on the website, or moved away), the venue position is gone but the virtual lot stays. Close that case with `resolve-external-exit-sell <intent-id> [--apply]`. To clear such a lot before a leader SELL trips the fuse, use `clear-external-exit-lot <token-id> [--apply]` (EXEC-34).
+- Both commands first run the strict, V2-aware venue position read that SELL sizing uses. Without `--apply` they print the position and tracked lots and change nothing.
+- They write only when the read succeeds and returns `0`, or a dust remainder below the 0.01-share minimum order quantity while exactly one leader holds a larger lot on the token. A hand sale of 101.85 out of 101.851852 shares leaves such a remainder. A sellable position is genuine drift and stays open; a failed read changes nothing.
+- They also refuse a token with any other non-terminal intent or live order attempt, and an intent that has an attempt.
+- With `--apply`, one transaction sets the tracked lots to what the venue holds: `0` for every lot, or the dust remainder on the one lot. Later sells on a dust lot are rejected without opening a case (EXEC-13). The case command also rejects the intent and closes the case, recording the cleared quantities in the resolution.
+- Nothing is signed, submitted or replayed, and resuming trading is still a separate `resume <reason>`.
+
+A pre-submit case `balance_drift` / `intent state changed during sizing` left by
+the deadline-sweep race fixed in EXEC-15 (the sweep cancelled an owned intent
+while it was being sized) is closed with `resolve-expired-sizing-race <intent-id>`.
+It requires an intent in `needs_reconcile` with no order attempt, no other open
+case, and an expired decision deadline; it marks the intent `cancelled` /
+`decision deadline expired`, releases its unsent hold and market slot, and
+never replays the signal. From EXEC-15 onward the sweep skips intents owned by a
+lane, and sizing reports such a concurrent expiry as `Expired`, not a case.
+
+A GTD escalated before EVIDENCE-02 as `strict_query_failure` / `GTD live-order
+lookup failed after expiry margin…` (attempt `uncertain`, intent
+`needs_reconcile`) is returned to its normal terminal path with
+`requeue-gtd-ws-terminal <attempt-id>` only when the authenticated user channel
+already holds that exact order's CANCELLATION with `size_matched` equal to its
+confirmed members. It restores `accepted` / `in_progress` and closes that case;
+the next poll finalizes or releases from that evidence in the usual transaction.
+It refuses without that evidence, with another open case on the intent, or for a
+superseded attempt, and never submits, replays or reads the chain.
 
 An accepted FAK isolated by EVIDENCE-02 (`unknown_submission` / `accepted FAK
 has no venue terminal evidence after settlement wait; token isolated`) whose
@@ -263,7 +292,7 @@ explicit value. To adopt the tighter freshness for the production account:
 1. 确认待发布提交已合并 main 且 CI 通过，按 `@docs/OPERATIONS.md` — “Local Linux artifact upload (FUND-10)”在本地构建、核验并上传到明确选择的服务器。
 2. 备份数据库和配置，记录配置指纹；暂停新任务并等待在途操作结束，然后停止主引擎。原有熔断或对账事项按对应恢复流程处理。
 3. 核对上传产物的校验和、动态库依赖及安全探针；持引擎锁原子切换 `current`，保留旧版本和备份。迁移只按发布版本的实际需求执行。
-4. 启动服务，在暂停状态核验新进程的可执行文件、资金缓存及账本状态。部署前运行中的服务在核验通过后恢复原状态；部署前已暂停的服务保留暂停。
+4. 启动服务，在暂停状态核验新进程的可执行文件、资金缓存及账本状态。部署前运行中的服务在核验通过后恢复原状态，这是已授权部署的一部分，不另行确认；部署前已暂停、熔断或核验发现未决事项时保留暂停并报告。
 5. 对比配置指纹，在 `@RELEASES.md` — “Production releases”记录结果，并创建本地标签 `prod-YYYYMMDD-<short-hash>`。只有通知程序或其单元变更时才更新、重启通知服务。
 
 上传中断不会改变 `current`；先检查失败目录和上传记录，不能覆盖已有版本目录。
@@ -278,7 +307,7 @@ backup and accepting the loss of any activity after the upgrade.
 
 ## Backups
 
-下列脚本备份`8.220.180.39`，不备份 `47.238.228.42`。
+下列脚本备份 `8.220.180.39`。
 
 ```bash
 deploy/backup-db.sh pre-0023
@@ -310,7 +339,7 @@ ssh "$TARGET_HOST" 'readlink /opt/polycopy-engine/current; ls /opt/polycopy-engi
 
 Keep `current` and the previous release, including their installed binaries.
 Check systemd executable paths before removing older build directories; the
-book sampler on `8.220.180.39` uses `current`, rather than a pinned `c0cd23d` release; `47.238.228.42` has no installed book-sampler service.
+book sampler on `8.220.180.39` uses `current`, rather than a pinned `c0cd23d` release.
 
 After backing up retained data and verifying the local archive, remove an old
 build directory by its full path:
@@ -318,7 +347,7 @@ build directory by its full path:
 ssh "$TARGET_HOST" 'rm -rf /opt/polycopy-engine/releases/<full-commit>/target'
 ```
 Source trees and runtime data remain separate from build-directory cleanup.
-The completed cleanup is recorded in `@RELEASES.md` — “8.220.180.39 停机与本地归档 — 2026-11-02 04:15 CST”.
+The completed cleanup is recorded in `@docs/releases/2026-11.md` — “8.220.180.39 停机与本地归档 — 2026-11-02 04:15 CST”.
 
 ## ssh connection drops
 
@@ -334,6 +363,54 @@ providers for off-path confirmation. Without it, additional members remain
 unconfirmed and only the first provisional Activity credit is available.
 An old binary requires a compatible schema;
 use the recorded backup/rollback procedure for this migration.
+
+## Exchange V3 fill signals (ADR 0005)
+
+Optional and off by default. To enable, set in the service environment:
+
+- `POLYCOPY_CHAIN_SIGNAL_RPCS`: 1–3 distinct `https://` Polygon endpoints, comma-separated. They may embed provider keys, so keep them out of Git and out of reports.
+- `POLYCOPY_CHAIN_SIGNAL_POLL_MS` (optional): default 300, allowed range 100–2000.
+
+Without `POLYCOPY_CHAIN_SIGNAL_RPCS` the engine runs Activity WS and REST only. Invalid values fail startup. Enabling it is a production configuration change (see [`@AGENTS.md` · 安全与操作权限](../AGENTS.md#安全与操作权限)); apply it with a pause, drain and restart.
+
+Telemetry (endpoints are named by index):
+
+- `CHAIN_SIGNAL_EVENT`: enabled, gap, rejected, poll failure.
+- `CHAIN_SIGNAL`: one line per applied log, with `block_lag_ms` and outcome.
+- `CHAIN_SIGNAL_STATS`: per endpoint every 60 s, covering head, cursor, polls, errors, range retries, logs, ingested, rejected and skipped blocks.
+
+`range_retries` counts `eth_getLogs` answers such as `invalid block range params` from a load-balanced provider whose backend has not reached the reported head. The range is retried on the next poll without backoff and is not an error.
+
+On-chain observations are stored with source `onchain_ws`.
+
+## V2 position reads (ADR 0006)
+
+The CLOB balance endpoint cannot see PositionManager positions, so the strict position query reads V2-market tokens on chain. Set in the service environment:
+
+- `POLYCOPY_POSITION_RPCS`: 1–3 distinct `https://` Polygon endpoints, comma-separated, tried cyclically from the last successful endpoint (initially the first configured endpoint) (2 s timeout each). They may be the same endpoints as `POLYCOPY_CHAIN_SIGNAL_RPCS`, and they may embed keys, so keep them out of Git and reports.
+
+Without it, every V2-market position read fails strictly (a SELL on such a token goes to `needs_reconcile`); V1 tokens are unaffected. Invalid values fail startup. Setting it is a production configuration change; apply it with a pause, drain and restart. `persistent_control venue-probe` shows `v2_position_source` and each token's `strict_position`.
+
+## V2 market orders (EXEC-31 phase 3)
+
+Signing orders on Polymarket V2 markets (Exchange V3 position orders) is off by default: the preparer refuses them before signing, as since EXEC-30. Two service-environment settings control it:
+
+- `POLYCOPY_V2_MARKETS`: `refuse` (default when unset) or `sign`. Any other value fails startup.
+- `POLYCOPY_V2_MAX_ORDER_USDC`: per-order USDC cap for V2-market BUYs, a cent amount from 1 to 1000. Required with `sign`; ignored with `refuse`.
+
+`sign` also requires `POLYCOPY_POSITION_RPCS`, so V2 SELLs can be sized from the strict PositionManager read; otherwise startup fails.
+
+How the cap applies to a BUY whose market reports `v2`:
+
+- The leader policy's `max_order_notional` is lowered to the cap. Proportional and notional sizing shrink to it.
+- A sizing mode that never shrinks (fixed shares, fixed tiers, same-market balancing) is rejected above the cap. So is the GTD maker repricing after a no-fill FAK.
+- If the market version cannot be read, the BUY is rejected.
+
+V1 markets and all SELLs are unaffected. Enabling `sign` is a production trading change; apply it with a pause, drain and restart.
+
+**Tick changes (EXEC-33):** the signing client caches each token's tick once and never refreshes it, while the post-only GTD paths price against a fresh market read and persist that tick on `copy_intents.tick_size` before signing. The preparer now validates the price against the persisted tick (seeding the client cache, no extra request) and passes the price with trailing zeros removed, so a market whose tick moved from 0.01 to 0.001 no longer has valid prices such as `0.251` or `0.760` refused locally. The persisted envelope keeps the decision's price verbatim. FAK paths keep the client's cached tick.
+
+To disable new V2 order signing on the current release, pause and drain the engine, set `POLYCOPY_V2_MARKETS=refuse` in the service environment, then restart the engine. Verify that `persistent_control venue-probe` reports `v2_orders refuse` before an authorized resume.
 
 ## Activity WS connection count and telemetry
 
@@ -368,10 +445,10 @@ python3 deploy/upload-linux-release.py "$BUILD_DIR" --check-only
 构建脚本使用该提交的 `git archive`，编译全部功能，并检查 Linux x86-64 ELF、
 glibc 版本要求、`copy_persistent` 内嵌的提交号及 8 个程序的 SHA256。产物目录在仓库外。
 
-上传脚本会核验 `COMMIT` 中的提交在 `origin/main` 上可达（禁止直接上传未合入 `main` 的分支提交），并沿用 `POLYCOPY_DEPLOY_HOST` 白名单（默认且仅允许 `aliyun-8-220-180-39`）。多服务器发布（例如 47.238.228.42 使用 `ali-47`）复用同一模块的打包、主分支校验与远端校验函数，明确传入 SSH 目标：
+上传脚本会核验 `COMMIT` 中的提交在 `origin/main` 上可达（禁止直接上传未合入 `main` 的分支提交），并沿用 `POLYCOPY_DEPLOY_HOST` 白名单（默认且仅允许 `aliyun-8-220-180-39`）。多服务器发布（例如新增服务器）复用同一模块的打包、主分支校验与远端校验函数，明确传入 SSH 目标：
 
 ```sh
-TARGET_HOST=ali-47
+TARGET_HOST=<ssh-alias>
 python3 - "$BUILD_DIR" "$TARGET_HOST" <<'PYUPLOAD'
 import importlib.util
 import subprocess
@@ -427,3 +504,41 @@ behavior; this change only handles a paused process startup.
 Release 834ae93 predates this startup fix. Release 9d39bc7 passed paused
 production warmup verification (see RELEASES); trading resume and measured
 latency improvement remain separate steps.
+
+## Read-only PnL and health audit
+
+`tools/audit_pnl_health.py` is a strictly read-only Python 3 diagnostic script
+(stdlib only, `Decimal` arithmetic, SQLite opened with `mode=ro`, no engine
+lock, no migrations, no credentials). It queries only public Polymarket read
+endpoints (`data-api.polymarket.com/v2/*` with cursor pagination and
+`clob.polymarket.com/markets/<condition_id>`). Failed market lookups stay
+explicitly marked as `unknown` rather than being priced at zero.
+
+```bash
+# 1. Full ledger PnL, price-bucket breakdown, adverse-selection and redeemable audit
+#    (reads POLYCOPY_DB_PATH from /etc/polycopy-engine/persistent-public.env by default)
+python3 tools/audit_pnl_health.py ledger
+
+# 2. Offline ledger-only check against a specific copy (zero HTTP requests)
+python3 tools/audit_pnl_health.py ledger --db /path/to/copy.sqlite --offline
+
+# 3. Time-bounded or JSON output
+python3 tools/audit_pnl_health.py ledger --since 2026-11-19T00:00:00Z --json
+
+# 4. Leader public first-BUY history backtest (fixed shares vs fixed USDC)
+python3 tools/audit_pnl_health.py leader-history --leader leader-new --thresholds 0,500,1000,2000,3000
+# 5. Same for any public address; --max-markets 0 settles every market
+python3 tools/audit_pnl_health.py leader-history --address 0x... --fixed-usdc 5 --trade-pages 20 --max-markets 0
+```
+
+`leader-history` settles each first BUY from `clob.polymarket.com/markets/<condition_id>`
+(winner flag), never from `/v2/positions`. The positions listing is ranked by
+PnL and truncated, so for high-frequency leaders the losing positions fall off
+the end and a positions-based backtest reports a near-100% win rate (OBS-02).
+The report header states how many markets were settled (`conditions sampled
+x/y`), unresolved markets and lookup errors; failed lookups are excluded, not
+counted as losses. `SAMPLED` means a deterministic SHA-256 subset was used
+(default 3000 markets); `TRUNCATED` means `--trade-pages` ran out, so older
+history and the true first BUY on a token may be missing.
+
+Offline verification: `python3 -m unittest discover -s tools -p 'test_audit_pnl_health.py'`.
