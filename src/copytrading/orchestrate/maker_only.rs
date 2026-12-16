@@ -42,10 +42,17 @@ pub(super) async fn prefetch_maker_book<F: EnvelopeFactory>(
     {
         return None;
     }
-    let _span = crate::copytrading::timing::span(crate::copytrading::timing::Stage::Book);
-    let book = envelopes
-        .fetch_best_ask_for_maker_only(&claimed.token_id, claimed.leader_price)
-        .await;
+    // The GTD that follows reads the market spec; warming it here makes that
+    // read a cache hit instead of a second serial lookup after the book.
+    let (book, ()) = tokio::join!(
+        async {
+            let _span = crate::copytrading::timing::span(crate::copytrading::timing::Stage::Book);
+            envelopes
+                .fetch_best_ask_for_maker_only(&claimed.token_id, claimed.leader_price)
+                .await
+        },
+        envelopes.warm_gtd_market(&claimed.condition_id),
+    );
     Some((policy, book))
 }
 

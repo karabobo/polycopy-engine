@@ -82,6 +82,17 @@ pub trait EnvelopeFactory {
         Box::pin(async { Ok(()) })
     }
 
+    /// Advisory: fills the market cache that `market_spec_for_gtd` and
+    /// `market_spec_until_close` read, so a GTD that follows does not wait for
+    /// a cold market lookup. Errors are ignored; the later spec read still
+    /// validates the market and fails closed on its own.
+    fn warm_gtd_market<'a>(
+        &'a self,
+        _condition_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+
     fn prepare(
         &self,
         decision: &SizedDecision,
