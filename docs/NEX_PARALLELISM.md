@@ -26,7 +26,7 @@
 
 ## 实施阶段
 
-一个 PR（`codex/nex-parallelism`），按阶段分别提交：
+一个 PR（`codex/nex-parallelism`，[PR #121](https://github.com/karabobo/polycopy-engine/pull/121)，2026-12-16 合并为 `3346b14`，未部署），按阶段分别提交：
 
 1. **文档**：本文，`@docs/CONCURRENT_EXECUTION.md` 同步，`@PLAN.md` 增加 PERF-11。
 2. **默认增强调度**：`copy_persistent` 读到 `max_inflight_orders = NULL` 且现金缓存已启用时，使用默认值 8。`lane_count` 只表示分片身份，不再限制并发；不需要运行 `deploy/set_lane_count.py`。
