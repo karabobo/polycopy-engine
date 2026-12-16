@@ -422,8 +422,9 @@ async fn a02_the_hot_capacity_is_a_hard_bound() {
 ///
 /// Two intents for the same token -- from two different leaders -- must never
 /// run at the same time, and the later one must never overtake the earlier
-/// one. Two *different* tokens that share one same-market lot group must also
-/// never overlap, and the contention must not stop unrelated work.
+/// one. Two *different* tokens that share one same-market lot group may overlap
+/// when neither balances within the market (PERF-11: each writes only its own
+/// token's lots), and the contention must not stop unrelated work.
 #[tokio::test]
 async fn a03_dependent_work_never_overlaps_and_independent_work_still_runs() {
     let pool = common::open_temp_db("a03-dependent").await;
@@ -529,8 +530,8 @@ async fn a03_dependent_work_never_overlaps_and_independent_work_still_runs() {
     let (_, market_first_reply) = window_of(&log, "900002");
     let market_second_arrival = arrival_of(&log, "900003");
     assert!(
-        market_second_arrival >= market_first_reply,
-        "two writers of one market must serialize"
+        market_second_arrival < market_first_reply,
+        "non-balancing writers of two tokens in one market run concurrently"
     );
     assert!(
         arrival_of(&log, "900004") < first_token_reply,
@@ -543,6 +544,92 @@ async fn a03_dependent_work_never_overlaps_and_independent_work_still_runs() {
         shared_market_second,
         unrelated,
     ] {
+        assert_eq!(
+            common::intent_row(&pool, intent).await.status,
+            "completed",
+            "intent {intent} must finish"
+        );
+    }
+}
+
+/// PERF-11: a `balance_within_market` BUY sizes from both tokens' lots, so it
+/// holds the same-market guard exclusively and never overlaps another writer
+/// of that market, while unrelated work still runs.
+#[tokio::test]
+async fn a03_balancing_buy_excludes_other_writers_of_its_market() {
+    let pool = common::open_temp_db("a03-balancing").await;
+    seed_account_and_schedule(&pool, 1).await;
+    common::enable_venue_cash_cache(&pool, 1, "1000").await;
+    common::set_allow_repeated_market_direction(&pool).await;
+    let writer = seed_intent_in_condition(
+        &pool,
+        "900002",
+        Side::Buy,
+        "10",
+        "0.50",
+        "a03b-writer",
+        "0xcond-shared",
+    )
+    .await;
+    let balancing = seed_intent_in_condition(
+        &pool,
+        "900003",
+        Side::Buy,
+        "10",
+        "0.50",
+        "a03b-balancing",
+        "0xcond-shared",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE copy_intents SET config_snapshot_json = \
+         json_set(config_snapshot_json, '$.balance_within_market', json('true')) WHERE id = ?",
+    )
+    .bind(balancing)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let unrelated = seed_intent_in_condition(
+        &pool,
+        "900004",
+        Side::Buy,
+        "10",
+        "0.50",
+        "a03b-unrelated",
+        "0xcond-unrelated",
+    )
+    .await;
+
+    let mut script = VenueScript::new("1000");
+    script.submit_delays = std::sync::Mutex::new(HashMap::from([(
+        "900002".to_owned(),
+        Duration::from_millis(300),
+    )]));
+    let (venue, log) = FakeVenue::new(script);
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_max_inflight_orders(3),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    tokio::time::timeout(Duration::from_secs(30), runner.run_rounds(8))
+        .await
+        .expect("round")
+        .expect("round");
+
+    assert_eq!(log.submit_count(), 3, "every intent runs exactly once");
+    let (_, writer_reply) = window_of(&log, "900002");
+    assert!(
+        arrival_of(&log, "900003") >= writer_reply,
+        "a balancing BUY waits for the other writer of its market"
+    );
+    assert!(
+        arrival_of(&log, "900004") < writer_reply,
+        "unrelated work runs while the balancing BUY waits"
+    );
+    for intent in [writer, balancing, unrelated] {
         assert_eq!(
             common::intent_row(&pool, intent).await.status,
             "completed",

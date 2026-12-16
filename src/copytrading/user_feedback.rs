@@ -376,7 +376,9 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
     registry: &Arc<ExecutionRegistry>,
     venue: &E,
 ) -> Result<bool, String> {
-    let Some(_query) = registry.try_claim_query() else {
+    // Repairs have their own read-only budget (PERF-11). The permit covers
+    // only the venue lookup and is returned before any guard is awaited.
+    let Some(query) = registry.try_claim_repair_query() else {
         return Ok(false);
     };
     let row:Option<RepairRow>=sqlx::query_as("SELECT a.id,r.generation,i.id,i.leader_id,i.token_id,e.condition_id,a.status,a.envelope_json,i.status FROM user_feedback_rechecks r JOIN order_attempts a ON a.id=r.attempt_id JOIN copy_intents i ON i.id=a.intent_id JOIN leader_events e ON e.id=i.event_id WHERE i.account_id=? AND r.generation>r.checked_generation AND r.next_check_ms<=? ORDER BY r.next_check_ms,a.id LIMIT 1")
@@ -414,6 +416,7 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
                 }
             };
             let remote = tokio::time::timeout(Duration::from_secs(5), lookup).await;
+            drop(query);
             crate::venue::telemetry::checkpoint("user_feedback_query_return");
             let check_terminal_conflict = || async {
                 let mut tx = pool.begin().await.map_err(db_err)?;
@@ -457,8 +460,7 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
                 };
                 let token_guard = registry.token_guard(account, &token);
                 let _token = token_guard.lock().await;
-                let market_guard = registry.market_guard(account, leader, &condition);
-                let _market = market_guard.lock().await;
+                let _market = registry.lock_market(account, leader, &condition, false).await;
                 if check_terminal_conflict().await? {
                     // A late contradiction on a superseded attempt must not
                     // strand the intent's newer live attempt (for example a
@@ -524,8 +526,23 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
             acknowledge(pool, attempt, generation, true).await?;
             return Ok(true);
         }
-        account_confirmed_owned(pool, intent, registry).await?;
-        if confirmed::account_fak_terminal_owned(pool, intent, registry).await? {
+        // Still holding the lookup permit: book stream confirmations only if
+        // the guards are free; the worker books a skipped one on its next pass.
+        confirmed::account_confirmed_owned_with(
+            pool,
+            intent,
+            registry,
+            confirmed::GuardWait::Skip,
+        )
+        .await?;
+        if confirmed::account_fak_terminal_owned_with(
+            pool,
+            intent,
+            registry,
+            confirmed::GuardWait::Skip,
+        )
+        .await?
+        {
             acknowledge(pool, attempt, generation, true).await?;
             owner.committed();
             return Ok(true);
@@ -554,6 +571,7 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
             _ = registry.feedback_changed() => return Ok(true),
             result = tokio::time::timeout(Duration::from_secs(5), read) => result,
         };
+        drop(query);
         crate::venue::telemetry::checkpoint("user_feedback_query_return");
         let observation = match observation {
             Ok(Ok(o)) => o,
@@ -564,8 +582,7 @@ pub async fn repair_one<E: CopyExecution + Send + Sync>(
         };
         let token_guard = registry.token_guard(account, &token);
         let _token = token_guard.lock().await;
-        let market_guard = registry.market_guard(account, leader, &condition);
-        let _market = market_guard.lock().await;
+        let _market = registry.lock_market(account, leader, &condition, false).await;
         let result = match observation {
             Observation::Fak(None) => {
                 acknowledge(pool, attempt, generation, false).await?;

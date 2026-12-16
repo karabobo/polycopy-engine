@@ -1476,3 +1476,39 @@ async fn raw_cancellations_survive_rejected_batch_and_preserve_wire_quantities()
         .unwrap();
     assert_eq!(rows, 0);
 }
+
+/// PERF-11: the feedback worker never waits for a token busy with a submit.
+/// The skipped intent stays unaccounted and is booked exactly once on a later
+/// pass after the guard frees.
+#[tokio::test]
+async fn worker_skips_a_busy_token_and_books_it_once_the_guard_frees() {
+    let f = fixture().await;
+    let registry = Arc::new(ExecutionRegistry::new());
+    enqueue(&f.pool, 1, &[trade(TradeState::Confirmed)])
+        .await
+        .unwrap();
+    apply_pending(&f.pool, 1).await.unwrap();
+    let token: String = sqlx::query_scalar("SELECT token_id FROM copy_intents WHERE id=1")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let held = registry.token_guard(1, &token).lock_owned().await;
+    let skipped = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        apply_confirmed(&f.pool, 1, &registry),
+    )
+    .await
+    .expect("the worker must not wait for a busy token")
+    .unwrap();
+    assert_eq!(skipped, 0);
+    assert!(!registry.owns_intent(1));
+    let accounted: String =
+        sqlx::query_scalar("SELECT accounted_filled_qty FROM order_attempts WHERE id=1")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(accounted.parse::<Decimal>().unwrap(), Decimal::ZERO);
+    drop(held);
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 1);
+    assert_eq!(apply_confirmed(&f.pool, 1, &registry).await.unwrap(), 0);
+}

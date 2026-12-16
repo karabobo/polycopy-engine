@@ -31,8 +31,13 @@ pub(crate) async fn apply_confirmed(
         // One intent's contradictory member must not stall the others: keep
         // going and report the first failure after the whole pass.
         let result = async {
-            let booked = account_confirmed_owned(pool, intent, registry).await?;
-            let closed = account_fak_terminal_owned(pool, intent, registry).await?;
+            // The worker never waits for a guard: a token or market busy
+            // with a submit is skipped and booked on a later pass (<=250 ms),
+            // so one busy token cannot stall every other token's feedback.
+            let booked =
+                account_confirmed_owned_with(pool, intent, registry, GuardWait::Skip).await?;
+            let closed =
+                account_fak_terminal_owned_with(pool, intent, registry, GuardWait::Skip).await?;
             Ok::<bool, String>(booked || closed)
         }
         .await;
@@ -55,10 +60,46 @@ pub(crate) async fn apply_confirmed(
 
 /// Reuse the venue terminal classifier and the normal receipt/continuation
 /// transaction. Caller owns the intent; this path uses no HTTP query permit.
-pub(crate) async fn account_fak_terminal_owned(
+/// Whether a feedback writer waits for the token/market guards or skips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuardWait {
+    Block,
+    Skip,
+}
+
+/// Takes the token guard, then a shared same-market hold (feedback accounting
+/// writes only this token's lots). `None` only for `GuardWait::Skip`.
+async fn take_guards(
+    registry: &ExecutionRegistry,
+    account: i64,
+    leader: i64,
+    token: &str,
+    market: &str,
+    wait: GuardWait,
+) -> Option<(
+    tokio::sync::OwnedMutexGuard<()>,
+    crate::copytrading::registry::MarketHold,
+)> {
+    let token_guard = registry.token_guard(account, token);
+    match wait {
+        GuardWait::Block => {
+            let token = token_guard.lock_owned().await;
+            let market = registry.lock_market(account, leader, market, false).await;
+            Some((token, market))
+        }
+        GuardWait::Skip => {
+            let token = token_guard.try_lock_owned().ok()?;
+            let market = registry.try_lock_market(account, leader, market, false)?;
+            Some((token, market))
+        }
+    }
+}
+
+pub(crate) async fn account_fak_terminal_owned_with(
     pool: &SqlitePool,
     intent: i64,
     registry: &Arc<ExecutionRegistry>,
+    wait: GuardWait,
 ) -> Result<bool, String> {
     let row:Option<(i64,i64,i64,String,String)>=sqlx::query_as("SELECT a.id,i.account_id,i.leader_id,i.token_id,e.condition_id FROM order_attempts a JOIN copy_intents i ON i.id=a.intent_id JOIN leader_events e ON e.id=i.event_id WHERE i.id=? AND i.status='in_progress' AND a.status='accepted' AND json_extract(a.envelope_json,'$.order_type')='FAK' AND NOT EXISTS(SELECT 1 FROM order_attempts later WHERE later.intent_id=i.id AND later.attempt_number>a.attempt_number)")
         .bind(intent).fetch_optional(pool).await.map_err(db_err)?;
@@ -68,10 +109,9 @@ pub(crate) async fn account_fak_terminal_owned(
     let Some(receipt) = fak_ws_terminal(pool, attempt).await? else {
         return Ok(false);
     };
-    let token_guard = registry.token_guard(account, &token);
-    let _token = token_guard.lock().await;
-    let market_guard = registry.market_guard(account, leader, &market);
-    let _market = market_guard.lock().await;
+    let Some(_guards) = take_guards(registry, account, leader, &token, &market, wait).await else {
+        return Ok(false);
+    };
     super::super::orchestrate::delayed_fak::apply(
         pool,
         super::super::orchestrate::delayed_fak::FakFetch {
@@ -153,6 +193,15 @@ pub(crate) async fn account_confirmed_owned(
     intent: i64,
     registry: &Arc<ExecutionRegistry>,
 ) -> Result<bool, String> {
+    account_confirmed_owned_with(pool, intent, registry, GuardWait::Block).await
+}
+
+pub(crate) async fn account_confirmed_owned_with(
+    pool: &SqlitePool,
+    intent: i64,
+    registry: &Arc<ExecutionRegistry>,
+    wait: GuardWait,
+) -> Result<bool, String> {
     if !has_unaccounted_confirmed(pool, intent).await? {
         return Ok(false);
     }
@@ -165,10 +214,9 @@ pub(crate) async fn account_confirmed_owned(
     .await
     .map_err(db_err)?;
     let (account, leader, token, market) = identity;
-    let token_guard = registry.token_guard(account, &token);
-    let _token = token_guard.lock().await;
-    let market_guard = registry.market_guard(account, leader, &market);
-    let _market = market_guard.lock().await;
+    let Some(_guards) = take_guards(registry, account, leader, &token, &market, wait).await else {
+        return Ok(false);
+    };
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
     let attempts: Vec<(i64, String, String)> = sqlx::query_as(
         "SELECT id,envelope_json,accounted_filled_qty FROM order_attempts \

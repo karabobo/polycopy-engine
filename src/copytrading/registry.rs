@@ -17,10 +17,13 @@
 //!    `(account_id, token_id)` are serialized regardless of leader, shard or
 //!    lane. This is a real lock held across the venue call, because two
 //!    orders for one token must not overlap at the venue either.
-//! 3. **Same-market protection.** Every operation that can change the
-//!    confirmed lots a `balance_within_market` decision reads -- BUY, SELL and
-//!    poll apply alike -- takes the `(account_id, leader_id, condition_id)`
-//!    guard, not just the BUY whose policy turned the flag on.
+//! 3. **Same-market protection.** A read/write guard on the
+//!    `(account_id, leader_id, condition_id)` confirmed-lot group. Only a
+//!    `balance_within_market` BUY reads both tokens' lots, so only it takes
+//!    the guard exclusively; every other writer -- BUY, SELL, poll apply and
+//!    feedback accounting -- takes it shared. Writers of different tokens
+//!    touch disjoint lots, and writers of one token are already serialized by
+//!    the token guard (PERF-11).
 //!
 //! Lock ordering is fixed and total: **intent ownership, then token, then
 //! market.** Nothing acquires them out of order, so no lane can hold one
@@ -37,7 +40,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{
+    Mutex as AsyncMutex, Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit,
+    RwLock as AsyncRwLock, Semaphore,
+};
 
 /// `(account_id, token_id)`. Execution and accounting for one token are
 /// serialized regardless of leader, shard or lane.
@@ -47,7 +53,15 @@ pub type TokenResource = (i64, String);
 pub type MarketResource = (i64, i64, String);
 
 type TokenGuards = BTreeMap<TokenResource, Arc<AsyncMutex<()>>>;
-type MarketGuards = BTreeMap<MarketResource, Arc<AsyncMutex<()>>>;
+type MarketGuards = BTreeMap<MarketResource, Arc<AsyncRwLock<()>>>;
+
+/// A held same-market guard: shared for ordinary writers, exclusive for a
+/// `balance_within_market` BUY that sizes from both tokens' lots.
+#[derive(Debug)]
+pub enum MarketHold {
+    Shared(OwnedRwLockReadGuard<()>),
+    Exclusive(OwnedRwLockWriteGuard<()>),
+}
 
 /// Process-local ownership and serialization registry.
 ///
@@ -60,7 +74,8 @@ pub struct ExecutionRegistry {
     markets: Mutex<MarketGuards>,
     ledger_changed: Notify,
     feedback_changed: Notify,
-    queries: Arc<Semaphore>,
+    poll_queries: Arc<Semaphore>,
+    repair_queries: Arc<Semaphore>,
 }
 
 impl Default for ExecutionRegistry {
@@ -81,7 +96,8 @@ impl ExecutionRegistry {
             markets: Mutex::default(),
             ledger_changed: Notify::new(),
             feedback_changed: Notify::new(),
-            queries: Arc::new(Semaphore::new(limit.max(1))),
+            poll_queries: Arc::new(Semaphore::new(limit.max(1))),
+            repair_queries: Arc::new(Semaphore::new(limit.max(1))),
         }
     }
 
@@ -104,9 +120,16 @@ impl ExecutionRegistry {
         self.feedback_changed.notified().await;
     }
 
-    /// One budget shared by periodic polling and authenticated feedback repair.
+    /// Read-only lookup budget for periodic GTD / delayed-FAK polling. Held
+    /// only across the venue request, never across a guard wait or apply.
     pub fn try_claim_query(&self) -> Option<OwnedSemaphorePermit> {
-        Arc::clone(&self.queries).try_acquire_owned().ok()
+        Arc::clone(&self.poll_queries).try_acquire_owned().ok()
+    }
+
+    /// Separate read-only budget for authenticated feedback repair, so a burst
+    /// of NEX rechecks and slow polls cannot starve each other (PERF-11).
+    pub fn try_claim_repair_query(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.repair_queries).try_acquire_owned().ok()
     }
 
     /// Takes exclusive in-flight ownership of `intent_id`.
@@ -169,7 +192,7 @@ impl ExecutionRegistry {
         account_id: i64,
         leader_id: i64,
         condition_id: &str,
-    ) -> Arc<AsyncMutex<()>> {
+    ) -> Arc<AsyncRwLock<()>> {
         let mut markets = self
             .markets
             .lock()
@@ -177,8 +200,40 @@ impl ExecutionRegistry {
         Arc::clone(
             markets
                 .entry((account_id, leader_id, condition_id.to_owned()))
-                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+                .or_insert_with(|| Arc::new(AsyncRwLock::new(()))),
         )
+    }
+
+    /// Waits for the same-market guard, exclusively only when `exclusive`.
+    pub async fn lock_market(
+        &self,
+        account_id: i64,
+        leader_id: i64,
+        condition_id: &str,
+        exclusive: bool,
+    ) -> MarketHold {
+        let guard = self.market_guard(account_id, leader_id, condition_id);
+        if exclusive {
+            MarketHold::Exclusive(guard.write_owned().await)
+        } else {
+            MarketHold::Shared(guard.read_owned().await)
+        }
+    }
+
+    /// Takes the same-market guard without waiting.
+    pub fn try_lock_market(
+        &self,
+        account_id: i64,
+        leader_id: i64,
+        condition_id: &str,
+        exclusive: bool,
+    ) -> Option<MarketHold> {
+        let guard = self.market_guard(account_id, leader_id, condition_id);
+        if exclusive {
+            guard.try_write_owned().ok().map(MarketHold::Exclusive)
+        } else {
+            guard.try_read_owned().ok().map(MarketHold::Shared)
+        }
     }
 }
 
@@ -252,16 +307,35 @@ mod tests {
     }
 
     #[test]
-    fn e_background_query_permits_are_shared_and_returned_on_drop() {
+    fn poll_and_repair_query_permits_are_separate_and_returned_on_drop() {
         let registry = Arc::new(ExecutionRegistry::with_query_limit(2));
-        let poll = registry.try_claim_query().unwrap();
-        let repair = Arc::clone(&registry).try_claim_query().unwrap();
+        let first = registry.try_claim_query().unwrap();
+        let second = registry.try_claim_query().unwrap();
         assert!(registry.try_claim_query().is_none());
-        drop(poll);
+        // Exhausted polling does not starve repairs, and vice versa.
+        let repair_a = registry.try_claim_repair_query().unwrap();
+        let repair_b = registry.try_claim_repair_query().unwrap();
+        assert!(registry.try_claim_repair_query().is_none());
+        drop(first);
         let next = registry.try_claim_query().unwrap();
         assert!(registry.try_claim_query().is_none());
-        drop((repair, next));
+        drop((second, next, repair_a));
         assert!(registry.try_claim_query().is_some());
+        assert!(registry.try_claim_repair_query().is_some());
+        drop(repair_b);
+    }
+
+    #[test]
+    fn shared_market_holders_coexist_and_exclude_a_balancing_holder() {
+        let registry = ExecutionRegistry::new();
+        let yes = registry.try_lock_market(1, 1, "0xcond", false).unwrap();
+        let no = registry.try_lock_market(1, 1, "0xcond", false).unwrap();
+        assert!(registry.try_lock_market(1, 1, "0xcond", true).is_none());
+        drop((yes, no));
+        let balancing = registry.try_lock_market(1, 1, "0xcond", true).unwrap();
+        assert!(registry.try_lock_market(1, 1, "0xcond", false).is_none());
+        assert!(registry.try_lock_market(1, 2, "0xcond", false).is_some());
+        drop(balancing);
     }
 
     #[test]

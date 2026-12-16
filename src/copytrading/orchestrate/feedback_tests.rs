@@ -1782,3 +1782,63 @@ async fn repair_one_acknowledges_generation_when_fak_ws_terminal_closes_locally(
         "local WS-terminal close in repair_one must acknowledge the recheck generation"
     );
 }
+
+/// PERF-11: a repair returns its read-only lookup permit as soon as the venue
+/// lookup returns, before it waits for a token that is busy submitting.
+#[tokio::test]
+async fn repair_returns_its_lookup_permit_before_waiting_for_a_busy_token() {
+    use crate::{copytrading::user_feedback as feed, venue::user_stream::TradeState};
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    let id = seed_pending_buy(&db).await;
+    let venue = FakeVenue::succeeding(Decimal::from(2));
+    *venue.submit_result.lock().unwrap() = Err(SubmitError::Delayed("accepted".into()));
+    execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::from(100)),
+        &venue,
+        &venue,
+        &EmptyHistory,
+        id,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let event = stream_event(&db, id, TradeState::Confirmed).await;
+    feed::enqueue(&db, 1, &[event]).await.unwrap();
+    feed::apply_pending(&db, 1).await.unwrap();
+    *venue.query_receipt_result.lock().unwrap() = Some(Ok(Some(
+        OrderReceipt::from_fak_buy_shares(Decimal::from(5), Decimal::from(5), Decimal::ZERO)
+            .unwrap(),
+    )));
+    let registry =
+        std::sync::Arc::new(crate::copytrading::registry::ExecutionRegistry::with_query_limit(1));
+    let token: String = sqlx::query_scalar("SELECT token_id FROM copy_intents WHERE id=?")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let held = registry.token_guard(1, &token).lock_owned().await;
+    let repair = feed::repair_one(&db, 1, &registry, &venue);
+    tokio::pin!(repair);
+    let mut permit_returned = false;
+    for _ in 0..400 {
+        tokio::select! {
+            biased;
+            result = &mut repair => panic!("repair finished while its token was held: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+        }
+        if let Some(permit) = registry.try_claim_repair_query() {
+            drop(permit);
+            permit_returned = true;
+            break;
+        }
+    }
+    assert!(
+        permit_returned,
+        "a repair parked on a busy token must not hold the lookup budget"
+    );
+    drop(held);
+    assert!(repair.await.unwrap());
+}

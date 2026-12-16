@@ -171,6 +171,8 @@ struct Candidate {
     /// it, so the dispatcher needs it before it can take that guard.
     condition_id: String,
     deadline: Option<DateTime<Utc>>,
+    /// A `balance_within_market` BUY takes the same-market guard exclusively.
+    exclusive_market: bool,
 }
 
 /// One executable intent the dispatcher may start, with everything the
@@ -183,6 +185,7 @@ struct SelectedHead {
     token_id: String,
     condition_id: String,
     deadline: Option<DateTime<Utc>>,
+    exclusive_market: bool,
 }
 
 impl SelectedHead {
@@ -970,10 +973,8 @@ where
                     // async query is pending. It must keep running when the
                     // scheduler awaits its own DB work (supervision, dispatch
                     // or another completion), or neither side can progress.
-                    let task = tokio::spawn(async move {
-                        let _permit = permit;
-                        poll_owned(deps, intent_id).await
-                    });
+                    let task =
+                        tokio::spawn(async move { poll_owned(deps, intent_id, permit).await });
                     let abort_on_drop = AbortPollOnDrop(task.abort_handle());
                     state.polls.push(Box::pin(async move {
                         let _abort_on_drop = abort_on_drop;
@@ -1062,10 +1063,12 @@ where
                 continue;
             };
             let token_acquired = tokio::time::Instant::now();
-            let market_guard =
-                deps.registry
-                    .market_guard(account_id, head.leader_id, &head.condition_id);
-            let Ok(market) = market_guard.clone().try_lock_owned() else {
+            let Some(market) = deps.registry.try_lock_market(
+                account_id,
+                head.leader_id,
+                &head.condition_id,
+                head.exclusive_market,
+            ) else {
                 continue;
             };
             let market_acquired = tokio::time::Instant::now();
@@ -1524,12 +1527,15 @@ where
         // while a new balancing intent held it and was sizing from the same
         // rows. The resource is the confirmed-lot group, so every writer of
         // that group takes it, whatever its own policy says.
-        let market_guard = deps.registry.market_guard(
-            identity.account_id,
-            identity.leader_id,
-            &identity.condition_id,
-        );
-        let market = market_guard.clone().lock_owned().await;
+        let market = deps
+            .registry
+            .lock_market(
+                identity.account_id,
+                identity.leader_id,
+                &identity.condition_id,
+                identity.exclusive_market,
+            )
+            .await;
 
         held = Some(HeldGuards {
             token,
@@ -1578,7 +1584,7 @@ where
 /// written yet.
 struct HeldGuards {
     token: tokio::sync::OwnedMutexGuard<()>,
-    market: tokio::sync::OwnedMutexGuard<()>,
+    market: super::registry::MarketHold,
     marks: super::timing::DispatchMarks,
 }
 
@@ -1630,6 +1636,7 @@ where
 async fn poll_owned<B, E, F, H, M>(
     deps: Arc<LaneDeps<B, E, F, H, M>>,
     intent_id: i64,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<OrchestrateOutcome, OrchestrateError>
 where
     B: StrictAccountBalanceReader + Send + Sync + 'static,
@@ -1642,55 +1649,51 @@ where
         let Some(owner) = deps.registry.try_claim_intent(intent_id) else {
             return Ok(OrchestrateOutcome::NotClaimed);
         };
-        let identity = load_intent_identity(&deps.pool, owner.intent_id()).await?;
-        let outcome = match identity {
-            Some(identity) => {
-                super::user_feedback::account_confirmed_owned(&deps.pool, intent_id, &deps.registry)
-                    .await.map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?;
-                let fetched = tokio::select! {
-                    biased;
-                    _ = deps.registry.feedback_changed() => return Ok(OrchestrateOutcome::NotClaimed),
-                    result = super::orchestrate::delayed_fak::fetch_any(
-                        &deps.pool, deps.execution.as_ref(), intent_id,
-                    ) => result?,
-                };
-                match fetched {
-                    None => Ok(OrchestrateOutcome::NotClaimed),
-                    Some(fetched) => {
-                        let token_guard = deps
-                            .registry
-                            .token_guard(identity.account_id, &identity.token_id);
-                        let _token = token_guard.lock().await;
-                        let market_guard = deps.registry.market_guard(
-                            identity.account_id,
-                            identity.leader_id,
-                            &identity.condition_id,
-                        );
-                        let _market = market_guard.lock().await;
-                        match fetched {
-                            super::orchestrate::delayed_fak::AcceptedFetch::Fak(fetched) => {
-                                super::orchestrate::delayed_fak::apply(
-                                    &deps.pool,
-                                    fetched,
-                                    Utc::now(),
-                                )
-                                .await
-                            }
-                            super::orchestrate::delayed_fak::AcceptedFetch::Gtd(fetched) => {
-                                super::orchestrate::apply_gtd_status(
-                                    &deps.pool,
-                                    fetched,
-                                    Utc::now(),
-                                )
-                                .await
-                            }
-                        }
-                    }
-                }
-            }
-            None => Ok(OrchestrateOutcome::NotClaimed),
+        let Some(identity) = load_intent_identity(&deps.pool, owner.intent_id()).await? else {
+            return Ok(OrchestrateOutcome::NotClaimed);
         };
-        outcome
+        // The query permit covers only the read-only venue request. It is
+        // returned before any guard is awaited, so a lookup whose token is
+        // busy submitting cannot pin the shared lookup budget (PERF-11).
+        let fetched = tokio::select! {
+            biased;
+            _ = deps.registry.feedback_changed() => return Ok(OrchestrateOutcome::NotClaimed),
+            result = super::orchestrate::delayed_fak::fetch_any(
+                &deps.pool, deps.execution.as_ref(), intent_id,
+            ) => result?,
+        };
+        drop(permit);
+        // Book authenticated stream confirmations first; it takes and
+        // releases the same guards itself. The apply below re-checks the
+        // attempt identity and status inside its own transaction.
+        super::user_feedback::account_confirmed_owned(&deps.pool, intent_id, &deps.registry)
+            .await
+            .map_err(|e| OrchestrateError::Execute(ExecuteError::Database(e)))?;
+        let Some(fetched) = fetched else {
+            return Ok(OrchestrateOutcome::NotClaimed);
+        };
+        let token_guard = deps
+            .registry
+            .token_guard(identity.account_id, &identity.token_id);
+        let _token = token_guard.lock().await;
+        // Poll apply writes only this token's lots: a shared market hold.
+        let _market = deps
+            .registry
+            .lock_market(
+                identity.account_id,
+                identity.leader_id,
+                &identity.condition_id,
+                false,
+            )
+            .await;
+        match fetched {
+            super::orchestrate::delayed_fak::AcceptedFetch::Fak(fetched) => {
+                super::orchestrate::delayed_fak::apply(&deps.pool, fetched, Utc::now()).await
+            }
+            super::orchestrate::delayed_fak::AcceptedFetch::Gtd(fetched) => {
+                super::orchestrate::apply_gtd_status(&deps.pool, fetched, Utc::now()).await
+            }
+        }
     })
     .await
 }
@@ -1700,6 +1703,9 @@ struct IntentIdentity {
     leader_id: i64,
     token_id: String,
     condition_id: String,
+    /// A `balance_within_market` BUY; an unreadable snapshot is treated as
+    /// one, which only narrows concurrency.
+    exclusive_market: bool,
 }
 
 /// Reads the minimum identity the locks need. One round trip per hot intent,
@@ -1708,8 +1714,9 @@ async fn load_intent_identity(
     pool: &SqlitePool,
     intent_id: i64,
 ) -> Result<Option<IntentIdentity>, OrchestrateError> {
-    let row: Option<(i64, i64, String, String)> = sqlx::query_as(
-        "SELECT ci.account_id, ci.leader_id, ci.token_id, le.condition_id \
+    let row: Option<(i64, i64, String, String, String, String)> = sqlx::query_as(
+        "SELECT ci.account_id, ci.leader_id, ci.token_id, le.condition_id, ci.side, \
+         ci.config_snapshot_json \
          FROM copy_intents ci JOIN leader_events le ON le.id = ci.event_id WHERE ci.id = ?",
     )
     .bind(intent_id)
@@ -1718,14 +1725,19 @@ async fn load_intent_identity(
     .map_err(|error| {
         OrchestrateError::Execute(super::execute::ExecuteError::Database(error.to_string()))
     })?;
-    let Some((account_id, leader_id, token_id, condition_id)) = row else {
+    let Some((account_id, leader_id, token_id, condition_id, side, snapshot_json)) = row else {
         return Ok(None);
     };
+    let exclusive_market = side == "BUY"
+        && serde_json::from_str::<PolicySnapshot>(&snapshot_json)
+            .map(|snapshot| snapshot.balance_within_market)
+            .unwrap_or(true);
     Ok(Some(IntentIdentity {
         account_id,
         leader_id,
         token_id,
         condition_id,
+        exclusive_market,
     }))
 }
 
@@ -1784,12 +1796,21 @@ async fn hydrate(
     // below SQLite's default bind-parameter limit and also keeps the SQL
     // statement small for recovery scans.
     const MAX_BIND_IDS: usize = 500;
-    type CandidateRow = (i64, i64, i64, String, String, Option<String>, String);
+    type CandidateRow = (
+        i64,
+        i64,
+        i64,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+    );
     let mut by_id = HashMap::with_capacity(ids.len());
     for chunk in ids.chunks(MAX_BIND_IDS) {
         let mut query = QueryBuilder::<Sqlite>::new(
             "SELECT i.id, i.leader_id, i.shard_id, i.token_id, e.condition_id, \
-             i.decision_deadline_at, i.config_snapshot_json \
+             i.decision_deadline_at, i.config_snapshot_json, i.side \
              FROM copy_intents i JOIN leader_events e ON e.id = i.event_id \
              WHERE i.id IN (",
         );
@@ -1804,7 +1825,8 @@ async fn hydrate(
             .await
             .map_err(|error| PersistentError::Database(error.to_string()))?;
 
-        for (id, leader_id, shard_id, token_id, condition_id, deadline, snapshot_json) in rows {
+        for (id, leader_id, shard_id, token_id, condition_id, deadline, snapshot_json, side) in rows
+        {
             by_id.insert(
                 id,
                 (
@@ -1814,6 +1836,7 @@ async fn hydrate(
                     condition_id,
                     deadline,
                     snapshot_json,
+                    side,
                 ),
             );
         }
@@ -1821,7 +1844,7 @@ async fn hydrate(
 
     let mut candidates = Vec::with_capacity(ids.len());
     for id in ids {
-        let Some((leader_id, shard_id, token_id, condition_id, deadline, snapshot_json)) =
+        let Some((leader_id, shard_id, token_id, condition_id, deadline, snapshot_json, side)) =
             by_id.remove(id)
         else {
             continue;
@@ -1838,7 +1861,9 @@ async fn hydrate(
         if snapshot_max > settings.max_order_notional {
             return Err(PersistentError::ConfigMismatch);
         }
+        let exclusive_market = side == "BUY" && snapshot.balance_within_market;
         candidates.push(Candidate {
+            exclusive_market,
             intent_id: *id,
             shard_id,
             leader_id,
@@ -1907,6 +1932,7 @@ fn pick_lane_heads(work: Vec<Candidate>, lane_count: u32) -> Vec<SelectedHead> {
             token_id: head.token_id,
             condition_id: head.condition_id,
             deadline: head.deadline,
+            exclusive_market: head.exclusive_market,
         });
     }
     heads.sort_unstable_by_key(|head| (head.shard_id, head.intent_id));
@@ -1956,6 +1982,7 @@ fn pick_expanded_heads(work: Vec<Candidate>, lane_count: u32) -> Vec<SelectedHea
             token_id: candidate.token_id,
             condition_id: candidate.condition_id,
             deadline: candidate.deadline,
+            exclusive_market: candidate.exclusive_market,
         })
         .collect();
     heads.sort_by_key(|head| head.order_key());
@@ -2155,6 +2182,7 @@ mod scheduling_tests {
                     .expect("deadline literal")
                     .with_timezone(&Utc)
             }),
+            exclusive_market: false,
         }
     }
 

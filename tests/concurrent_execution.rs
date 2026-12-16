@@ -1897,25 +1897,29 @@ async fn lifecycle_a_closed_gate_stops_an_order_that_is_already_past_dispatch() 
     }
 }
 
-/// P1-5: the same-market guard covers every writer of that Leader's
-/// confirmed lots in that market, not only the ones whose own policy snapshot
-/// asked to balance. Two orders in one market must serialize even though
-/// neither was planned as a hedge.
-#[tokio::test]
-async fn lanes_two_orders_in_one_market_never_run_at_the_same_time() {
-    let pool = common::open_temp_db("lanes-same-market").await;
+/// Seeds two intents in distinct shards that share one market and runs one
+/// round with two lanes. Returns the peak number of overlapping submits.
+async fn same_market_peak_submits(name: &str, balancing: bool) -> usize {
+    let pool = common::open_temp_db(name).await;
     seed_account_and_schedule(&pool, 2).await;
-
-    // Two shards, one market. Neither intent balances within its market, so
-    // under the old rule neither took the guard at all.
     let tokens = common::tokens_in_distinct_shards(&pool, 2).await;
-    for (index, token) in tokens.iter().enumerate() {
+    for token in &tokens {
         sqlx::query("UPDATE leader_events SET condition_id = '0xshared-market' WHERE token_id = ?")
             .bind(token)
             .execute(&pool)
             .await
             .expect("condition rewrite");
-        let _ = index;
+    }
+    if balancing {
+        sqlx::query(
+            "UPDATE copy_intents SET config_snapshot_json = \
+             json_set(config_snapshot_json, '$.balance_within_market', json('true')) \
+             WHERE token_id = ?",
+        )
+        .bind(&tokens[1])
+        .execute(&pool)
+        .await
+        .expect("balancing snapshot");
     }
 
     let mut script = VenueScript::new("1000");
@@ -1929,17 +1933,29 @@ async fn lanes_two_orders_in_one_market_never_run_at_the_same_time() {
         venue.clone(),
         venue.clone(),
     );
-
     tokio::time::timeout(Duration::from_secs(20), runner.run_round())
         .await
         .expect("round")
         .expect("round");
+    log.max_live_submits
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
 
+/// PERF-11: the same-market guard is a read/write lock. Two writers of
+/// different tokens in one market touch disjoint lots and may overlap; a
+/// `balance_within_market` BUY reads both tokens' lots and must not overlap
+/// any other writer of that market.
+#[tokio::test]
+async fn lanes_same_market_writers_overlap_unless_one_balances() {
     assert_eq!(
-        log.max_live_submits
-            .load(std::sync::atomic::Ordering::SeqCst),
+        same_market_peak_submits("lanes-same-market", false).await,
+        2,
+        "non-balancing writers of two tokens in one market run concurrently"
+    );
+    assert_eq!(
+        same_market_peak_submits("lanes-same-market-balancing", true).await,
         1,
-        "two writers of one market's confirmed lots must serialize"
+        "a balancing BUY serializes with the other writer of its market"
     );
 }
 
