@@ -139,6 +139,9 @@ where
     Ok(RetryPreparation::Prepared)
 }
 
+/// Below the 500 ms fallback book deadline in `submit_prepared_with_book`.
+const FALLBACK_MARKET_WARM_DEADLINE: std::time::Duration = std::time::Duration::from_millis(450);
+
 pub(super) async fn submit_with_fallback_book<E: CopyExecution, F: EnvelopeFactory>(
     pool: &SqlitePool,
     execution: &E,
@@ -160,13 +163,19 @@ pub(super) async fn submit_with_fallback_book<E: CopyExecution, F: EnvelopeFacto
         eligible = !matches!(eligibility, gtd_eligibility::GtdEligibility::FakOnly { .. });
     }
     let mut book = None;
+    // A no-match FAK falls back to a GTD that needs both the book and the
+    // market spec. Both are read while the FAK is in flight. The market warm
+    // is bounded below the 500 ms read deadline so it can never cost the book.
     let read = async {
         if eligible {
-            Some(
-                envelopes
-                    .fetch_best_ask_for_maker_only(&claimed.token_id, claimed.leader_price)
-                    .await,
-            )
+            let (book, _) = tokio::join!(
+                envelopes.fetch_best_ask_for_maker_only(&claimed.token_id, claimed.leader_price),
+                tokio::time::timeout(
+                    FALLBACK_MARKET_WARM_DEADLINE,
+                    envelopes.warm_gtd_market(&claimed.condition_id),
+                ),
+            );
+            Some(book)
         } else {
             None
         }

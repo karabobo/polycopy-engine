@@ -57,6 +57,14 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
                 .map_err(|e| e.to_string())
         })
     }
+    fn warm_gtd_market<'a>(
+        &'a self,
+        condition_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let _ = self.cached_market(condition_id).await;
+        })
+    }
     fn warm_metadata<'a>(
         &'a self,
         token_id: &'a str,

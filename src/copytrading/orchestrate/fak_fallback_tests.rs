@@ -2242,3 +2242,116 @@ async fn fak_only_buy_no_match_rejects_without_resting_a_gtd() {
     .await;
     assert_eq!(venue.submit_count.load(Ordering::SeqCst), 1);
 }
+
+/// A cold market costs 200 ms; `warm_gtd_market` pays it once while the FAK
+/// is in flight, and the fallback's spec read then hits the cache.
+struct WarmFallbackFactory {
+    books: FallbackBookFactory,
+    warmed: std::sync::atomic::AtomicBool,
+    cold_specs: AtomicU64,
+}
+
+impl EnvelopeFactory for WarmFallbackFactory {
+    async fn prepare(&self, decision: &SizedDecision) -> Result<PreparedOrderEnvelope, String> {
+        self.books.prepare(decision).await
+    }
+    fn warm_gtd_market<'a>(&'a self, _: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            assert!(
+                self.books.submitted.load(Ordering::SeqCst),
+                "market warm precedes FAK submission"
+            );
+            self.books.started.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            self.warmed.store(true, Ordering::SeqCst);
+        })
+    }
+    fn market_spec_for_gtd<'a>(
+        &'a self,
+        condition: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<GtdMarketSpec, String>> + Send + 'a>> {
+        Box::pin(async move {
+            if !self.warmed.load(Ordering::SeqCst) {
+                self.cold_specs.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            self.books.market_spec_for_gtd(condition).await
+        })
+    }
+    fn prepare_post_only_gtd_buy<'a>(
+        &'a self,
+        decision: &'a SizedDecision,
+        expires: DateTime<Utc>,
+    ) -> Pin<Box<dyn Future<Output = Result<PreparedOrderEnvelope, String>> + Send + 'a>> {
+        self.books.prepare_post_only_gtd_buy(decision, expires)
+    }
+    fn fetch_best_ask_for_maker_only<'a>(
+        &'a self,
+        token: &'a str,
+        leader: Decimal,
+    ) -> Pin<Box<dyn Future<Output = Result<BookObservation, String>> + Send + 'a>> {
+        self.books.fetch_best_ask_for_maker_only(token, leader)
+    }
+}
+
+/// PERF-12: the fallback GTD's market lookup runs alongside the FAK and the
+/// book read, so a no-match FAK does not add a serial cold market lookup.
+#[tokio::test]
+async fn fak_fallback_market_lookup_overlaps_submit() {
+    let (db, id, _) = ratio_fak_fixture_with_price("47.98", "0.5290").await;
+    let started = std::sync::Arc::new(AtomicU64::new(0));
+    let submitted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let execution = DelayedFakExecution {
+        venue: FakeVenue::no_fak_then_fill(Decimal::ZERO),
+        started: started.clone(),
+        submitted: submitted.clone(),
+    };
+    let factory = WarmFallbackFactory {
+        books: FallbackBookFactory {
+            venue: FakeVenue::succeeding(Decimal::ZERO),
+            empty: false,
+            started: started.clone(),
+            submitted,
+        },
+        warmed: Default::default(),
+        cold_specs: AtomicU64::new(0),
+    };
+    tokio::time::pause();
+    let balance = FixedBalance(Decimal::new(100, 0));
+    let work = execute_one_intent(
+        &db,
+        &balance,
+        &execution,
+        &factory,
+        &EmptyHistory,
+        id,
+        Utc::now(),
+    );
+    tokio::pin!(work);
+    let start = tokio::time::Instant::now();
+    let watchdog = std::time::Instant::now();
+    let mut advanced = false;
+    loop {
+        assert!(
+            watchdog.elapsed() < std::time::Duration::from_secs(10),
+            "FAK, book and market must overlap"
+        );
+        tokio::select! {
+            biased;
+            result = &mut work => { assert_eq!(result.unwrap(), OrchestrateOutcome::Resting); break; }
+            _ = tokio::task::yield_now() => {
+                if !advanced && started.load(Ordering::SeqCst) == 3 {
+                    tokio::time::advance(std::time::Duration::from_millis(201)).await;
+                    advanced = true;
+                }
+            }
+        }
+    }
+    assert!(advanced);
+    assert_eq!(start.elapsed(), std::time::Duration::from_millis(201));
+    assert_eq!(
+        factory.cold_specs.load(Ordering::SeqCst),
+        0,
+        "fallback spec read must hit the warmed cache"
+    );
+}
