@@ -20,6 +20,14 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 部署 `4decaa0`（不交易）：PERF-11 并行执行与 PERF-12 市场预取 — 2026-12-22 01:33–01:36 CST
+
+- 版本：main `4decaa0`（PR #124 合并提交），包含 PERF-11（PR #121，默认增强调度、热容量 8）与 PERF-12（PR #123，GTD 市场信息预取）；用户授权“部署但不交易”。本地构建 Linux 产物（glibc 下限 2.35），`--check-only` 通过；无迁移、无配置变更。CI 4 项通过；本地 1119 个测试、clippy、fmt、功能组合、release 构建与文档检查通过。
+- 部署前状态：引擎 failed（2026-12-11 熔断退出后未启动），Web 面板、通知、盘口采样均未运行，无活动账本，因此没有数据库可备份；没有暂停或排空步骤。配置复制到 `/etc/polycopy-engine/archive/20261221T173339Z-pre-4decaa0`，`persistent-public.env` 指纹 `f4ae4a02…`，部署后不变。
+- 01:34 上传并在服务器核验 10 个程序的 SHA256 与 `lock_probe` 空参探针，`current` 未变、未启动服务。01:35 确认无引擎进程后原子切换 `current=4decaa0`、`previous=caaa11e`，`copy_persistent` 内嵌提交号与 `4decaa0` 一致。
+- 核验时曾在 SSH 会话（未加载 `EnvironmentFile`）里误执行一次 `copy_persistent --version`，与 `@docs/OPERATIONS.md` — “Local Linux artifact upload (FUND-10)” 不对交易程序做通用参数探测的要求不符。该命令无输出，没有残留进程；数据目录没有新文件，也没有生成锁文件。
+- 现状：按部署前状态保持不交易，引擎未启动；服务器上没有 `trading-config.json`，引擎目前也无法启动。恢复交易需新配置、空账本并启用 `venue_cash_cache`（否则退回串行调度），且需用户单独授权。
+
 ## 8.220.180.39 停用全部跟单对象并归档账本 — 2026-12-16 01:01–01:02 CST
 
 - 背景：引擎自 2026-12-11 01:20 CST 起按用户要求暂停（`user requested stop: ongoing losses 2026-12-10`，熔断退出 21），`current=caaa11e`、`previous=81797be`、schema 50。按用户要求不再跟随 leader 1–4，旧账本整体归档，下次部署从全新空账本开始。
