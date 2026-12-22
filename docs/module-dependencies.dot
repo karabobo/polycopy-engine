@@ -1,6 +1,7 @@
 digraph module_dependencies {
   rankdir=LR;
   "copytrading::account_identity";
+  "copytrading::admission_status";
   "copytrading::attempt_eligibility";
   "copytrading::book_observation";
   "copytrading::book_sampler";
@@ -20,7 +21,9 @@ digraph module_dependencies {
   "copytrading::persistent";
   "copytrading::plan";
   "copytrading::prepare";
+  "copytrading::query_retry";
   "copytrading::reconcile";
+  "copytrading::reconcile_case";
   "copytrading::registry";
   "copytrading::runner";
   "copytrading::runner_batch";
@@ -48,14 +51,18 @@ digraph module_dependencies {
   "venue::trade_history_recovery";
   "venue::types";
   "venue::user_stream";
+  "venue::v2_position";
   "copytrading::account_identity" -> "venue::intl_clob_exec";
+  "copytrading::admission_status" -> "copytrading::gate";
+  "copytrading::admission_status" -> "copytrading::persistent";
+  "copytrading::admission_status" -> "copytrading::venue_cash_cache";
   "copytrading::attempt_eligibility" -> "copytrading::feedback";
   "copytrading::execute" -> "copytrading::attempt_eligibility";
   "copytrading::execute" -> "copytrading::feedback";
   "copytrading::execute" -> "copytrading::funds";
   "copytrading::execute" -> "copytrading::market_slots";
   "copytrading::execute" -> "copytrading::notional_tiers";
-  "copytrading::execute" -> "copytrading::plan";
+  "copytrading::execute" -> "copytrading::reconcile_case";
   "copytrading::execute" -> "copytrading::registry";
   "copytrading::execute" -> "copytrading::strategy";
   "copytrading::execute" -> "copytrading::timing";
@@ -65,6 +72,7 @@ digraph module_dependencies {
   "copytrading::execute" -> "venue::intl_clob";
   "copytrading::execute" -> "venue::receipt";
   "copytrading::execute" -> "venue::telemetry";
+  "copytrading::execution_dependencies" -> "copytrading::attempt_eligibility";
   "copytrading::feedback" -> "venue::execution_contract";
   "copytrading::feedback" -> "venue::receipt";
   "copytrading::ingest" -> "copytrading::db";
@@ -73,6 +81,7 @@ digraph module_dependencies {
   "copytrading::ingest" -> "venue::signal_evidence";
   "copytrading::market_slots" -> "copytrading::feedback";
   "copytrading::metadata_warmer" -> "venue::intl_clob_exec";
+  "copytrading::ops" -> "copytrading::admission_status";
   "copytrading::ops" -> "copytrading::db";
   "copytrading::ops" -> "copytrading::persistent";
   "copytrading::ops" -> "copytrading::setup";
@@ -86,9 +95,10 @@ digraph module_dependencies {
   "copytrading::orchestrate" -> "copytrading::gate";
   "copytrading::orchestrate" -> "copytrading::market_slots";
   "copytrading::orchestrate" -> "copytrading::persistent";
-  "copytrading::orchestrate" -> "copytrading::plan";
   "copytrading::orchestrate" -> "copytrading::prepare";
+  "copytrading::orchestrate" -> "copytrading::query_retry";
   "copytrading::orchestrate" -> "copytrading::reconcile";
+  "copytrading::orchestrate" -> "copytrading::reconcile_case";
   "copytrading::orchestrate" -> "copytrading::strategy";
   "copytrading::orchestrate" -> "copytrading::timing";
   "copytrading::orchestrate" -> "copytrading::venue_cash_cache";
@@ -101,6 +111,7 @@ digraph module_dependencies {
   "copytrading::orchestrate" -> "venue::types";
   "copytrading::persistent" -> "copytrading::attempt_eligibility";
   "copytrading::persistent" -> "copytrading::execute";
+  "copytrading::persistent" -> "copytrading::execution_dependencies";
   "copytrading::persistent" -> "copytrading::feedback";
   "copytrading::persistent" -> "copytrading::gate";
   "copytrading::persistent" -> "copytrading::market_slots";
@@ -115,8 +126,11 @@ digraph module_dependencies {
   "copytrading::prepare" -> "copytrading::timing";
   "copytrading::prepare" -> "venue::execution_contract";
   "copytrading::prepare" -> "venue::order_hash";
+  "copytrading::reconcile" -> "copytrading::execution_dependencies";
   "copytrading::reconcile" -> "copytrading::feedback";
   "copytrading::reconcile" -> "copytrading::persistent";
+  "copytrading::reconcile" -> "copytrading::query_retry";
+  "copytrading::reconcile" -> "copytrading::reconcile_case";
   "copytrading::reconcile" -> "copytrading::venue_cash_cache";
   "copytrading::reconcile" -> "venue::trade_history_recovery";
   "copytrading::runner" -> "copytrading::db";
@@ -131,8 +145,6 @@ digraph module_dependencies {
   "copytrading::runner" -> "copytrading::user_feedback";
   "copytrading::runner" -> "copytrading::venue_cash_cache";
   "copytrading::runner" -> "venue::intl_clob";
-  "copytrading::runner_batch" -> "copytrading::orchestrate";
-  "copytrading::runner_batch" -> "copytrading::persistent";
   "copytrading::setup" -> "copytrading::notional_tiers";
   "copytrading::setup" -> "copytrading::strategy";
   "copytrading::setup" -> "copytrading::venue_cash_cache";
@@ -143,6 +155,7 @@ digraph module_dependencies {
   "copytrading::user_feedback" -> "copytrading::reconcile";
   "copytrading::user_feedback" -> "copytrading::registry";
   "copytrading::user_feedback" -> "copytrading::timing";
+  "copytrading::user_feedback" -> "copytrading::venue_cash_cache";
   "copytrading::user_feedback" -> "venue::execution_contract";
   "copytrading::user_feedback" -> "venue::intl_clob_exec";
   "copytrading::user_feedback" -> "venue::receipt";
@@ -155,6 +168,8 @@ digraph module_dependencies {
   "venue::delayed_fak" -> "venue::execution_contract";
   "venue::execution_contract" -> "venue::receipt";
   "venue::gtd_signed_identity" -> "venue::order_hash";
+  "venue::intl_clob" -> "venue::telemetry";
+  "venue::intl_clob" -> "venue::v2_position";
   "venue::intl_clob_exec" -> "venue::delayed_fak";
   "venue::intl_clob_exec" -> "venue::execution_contract";
   "venue::intl_clob_exec" -> "venue::gtd_settlement";
@@ -162,6 +177,7 @@ digraph module_dependencies {
   "venue::intl_clob_exec" -> "venue::signed_order";
   "venue::intl_clob_exec" -> "venue::telemetry";
   "venue::intl_clob_exec" -> "venue::trade_history_recovery";
+  "venue::intl_clob_exec" -> "venue::v2_position";
   "venue::signal_evidence" -> "venue::gtd_chain_evidence";
   "venue::trade_history_recovery" -> "venue::intl_clob";
 }
