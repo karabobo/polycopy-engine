@@ -1,9 +1,10 @@
-//! Closes out an intent that was refused before any order was prepared.
+//! What a refusal to size or prepare the next order does to its intent.
 //! New orders, resumed intents and GTD fallbacks share these rules.
 use super::*;
 
-/// Returns the sized decision, or persists the refusal and returns what it
-/// means for the intent.
+/// Returns the sized decision, or what the refusal means for the intent. A
+/// recoverable refusal (`NotAdmitted`) leaves the intent as it is; every other
+/// one is persisted first.
 pub(super) async fn settle_unsized(
     pool: &SqlitePool,
     claimed: &ClaimedIntent,

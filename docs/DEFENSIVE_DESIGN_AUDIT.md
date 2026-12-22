@@ -55,7 +55,7 @@
   （账户级抵押品查询失败仍熔断且零提交）。
 - **2026-12-22 更新**：分类改由类型承载，不再比较文案。`SizingOutcome::AccountFundsUnknown`
   对应账户级，`InsufficientCollateral` 决定“等待前序订单释放资金”还是拒绝；新单、恢复与
-  GTD 回退共用 `orchestrate/refusal.rs`。`sizing_failure_outcome()` 与 `RetryPreparation` 已移除，
+  GTD 回退共用 `orchestrate/refusal.rs`；GTD 回退资金不足时仍直接拒绝，不等待。`sizing_failure_outcome()` 与 `RetryPreparation` 已移除，
   写入数据库的原因文案不变。
 
 ### A2 严格查询失败无瞬时/确定性分类（P0，风险中）

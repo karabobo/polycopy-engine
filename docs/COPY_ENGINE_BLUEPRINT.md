@@ -93,10 +93,10 @@ RUSTC_BOOTSTRAP=polycopy_engine cargo rustc --locked --all-features --lib -- -Zu
 |---|---|
 | `feedback/evidence.rs`, `feedback/confirmed_members.rs` | Validate durable execution facts, member identity, quantity floors and rounding here. The WS worker and order orchestrator both consume those reads. Only their accounting transactions can update lots. |
 | `attempt_eligibility.rs` | Sizing, budgeting and submission recheck the same deadline, zero-fill evidence and cancellation watermark through the caller's SQLite connection. Orchestration still owns network and lifecycle actions. |
-| `orchestrate/refusal.rs` | New orders, resumed intents and GTD fallbacks settle a refused sizing here. Typed `SizingOutcome` variants choose between waiting for cash, isolating the account and rejecting; persisted text is never compared. |
+| `orchestrate/refusal.rs` | New orders, resumed intents and GTD fallbacks settle a refused sizing here. Typed `SizingOutcome` variants choose between waiting for cash, isolating the account and rejecting; persisted text is never compared. A GTD fallback short of cash is rejected, not kept waiting. |
 | `reconcile_case.rs` | Writes the blocked intent and its case on a borrowed connection. Each caller owns the transaction, the attempt transition and whether an open case may be repeated. |
 | `venue/execution_contract.rs` | The envelope maps shares and principal to a receipt. The CLOB response adapter alone translates its maker/taker units. Historical budget BUY and exact-share BUY retain distinct units. |
-| `book_observation.rs` | Maker and FAK retry callers share the first lowest ask, including ties and invalid size. The sampler owns its independent output database. |
+| `book_observation.rs` | Reads the first lowest ask, including ties; an invalid best size fails the read. The sampler owns its independent output database. |
 | `db.rs`, `persistent/cash_startup.rs` | Ledger connections share pool settings. Fuse controls preserve existing journal mode and schema. Process startup owns coordination of the fuse with the opt-in cash worker. |
 | `strategy.rs`, `plan::PolicySnapshot` | The versioned direct-maker predicate is shared by sizing and replacement. Panel labels read the same versions. An absent strategy retains the historical BUY-only rule. |
 | `Cargo.toml`, CI | Required features own binary availability. CI builds each supported feature alone, runs offline execution report regressions and checks library component cycles. |

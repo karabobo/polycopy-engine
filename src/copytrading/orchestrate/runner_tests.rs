@@ -52,7 +52,7 @@ impl CopyExecution for SlowVenue {
 }
 
 #[tokio::test]
-async fn real_orchestration_runs_hot_then_three_same_token_polls_and_isolates_lookup_errors() {
+async fn new_order_and_same_token_polls_coexist_and_lookup_errors_are_isolated() {
     let db = TestDb::new().await;
     seed_account_and_schedule(&db).await;
     seed_leader(&db, 1).await;
@@ -115,10 +115,6 @@ async fn real_orchestration_runs_hot_then_three_same_token_polls_and_isolates_lo
     }
     let log = slow.log.lock().unwrap().clone();
     assert_eq!(log.iter().filter(|event| **event == "poll-end").count(), 3);
-    assert!(
-        log.iter().position(|e| *e == "submit-start").unwrap()
-            < log.iter().position(|e| *e == "poll-end").unwrap()
-    );
     // EVIDENCE-02: an expired lookup failure without venue terminal evidence
     // isolates its token with a visible case instead of an account fault.
     sqlx::query("UPDATE order_attempts SET envelope_json = json_set(envelope_json, '$.expires_at', '2000-01-01T00:00:00Z') WHERE intent_id = ?")

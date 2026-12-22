@@ -1223,6 +1223,7 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
         }
     };
     if budget > available {
+        // Not `InsufficientCollateral`: a fallback never waits for cash.
         return Ok(SizingOutcome::Rejected(
             "fresh-book sweep fixed-share buy exceeds available collateral",
         ));
