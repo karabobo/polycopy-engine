@@ -586,7 +586,7 @@ pub async fn run(
     resolver: Arc<AddressResolver>,
     config: ChainSignalConfig,
     wakeup: Option<Arc<tokio::sync::Notify>>,
-    prefetch: Option<tokio::sync::mpsc::Sender<String>>,
+    prefetch: Option<tokio::sync::mpsc::Sender<super::MarketHint>>,
 ) {
     let client = match reqwest::Client::builder()
         .user_agent("polycopy-chain-signal/1.0")
@@ -637,14 +637,14 @@ async fn run_endpoint<T: Transport>(
     seen: Arc<Seen>,
     poll: Duration,
     wakeup: Option<Arc<tokio::sync::Notify>>,
-    prefetch: Option<tokio::sync::mpsc::Sender<String>>,
+    prefetch: Option<tokio::sync::mpsc::Sender<super::MarketHint>>,
 ) {
     let on_ingested = move |trade: &NormalizedTrade| {
         if let Some(wakeup) = &wakeup {
             wakeup.notify_one();
         }
         if let Some(prefetch) = &prefetch {
-            let _ = prefetch.try_send(trade.token_id.clone());
+            let _ = prefetch.try_send(trade.market_hint());
         }
     };
     let mut ticks = tokio::time::interval(poll);

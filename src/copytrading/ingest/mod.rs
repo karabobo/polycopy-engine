@@ -30,7 +30,7 @@ pub use latency_report::{
     query_observation_rows, ConnectionHealthReport, LatencyReport, ObservationRow, ObserveEvent,
     ObserveEventKind, ObserveWindow, SourceLatencyStats, OBSERVE_EVENT_PREFIX,
 };
-pub use normalize::{NormalizedTrade, ParseResult, TradeSide, MAX_WS_FRAME_BYTES};
+pub use normalize::{MarketHint, NormalizedTrade, ParseResult, TradeSide, MAX_WS_FRAME_BYTES};
 pub use runtime::{
     spawn_supervised_ingest, spawn_supervised_ingest_with_prefetch, IngestSupervisor,
 };

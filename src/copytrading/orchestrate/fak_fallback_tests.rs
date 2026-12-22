@@ -1073,6 +1073,68 @@ async fn ratio_fak_missing_market_tick_rejects_without_signing() {
     assert_eq!(count, 0);
 }
 
+/// Knows nothing about the token until its market is primed, like a cold
+/// production client whose only cheap source is the event's condition.
+#[derive(Default)]
+struct PrimedByMarket(std::sync::Mutex<Vec<(String, String)>>);
+
+#[async_trait]
+impl StrictTokenBalanceReader for PrimedByMarket {
+    async fn position_for_token_strict(
+        &self,
+        _: &OutcomeTokenId,
+    ) -> Result<Decimal, StrictPositionError> {
+        Ok(Decimal::ZERO)
+    }
+}
+
+#[async_trait]
+impl StrictAccountBalanceReader for PrimedByMarket {
+    async fn prime_market(&self, token_id: &str, condition_id: &str) {
+        tokio::task::yield_now().await;
+        self.0
+            .lock()
+            .unwrap()
+            .push((token_id.to_owned(), condition_id.to_owned()));
+    }
+    fn cached_market_tick(&self, _: &str) -> Option<Decimal> {
+        (!self.0.lock().unwrap().is_empty()).then(|| Decimal::new(1, 2))
+    }
+    async fn fetch_market_tick(&self, _: &str) -> Result<Decimal, String> {
+        panic!("a primed market must not need a per-token tick request")
+    }
+    async fn collateral_balance_strict(&self) -> Result<Decimal, StrictCollateralError> {
+        Ok(Decimal::new(100, 0))
+    }
+    async fn collateral_allowance_strict(&self) -> Result<Decimal, StrictCollateralError> {
+        Ok(Decimal::new(100, 0))
+    }
+    async fn taker_fees(&self, _: &str) -> Result<crate::venue::fees::TakerFees, String> {
+        assert!(
+            !self.0.lock().unwrap().is_empty(),
+            "fees read before the market was primed"
+        );
+        Ok(crate::venue::fees::TakerFees {
+            rate: Decimal::ZERO,
+            exponent: 0,
+        })
+    }
+}
+
+/// PERF-13: BUY sizing primes the event's own market before its lookups.
+#[tokio::test]
+async fn buy_sizing_primes_the_event_market_before_reading_metadata() {
+    let (db, id, _) = ratio_fak_fixture("38.46").await;
+    let reader = PrimedByMarket::default();
+    let claimed = claim_or_resume_intent(&db, id).await.unwrap().unwrap();
+    let outcome = size_and_reserve(&db, &reader, &claimed).await.unwrap();
+    assert!(matches!(outcome, SizingOutcome::Decision(_)), "{outcome:?}");
+    assert_eq!(
+        *reader.0.lock().unwrap(),
+        vec![(claimed.token_id.clone(), claimed.condition_id.clone())]
+    );
+}
+
 struct MetadataFeeBalance(bool);
 
 #[async_trait]

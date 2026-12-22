@@ -1,4 +1,5 @@
 //! Advisory metadata warming; no signing or execution-ledger mutations.
+use super::ingest::MarketHint;
 use crate::venue::intl_clob_exec::IntlClobCopyAdapter;
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use sqlx::SqlitePool;
@@ -14,37 +15,37 @@ const RECENT_WINDOWS_SQL: &str = "SELECT o.payload FROM leader_events e INDEXED 
 pub fn spawn_ingest_warmer(
     adapter: IntlClobCopyAdapter,
 ) -> (
-    tokio::sync::mpsc::Sender<String>,
+    tokio::sync::mpsc::Sender<MarketHint>,
     tokio::task::JoinHandle<()>,
 ) {
-    let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
+    let (tx, rx) = tokio::sync::mpsc::channel::<MarketHint>(64);
     let task = tokio::spawn(async move {
-        run_ingest_warmer(rx, move |token| {
+        run_ingest_warmer(rx, move |hint| {
             let adapter = adapter.clone();
-            async move { warm(&adapter, &token).await }
+            async move { warm(&adapter, &hint.token_id, Some(&hint.condition_id)).await }
         })
         .await;
     });
     (tx, task)
 }
 
-async fn run_ingest_warmer<F, Fut>(mut rx: tokio::sync::mpsc::Receiver<String>, warm: F)
+async fn run_ingest_warmer<F, Fut>(mut rx: tokio::sync::mpsc::Receiver<MarketHint>, warm: F)
 where
-    F: Fn(String) -> Fut,
+    F: Fn(MarketHint) -> Fut,
     Fut: std::future::Future<Output = ()> + Send,
 {
     const CAPACITY: usize = 4;
     let mut running = FuturesUnordered::new();
-    let mut tokens = HashSet::new();
+    let mut hints = HashSet::new();
     let mut closed = false;
     loop {
         tokio::select! {
-            Some(token) = running.next(), if !running.is_empty() => { tokens.remove(&token); },
-            token = rx.recv(), if !closed && running.len() < CAPACITY => {
-                match token {
-                    Some(token) if tokens.insert(token.clone()) => {
-                        let job = warm(token.clone());
-                        running.push(async move { job.await; token });
+            Some(hint) = running.next(), if !running.is_empty() => { hints.remove(&hint); },
+            hint = rx.recv(), if !closed && running.len() < CAPACITY => {
+                match hint {
+                    Some(hint) if hints.insert(hint.clone()) => {
+                        let job = warm(hint.clone());
+                        running.push(async move { job.await; hint });
                     }
                     Some(_) => {},
                     None => closed = true,
@@ -55,8 +56,8 @@ where
     }
 }
 
-async fn warm(adapter: &IntlClobCopyAdapter, token: &str) {
-    match tokio::time::timeout(TIMEOUT, adapter.warm_token_metadata(token, None)).await {
+async fn warm(adapter: &IntlClobCopyAdapter, token: &str, condition: Option<&str>) {
+    match tokio::time::timeout(TIMEOUT, adapter.warm_token_metadata(token, condition)).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => eprintln!("metadata prefetch failed: {error}"),
         Err(_) => eprintln!("metadata prefetch timed out"),
@@ -167,8 +168,9 @@ async fn warm_windows(
                     .collect(),
                 _ => vec![],
             };
+            let condition = market.get("conditionId").and_then(|v| v.as_str());
             for token in tokens.into_iter().take(2) {
-                warm(adapter, &token).await;
+                warm(adapter, &token, condition).await;
             }
         }
     }
@@ -212,16 +214,21 @@ mod tests {
         let arrivals = Arc::new(Mutex::new(Vec::new()));
         let task_gate = gate.clone();
         let calls = arrivals.clone();
-        let task = tokio::spawn(run_ingest_warmer(rx, move |token| {
+        let task = tokio::spawn(run_ingest_warmer(rx, move |hint: MarketHint| {
             let gate = task_gate.clone();
             let calls = calls.clone();
             async move {
-                calls.lock().unwrap().push(token);
+                calls.lock().unwrap().push(hint.token_id);
                 gate.acquire().await.unwrap().forget();
             }
         }));
         for token in ["a", "a", "b", "c", "d", "e"] {
-            tx.send(token.into()).await.unwrap();
+            tx.send(MarketHint {
+                token_id: token.into(),
+                condition_id: "market".into(),
+            })
+            .await
+            .unwrap();
         }
         drop(tx);
         let progressed = tokio::time::timeout(Duration::from_millis(200), async {

@@ -1705,3 +1705,109 @@ async fn e_cash_cache_concurrent_fixed_buys_cannot_spend_the_same_balance() {
         .unwrap();
     assert!(reservations.iter().all(|q| dec(q) == dec("0")));
 }
+
+/// PERF-13: an intent refused only because an earlier order still holds the
+/// cash stays runnable. While that order waits on the venue, the scheduler
+/// must recheck it at a bounded pace instead of re-running the whole admission
+/// path back to back, and must still settle it once the cash question is
+/// answered.
+#[tokio::test]
+async fn e_cash_wait_is_rechecked_at_a_bounded_pace_and_resolves_after_release() {
+    use polycopy_engine::copytrading::{runner::RunnerEvent, venue_cash_cache};
+    const HELD: Duration = Duration::from_millis(800);
+    let pool = common::open_temp_db("e-cash-wait-pace").await;
+    seed_account_and_schedule(&pool, 1).await;
+    common::set_fixed_share_policy(&pool, "10").await;
+    sqlx::query("UPDATE accounts SET venue_cash_cache_enabled=1 WHERE id=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let request = venue_cash_cache::issue_snapshot_request(&pool, 1)
+        .await
+        .unwrap();
+    venue_cash_cache::adopt_snapshot(
+        &pool,
+        1,
+        &request,
+        dec("6"),
+        dec("6"),
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    .unwrap();
+    seed_intent_in_condition(
+        &pool,
+        "900001",
+        Side::Buy,
+        "10",
+        "0.50",
+        "900001",
+        "market-a",
+    )
+    .await;
+    let (venue, log, gates) = gated_venue(&["900001", "900002"]);
+    let runner = Runner::new_standard(
+        pool.clone(),
+        settings().with_max_inflight_orders(2),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+        venue.clone(),
+    );
+    let refusals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = refusals.clone();
+    let handle = tokio::spawn(async move {
+        runner
+            .run_rounds_with_observer(8, |report| {
+                let count = report
+                    .events
+                    .iter()
+                    .filter(|event| matches!(event, RunnerEvent::NonSubmitted { .. }))
+                    .count();
+                seen.fetch_add(count, Ordering::SeqCst);
+            })
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while log.submit_arrivals.load(Ordering::SeqCst) < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the first BUY reaches the venue");
+    // Only a submitted predecessor makes the shortage temporary.
+    let waiting = seed_intent_in_condition(
+        &pool,
+        "900002",
+        Side::Buy,
+        "10",
+        "0.50",
+        "900002",
+        "market-b",
+    )
+    .await;
+    tokio::time::sleep(HELD).await;
+    assert_eq!(log.submit_arrivals.load(Ordering::SeqCst), 1);
+    for gate in gates.values() {
+        gate.add_permits(10);
+    }
+    handle.await.unwrap().unwrap();
+
+    let refusals = refusals.load(Ordering::SeqCst);
+    assert!(refusals >= 1, "the second BUY must have waited for cash");
+    // The second BUY is found within one 250 ms scan; 25 ms pacing then allows
+    // about 22 rechecks. Unpaced, the same window ran hundreds.
+    assert!(
+        refusals <= 40,
+        "cash wait was re-run {refusals} times in {HELD:?}"
+    );
+    let status: String = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id=?")
+        .bind(waiting)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        status, "rejected",
+        "the fill consumed the cash, so the waiting BUY must be decided"
+    );
+}

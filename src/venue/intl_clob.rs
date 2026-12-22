@@ -109,6 +109,13 @@ pub trait StrictAccountBalanceReader: StrictTokenBalanceReader {
         None
     }
 
+    /// Advisory: load a cold token's tick, neg-risk, fee and version metadata
+    /// with one read of the market the leader event names (PERF-13). Without
+    /// it those lookups first resolve the market by token, a second serial
+    /// round trip. Never reports failure: the strict lookups that follow
+    /// fetch, and judge, whatever is still missing. Wrappers must forward it.
+    async fn prime_market(&self, _token_id: &str, _condition_id: &str) {}
+
     /// Fetch venue tick metadata on a cold cache. The caller bounds latency.
     async fn fetch_market_tick(&self, _token_id: &str) -> Result<Decimal, String> {
         Err("market tick metadata unavailable".into())
@@ -185,7 +192,16 @@ pub struct IntlClobReadAdapter {
     /// Per-order USDC cap for V2-market BUYs; `Some` only while V2 orders are
     /// enabled (`POLYCOPY_V2_MARKETS=sign`).
     v2_order_cap: Option<Decimal>,
+    /// In-flight market primes by condition, shared by every clone.
+    primes: std::sync::Arc<std::sync::Mutex<MarketPrimes>>,
 }
+
+/// One entry per market being primed right now. Weak: the entry dies with its
+/// last waiter, so nothing here is a cache and a failure is never remembered.
+type MarketPrimes = std::collections::HashMap<String, std::sync::Weak<tokio::sync::OnceCell<()>>>;
+
+/// Bound on the advisory market read before per-token lookups take over.
+const PRIME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl IntlClobReadAdapter {
     pub fn new(client: Client<Authenticated<Normal>>) -> Self {
@@ -193,7 +209,22 @@ impl IntlClobReadAdapter {
             client,
             v2_positions: None,
             v2_order_cap: None,
+            primes: Default::default(),
         }
+    }
+
+    fn market_prime(&self, condition_id: &str) -> std::sync::Arc<tokio::sync::OnceCell<()>> {
+        let mut primes = self
+            .primes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cell) = primes.get(condition_id).and_then(std::sync::Weak::upgrade) {
+            return cell;
+        }
+        primes.retain(|_, cell| cell.strong_count() > 0);
+        let cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
+        primes.insert(condition_id.to_owned(), std::sync::Arc::downgrade(&cell));
+        cell
     }
 
     /// Enable the V2-market BUY cap (EXEC-31 phase 3).
@@ -550,6 +581,25 @@ impl StrictTokenBalanceReader for IntlClobReadAdapter {
 
 #[async_trait]
 impl StrictAccountBalanceReader for IntlClobReadAdapter {
+    async fn prime_market(&self, token_id: &str, condition_id: &str) {
+        let Ok(token) = token_id.parse::<U256>() else {
+            return;
+        };
+        if condition_id.is_empty() || self.client.cached_tick_size(token).is_some() {
+            return;
+        }
+        // Concurrent callers share one request. If the caller that issued it
+        // is cancelled, another waiter issues it again.
+        let cell = self.market_prime(condition_id);
+        cell.get_or_init(|| async {
+            let read = self.client.clob_market_info(condition_id);
+            #[cfg(feature = "execute")]
+            let read = crate::venue::telemetry::measure("metadata_market_info", read);
+            let _ = tokio::time::timeout(PRIME_TIMEOUT, read).await;
+        })
+        .await;
+    }
+
     fn cached_market_tick(&self, token_id: &str) -> Option<Decimal> {
         self.client
             .cached_tick_size(token_id.parse().ok()?)
@@ -998,6 +1048,10 @@ impl<B: StrictTokenBalanceReader> StrictTokenBalanceReader for TickCollateralCac
 
 #[async_trait]
 impl<B: StrictAccountBalanceReader> StrictAccountBalanceReader for TickCollateralCache<'_, B> {
+    async fn prime_market(&self, token_id: &str, condition_id: &str) {
+        self.inner.prime_market(token_id, condition_id).await
+    }
+
     fn cached_market_tick(&self, token_id: &str) -> Option<Decimal> {
         self.inner.cached_market_tick(token_id)
     }
