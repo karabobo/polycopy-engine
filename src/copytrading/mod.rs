@@ -56,6 +56,9 @@ pub mod persistent;
 pub mod reconcile;
 
 #[cfg(feature = "execute")]
+mod reconcile_case;
+
+#[cfg(feature = "execute")]
 pub mod registry;
 
 #[cfg(feature = "execute")]

@@ -1,5 +1,5 @@
 use super::*;
-use crate::copytrading::attempt_eligibility;
+use crate::copytrading::{attempt_eligibility, reconcile_case};
 
 pub async fn open_reconciliation_case(
     pool: &SqlitePool,
@@ -10,22 +10,17 @@ pub async fn open_reconciliation_case(
         .begin()
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    sqlx::query(
-        "UPDATE copy_intents SET status = 'needs_reconcile', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+    reconcile_case::block_intent(&mut tx, claimed.intent_id)
+        .await
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
+    reconcile_case::insert(
+        &mut tx,
+        claimed.intent_id,
+        None,
+        "balance_drift",
+        reason,
+        false,
     )
-    .bind(claimed.intent_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    sqlx::query(
-        "INSERT INTO reconciliation_cases (account_id, token_id, intent_id, case_type, detail) \
-         VALUES (?, ?, ?, 'balance_drift', ?)",
-    )
-    .bind(claimed.account_id)
-    .bind(&claimed.token_id)
-    .bind(claimed.intent_id)
-    .bind(reason)
-    .execute(&mut *tx)
     .await
     .map_err(|error| ExecuteError::Database(error.to_string()))?;
     tx.commit()
@@ -127,6 +122,16 @@ pub async fn reject_pre_submit_intent(
         .map_err(|e| ExecuteError::Database(e.to_string()))
 }
 
+/// An intent `i` past its decision deadline (bound as `?`) with no attempt that
+/// may have crossed the submission boundary. A proved zero-fill FAK awaiting its
+/// GTD continuation does not count as one.
+const EXPIRED_NEVER_SUBMITTED: &str = "i.status = 'in_progress' \
+     AND i.decision_deadline_at IS NOT NULL AND i.decision_deadline_at <= ? \
+     AND NOT EXISTS(SELECT 1 FROM order_attempts a WHERE a.intent_id = i.id \
+        AND NOT (a.status='finalized' AND a.filled_qty='0' AND a.accounted_filled_qty='0' AND EXISTS(SELECT 1 FROM fak_gtd_continuations c WHERE c.fak_attempt_id=a.id)) \
+        AND (a.status IN ('submitting', 'uncertain', 'accepted', 'finalized') \
+             OR a.submission_started_at IS NOT NULL))";
+
 /// Cancels one intent whose decision deadline expired while no attempt could
 /// have crossed the submission boundary, atomically rejecting its never-
 /// submitted prepared attempts. Returns false when the intent is not eligible
@@ -143,14 +148,9 @@ pub async fn cancel_expired_never_submitted_intent(
     // The eligibility recheck is part of the write transaction: an attempt
     // that started submitting after the candidate list was read must never be
     // cancelled out from under its durable responsibility.
-    let eligible: i64 = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM copy_intents i WHERE i.id = ? AND i.status = 'in_progress' \
-         AND i.decision_deadline_at IS NOT NULL AND i.decision_deadline_at <= ? \
-         AND NOT EXISTS(SELECT 1 FROM order_attempts a WHERE a.intent_id = i.id \
-            AND NOT (a.status='finalized' AND a.filled_qty='0' AND a.accounted_filled_qty='0' AND EXISTS(SELECT 1 FROM fak_gtd_continuations c WHERE c.fak_attempt_id=a.id)) \
-            AND (a.status IN ('submitting', 'uncertain', 'accepted', 'finalized') \
-                 OR a.submission_started_at IS NOT NULL)))",
-    )
+    let eligible: i64 = sqlx::query_scalar(&format!(
+        "SELECT EXISTS(SELECT 1 FROM copy_intents i WHERE i.id = ? AND {EXPIRED_NEVER_SUBMITTED})"
+    ))
     .bind(intent_id)
     .bind(&now)
     .fetch_one(&mut *tx)
@@ -169,28 +169,7 @@ pub async fn cancel_expired_never_submitted_intent(
             .map_err(|error| ExecuteError::Database(error.to_string()))?;
         return Ok(false);
     }
-    sqlx::query(
-        "UPDATE order_attempts SET status = 'rejected', \
-         failure_detail = 'decision deadline expired before submission', \
-         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
-         WHERE intent_id = ? AND status = 'prepared' AND submission_started_at IS NULL",
-    )
-    .bind(intent_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    sqlx::query(
-        "UPDATE copy_intents SET status = 'cancelled', rejection_reason = 'decision deadline expired', \
-         reserved_qty = '0', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
-    )
-    .bind(intent_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|error| ExecuteError::Database(error.to_string()))?;
-    crate::copytrading::market_slots::release_if_unused(&mut tx, intent_id)
-        .await
-        .map_err(ExecuteError::Database)?;
-
+    cancel_expired_intent_with_conn(&mut tx, intent_id).await?;
     tx.commit()
         .await
         .map_err(|error| ExecuteError::Database(error.to_string()))?;
@@ -221,14 +200,9 @@ pub async fn sweep_expired_never_submitted_unowned(
     registry: Option<&std::sync::Arc<crate::copytrading::registry::ExecutionRegistry>>,
 ) -> Result<usize, ExecuteError> {
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let candidates: Vec<i64> = sqlx::query_scalar(
-        "SELECT i.id FROM copy_intents i WHERE i.account_id = ? AND i.status = 'in_progress' \
-         AND i.decision_deadline_at IS NOT NULL AND i.decision_deadline_at <= ? \
-         AND NOT EXISTS(SELECT 1 FROM order_attempts a WHERE a.intent_id = i.id \
-            AND NOT (a.status='finalized' AND a.filled_qty='0' AND a.accounted_filled_qty='0' AND EXISTS(SELECT 1 FROM fak_gtd_continuations c WHERE c.fak_attempt_id=a.id)) \
-            AND (a.status IN ('submitting', 'uncertain', 'accepted', 'finalized') \
-                 OR a.submission_started_at IS NOT NULL))",
-    )
+    let candidates: Vec<i64> = sqlx::query_scalar(&format!(
+        "SELECT i.id FROM copy_intents i WHERE i.account_id = ? AND {EXPIRED_NEVER_SUBMITTED}"
+    ))
     .bind(account_id)
     .bind(&now)
     .fetch_all(pool)

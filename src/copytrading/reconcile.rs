@@ -22,6 +22,8 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use sqlx::SqlitePool;
 
+use super::reconcile_case;
+
 // P0-1: StrictTradeHistoryReader is still used by the recovery matrix
 // helpers that remain in this module (recover_lost_submission_response);
 // the other intl_clob primitives moved to `venue::execution_contract`.
@@ -557,30 +559,18 @@ pub async fn mark_attempt_gtd_lookup_failed(
     if result.rows_affected() != 1 {
         return Ok(false); // transaction rolls back on drop
     }
-    let (account_id, token_id): (i64, String) =
-        sqlx::query_as("SELECT account_id, token_id FROM copy_intents WHERE id = ?")
-            .bind(intent_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db_err)?;
-    sqlx::query(
-        "UPDATE copy_intents SET status = 'needs_reconcile', \
-         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+    // Always its own case: an open auto-recoverable one must not hide it.
+    reconcile_case::block_intent(&mut tx, intent_id)
+        .await
+        .map_err(db_err)?;
+    reconcile_case::insert(
+        &mut tx,
+        intent_id,
+        Some(attempt_id),
+        "strict_query_failure",
+        failure_detail,
+        false,
     )
-    .bind(intent_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(db_err)?;
-    sqlx::query(
-        "INSERT INTO reconciliation_cases (account_id, token_id, intent_id, order_attempt_id, case_type, detail) \
-         VALUES (?, ?, ?, ?, 'strict_query_failure', ?)",
-    )
-    .bind(account_id)
-    .bind(token_id)
-    .bind(intent_id)
-    .bind(attempt_id)
-    .bind(failure_detail)
-    .execute(&mut *tx)
     .await
     .map_err(db_err)?;
     tx.commit().await.map_err(db_err)?;
@@ -822,26 +812,18 @@ async fn insert_superseded_attempt_case(
     detail: &str,
     auto_recoverable: bool,
 ) -> Result<(), ReconcileError> {
-    sqlx::query(
-        "INSERT INTO reconciliation_cases (account_id, token_id, intent_id, order_attempt_id, case_type, detail, auto_recoverable) \
-         SELECT account_id, token_id, id, ?, ?, ?, ? FROM copy_intents WHERE id = ? \
-         AND NOT EXISTS ( \
-             SELECT 1 FROM reconciliation_cases \
-             WHERE intent_id = ? AND order_attempt_id IS ? AND case_type = ? AND resolved_at IS NULL \
-         )",
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
+    reconcile_case::insert_unless_open(
+        &mut tx,
+        intent_id,
+        Some(order_attempt_id),
+        case_type,
+        detail,
+        auto_recoverable,
     )
-    .bind(order_attempt_id)
-    .bind(case_type)
-    .bind(detail)
-    .bind(auto_recoverable)
-    .bind(intent_id)
-    .bind(intent_id)
-    .bind(order_attempt_id)
-    .bind(case_type)
-    .execute(pool)
     .await
     .map_err(db_err)?;
-    Ok(())
+    tx.commit().await.map_err(db_err)
 }
 
 async fn open_reconciliation_case_with_conn(
@@ -851,20 +833,9 @@ async fn open_reconciliation_case_with_conn(
     case_type: &str,
     detail: &str,
 ) -> Result<(), ReconcileError> {
-    let (account_id, token_id): (i64, String) =
-        sqlx::query_as("SELECT account_id, token_id FROM copy_intents WHERE id = ?")
-            .bind(intent_id)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(db_err)?;
-
-    sqlx::query(
-        "UPDATE copy_intents SET status = 'needs_reconcile', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
-    )
-    .bind(intent_id)
-    .execute(&mut *conn)
-    .await
-    .map_err(db_err)?;
+    reconcile_case::block_intent(conn, intent_id)
+        .await
+        .map_err(db_err)?;
 
     if let Some(order_attempt_id) = order_attempt_id {
         sqlx::query(
@@ -882,28 +853,9 @@ async fn open_reconciliation_case_with_conn(
         .map_err(db_err)?;
     }
 
-    sqlx::query(
-        "INSERT INTO reconciliation_cases (account_id, token_id, intent_id, order_attempt_id, case_type, detail) \
-         SELECT ?, ?, ?, ?, ?, ? \
-         WHERE NOT EXISTS ( \
-             SELECT 1 FROM reconciliation_cases \
-             WHERE intent_id = ? AND order_attempt_id IS ? AND case_type = ? AND resolved_at IS NULL \
-         )",
-    )
-    .bind(account_id)
-    .bind(token_id)
-    .bind(intent_id)
-    .bind(order_attempt_id)
-    .bind(case_type)
-    .bind(detail)
-    .bind(intent_id)
-    .bind(order_attempt_id)
-    .bind(case_type)
-    .execute(&mut *conn)
-    .await
-    .map_err(db_err)?;
-
-    Ok(())
+    reconcile_case::insert_unless_open(conn, intent_id, order_attempt_id, case_type, detail, false)
+        .await
+        .map_err(db_err)
 }
 
 /// Atomically opens a `local_submission_failure` reconciliation case AND
@@ -941,21 +893,9 @@ pub async fn open_local_submission_failure_case(
 ) -> Result<(), ReconcileError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
 
-    let (account_id, token_id): (i64, String) =
-        sqlx::query_as("SELECT account_id, token_id FROM copy_intents WHERE id = ?")
-            .bind(intent_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db_err)?;
-
-    sqlx::query(
-        "UPDATE copy_intents SET status = 'needs_reconcile', \
-         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
-    )
-    .bind(intent_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(db_err)?;
+    reconcile_case::block_intent(&mut tx, intent_id)
+        .await
+        .map_err(db_err)?;
 
     sqlx::query(
         "UPDATE order_attempts \
@@ -982,24 +922,14 @@ pub async fn open_local_submission_failure_case(
     .await
     .map_err(|error| ReconcileError::Database(error.to_string()))?;
 
-    sqlx::query(
-        "INSERT INTO reconciliation_cases \
-         (account_id, token_id, intent_id, order_attempt_id, case_type, detail) \
-         SELECT ?, ?, ?, ?, 'local_submission_failure', ? \
-         WHERE NOT EXISTS ( \
-             SELECT 1 FROM reconciliation_cases \
-             WHERE intent_id = ? AND order_attempt_id IS ? \
-               AND case_type = 'local_submission_failure' AND resolved_at IS NULL \
-         )",
+    reconcile_case::insert_unless_open(
+        &mut tx,
+        intent_id,
+        Some(order_attempt_id),
+        "local_submission_failure",
+        detail,
+        false,
     )
-    .bind(account_id)
-    .bind(token_id)
-    .bind(intent_id)
-    .bind(order_attempt_id)
-    .bind(detail)
-    .bind(intent_id)
-    .bind(order_attempt_id)
-    .execute(&mut *tx)
     .await
     .map_err(db_err)?;
     tx.commit().await.map_err(db_err)?;
