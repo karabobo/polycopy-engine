@@ -20,6 +20,13 @@ Older months are archived unchanged under `docs/releases/`:
 When a new month's first entry is added, move the previous month's entries to
 `docs/releases/<YYYY-MM>.md` and update incoming references (`python3 tools/check_docs.py`).
 
+## 8.220.180.39 部署 `9de7c16`（不交易）：PERF-13 冷市场一次读取与未准入重试节流 — 2026-12-23 01:48–01:49 CST
+
+- 版本：main `9de7c16`（PR #127 合并提交），相对 `4decaa0` 增加 PERF-13（PR #126，`d16a35c`）及文档；用户授权“部署到生产服务器，先不恢复交易”。本地构建 Linux 产物（glibc 下限 2.35），`--check-only` 通过；无迁移、无配置变更，`deploy/` 与依赖未变。该提交在 main 上的 CI 通过；PR #126 合并前本地 1123 个测试、clippy、fmt、功能组合、release 构建与文档检查通过。
+- 部署前状态：引擎 failed（2026-12-11 熔断退出后未启动），Web 面板、通知、盘口采样均未运行，无活动账本，因此没有数据库可备份；没有暂停或排空步骤。配置复制到 `/etc/polycopy-engine/archive/20261222T174812Z-pre-9de7c16`，`persistent-public.env` 指纹 `f4ae4a02…`，部署后不变。
+- 01:48 上传并在服务器核验 10 个程序的 SHA256 与 `lock_probe` 空参探针。01:49:27 确认无引擎进程后原子切换 `current=9de7c16`、`previous=4decaa0`，`copy_persistent` 内嵌提交号一致，动态库齐全。首次切换脚本因校验目录写错，在切换前中止，未改变任何文件；修正后重跑成功。
+- 现状：保持不交易，引擎未启动，没有活动账本，服务器上没有 `trading-config.json`。实盘延迟未验证。恢复交易需新配置、空账本并启用 `venue_cash_cache`，且需用户单独授权。
+
 ## 8.220.180.39 部署 `4decaa0`（不交易）：PERF-11 并行执行与 PERF-12 市场预取 — 2026-12-22 01:33–01:36 CST
 
 - 版本：main `4decaa0`（PR #124 合并提交），包含 PERF-11（PR #121，默认增强调度、热容量 8）与 PERF-12（PR #123，GTD 市场信息预取）；用户授权“部署但不交易”。本地构建 Linux 产物（glibc 下限 2.35），`--check-only` 通过；无迁移、无配置变更。CI 4 项通过；本地 1119 个测试、clippy、fmt、功能组合、release 构建与文档检查通过。

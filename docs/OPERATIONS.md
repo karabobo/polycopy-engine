@@ -13,7 +13,7 @@ Production commands; authorization and pause handling follow
 
 | 服务器 | SSH 别名 | 最近核验状态 |
 | --- | --- | --- |
-| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `current=4decaa0`，`previous=caaa11e`（2026-12-22 01:35 CST 核验）。已部署含 PERF-11/PERF-12 的版本但未交易：无跟单对象、无活动账本，旧账本 `polycopy-33d0-fresh.sqlite`（schema 50）归档在 `/var/lib/polycopy-engine/retired-20261215-leaders/`，服务器上没有 `trading-config.json`，引擎仍为 failed（未启动），Web 面板、通知和盘口采样已停止，ops-apply 套接字仍在监听。恢复交易需新配置、空账本并启用 `venue_cash_cache`，且需用户单独授权，见 `@RELEASES.md` — “8.220.180.39 部署 `4decaa0`（不交易）：PERF-11 并行执行与 PERF-12 市场预取 — 2026-12-22 01:33–01:36 CST”。needrestart 不自动重启引擎（OPS-08）。 |
+| 阿里云菲律宾 `8.220.180.39` | `aliyun-8-220-180-39` | `current=9de7c16`，`previous=4decaa0`（2026-12-23 01:49 CST 核验）。已部署含 PERF-11/PERF-12/PERF-13 的版本但未交易：无跟单对象、无活动账本，旧账本 `polycopy-33d0-fresh.sqlite`（schema 50）归档在 `/var/lib/polycopy-engine/retired-20261215-leaders/`，服务器上没有 `trading-config.json`，引擎仍为 failed（未启动），Web 面板、通知和盘口采样已停止，ops-apply 套接字仍在监听。恢复交易需新配置、空账本并启用 `venue_cash_cache`，且需用户单独授权，见 `@RELEASES.md` — “8.220.180.39 部署 `9de7c16`（不交易）：PERF-13 冷市场一次读取与未准入重试节流 — 2026-12-23 01:48–01:49 CST”。needrestart 不自动重启引擎（OPS-08）。 |
 
 `47.238.228.42`（`ali-47`）已于 2026-12-05 按用户决定停用并移出本表，停用前为 `014e62a`、schema 40、已暂停并停止引擎；历史记录见 `@docs/releases/2026-11.md` — “Production releases — 2026-11”。
 
