@@ -311,11 +311,23 @@ impl Drop for AbortPollOnDrop {
     }
 }
 
+/// How long an intent refused with `NotAdmitted` waits before the scheduler
+/// tries it again (PERF-13). The refusal means "not now": an earlier order,
+/// a cash snapshot or the admission gate has to change first. Without a pause
+/// the freed slot re-ran the same admission path back to back and competed
+/// with receipts for the single database connection. Short against the venue
+/// round trip, and any other completed operation ends the pause early.
+const NOT_ADMITTED_RECHECK: Duration = Duration::from_millis(25);
+
 /// Live scheduling state. In-flight work is held as futures that resolve to
 /// their outcome, so "whichever finishes first" is a real join rather than a
 /// poll loop, and a finished lane is refilled on the very next dispatch.
 #[derive(Default)]
 struct Scheduler {
+    /// Intents refused with `NotAdmitted`, and when each may be tried again.
+    /// Scheduling state only: the ledger still owns the intent, so losing
+    /// this map merely means an earlier recheck.
+    deferred: HashMap<i64, tokio::time::Instant>,
     busy_shards: std::collections::BTreeSet<i64>,
     hot: FuturesUnordered<HotCompletion>,
     polls: FuturesUnordered<PollCompletion>,
@@ -363,6 +375,30 @@ struct Scheduler {
 }
 
 impl Scheduler {
+    /// Hold back a refused intent briefly. It stays runnable in the ledger.
+    fn defer(&mut self, intent_id: i64) {
+        self.deferred.insert(
+            intent_id,
+            tokio::time::Instant::now() + NOT_ADMITTED_RECHECK,
+        );
+    }
+
+    fn is_deferred(&self, intent_id: i64) -> bool {
+        self.deferred
+            .get(&intent_id)
+            .is_some_and(|until| *until > tokio::time::Instant::now())
+    }
+
+    /// Drops elapsed entries; an intent is dispatchable again without one.
+    fn expire_deferrals(&mut self) {
+        let now = tokio::time::Instant::now();
+        self.deferred.retain(|_, until| *until > now);
+    }
+
+    fn next_deferral(&self) -> Option<tokio::time::Instant> {
+        self.deferred.values().min().copied()
+    }
+
     fn has_in_flight(&self) -> bool {
         !self.hot.is_empty() || !self.polls.is_empty()
     }
@@ -659,24 +695,33 @@ where
             observer(&report);
             // A returned hint or fallback wait requests a fresh durable scan.
             state.planning_pending = true;
+            let idle_wait = self.idle_wait(&state);
             match schedule {
                 Schedule::Rounds(limit) => {
-                    wait_unless_retry(report.skip_wait, self.wait_for_work()).await;
+                    wait_unless_retry(report.skip_wait, self.wait_for_work(idle_wait)).await;
                     if cycles >= limit {
                         return Ok(());
                     }
                 }
                 Schedule::UntilStop => {
-                    wait_unless_retry(report.skip_wait, self.wait_for_work()).await;
+                    wait_unless_retry(report.skip_wait, self.wait_for_work(idle_wait)).await;
                 }
             }
         }
     }
 
-    async fn wait_for_work(&self) {
+    /// The idle wait: one tick, or less when a refused intent is due sooner.
+    fn idle_wait(&self, state: &Scheduler) -> Duration {
+        let tick = self.deps.settings.tick;
+        state.next_deferral().map_or(tick, |until| {
+            tick.min(until.saturating_duration_since(tokio::time::Instant::now()))
+        })
+    }
+
+    async fn wait_for_work(&self, wait: Duration) {
         tokio::select! {
             _ = self.deps.registry.wait_for_commit() => {},
-            _ = self.wakeup.wait_for_work(self.deps.settings.tick) => {},
+            _ = self.wakeup.wait_for_work(wait) => {},
         }
     }
 
@@ -850,6 +895,9 @@ where
         // only when the operator configured a capacity, so the legacy path
         // pays nothing for it.
         state.enhanced = self.enhanced_scheduling().await?;
+        // Before any early return: an elapsed entry left behind would turn
+        // the bounded waits below into a busy loop.
+        state.expire_deferrals();
         if !self.wakeup.execution_available() || !self.deps.gate.admission_is_open() {
             return Ok(false);
         }
@@ -930,7 +978,10 @@ where
             for head in selection.hot_work {
                 let shard = head.shard_id;
                 let intent_id = head.intent_id;
-                if state.busy_shards.contains(&shard) || !self.deps.gate.admission_is_open() {
+                if state.busy_shards.contains(&shard)
+                    || state.is_deferred(intent_id)
+                    || !self.deps.gate.admission_is_open()
+                {
                     continue;
                 }
                 let deps = Arc::clone(&self.deps);
@@ -1049,6 +1100,11 @@ where
             if !self.deps.gate.admission_is_open() {
                 break;
             }
+            // Recently refused. Later intents of the same token still wait
+            // behind it, exactly as they do while it is in flight.
+            if state.is_deferred(head.intent_id) {
+                continue;
+            }
             let deps = Arc::clone(&self.deps);
             // Ownership first: only one unit of work may own an intent.
             let Some(owner) = deps.registry.try_claim_intent(head.intent_id) else {
@@ -1149,6 +1205,9 @@ where
             .last_select
             .map(|last| last + self.deps.settings.tick)
             .unwrap_or_else(tokio::time::Instant::now);
+        let next_select_at = state
+            .next_deferral()
+            .map_or(next_select_at, |until| until.min(next_select_at));
         // The supervision arm must run regardless of whether a lane is free.
         // With every lane busy, the previous implementation only had a
         // timer in the idle-lane branch; a slow submit, a balance read
@@ -1237,6 +1296,13 @@ where
         outcome: Result<OrchestrateOutcome, OrchestrateError>,
         is_poll: bool,
     ) -> Result<(), RunnerError> {
+        if matches!(outcome, Ok(OrchestrateOutcome::NotAdmitted)) {
+            state.defer(intent_id);
+        } else {
+            // Any other result may have released the cash, position or
+            // evidence a refused intent is waiting for: recheck right away.
+            state.deferred.clear();
+        }
         match outcome {
             Ok(OrchestrateOutcome::Filled { filled_qty }) => {
                 state.events.push(RunnerEvent::Filled {

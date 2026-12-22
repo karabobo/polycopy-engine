@@ -109,6 +109,11 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
     // (normally cache hits). Issue them together so a cold cache costs the
     // slowest one, not their sum. Their use and rejection order are unchanged.
     let (tick_lookup, v2_lookup, fee_lookup) = if claimed.side == Side::Buy {
+        // PERF-13: on a cold token, one read of the event's market answers
+        // all three. The concurrent signing warm-up shares the same request.
+        balance_reader
+            .prime_market(&claimed.token_id, &claimed.condition_id)
+            .await;
         let (tick, v2, fees) = tokio::join!(
             async {
                 if ratio_fak_buy {

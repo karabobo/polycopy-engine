@@ -306,7 +306,7 @@ pub(super) async fn run_with_wakeup(
     resolver: &AddressResolver,
     execution_gate: WsExecutionGate,
     wakeup: Option<Arc<tokio::sync::Notify>>,
-    prefetch: Option<tokio::sync::mpsc::Sender<String>>,
+    prefetch: Option<tokio::sync::mpsc::Sender<super::MarketHint>>,
 ) -> ! {
     run_with_config(
         pool,
@@ -325,7 +325,7 @@ pub async fn run_with_config(
     execution_gate: WsExecutionGate,
     config: WsPoolConfig,
     wakeup: Option<Arc<tokio::sync::Notify>>,
-    prefetch: Option<tokio::sync::mpsc::Sender<String>>,
+    prefetch: Option<tokio::sync::mpsc::Sender<super::MarketHint>>,
 ) -> ! {
     pool::run_at(
         pool,

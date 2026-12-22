@@ -119,7 +119,7 @@ pub fn spawn_supervised_ingest_with_prefetch(
     pool: SqlitePool,
     resolver: Arc<AddressResolver>,
     backfill_every: Duration,
-    prefetch: Option<tokio::sync::mpsc::Sender<String>>,
+    prefetch: Option<tokio::sync::mpsc::Sender<super::MarketHint>>,
 ) -> Result<IngestSupervisor, Box<dyn Error>> {
     if backfill_every.is_zero() {
         return Err("REST polling interval must be positive".into());
@@ -202,7 +202,7 @@ async fn run_rest_feeds(
     interval: Duration,
     health: RestHealth,
     wakeup: Arc<tokio::sync::Notify>,
-    prefetch: Option<tokio::sync::mpsc::Sender<String>>,
+    prefetch: Option<tokio::sync::mpsc::Sender<super::MarketHint>>,
 ) {
     // JoinSet aborts every child when this supervisor is aborted or dropped.
     let mut workers = tokio::task::JoinSet::new();
@@ -264,7 +264,7 @@ async fn run_rest_alias(
     interval: Duration,
     health: RestHealth,
     wakeup: Arc<tokio::sync::Notify>,
-    prefetch: Option<tokio::sync::mpsc::Sender<String>>,
+    prefetch: Option<tokio::sync::mpsc::Sender<super::MarketHint>>,
 ) {
     let mut ticks = tokio::time::interval(interval);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

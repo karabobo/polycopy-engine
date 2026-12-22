@@ -84,7 +84,7 @@ pub(super) async fn backfill_leader_with_hints(
     leader_id: i64,
     leader_address: &str,
     wakeup: Option<&tokio::sync::Notify>,
-    prefetch: Option<&tokio::sync::mpsc::Sender<String>>,
+    prefetch: Option<&tokio::sync::mpsc::Sender<super::MarketHint>>,
 ) -> Result<BackfillSummary, BackfillError> {
     let activation_at: Option<String> =
         sqlx::query_scalar("SELECT activation_at FROM leader_config WHERE id = ?")
@@ -204,8 +204,13 @@ pub(super) async fn backfill_leader_with_hints(
                 if let Some(wakeup) = wakeup {
                     wakeup.notify_one();
                 }
-                if let (Some(prefetch), Some(asset)) = (prefetch, activity.asset) {
-                    let _ = prefetch.try_send(asset.to_string());
+                if let (Some(prefetch), Some(asset), Some(condition)) =
+                    (prefetch, activity.asset, activity.condition_id)
+                {
+                    let _ = prefetch.try_send(super::MarketHint {
+                        token_id: asset.to_string(),
+                        condition_id: condition.to_string(),
+                    });
                 }
             }
             ProcessOutcome::NotWatched => summary.skipped_not_watched += 1,

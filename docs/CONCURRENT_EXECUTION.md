@@ -416,6 +416,9 @@ Enhanced dispatch counts active hot operations, not busy shard IDs. It selects
 the oldest eligible ID per token, orders independent heads by deadline and skips
 contended token/market guards without spawning lock waiters. Guards transfer to
 the worker and remain through accounting. The same guards protect polling.
+An intent refused with `NotAdmitted` is skipped for 25 ms (PERF-13), or until
+any other operation reports a different outcome; it stays runnable in the
+ledger and still holds back later intents of its token.
 Periodic lookups and user-feedback repair each have their own bound of
 `max_gtd_queries` permits (4 per group in the binary since PERF-11);
 they are not charged against hot-operation capacity. A hot

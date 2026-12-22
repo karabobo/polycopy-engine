@@ -605,6 +605,150 @@ async fn cold_warm_with_known_condition_uses_one_market_info_request() {
     result
 }
 
+/// PERF-13: sizing, the concurrent signing warm-up and the ingest warmer all
+/// meet a cold token at the same moment. Together they must cost one
+/// `/clob-markets` read, and sizing's strict lookups must then be cache hits.
+#[tokio::test]
+async fn concurrent_cold_buy_reads_share_one_market_request() {
+    use crate::venue::intl_clob::{StrictAccountBalanceReader, TickCollateralCache};
+    let (host, paths, stop, server) = spawn_recording_venue(std::time::Duration::from_millis(50));
+    let adapter = versioned_adapter(&host).await;
+    let result = async {
+        let condition = format!("0x{}", "11".repeat(32));
+        let reads = adapter.read_adapter().clone();
+        let sizing = async {
+            let cache = TickCollateralCache::new(&reads);
+            cache.prime_market("123456", &condition).await;
+            assert_eq!(
+                cache.cached_market_tick("123456"),
+                Some(Decimal::new(1, 2)),
+                "the wrapper must forward the prime"
+            );
+            tokio::join!(cache.taker_fees("123456"), cache.v2_buy_cap("123456"))
+        };
+        let ((fees, cap), signing, ingest) = tokio::join!(
+            sizing,
+            adapter.warm_token_metadata("123456", Some(&condition)),
+            adapter.warm_token_metadata("123456", Some(&condition)),
+        );
+        fees.unwrap();
+        cap.unwrap();
+        signing.unwrap();
+        ingest.unwrap();
+        let seen: Vec<String> = paths.lock().unwrap().drain(..).collect();
+        let markets = seen
+            .iter()
+            .filter(|p| p.starts_with("/clob-markets/"))
+            .count();
+        assert_eq!(markets, 1, "{seen:?}");
+        assert!(
+            seen.iter()
+                .all(|p| p.starts_with("/clob-markets/") || p.starts_with("/version")),
+            "no per-token lookup may remain: {seen:?}"
+        );
+
+        // Warm: no request. Unknown token or no condition: the strict lookups
+        // still resolve it themselves, so the hint never decides anything.
+        reads.prime_market("123456", &condition).await;
+        reads.prime_market("654321", &condition).await;
+        reads.prime_market("777777", "").await;
+        assert!(paths.lock().unwrap().is_empty());
+        reads.prime_market("777777", &condition).await;
+        assert_eq!(reads.cached_market_tick("777777"), None);
+        reads.taker_fees("777777").await.unwrap();
+        let fallback: Vec<String> = paths.lock().unwrap().drain(..).collect();
+        assert!(
+            fallback.iter().any(|p| p.starts_with("/markets-by-token")),
+            "{fallback:?}"
+        );
+    }
+    .await;
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    result
+}
+
+/// A caller that times out or is dropped must not strand the others.
+#[tokio::test]
+async fn a_cancelled_market_prime_hands_over_to_the_next_waiter() {
+    use crate::venue::intl_clob::StrictAccountBalanceReader;
+    let (host, _, stop, server) = spawn_recording_venue(std::time::Duration::from_millis(100));
+    let adapter = versioned_adapter(&host).await;
+    let condition = format!("0x{}", "11".repeat(32));
+    let reads = adapter.read_adapter();
+    let (cancelled, waited) = tokio::join!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            reads.prime_market("123456", &condition)
+        ),
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reads.prime_market("123456", &condition)
+        ),
+    );
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    assert!(cancelled.is_err());
+    waited.unwrap();
+    assert_eq!(reads.cached_market_tick("123456"), Some(Decimal::new(1, 2)));
+}
+
+type RecordingVenue = (
+    String,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+);
+
+/// Loopback venue that records request paths and answers after `delay`, each
+/// connection on its own thread so concurrent requests really overlap.
+fn spawn_recording_venue(delay: std::time::Duration) -> RecordingVenue {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (seen, finished) = (paths.clone(), stop.clone());
+    let server = std::thread::spawn(move || {
+        while !finished.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            };
+            let seen = seen.clone();
+            std::thread::spawn(move || {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                let Ok(bytes) = read_request_headers(&mut stream) else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(&bytes);
+                let path = request.split_whitespace().nth(1).unwrap().to_owned();
+                seen.lock().unwrap().push(path.clone());
+                std::thread::sleep(delay);
+                let condition = format!("0x{}", "11".repeat(32));
+                let body = if path.starts_with("/tick-size") {
+                    serde_json::json!({"minimum_tick_size":"0.01"})
+                } else if path.starts_with("/neg-risk") {
+                    serde_json::json!({"neg_risk":false})
+                } else if path.starts_with("/version") {
+                    serde_json::json!({"version":2})
+                } else if path.starts_with("/markets-by-token") {
+                    serde_json::json!({"condition_id":condition,"primary_token_id":"123456","secondary_token_id":"654321"})
+                } else {
+                    serde_json::json!({"c":condition,"t":[{"t":"123456","o":"Yes"},{"t":"654321","o":"No"}],"mts":"0.01","mos":"5","nr":false,"fd":{"r":0,"e":0,"to":false}})
+                }
+                .to_string();
+                // A cancelled client has already gone away.
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            });
+        }
+    });
+    (host, paths, stop, server)
+}
+
 /// Minimal venue for EXEC-30: `/clob-markets` reports `market_version`.
 fn spawn_versioned_venue(
     market_version: &'static str,

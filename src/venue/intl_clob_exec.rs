@@ -18,7 +18,9 @@ use polymarket_client_sdk_v2::{
 
 use crate::venue::{
     execution_contract::{CopyExecution, PreparedOrderEnvelope, SubmissionFeedback, SubmitError},
-    intl_clob::{IntlClobReadAdapter, OutcomeTokenId, StrictTokenBalanceReader},
+    intl_clob::{
+        IntlClobReadAdapter, OutcomeTokenId, StrictAccountBalanceReader, StrictTokenBalanceReader,
+    },
     signed_order::reconstruct_signed_order,
     trade_history_recovery::{
         lookup_prepared_fak_in_trade_history, TradeHistoryLookup, TradeHistoryWindow,
@@ -286,10 +288,7 @@ impl IntlClobCopyAdapter {
             condition_id.filter(|_| self.client.cached_tick_size(token).is_none())
         {
             let (_, _) = tokio::join!(
-                crate::venue::telemetry::measure(
-                    "metadata_market_info",
-                    self.client.clob_market_info(condition)
-                ),
+                self.read.prime_market(token_id, condition),
                 crate::venue::telemetry::measure("metadata_version", self.client.version()),
             );
         }

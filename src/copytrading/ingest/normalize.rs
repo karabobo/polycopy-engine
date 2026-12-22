@@ -34,6 +34,14 @@ pub enum TradeSide {
     Sell,
 }
 
+/// Advisory warm-up hint for one ingested trade. The condition lets a cold
+/// token be primed with one market read instead of a lookup by token first.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MarketHint {
+    pub token_id: String,
+    pub condition_id: String,
+}
+
 /// One successfully parsed leader-agnostic trade from the activity firehose.
 /// Whether it belongs to a watched leader is decided by the caller
 /// (`address_resolver`), not here.
@@ -56,6 +64,15 @@ pub struct NormalizedTrade {
     pub price: String,
     pub occurred_at_utc: String,
     pub transaction_hash: String,
+}
+
+impl NormalizedTrade {
+    pub fn market_hint(&self) -> MarketHint {
+        MarketHint {
+            token_id: self.token_id.clone(),
+            condition_id: self.condition_id.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

@@ -30,7 +30,7 @@
 
 每个 token 内原有元数据请求仍可并行，因此“4”是预热任务上限，不是全局 HTTP 连接上限。窗口发现仍沿用独立的有界扫描。SDK 克隆共享同一客户端；新增回环测试证实连续的未缓存读取可复用一条 keep-alive 连接，原有测试继续证明预热后的真实 SDK 签名不再发元数据请求。回环结果不证明生产连接一定复用。
 
-执行路径的预热（定量期间并行、最多等 500 ms）带上 Leader 事件中的 `condition_id`（PERF-10）。代币冷时先发一次 `/clob-markets/{condition}`：SDK 用它同时填充该市场所有代币的 tick、neg-risk 和 fee 缓存，随后的逐项查询全部命中缓存。没有这一提示时，SDK 取 fee 要先查 `/markets-by-token` 再查 `/clob-markets`，两次串行。`condition_id` 只是提示：读取失败或该市场不含此代币时，仍按原逐项查询补齐；代币已有 tick 缓存时不发任何请求。摄取预热通道目前仍只传代币。
+执行路径的预热（定量期间并行、最多等 500 ms）带上 Leader 事件中的 `condition_id`（PERF-10）。代币冷时先发一次 `/clob-markets/{condition}`：SDK 用它同时填充该市场所有代币的 tick、neg-risk 和 fee 缓存，随后的逐项查询全部命中缓存。没有这一提示时，SDK 取 fee 要先查 `/markets-by-token` 再查 `/clob-markets`，两次串行。`condition_id` 只是提示：读取失败或该市场不含此代币时，仍按原逐项查询补齐；代币已有 tick 缓存时不发任何请求。PERF-13 起，摄取预热通道同样传 `condition_id`，BUY 定量也先读该市场，三者共用一个在途请求，见 `@docs/NEX_PARALLELISM.md` — “冷市场一次读取与未准入重试节流（PERF-13）”。
 
 ## 生产自然样本（2026-11-26）
 

@@ -114,7 +114,7 @@ pub(super) async fn run_at(
     config: WsPoolConfig,
     url: &str,
     wakeup: Option<Arc<tokio::sync::Notify>>,
-    prefetch: Option<mpsc::Sender<String>>,
+    prefetch: Option<mpsc::Sender<crate::copytrading::ingest::MarketHint>>,
 ) -> ! {
     static NEXT_SESSION: AtomicU64 = AtomicU64::new(0);
     let session = format!(
@@ -313,7 +313,7 @@ async fn consume(
     resolver: &AddressResolver,
     mut receiver: mpsc::Receiver<ReceivedTrade>,
     wakeup: Option<&tokio::sync::Notify>,
-    prefetch: Option<&mpsc::Sender<String>>,
+    prefetch: Option<&mpsc::Sender<crate::copytrading::ingest::MarketHint>>,
 ) {
     while let Some(item) = receiver.recv().await {
         let started = Instant::now();
@@ -362,7 +362,7 @@ async fn consume(
                 wakeup.notify_one();
             }
             if let Some(prefetch) = prefetch {
-                let _ = prefetch.try_send(item.trade.token_id);
+                let _ = prefetch.try_send(item.trade.market_hint());
             }
         }
     }
