@@ -167,6 +167,9 @@ pub async fn claim_or_resume_intent(
 pub enum SizingOutcome {
     Decision(SizedDecision),
     NeedsReconcile(&'static str),
+    /// The account's collateral balance or allowance could not be read, so no
+    /// token of this account can be sized safely.
+    AccountFundsUnknown(&'static str),
     Expired,
     /// The venue cash cache could not admit this order right now
     /// (cold, stale, or owned by a previous process generation).
@@ -176,6 +179,10 @@ pub enum SizingOutcome {
     /// never fall back to a synchronous venue read here, and the runner must
     /// not latch the fuse for an ordinary cache staleness.
     CashCacheNotReady(&'static str),
+    /// The order does not fit the cash available now. An earlier order may
+    /// still release its hold, so the caller decides between waiting and
+    /// rejecting.
+    InsufficientCollateral(&'static str),
     Rejected(&'static str),
     RejectedDetail(String),
 }

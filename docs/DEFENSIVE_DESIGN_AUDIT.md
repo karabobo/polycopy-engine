@@ -53,6 +53,10 @@
   （token 级失败后其他 token 下一轮继续成交，无熔断）与
   `runner_latches_the_account_fuse_when_collateral_truth_is_unknown`
   （账户级抵押品查询失败仍熔断且零提交）。
+- **2026-12-22 更新**：分类改由类型承载，不再比较文案。`SizingOutcome::AccountFundsUnknown`
+  对应账户级，`InsufficientCollateral` 决定“等待前序订单释放资金”还是拒绝；新单、恢复与
+  GTD 回退共用 `orchestrate/refusal.rs`。`sizing_failure_outcome()` 与 `RetryPreparation` 已移除，
+  写入数据库的原因文案不变。
 
 ### A2 严格查询失败无瞬时/确定性分类（P0，风险中）
 
@@ -236,7 +240,7 @@
 | 准入重验 | `execute/admission.rs` 的 `reverify_admission`（`persist_decision` 写事务内） | BUY 重读现金缓存/抵押品快照并核对 `principal+fee <= available`；同市场对冲数量重算；SELL 重算 lot 与同 token 其他预留 | 保留：与定量不在同一把锁下，是决策落库的线性化点 |
 | 签名前 | `prepare.rs` 的 `construction_amount`（`prepare()` 内） | 固定份额 BUY：`qty*price` 为正、至多两位小数且等于 `buy_budget`；普通 BUY：预算为正且至多两位小数；SELL 份额由 sizing 保证为正 | 保留：构建并签名订单前的最后一道本地校验 |
 | maker-only GTD | `orchestrate/maker_only.rs` 的 `prepare_maker_only_envelope` | `maker_price` 在 `(0,1)`；GTD 成本不超过已持久化预算；盘口新鲜度；策略底价 | 保留：GTD 价格由最优卖价重算，不经过 `clamp_to_policy_band` |
-| 提交标记（网络边界前最后一道） | `persistent/submit_budget.rs` 的 `reserve_budget_and_mark_submitting` | 运行期 `SupervisorGate`、熔断、写锁内截止时间、意图状态、单笔/Leader/账户预算、现金缓存 `ensure_submit_with_conn`、前序依赖 `submission_predecessors` | 保留：锁等待后、POST 前唯一还能看到真实准入状态的位置 |
+| 提交标记（网络边界前最后一道） | `persistent/submit_budget.rs` 的 `reserve_budget_and_mark_submitting` | 运行期 `SupervisorGate`、熔断、写锁内截止时间、意图状态、单笔/Leader/账户预算、现金缓存 `submit_admitted_with_conn`、前序依赖 `submission_predecessors` | 保留：锁等待后、POST 前唯一还能看到真实准入状态的位置 |
 | 提交前预检 | `orchestrate/submit.rs` 的 `submit_prepared_with_book` | 截止时间（新鲜时钟）、GTD 订单 ID 校验 | 保留：为不查截止时间的 marker 与 GTD 提供统一预检；写锁内的截止时间检查仍是权威判定 |
 | venue 适配 | `venue/intl_clob_exec.rs` 的 `submit_feedback` | 从持久化 JSON 重建 `SignedOrder`（失败即本地错误） | 保留：只重建不重算价格/数量，不重复 sizing 校验 |
 

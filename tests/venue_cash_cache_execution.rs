@@ -640,7 +640,9 @@ async fn new_order_rechecks_cash_after_writer_lock() {
     assert!(
         matches!(
             outcome,
-            SizingOutcome::Rejected("concurrent reservations consumed the available collateral")
+            SizingOutcome::InsufficientCollateral(
+                "concurrent reservations consumed the available collateral"
+            )
         ),
         "{outcome:?}"
     );

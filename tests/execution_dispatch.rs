@@ -488,10 +488,13 @@ async fn pr43_ws_match_advances_repeated_buy_without_settlement_and_failed_stays
             }
         }
         user_feedback::enqueue(&pool, 1, &[event]).await.unwrap();
-        use polycopy_engine::copytrading::reconcile::{mark_attempt_submitting, ReconcileError};
+        use polycopy_engine::copytrading::{
+            reconcile::{mark_attempt_submitting, ReconcileError},
+            PredecessorBlock,
+        };
         assert!(matches!(
             mark_attempt_submitting(&pool, b, prepared, chrono::Utc::now()).await,
-            Err(ReconcileError::Database(message)) if message.contains("execution evidence requires a wait")
+            Err(ReconcileError::PredecessorBlocked(PredecessorBlock::Wait))
         ));
         let status: String = sqlx::query_scalar("SELECT status FROM order_attempts WHERE id=?")
             .bind(prepared)
@@ -502,7 +505,7 @@ async fn pr43_ws_match_advances_repeated_buy_without_settlement_and_failed_stays
         user_feedback::apply_pending(&pool, 1).await.unwrap();
         assert!(matches!(
             mark_attempt_submitting(&pool, b, prepared, chrono::Utc::now()).await,
-            Err(ReconcileError::Database(message)) if message.contains("execution evidence requires a wait")
+            Err(ReconcileError::PredecessorBlocked(PredecessorBlock::Wait))
         ));
         if !identity_conflict {
             assert!(!list_runnable_intents_by_phase(&pool, 1)

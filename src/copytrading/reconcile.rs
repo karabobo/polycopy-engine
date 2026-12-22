@@ -175,12 +175,18 @@ pub async fn mark_attempt_submitting(
 ) -> Result<(), ReconcileError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
     // Admission freshness must be sampled after acquiring the write lock.
-    super::venue_cash_cache::ensure_submit_with_conn(&mut tx, intent_id)
+    if !super::venue_cash_cache::submit_admitted_with_conn(&mut tx, intent_id)
         .await
-        .map_err(ReconcileError::Database)?;
-    super::execution_dependencies::submission_predecessors(&mut tx, intent_id)
+        .map_err(ReconcileError::Database)?
+    {
+        return Err(ReconcileError::AdmissionClosed);
+    }
+    if let Some(block) = super::execution_dependencies::submission_predecessors(&mut tx, intent_id)
         .await
-        .map_err(ReconcileError::Database)?;
+        .map_err(ReconcileError::Database)?
+    {
+        return Err(ReconcileError::PredecessorBlocked(block));
+    }
     let result = sqlx::query(
         "UPDATE order_attempts \
          SET status = 'submitting', submission_started_at = ?, \
@@ -1016,12 +1022,21 @@ pub enum ReconcileError {
     ConflictingRecoveredOrderId,
     StrictTradeHistoryLookup(String),
     MissingVenueOrderId,
+    /// The venue cash cache cannot admit this submission right now.
+    AdmissionClosed,
+    /// Durable evidence from an earlier order stops this submission.
+    PredecessorBlocked(super::execution_dependencies::PredecessorBlock),
 }
 
 impl fmt::Display for ReconcileError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Database(error) => write!(formatter, "database error: {error}"),
+            Self::AdmissionClosed => write!(
+                formatter,
+                "venue cash cache admission closed: snapshot cold, stale or insufficient"
+            ),
+            Self::PredecessorBlocked(block) => write!(formatter, "{block}"),
             Self::InvalidEnvelope => write!(formatter, "invalid or unparseable order envelope"),
             Self::AttemptNotFound => {
                 write!(formatter, "order attempt was not found for this intent")

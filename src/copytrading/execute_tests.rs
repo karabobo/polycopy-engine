@@ -33,7 +33,7 @@ where
 
     let decision = match size_and_reserve(pool, balance_reader, &claimed).await? {
         SizingOutcome::Decision(decision) => decision,
-        SizingOutcome::NeedsReconcile(reason) => {
+        SizingOutcome::NeedsReconcile(reason) | SizingOutcome::AccountFundsUnknown(reason) => {
             open_reconciliation_case(pool, &claimed, reason).await?;
             return Ok(Some(ExecutionOutcome::NeedsReconcile(reason)));
         }
@@ -47,7 +47,7 @@ where
             // rejection and it must not become a fuse.
             return Ok(None);
         }
-        SizingOutcome::Rejected(reason) => {
+        SizingOutcome::Rejected(reason) | SizingOutcome::InsufficientCollateral(reason) => {
             reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
             return Ok(Some(ExecutionOutcome::Rejected(reason)));
         }
@@ -1742,7 +1742,7 @@ async fn maker_ratio_reserves_ceiling_and_rejects_insufficient_collateral() {
     let reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::new(408, 2));
     assert!(matches!(
         size_and_reserve(&db, &reader, &claimed).await.unwrap(),
-        SizingOutcome::Rejected("size_ratio buy budget exceeds available collateral")
+        SizingOutcome::InsufficientCollateral("size_ratio buy budget exceeds available collateral")
     ));
 }
 
@@ -2602,7 +2602,7 @@ async fn tier_fixed_budget_does_not_shrink_to_an_unaffordable_balance() {
     let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
     assert!(matches!(
         size_and_reserve(&db, &reader, &claimed).await.unwrap(),
-        SizingOutcome::Rejected(_)
+        SizingOutcome::InsufficientCollateral(_)
     ));
     let planned: Option<String> =
         sqlx::query_scalar("SELECT planned_notional_usdc FROM copy_intents WHERE id=?")
@@ -2650,7 +2650,9 @@ async fn tier_fixed_budget_still_requires_the_fee_buffer() {
     let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
     assert!(matches!(
         size_and_reserve(&db, &reader, &claimed).await.unwrap(),
-        SizingOutcome::Rejected("fixed tier buy principal plus fee exceeds available collateral")
+        SizingOutcome::InsufficientCollateral(
+            "fixed tier buy principal plus fee exceeds available collateral"
+        )
     ));
     let planned: Option<String> =
         sqlx::query_scalar("SELECT planned_notional_usdc FROM copy_intents WHERE id=?")

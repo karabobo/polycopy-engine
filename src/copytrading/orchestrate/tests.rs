@@ -1826,24 +1826,6 @@ fn account_funds_uncertainty_keeps_the_fuse_but_token_scoped_outcomes_do_not() {
     assert!(!gtd_poll_requires_fuse(&OrchestrateOutcome::Blocked(
         "locked"
     )));
-    // Sizing: account cash/allowance reads keep the account domain; token
-    // position and policy snapshots stay token-scoped.
-    assert_eq!(
-        sizing_failure_outcome("strict collateral balance query failed"),
-        OrchestrateOutcome::AccountFundsUncertain("strict collateral balance query failed")
-    );
-    assert_eq!(
-        sizing_failure_outcome("strict collateral allowance query failed"),
-        OrchestrateOutcome::AccountFundsUncertain("strict collateral allowance query failed")
-    );
-    assert_eq!(
-        sizing_failure_outcome("strict token balance query failed"),
-        OrchestrateOutcome::NeedsReconcile("strict token balance query failed")
-    );
-    assert_eq!(
-        sizing_failure_outcome("computed sell quantity is not positive"),
-        OrchestrateOutcome::NeedsReconcile("computed sell quantity is not positive")
-    );
 }
 
 #[tokio::test]
@@ -3091,8 +3073,7 @@ async fn maker_only_crossing_retry_reprices_up_after_book_moves_above_previous_m
 }
 
 /// A marker that refuses at the venue boundary exactly like a closed
-/// closed cash-cache admission (the durable submit marker maps ADMISSION_CLOSED
-/// to `PersistentError::AdmissionClosed`).
+/// cash-cache admission.
 struct AdmissionClosedMarker;
 
 impl SubmitAttemptMarker for AdmissionClosedMarker {

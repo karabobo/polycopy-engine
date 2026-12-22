@@ -12,6 +12,7 @@ mod fallback;
 mod gtd_poll;
 mod maker_only;
 mod market_spec;
+mod refusal;
 mod scheduling;
 mod settle;
 mod submit;
@@ -22,6 +23,7 @@ pub use fallback::*;
 pub use gtd_poll::*;
 use maker_only::*;
 pub use market_spec::*;
+use refusal::*;
 pub use scheduling::*;
 pub(crate) use settle::*;
 use submit::*;
@@ -201,14 +203,10 @@ impl SubmitAttemptMarker for StandardSubmitAttemptMarker {
             mark_attempt_submitting(pool, intent_id, attempt_id, now)
                 .await
                 .map_err(|error| match error {
-                    ReconcileError::Database(ref message)
-                        if message == super::venue_cash_cache::ADMISSION_CLOSED =>
-                    {
-                        OrchestrateError::Persistent(
-                            crate::copytrading::persistent::PersistentError::AdmissionClosed,
-                        )
-                    }
-                    _ => OrchestrateError::Reconcile(error),
+                    ReconcileError::AdmissionClosed => OrchestrateError::Persistent(
+                        crate::copytrading::persistent::PersistentError::AdmissionClosed,
+                    ),
+                    error => OrchestrateError::Reconcile(error),
                 })
         })
     }
@@ -260,18 +258,6 @@ impl OrchestrateOutcome {
             Self::Uncertain | Self::AccountFundsUncertain(_) => FaultDomain::Account,
             _ => FaultDomain::Token,
         }
-    }
-}
-
-/// Sizing failures that mean the account's cash or allowance state is unknown
-/// rather than one token's state. Everything else (token position, policy
-/// snapshots, state races) is isolated to the intent/token.
-pub fn sizing_failure_outcome(reason: &'static str) -> OrchestrateOutcome {
-    match reason {
-        "strict collateral balance query failed" | "strict collateral allowance query failed" => {
-            OrchestrateOutcome::AccountFundsUncertain(reason)
-        }
-        _ => OrchestrateOutcome::NeedsReconcile(reason),
     }
 }
 

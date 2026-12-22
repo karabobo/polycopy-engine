@@ -65,11 +65,6 @@ pub const MAX_REFRESH_INTERVAL_MS: i64 = 3_600_000;
 /// Longest accepted maximum snapshot age (one day).
 pub const MAX_MAX_AGE_MS: i64 = 86_400_000;
 
-/// Refusal message when the cache cannot admit the submit right now. Callers
-/// classify it as a recoverable admission close, never a database fault.
-pub const ADMISSION_CLOSED: &str =
-    "venue cash cache admission closed: snapshot cold, stale or insufficient";
-
 /// The two freshness settings of the venue cash cache.
 ///
 /// They are *freshness* settings, not financial limits: the per-order cap,
@@ -489,13 +484,15 @@ pub async fn admission_with_conn(
     })))
 }
 
-/// Recheck a prepared BUY inside the submit-marker transaction. Existing
-/// accepted/uncertain orders keep their query-only recovery paths.
+/// Recheck a prepared BUY inside the submit-marker transaction. `false` means
+/// the snapshot is cold, stale or insufficient right now: a recoverable
+/// admission close, never a database fault. Existing accepted/uncertain orders
+/// keep their query-only recovery paths.
 #[cfg(feature = "execute")]
-pub async fn ensure_submit_with_conn(
+pub async fn submit_admitted_with_conn(
     conn: &mut SqliteConnection,
     intent_id: i64,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let (account, side): (i64, String) =
         sqlx::query_as("SELECT account_id,side FROM copy_intents WHERE id=?")
             .bind(intent_id)
@@ -503,13 +500,17 @@ pub async fn ensure_submit_with_conn(
             .await
             .map_err(db)?;
     if side != "BUY" {
-        return Ok(());
+        return Ok(true);
     }
-    match admission_with_conn(conn, account, None, chrono::Utc::now().timestamp_millis()).await? {
-        None => Ok(()),
-        Some(CacheAdmission::Ready(view)) if view.snapshot_min >= view.held => Ok(()),
-        _ => Err(ADMISSION_CLOSED.to_owned()),
-    }
+    Ok(
+        match admission_with_conn(conn, account, None, chrono::Utc::now().timestamp_millis())
+            .await?
+        {
+            None => true,
+            Some(CacheAdmission::Ready(view)) => view.snapshot_min >= view.held,
+            Some(CacheAdmission::NotReady(_)) => false,
+        },
+    )
 }
 
 /// The outstanding responsibilities of one account.
