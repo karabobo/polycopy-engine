@@ -1306,7 +1306,7 @@ async fn ratio_fak_with_seven_percent_fee_collateral_rejects_when_fee_uncovered(
         }
     }
     let outcome = size_and_reserve(&db, &ThinBalance, &claimed).await.unwrap();
-    let SizingOutcome::Rejected(reason) = outcome else {
+    let SizingOutcome::InsufficientCollateral(reason) = outcome else {
         panic!("{outcome:?}")
     };
     assert!(reason.contains("exceeds available collateral"));

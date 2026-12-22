@@ -1927,7 +1927,7 @@ async fn paused_startup_warms_cache_but_never_reaches_execution_before_resume() 
     polycopy_engine::copytrading::pause_persistent_fuse(&pool, 1, "operator pause", "test")
         .await
         .unwrap();
-    venue_cash_cache::startup::check(&pool, 1)
+    cash_startup::check(&pool, 1)
         .await
         .expect("paused cache startup must be allowed");
     let venue = Arc::new(FixedVenue::new("100", "100"));

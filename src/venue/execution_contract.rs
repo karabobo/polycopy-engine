@@ -198,6 +198,11 @@ fn default_fak_order_type() -> String {
     "FAK".to_owned()
 }
 
+/// The venue's wording when a FAK found nothing to match: a definitive
+/// zero-fill rejection. It is persisted as the attempt's `failure_detail`, so
+/// SQL checks bind this same text.
+pub const FAK_NO_MATCH: &str = "no orders found to match with FAK order";
+
 /// Execution acknowledgement and settlement are separate facts. A matched
 /// amount is provisional; only Settled may enter confirmed position accounting.
 #[derive(Debug, Clone, PartialEq)]

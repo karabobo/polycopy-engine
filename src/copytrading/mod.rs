@@ -56,6 +56,9 @@ pub mod persistent;
 pub mod reconcile;
 
 #[cfg(feature = "execute")]
+mod reconcile_case;
+
+#[cfg(feature = "execute")]
 pub mod registry;
 
 #[cfg(feature = "execute")]
@@ -104,6 +107,8 @@ pub use setup::{
 pub use execute::{finalize_receipt, finalize_receipt_replay, ExecuteError, Side, SizedDecision};
 
 #[cfg(feature = "execute")]
+pub use execution_dependencies::PredecessorBlock;
+#[cfg(feature = "execute")]
 pub use reconcile::{
     attempts_in_window, inspect_uncertain_attempt_for_operator, load_or_prepare_attempt,
     mark_attempt_gtd_lookup_failed, mark_attempt_rejected, mark_attempt_submitting,
@@ -120,9 +125,8 @@ pub use orchestrate::{
     apply_gtd_status, execute_one_intent, execute_one_intent_with_marker,
     fetch_accepted_gtd_status, gtd_poll_requires_fuse, list_runnable_intents,
     list_runnable_intents_by_phase, live_execute_enabled, poll_accepted_gtd_intent,
-    resolve_isolated_fak, sizing_failure_outcome, EnvelopeFactory, FaultDomain, GtdStatusFetch,
-    IsolatedFakResolution, OrchestrateError, OrchestrateOutcome, StandardSubmitAttemptMarker,
-    SubmitAttemptMarker,
+    resolve_isolated_fak, EnvelopeFactory, FaultDomain, GtdStatusFetch, IsolatedFakResolution,
+    OrchestrateError, OrchestrateOutcome, StandardSubmitAttemptMarker, SubmitAttemptMarker,
 };
 
 #[cfg(feature = "execute")]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::copytrading::reconcile_case;
 
 /// Poll only an existing accepted GTD: a stale selection cannot enter the
 /// claim/prepare/submit walker and place a second order.
@@ -381,16 +382,19 @@ pub(super) async fn poll_resting_gtd_inner(
         sqlx::query("UPDATE order_attempts SET status = 'uncertain', failure_detail = 'GTD terminal status contradicts zero matched', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND status = 'accepted'")
             .bind(attempt.id).execute(&mut *tx).await
             .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
-        sqlx::query("UPDATE copy_intents SET status = 'needs_reconcile' WHERE id = ?")
-            .bind(intent_id)
-            .execute(&mut *tx)
+        reconcile_case::block_intent(&mut tx, intent_id)
             .await
-            .map_err(|error| {
-                OrchestrateError::Execute(ExecuteError::Database(error.to_string()))
-            })?;
-        sqlx::query("INSERT INTO reconciliation_cases (account_id, token_id, intent_id, order_attempt_id, case_type, detail) SELECT account_id, token_id, id, ?, 'unknown_submission', 'GTD terminal status contradicts zero matched' FROM copy_intents WHERE id = ? AND NOT EXISTS (SELECT 1 FROM reconciliation_cases WHERE order_attempt_id = ? AND case_type = 'unknown_submission' AND resolved_at IS NULL)")
-            .bind(attempt.id).bind(intent_id).bind(attempt.id).execute(&mut *tx).await
-            .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
+            .map_err(|error| ExecuteError::Database(error.to_string()))?;
+        reconcile_case::insert_unless_open(
+            &mut tx,
+            intent_id,
+            Some(attempt.id),
+            "unknown_submission",
+            "GTD terminal status contradicts zero matched",
+            false,
+        )
+        .await
+        .map_err(|error| ExecuteError::Database(error.to_string()))?;
         tx.commit().await.map_err(|error| {
             OrchestrateError::Execute(ExecuteError::Database(error.to_string()))
         })?;

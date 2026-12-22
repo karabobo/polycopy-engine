@@ -136,6 +136,7 @@ pub(super) async fn read_collateral_atomically(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AdmissionReverification {
     Admitted,
+    InsufficientCollateral(&'static str),
     Refused(&'static str),
     /// FUND-10: the venue cash cache could not admit right now. Nothing was
     /// written and the intent stays runnable; the background worker
@@ -210,7 +211,7 @@ pub(super) async fn reverify_admission(
                     state.snapshot_min,
                     state.reserved_by_others,
                 );
-                return Ok(AdmissionReverification::Refused(
+                return Ok(AdmissionReverification::InsufficientCollateral(
                     "concurrent reservations consumed the available collateral",
                 ));
             }

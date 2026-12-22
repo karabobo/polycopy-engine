@@ -16,7 +16,7 @@ pub struct BookObservation {
 }
 
 /// Select the first lowest-priced ask, including when multiple levels tie.
-pub(super) fn best_ask_level(
+fn best_ask_level(
     asks: impl IntoIterator<Item = (Decimal, Decimal)>,
 ) -> Result<Option<(Decimal, Decimal)>, ()> {
     let level = asks.into_iter().min_by_key(|(price, _)| *price);

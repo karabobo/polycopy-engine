@@ -24,10 +24,6 @@ pub type OwnedPersistentSubmitMarker = BudgetedSubmitMarker<PersistentRuntimeCon
 impl<C: std::borrow::Borrow<PersistentRuntimeConfig> + Sync> SubmitAttemptMarker
     for BudgetedSubmitMarker<C>
 {
-    fn allows_repricing(&self) -> bool {
-        submission_admitted(self.gate.as_deref())
-    }
-
     fn mark_submitting<'a>(
         &'a self,
         pool: &'a SqlitePool,
@@ -264,18 +260,19 @@ pub async fn reserve_budget_and_mark_submitting(
 
     // Recheck the live lease after the write lock and budget reads;
     // the caller timestamp may predate a contended lock.
-    crate::copytrading::venue_cash_cache::ensure_submit_with_conn(&mut tx, intent_id)
+    if !crate::copytrading::venue_cash_cache::submit_admitted_with_conn(&mut tx, intent_id)
         .await
-        .map_err(|message| {
-            if message == crate::copytrading::venue_cash_cache::ADMISSION_CLOSED {
-                PersistentError::AdmissionClosed
-            } else {
-                PersistentError::Database(message)
-            }
-        })?;
-    crate::copytrading::execution_dependencies::submission_predecessors(&mut tx, intent_id)
-        .await
-        .map_err(PersistentError::Database)?;
+        .map_err(PersistentError::Database)?
+    {
+        return Err(PersistentError::AdmissionClosed);
+    }
+    if let Some(block) =
+        crate::copytrading::execution_dependencies::submission_predecessors(&mut tx, intent_id)
+            .await
+            .map_err(PersistentError::Database)?
+    {
+        return Err(PersistentError::PredecessorBlocked(block));
+    }
     let update = sqlx::query(
         "UPDATE order_attempts SET status = 'submitting', submission_started_at = ?, \
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \

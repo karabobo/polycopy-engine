@@ -12,6 +12,7 @@ mod fallback;
 mod gtd_poll;
 mod maker_only;
 mod market_spec;
+mod refusal;
 mod scheduling;
 mod settle;
 mod submit;
@@ -22,6 +23,7 @@ pub use fallback::*;
 pub use gtd_poll::*;
 use maker_only::*;
 pub use market_spec::*;
+use refusal::*;
 pub use scheduling::*;
 pub(crate) use settle::*;
 use submit::*;
@@ -58,6 +60,7 @@ use crate::{
         },
     },
     venue::{
+        execution_contract::FAK_NO_MATCH,
         intl_clob::{StrictAccountBalanceReader, StrictTradeHistoryReader},
         OrderReceipt,
     },
@@ -104,17 +107,6 @@ pub trait EnvelopeFactory {
         None
     }
 
-    /// Reads a fresh ask sweep only for the single explicit no-FAK retry.
-    /// The default is fail-closed so test or alternate factories cannot
-    /// accidentally gain a price-chasing path.
-    fn sweep_quote_for_no_fak_retry<'a>(
-        &'a self,
-        _token_id: &'a str,
-        _target_shares: Decimal,
-    ) -> Pin<Box<dyn Future<Output = Result<NoFakSweepQuote, String>> + Send + 'a>> {
-        Box::pin(async { Err("no-FAK fresh-book sweep retry is unavailable".to_owned()) })
-    }
-
     /// Validates that the fetched market is still open and returns the
     /// bounded GTD maker spec used by the post-only retry. The default is
     /// fail-closed so alternate factories cannot accidentally relax the
@@ -136,11 +128,8 @@ pub trait EnvelopeFactory {
     /// Fetches the real-time best ask for `token_id` and returns just the
     /// price. Also used as an advisory read for FAK-first maker fallbacks;
     /// only maker-only execution fails closed on read errors. Caps GTD price
-    /// when it is more favorable than the leader-derived ceiling. Distinct
-    /// from `sweep_quote_for_no_fak_retry`: that helper answers a VWAP
-    /// question for a dead FAK retry and is intentionally a different
-    /// shape; this one answers a single-price question. Maker-only callers
-    /// reject a failed read. FAK-first fallback callers retain the leader
+    /// when it is more favorable than the leader-derived ceiling. Maker-only
+    /// callers reject a failed read. FAK-first fallback callers retain the leader
     /// tick price when this advisory read is unavailable.
     fn fetch_best_ask_for_maker_only<'a>(
         &'a self,
@@ -177,11 +166,6 @@ pub trait EnvelopeFactory {
 }
 
 pub trait SubmitAttemptMarker {
-    /// Unknown marker implementations do not authorize cancellation writes.
-    fn allows_repricing(&self) -> bool {
-        false
-    }
-
     fn mark_submitting<'a>(
         &'a self,
         pool: &'a SqlitePool,
@@ -203,10 +187,6 @@ pub struct StandardSubmitAttemptMarker {
 }
 
 impl SubmitAttemptMarker for StandardSubmitAttemptMarker {
-    fn allows_repricing(&self) -> bool {
-        submission_admitted(self.gate.as_deref())
-    }
-
     fn mark_submitting<'a>(
         &'a self,
         pool: &'a SqlitePool,
@@ -223,14 +203,10 @@ impl SubmitAttemptMarker for StandardSubmitAttemptMarker {
             mark_attempt_submitting(pool, intent_id, attempt_id, now)
                 .await
                 .map_err(|error| match error {
-                    ReconcileError::Database(ref message)
-                        if message == super::venue_cash_cache::ADMISSION_CLOSED =>
-                    {
-                        OrchestrateError::Persistent(
-                            crate::copytrading::persistent::PersistentError::AdmissionClosed,
-                        )
-                    }
-                    _ => OrchestrateError::Reconcile(error),
+                    ReconcileError::AdmissionClosed => OrchestrateError::Persistent(
+                        crate::copytrading::persistent::PersistentError::AdmissionClosed,
+                    ),
+                    error => OrchestrateError::Reconcile(error),
                 })
         })
     }
@@ -282,18 +258,6 @@ impl OrchestrateOutcome {
             Self::Uncertain | Self::AccountFundsUncertain(_) => FaultDomain::Account,
             _ => FaultDomain::Token,
         }
-    }
-}
-
-/// Sizing failures that mean the account's cash or allowance state is unknown
-/// rather than one token's state. Everything else (token position, policy
-/// snapshots, state races) is isolated to the intent/token.
-pub fn sizing_failure_outcome(reason: &'static str) -> OrchestrateOutcome {
-    match reason {
-        "strict collateral balance query failed" | "strict collateral allowance query failed" => {
-            OrchestrateOutcome::AccountFundsUncertain(reason)
-        }
-        _ => OrchestrateOutcome::NeedsReconcile(reason),
     }
 }
 

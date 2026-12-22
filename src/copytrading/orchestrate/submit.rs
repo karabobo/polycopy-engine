@@ -1,13 +1,16 @@
 use super::*;
 use crate::copytrading::attempt_eligibility;
+use crate::copytrading::execution_dependencies::PredecessorBlock;
 
+/// Prepares the next attempt of a resumed intent, or returns the outcome that
+/// closed or deferred the intent instead.
 pub(super) async fn prepare_new_attempt<B, F>(
     pool: &SqlitePool,
     balance_reader: &B,
     envelopes: &F,
     claimed: &ClaimedIntent,
     now: DateTime<Utc>,
-) -> Result<RetryPreparation, OrchestrateError>
+) -> Result<Option<OrchestrateOutcome>, OrchestrateError>
 where
     B: StrictAccountBalanceReader,
     F: EnvelopeFactory,
@@ -16,52 +19,21 @@ where
         && no_fak_rejection_count(pool, claimed.intent_id).await? > 0)
         || continuation::scheduled(pool, claimed.intent_id).await?
     {
-        return match prepare_fallback_gtd(pool, balance_reader, envelopes, claimed, now, None)
-            .await?
-        {
-            None => Ok(RetryPreparation::Prepared),
-            Some(OrchestrateOutcome::Expired) => Ok(RetryPreparation::Expired),
-            Some(
-                outcome @ (OrchestrateOutcome::NeedsReconcile(_)
-                | OrchestrateOutcome::AccountFundsUncertain(_)),
-            ) => Ok(RetryPreparation::Outcome(outcome)),
-            Some(OrchestrateOutcome::NotAdmitted) => Ok(RetryPreparation::NotAdmitted),
-            Some(_) => Ok(RetryPreparation::Rejected),
-        };
+        let outcome =
+            prepare_fallback_gtd(pool, balance_reader, envelopes, claimed, now, None).await?;
+        // This resume path has always reported a claim lost here as a rejection.
+        return Ok(outcome.map(|outcome| match outcome {
+            OrchestrateOutcome::NotClaimed => OrchestrateOutcome::Rejected,
+            outcome => outcome,
+        }));
     }
     let (sizing, book) = tokio::join!(
         size_and_reserve(pool, balance_reader, claimed),
         prefetch_maker_book(pool, envelopes, claimed),
     );
-    let decision = match sizing? {
-        SizingOutcome::Decision(decision) => decision,
-        SizingOutcome::NeedsReconcile(reason) => {
-            open_execute_case(pool, claimed, reason).await?;
-            return Ok(RetryPreparation::Outcome(sizing_failure_outcome(reason)));
-        }
-        SizingOutcome::Expired => {
-            cancel_expired_intent(pool, claimed.intent_id).await?;
-            return Ok(RetryPreparation::Expired);
-        }
-        // FUND-10: see the fresh-path arm above. A cold or stale venue
-        // cash cache defers this retry; it never becomes a venue request.
-        SizingOutcome::CashCacheNotReady(reason) => {
-            crate::copytrading::venue_cash_cache::request_refresh(claimed.account_id);
-            let intent_id = claimed.intent_id;
-            eprintln!(
-                "intent {intent_id}: venue cash cache is not ready ({reason}); the retry stays \
-                 unprepared and no venue request was made"
-            );
-            return Ok(RetryPreparation::NotAdmitted);
-        }
-        SizingOutcome::Rejected(reason) => {
-            reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
-            return Ok(RetryPreparation::Rejected);
-        }
-        SizingOutcome::RejectedDetail(reason) => {
-            reject_pre_submit_intent(pool, claimed.intent_id, &reason).await?;
-            return Ok(RetryPreparation::Rejected);
-        }
+    let decision = match settle_unsized(pool, claimed, sizing?).await? {
+        Ok(decision) => decision,
+        Err(outcome) => return Ok(Some(outcome)),
     };
     let envelope = if decision.maker_only {
         // `prepare_new_attempt` is only reached for a resumed intent that
@@ -72,12 +44,6 @@ where
         // microseconds between resume and prepare. The fresh-path check
         // stands; this resume path inherits it.
         match prepare_maker_only_envelope(envelopes, pool, claimed, &decision, now, book).await {
-            Err(MakerOnlyError::BelowLeaderFloor(observation)) => {
-                reject_pre_submit_intent(pool, claimed.intent_id, &observation.rejection_reason())
-                    .await?;
-                record_maker_book_best_effort(pool, claimed.intent_id, &observation).await;
-                return Ok(RetryPreparation::Rejected);
-            }
             Ok(maker) => {
                 record_maker_book_best_effort(pool, claimed.intent_id, &maker.observation).await;
                 let attempt_number = next_attempt_number(pool, claimed.intent_id).await?;
@@ -86,38 +52,12 @@ where
                     .log_shadow(claimed.intent_id, attempt_number);
                 load_or_prepare_attempt(pool, claimed.intent_id, attempt_number, &maker.envelope)
                     .await?;
-                return Ok(RetryPreparation::Prepared);
+                return Ok(None);
             }
-            Err(MakerOnlyError::Expired) => {
-                cancel_expired_intent(pool, claimed.intent_id).await?;
-                return Ok(RetryPreparation::Expired);
-            }
-            Err(MakerOnlyError::MarketSpec(detail)) => {
-                reject_pre_submit_intent(
-                    pool,
-                    claimed.intent_id,
-                    &format!("maker-only GTD market-end lookup failed: {detail}"),
-                )
-                .await?;
-                return Ok(RetryPreparation::Rejected);
-            }
-            Err(MakerOnlyError::BestAsk(detail)) => {
-                reject_pre_submit_intent(
-                    pool,
-                    claimed.intent_id,
-                    &format!("maker-only best-ask lookup failed: {detail}"),
-                )
-                .await?;
-                return Ok(RetryPreparation::Rejected);
-            }
-            Err(MakerOnlyError::Prepare(detail)) => {
-                reject_pre_submit_intent(
-                    pool,
-                    claimed.intent_id,
-                    &format!("maker-only envelope preparation failed: {detail}"),
-                )
-                .await?;
-                return Ok(RetryPreparation::Rejected);
+            Err(error) => {
+                return settle_maker_only_error(pool, claimed.intent_id, error)
+                    .await
+                    .map(Some)
             }
         }
     } else {
@@ -130,13 +70,13 @@ where
                     &format!("envelope preparation failed: {detail}"),
                 )
                 .await?;
-                return Ok(RetryPreparation::Rejected);
+                return Ok(Some(OrchestrateOutcome::Rejected));
             }
         }
     };
     let attempt_number = next_attempt_number(pool, claimed.intent_id).await?;
     load_or_prepare_attempt(pool, claimed.intent_id, attempt_number, &envelope).await?;
-    Ok(RetryPreparation::Prepared)
+    Ok(None)
 }
 
 /// Below the 500 ms fallback book deadline in `submit_prepared_with_book`.
@@ -276,28 +216,31 @@ where
         .mark_submitting(pool, intent_id, attempt.id, now)
         .await
     {
-        let reason = match &error {
+        let block = match &error {
             OrchestrateError::Persistent(
-                crate::copytrading::persistent::PersistentError::Database(s),
+                crate::copytrading::persistent::PersistentError::PredecessorBlocked(block),
             )
-            | OrchestrateError::Reconcile(ReconcileError::Database(s)) => s.as_str(),
-            _ => "",
+            | OrchestrateError::Reconcile(ReconcileError::PredecessorBlocked(block)) => {
+                Some(*block)
+            }
+            _ => None,
         };
-        if reason == crate::copytrading::execution_dependencies::WAIT {
-            return Ok(OrchestrateOutcome::NotAdmitted);
-        }
-        if reason == attempt_eligibility::CONTINUATION_CONFLICT {
-            open_reconciliation_case(
-                pool,
-                intent_id,
-                Some(attempt.id),
-                "unknown_submission",
-                attempt_eligibility::CONTINUATION_CONFLICT,
-            )
-            .await?;
-            return Ok(OrchestrateOutcome::NeedsReconcile(
-                attempt_eligibility::CONTINUATION_CONFLICT,
-            ));
+        match block {
+            Some(PredecessorBlock::Wait) => return Ok(OrchestrateOutcome::NotAdmitted),
+            Some(PredecessorBlock::ContinuationConflict) => {
+                open_reconciliation_case(
+                    pool,
+                    intent_id,
+                    Some(attempt.id),
+                    "unknown_submission",
+                    attempt_eligibility::CONTINUATION_CONFLICT,
+                )
+                .await?;
+                return Ok(OrchestrateOutcome::NeedsReconcile(
+                    attempt_eligibility::CONTINUATION_CONFLICT,
+                ));
+            }
+            None => {}
         }
         // The supervisor or the cash cache closed admission while this
         // intent was in flight -- most often because the realtime link dropped,
@@ -399,7 +342,7 @@ where
         reply = &mut submit => {
             // Filled/partial/uncertain orders never need a fallback book and
             // must not wait for this optional read.
-            if matches!(&reply, Err(SubmitError::Rejected(detail)) if detail.contains("no orders found to match with FAK order")) {
+            if matches!(&reply, Err(SubmitError::Rejected(detail)) if detail.contains(FAK_NO_MATCH)) {
                 let _span = crate::copytrading::timing::span(crate::copytrading::timing::Stage::FallbackBookWait);
                 *book = read.await;
             }

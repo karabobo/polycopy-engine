@@ -45,7 +45,23 @@ const WS_BLOCKER: &str =
      OR EXISTS(SELECT 1 FROM user_feedback_inbox u WHERE u.attempt_id=a.id AND u.applied_at IS NULL \
      AND (u.conflict=1 OR json_extract(u.payload_json,'$.event.state')='failed'))";
 
-pub(crate) const WAIT: &str = "earlier order execution evidence requires a wait";
+/// Why durable evidence stops a prepared order at the submission boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PredecessorBlock {
+    /// An earlier same-token order still has unresolved execution evidence.
+    Wait,
+    /// The zero fill this continuation relies on is no longer proved.
+    ContinuationConflict,
+}
+
+impl std::fmt::Display for PredecessorBlock {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Wait => "earlier order execution evidence requires a wait",
+            Self::ContinuationConflict => super::attempt_eligibility::CONTINUATION_CONFLICT,
+        })
+    }
+}
 
 /// Durable predecessor checks run inside the submission-marker transaction:
 /// an earlier same-token order must not require a wait, and a proved
@@ -53,14 +69,14 @@ pub(crate) const WAIT: &str = "earlier order execution evidence requires a wait"
 pub(crate) async fn submission_predecessors(
     conn: &mut SqliteConnection,
     intent: i64,
-) -> Result<(), String> {
+) -> Result<Option<PredecessorBlock>, String> {
     if waiting_at_submit(conn, intent).await? {
-        return Err(WAIT.into());
+        return Ok(Some(PredecessorBlock::Wait));
     }
     if !super::attempt_eligibility::zero_still_valid(conn, intent).await? {
-        return Err(super::attempt_eligibility::CONTINUATION_CONFLICT.into());
+        return Ok(Some(PredecessorBlock::ContinuationConflict));
     }
-    Ok(())
+    Ok(None)
 }
 
 pub async fn blocked_for_account(pool: &SqlitePool, account: i64) -> Result<HashSet<i64>, String> {
