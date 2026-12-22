@@ -57,6 +57,13 @@ interchangeable and none replaces another.
    re-derived inside the admission transaction. See
    `@docs/NEX_PARALLELISM.md` — “放宽的限制”.
 
+   Sizing and that recheck share one lot query. It finds the market through
+   the intent's own row (`copy_intents.id`, then that row's `event_id`).
+   Intent ids and leader event ids are separate sequences and may differ, so
+   neither can stand in for the other. Until 2026-12-22 the query matched the
+   intent id against `event_id`; when the two differed it missed the sibling
+   lot or read another market's (EXEC-38).
+
 Lock order is fixed and total: **ownership, then token, then market.**
 Nothing acquires them out of order, so no lane can hold one guard while
 waiting for a lane it is itself blocking.

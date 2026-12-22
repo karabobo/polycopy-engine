@@ -125,14 +125,12 @@ async fn short_cash_waits_only_while_an_earlier_order_may_release_it() {
                 seed_earlier_accepted_buy(&db).await;
                 cash += Decimal::ONE;
             }
-            let id = seed_pending_buy(&db).await;
-            // The sibling outcome this leader already holds, for balancing. The
-            // lot query compares event ids with this intent id, so the sibling
-            // event goes in after the intent to keep the two equal.
+            // The sibling outcome this leader already holds, for balancing.
             sqlx::query("INSERT INTO leader_events (canonical_event_key, leader_id, condition_id, token_id, outcome_index, side, size, price, occurred_at, observed_at) VALUES ('sibling', 1, '0xcond', '654321', 1, 'BUY', '5', '0.45', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
                 .execute(&db.pool).await.unwrap();
             sqlx::query("INSERT INTO position_lots (account_id, leader_id, token_id, qty) VALUES (1, 1, '654321', '5')")
                 .execute(&db.pool).await.unwrap();
+            let id = seed_pending_buy(&db).await;
             sqlx::query(&format!("UPDATE copy_intents SET config_snapshot_json=json_set(config_snapshot_json, {policy}) WHERE id=?"))
                 .bind(id).execute(&db.pool).await.unwrap();
             enable_cash_cache(&db, &cash.to_string()).await;
