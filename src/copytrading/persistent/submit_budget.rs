@@ -24,10 +24,6 @@ pub type OwnedPersistentSubmitMarker = BudgetedSubmitMarker<PersistentRuntimeCon
 impl<C: std::borrow::Borrow<PersistentRuntimeConfig> + Sync> SubmitAttemptMarker
     for BudgetedSubmitMarker<C>
 {
-    fn allows_repricing(&self) -> bool {
-        submission_admitted(self.gate.as_deref())
-    }
-
     fn mark_submitting<'a>(
         &'a self,
         pool: &'a SqlitePool,

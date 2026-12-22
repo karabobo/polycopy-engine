@@ -427,37 +427,6 @@ impl Drop for TestDb {
 
 struct FixedBalance(Decimal);
 
-#[test]
-fn no_fak_retry_uses_only_the_best_ask_not_the_depth_needed_for_five_shares() {
-    let quote = no_fak_sweep_quote(
-        [
-            (Decimal::new(45, 2), Decimal::new(2, 0)),
-            (Decimal::new(47, 2), Decimal::new(2, 0)),
-            (Decimal::new(50, 2), Decimal::new(4, 0)),
-        ],
-        Decimal::new(5, 0),
-    )
-    .expect("valid fresh book");
-
-    assert_eq!(quote.limit_price, Decimal::new(45, 2));
-    assert_eq!(quote.visible_shares, Decimal::new(2, 0));
-}
-
-#[test]
-fn no_fak_retry_never_escalates_to_the_last_visible_ask_when_depth_is_short() {
-    let quote = no_fak_sweep_quote(
-        [
-            (Decimal::new(45, 2), Decimal::new(1, 0)),
-            (Decimal::new(48, 2), Decimal::new(2, 0)),
-        ],
-        Decimal::new(5, 0),
-    )
-    .expect("short book still permits a partial FAK");
-
-    assert_eq!(quote.limit_price, Decimal::new(45, 2));
-    assert_eq!(quote.visible_shares, Decimal::new(1, 0));
-}
-
 #[async_trait]
 impl StrictTokenBalanceReader for FixedBalance {
     async fn position_for_token_strict(
@@ -804,19 +773,6 @@ impl EnvelopeFactory for FakeVenue {
             signed_order_json: r#"{"order":{}}"#.to_owned(),
         };
         async move { Ok(envelope) }
-    }
-
-    fn sweep_quote_for_no_fak_retry<'a>(
-        &'a self,
-        _token_id: &'a str,
-        _target_shares: Decimal,
-    ) -> Pin<Box<dyn Future<Output = Result<NoFakSweepQuote, String>> + Send + 'a>> {
-        Box::pin(async {
-            Ok(NoFakSweepQuote {
-                limit_price: Decimal::new(60, 2),
-                visible_shares: Decimal::new(5, 0),
-            })
-        })
     }
 
     fn market_spec_for_gtd<'a>(

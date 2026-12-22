@@ -1,14 +1,5 @@
 use super::*;
 
-/// A fresh-book best ask for the single FAK retry after a deterministic
-/// no-match.  This is deliberately one displayed level, never a depth sweep:
-/// the retry may take only immediately available liquidity at the best ask.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct NoFakSweepQuote {
-    pub limit_price: Decimal,
-    pub visible_shares: Decimal,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GtdMarketSpec {
     pub expires_at: DateTime<Utc>,
@@ -89,26 +80,5 @@ pub fn derive_gtd_market_spec(
         tick_size: market.minimum_tick_size,
         minimum_order_size: market.minimum_order_size,
         game_start_time: market.game_start_time,
-    })
-}
-
-/// Returns the best valid displayed ask from a fresh book. `target_shares` is
-/// retained as a mandatory positive guard for the fixed-share retry contract;
-/// it must not influence the price ceiling, otherwise a thin book turns a
-/// retry into an unbounded multi-level sweep.
-pub fn no_fak_sweep_quote<I>(asks: I, target_shares: Decimal) -> Result<NoFakSweepQuote, String>
-where
-    I: IntoIterator<Item = (Decimal, Decimal)>,
-{
-    if target_shares <= Decimal::ZERO {
-        return Err("fixed-share no-FAK retry has a non-positive target".to_owned());
-    }
-
-    let (price, size) = crate::copytrading::book_observation::best_ask_level(asks)
-        .map_err(|()| "fresh order book contains an invalid ask level".to_owned())?
-        .ok_or_else(|| "fresh order book has no asks".to_owned())?;
-    Ok(NoFakSweepQuote {
-        limit_price: price,
-        visible_shares: size,
     })
 }

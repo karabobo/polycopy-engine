@@ -1,5 +1,4 @@
 use super::*;
-use crate::copytrading::runner_batch::{hot_then_polls, poll_with_fuse};
 
 struct SlowVenue {
     inner: FakeVenue,
@@ -53,7 +52,7 @@ impl CopyExecution for SlowVenue {
 }
 
 #[tokio::test]
-async fn real_orchestration_runs_hot_then_three_same_token_polls_and_latches_errors() {
+async fn real_orchestration_runs_hot_then_three_same_token_polls_and_isolates_lookup_errors() {
     let db = TestDb::new().await;
     seed_account_and_schedule(&db).await;
     seed_leader(&db, 1).await;
@@ -94,27 +93,25 @@ async fn real_orchestration_runs_hot_then_three_same_token_polls_and_latches_err
             tokio::task::yield_now().await;
         }
     });
-    for (poll, id) in hot_then_polls(work, polls.clone()) {
-        let outcome = if poll {
-            poll_with_fuse(&db, &slow, 1, id, Utc::now()).await.unwrap()
-        } else {
-            execute_one_intent(
-                &db,
-                &FixedBalance(Decimal::new(100, 0)),
-                &slow,
-                &venue,
-                &EmptyHistory,
-                id,
-                Utc::now(),
-            )
-            .await
-            .unwrap()
-        };
-        if poll {
-            assert_eq!(outcome, OrchestrateOutcome::Resting);
-        } else {
-            assert!(matches!(outcome, OrchestrateOutcome::Filled { .. }));
-        }
+    let outcome = execute_one_intent(
+        &db,
+        &FixedBalance(Decimal::new(100, 0)),
+        &slow,
+        &venue,
+        &EmptyHistory,
+        fresh,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome, OrchestrateOutcome::Filled { .. }));
+    for id in &polls {
+        assert_eq!(
+            poll_accepted_gtd_intent(&db, &slow, *id, Utc::now())
+                .await
+                .unwrap(),
+            OrchestrateOutcome::Resting
+        );
     }
     let log = slow.log.lock().unwrap().clone();
     assert_eq!(log.iter().filter(|event| **event == "poll-end").count(), 3);
@@ -123,18 +120,15 @@ async fn real_orchestration_runs_hot_then_three_same_token_polls_and_latches_err
             < log.iter().position(|e| *e == "poll-end").unwrap()
     );
     // EVIDENCE-02: an expired lookup failure without venue terminal evidence
-    // isolates its token with a visible case; it no longer latches the fuse.
+    // isolates its token with a visible case instead of an account fault.
     sqlx::query("UPDATE order_attempts SET envelope_json = json_set(envelope_json, '$.expires_at', '2000-01-01T00:00:00Z') WHERE intent_id = ?")
         .bind(polls[0]).execute(&db.pool).await.unwrap();
     *slow.inner.order_lookup_result.lock().unwrap() =
         Some(Err("injected lookup failure".to_owned()));
-    let outcome = poll_with_fuse(&db, &slow, 1, polls[0], Utc::now())
+    let outcome = poll_accepted_gtd_intent(&db, &slow, polls[0], Utc::now())
         .await
         .unwrap();
     assert_eq!(outcome, OrchestrateOutcome::Resting);
-    assert!(crate::copytrading::persistent::ensure_fuse_clear(&db, 1)
-        .await
-        .is_ok());
     let open: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND resolved_at IS NULL",
     )

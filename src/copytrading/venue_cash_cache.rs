@@ -42,10 +42,6 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use rust_decimal::Decimal;
 use sqlx::{SqliteConnection, SqlitePool};
 
-/// Compatibility path for process startup and paused-fuse cache warmup.
-#[cfg(feature = "execute")]
-pub use super::persistent::cash_startup as startup;
-
 /// The bounded background worker and the authenticated exact-trade
 /// confirmation.
 #[cfg(feature = "execute")]
