@@ -605,3 +605,49 @@ async fn fix_fallback_rechecks_cash_after_writer_lock() {
 async fn fix_fallback_rechecks_cache_age_after_writer_lock() {
     fallback_after_locked_cash_change(true).await;
 }
+
+/// Cash that shrinks between sizing and the decision's own transaction is
+/// refused there, before anything is reserved.
+#[tokio::test]
+async fn new_order_rechecks_cash_after_writer_lock() {
+    let pool = temp_pool("admission-withdrawal").await;
+    let id = seed(&pool, "1000").await;
+    warm_cache(&pool, "100", "100").await;
+    let path: String =
+        sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name='main'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let writer = open_and_migrate(path).await.unwrap();
+    let mut lock = writer.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let task_pool = pool.clone();
+    let task = tokio::spawn(async move {
+        size_and_reserve(
+            &task_pool,
+            &NoCollateralReader::new(Duration::ZERO),
+            &claimed(id),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!task.is_finished(), "admission must wait for the writer");
+    sqlx::query("UPDATE venue_cash_cache_state SET observed_balance='0.5' WHERE account_id=1")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    lock.commit().await.unwrap();
+    let outcome = task.await.unwrap().unwrap();
+    assert!(
+        matches!(
+            outcome,
+            SizingOutcome::Rejected("concurrent reservations consumed the available collateral")
+        ),
+        "{outcome:?}"
+    );
+    let reserved: String = sqlx::query_scalar("SELECT reserved_qty FROM copy_intents WHERE id=?")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(reserved, "0");
+}

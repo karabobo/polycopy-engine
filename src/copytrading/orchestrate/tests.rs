@@ -18,6 +18,8 @@ mod latency_tests;
 mod delayed_fak_tests;
 #[path = "fak_fallback_tests.rs"]
 mod fak_fallback_tests;
+#[path = "funds_refusal_tests.rs"]
+mod funds_refusal_tests;
 #[path = "gtd_spec_tests.rs"]
 mod gtd_spec_tests;
 #[path = "maker_only_tests.rs"]
