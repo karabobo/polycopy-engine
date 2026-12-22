@@ -1940,6 +1940,163 @@ async fn same_market_balancing_targets_only_the_outstanding_cross_outcome_delta(
     assert_eq!(decision.buy_budget, Some(Decimal::new(250, 2)));
 }
 
+/// A leader event in `condition_id` that produced no intent, so event ids run
+/// ahead of intent ids the way they do in a live ledger.
+async fn seed_event_without_intent(db: &TestDb, condition_id: &str, token_id: &str) {
+    sqlx::query(
+        "INSERT INTO leader_events \
+         (canonical_event_key, leader_id, condition_id, token_id, outcome_index, side, size, price, occurred_at, observed_at) \
+         VALUES (?, 1, ?, ?, 0, 'BUY', '1', '0.50', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .bind(format!("event-only:{token_id}:{}", uuid_like()))
+    .bind(condition_id)
+    .bind(token_id)
+    .execute(&**db)
+    .await
+    .unwrap();
+}
+
+async fn seed_lot(db: &TestDb, token_id: &str, qty: &str) {
+    sqlx::query(
+        "INSERT INTO position_lots (account_id, leader_id, token_id, qty) VALUES (1, 1, ?, ?)",
+    )
+    .bind(token_id)
+    .bind(qty)
+    .execute(&**db)
+    .await
+    .unwrap();
+}
+
+/// A `balance_within_market` BUY of "down-token" at 0.50 in market `0xcond`,
+/// whose ordinary target is 5 shares.
+async fn seed_balancing_buy(db: &TestDb) -> i64 {
+    let intent = seed_pending_intent(db, 1, "down-token", "BUY", "40", "0.50").await;
+    sqlx::query(
+        "UPDATE copy_intents SET config_snapshot_json = json_set(config_snapshot_json, \
+         '$.balance_within_market', json('true'), '$.max_order_shares', '5') WHERE id = ?",
+    )
+    .bind(intent)
+    .execute(&**db)
+    .await
+    .unwrap();
+    intent
+}
+
+async fn event_id_of(db: &TestDb, intent: i64) -> i64 {
+    sqlx::query_scalar("SELECT event_id FROM copy_intents WHERE id = ?")
+        .bind(intent)
+        .fetch_one(&**db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn same_market_balancing_finds_the_sibling_lot_when_intent_and_event_ids_differ() {
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    seed_event_without_intent(&db, "0xunrelated", "unrelated-token").await;
+    seed_event_without_intent(&db, "0xcond", "up-token").await;
+    seed_lot(&db, "up-token", "50").await;
+    let intent = seed_balancing_buy(&db).await;
+    assert_ne!(event_id_of(&db, intent).await, intent);
+
+    let balance_reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0));
+    let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+    let SizingOutcome::Decision(decision) = size_and_reserve(&db, &balance_reader, &claimed)
+        .await
+        .unwrap()
+    else {
+        panic!("the outstanding same-market delta must be sized");
+    };
+    assert_eq!(decision.qty, Decimal::new(50, 0));
+    assert_eq!(decision.buy_budget, Some(Decimal::new(25, 0)));
+}
+
+/// The balancing intent's id equals the event id of an intent in another
+/// market. Lots held there must never size this order.
+#[tokio::test]
+async fn same_market_balancing_ignores_another_market_whose_event_id_equals_the_intent_id() {
+    for (sibling_lot, expected_qty) in [(None, 5), (Some("50"), 50)] {
+        let db = TestDb::new().await;
+        seed_account_and_schedule(&db).await;
+        seed_leader(&db, 1).await;
+        seed_event_without_intent(&db, "0xcond", "up-token").await;
+        let other = seed_pending_intent(&db, 1, "other-token", "BUY", "30", "0.50").await;
+        let other_event = event_id_of(&db, other).await;
+        sqlx::query("UPDATE leader_events SET condition_id = '0xother' WHERE id = ?")
+            .bind(other_event)
+            .execute(&*db)
+            .await
+            .unwrap();
+        seed_lot(&db, "other-token", "30").await;
+        if let Some(qty) = sibling_lot {
+            seed_lot(&db, "up-token", qty).await;
+        }
+        let intent = seed_balancing_buy(&db).await;
+        assert_eq!(intent, other_event, "the fixture must make the ids collide");
+
+        let balance_reader = FixedBalanceReader::new(Decimal::ZERO, Decimal::new(100, 0));
+        let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+        let SizingOutcome::Decision(decision) = size_and_reserve(&db, &balance_reader, &claimed)
+            .await
+            .unwrap()
+        else {
+            panic!("the BUY must be sized with sibling lot {sibling_lot:?}");
+        };
+        assert_eq!(
+            decision.qty,
+            Decimal::from(expected_qty),
+            "sibling lot {sibling_lot:?}"
+        );
+    }
+}
+
+/// The in-transaction recheck reads the same market as sizing did: it admits
+/// the unchanged delta and refuses one planned against older lots.
+#[tokio::test]
+async fn admission_rechecks_the_sibling_lot_when_intent_and_event_ids_differ() {
+    let db = TestDb::new().await;
+    seed_account_and_schedule(&db).await;
+    seed_leader(&db, 1).await;
+    seed_event_without_intent(&db, "0xunrelated", "unrelated-token").await;
+    seed_event_without_intent(&db, "0xcond", "up-token").await;
+    seed_lot(&db, "up-token", "50").await;
+    let intent = seed_balancing_buy(&db).await;
+    let claimed = claim_or_resume_intent(&db, intent).await.unwrap().unwrap();
+    let policy = load_policy_snapshot(&db, intent).await.unwrap();
+    let price = Decimal::new(50, 2);
+    let cash = Decimal::new(100, 0);
+
+    for (planned_qty, balancing_applied, admitted) in
+        [(50, true, true), (40, true, false), (5, false, false)]
+    {
+        let planned_qty = Decimal::from(planned_qty);
+        let mut tx = db.begin().await.unwrap();
+        let result = reverify_admission(
+            &mut tx,
+            &claimed,
+            &policy,
+            Some((cash, cash, 1)),
+            planned_qty,
+            price,
+            planned_qty * price,
+            Decimal::ZERO,
+            balancing_applied,
+            None,
+        )
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        let expected = if admitted {
+            AdmissionReverification::Admitted
+        } else {
+            AdmissionReverification::Refused("same-market confirmed lots changed before admission")
+        };
+        assert_eq!(result, expected, "planned {planned_qty} shares");
+    }
+}
+
 #[tokio::test]
 async fn a_second_token_buy_cannot_overspend_collateral_reserved_by_the_first_buy() {
     let db = TestDb::new().await;

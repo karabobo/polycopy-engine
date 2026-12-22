@@ -335,7 +335,7 @@ pub(super) async fn same_market_lot_quantities_with_conn(
          WHERE pl.account_id = ? AND pl.leader_id = ? \
            AND pl.token_id IN ( \
              SELECT DISTINCT sibling.token_id FROM leader_events sibling \
-             JOIN copy_intents current_intent ON current_intent.event_id = ? \
+             JOIN copy_intents current_intent ON current_intent.id = ? \
              JOIN leader_events current_event ON current_event.id = current_intent.event_id \
              WHERE sibling.leader_id = ? AND sibling.condition_id = current_event.condition_id \
            )",
