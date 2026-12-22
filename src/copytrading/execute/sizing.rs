@@ -213,11 +213,11 @@ pub async fn size_and_reserve<B: StrictAccountBalanceReader>(
             .and_then(|tier| tier.fixed_usdc())
             .is_some()
         {
-            return Ok(SizingOutcome::Rejected(
+            return Ok(SizingOutcome::InsufficientCollateral(
                 "fixed tier buy principal plus fee exceeds available collateral",
             ));
         }
-        return Ok(SizingOutcome::Rejected(
+        return Ok(SizingOutcome::InsufficientCollateral(
             "size_ratio buy budget exceeds available collateral",
         ));
     }
@@ -591,7 +591,7 @@ async fn size_buy<B: StrictAccountBalanceReader>(
             // is all-or-nothing: shrinking it would preserve the
             // imbalance the policy was enabled to eliminate.
             if budget > available_collateral {
-                return Ok(Err(SizingOutcome::Rejected(
+                return Ok(Err(SizingOutcome::InsufficientCollateral(
                     "same-market balancing buy budget exceeds available collateral",
                 )));
             }
@@ -705,7 +705,7 @@ async fn available_collateral<B: StrictAccountBalanceReader>(
     let strict_collateral = match balance_reader.collateral_balance_strict().await {
         Ok(balance) => balance,
         Err(_) => {
-            return Ok(Err(SizingOutcome::NeedsReconcile(
+            return Ok(Err(SizingOutcome::AccountFundsUnknown(
                 "strict collateral balance query failed",
             )))
         }
@@ -713,7 +713,7 @@ async fn available_collateral<B: StrictAccountBalanceReader>(
     let strict_allowance = match balance_reader.collateral_allowance_strict().await {
         Ok(allowance) => allowance,
         Err(_) => {
-            return Ok(Err(SizingOutcome::NeedsReconcile(
+            return Ok(Err(SizingOutcome::AccountFundsUnknown(
                 "strict collateral allowance query failed",
             )))
         }
@@ -784,7 +784,7 @@ fn policy_buy_budget(
             )));
         }
         if budget > available_collateral {
-            return Ok(Err(SizingOutcome::Rejected(
+            return Ok(Err(SizingOutcome::InsufficientCollateral(
                 "fixed tier buy budget exceeds available collateral",
             )));
         }
@@ -822,7 +822,7 @@ fn policy_buy_budget(
             // collateral would silently reintroduce the residual
             // position drift this policy exists to avoid.
             if budget > available_collateral {
-                return Ok(Err(SizingOutcome::Rejected(
+                return Ok(Err(SizingOutcome::InsufficientCollateral(
                     "fixed-share buy budget exceeds available collateral",
                 )));
             }
@@ -907,7 +907,7 @@ fn ratio_buy_budget_for_event(
         round_usdc_down(target_qty * reference_price).normalize()
     };
     if budget > available_collateral {
-        return Ok(Err(SizingOutcome::Rejected(
+        return Ok(Err(SizingOutcome::InsufficientCollateral(
             "size_ratio buy budget exceeds available collateral",
         )));
     }
@@ -976,6 +976,9 @@ async fn persist_decision(
         AdmissionReverification::Admitted => None,
         AdmissionReverification::CashCacheNotReady(reason) => {
             Some(SizingOutcome::CashCacheNotReady(reason))
+        }
+        AdmissionReverification::InsufficientCollateral(reason) => {
+            Some(SizingOutcome::InsufficientCollateral(reason))
         }
         AdmissionReverification::Refused(reason) => Some(SizingOutcome::Rejected(reason)),
     };
@@ -1196,7 +1199,7 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
             let collateral = match balance_reader.collateral_balance_strict().await {
                 Ok(value) => value,
                 Err(_) => {
-                    return Ok(SizingOutcome::NeedsReconcile(
+                    return Ok(SizingOutcome::AccountFundsUnknown(
                         "strict collateral balance query failed",
                     ))
                 }
@@ -1204,7 +1207,7 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
             let allowance = match balance_reader.collateral_allowance_strict().await {
                 Ok(value) => value,
                 Err(_) => {
-                    return Ok(SizingOutcome::NeedsReconcile(
+                    return Ok(SizingOutcome::AccountFundsUnknown(
                         "strict collateral allowance query failed",
                     ))
                 }
@@ -1220,6 +1223,7 @@ pub async fn reprice_fixed_share_buy_after_no_fak<B: StrictAccountBalanceReader>
         }
     };
     if budget > available {
+        // Not `InsufficientCollateral`: a fallback never waits for cash.
         return Ok(SizingOutcome::Rejected(
             "fresh-book sweep fixed-share buy exceeds available collateral",
         ));

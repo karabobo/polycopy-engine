@@ -166,10 +166,6 @@ impl FillProof {
         Decimal::from(self.fills.iter().map(|fill| fill.usdc_atomic).sum::<u128>())
             / Decimal::from(1_000_000u64)
     }
-    /// Transaction hashes in scan order, for the audit record.
-    pub fn tx_hashes(&self) -> Vec<String> {
-        self.fills.iter().map(|fill| fill.tx_hash.clone()).collect()
-    }
 }
 
 /// Boundary blocks plus the exact-hash fill set one endpoint reported, kept as

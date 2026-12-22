@@ -18,6 +18,8 @@ mod latency_tests;
 mod delayed_fak_tests;
 #[path = "fak_fallback_tests.rs"]
 mod fak_fallback_tests;
+#[path = "funds_refusal_tests.rs"]
+mod funds_refusal_tests;
 #[path = "gtd_spec_tests.rs"]
 mod gtd_spec_tests;
 #[path = "maker_only_tests.rs"]
@@ -427,37 +429,6 @@ impl Drop for TestDb {
 
 struct FixedBalance(Decimal);
 
-#[test]
-fn no_fak_retry_uses_only_the_best_ask_not_the_depth_needed_for_five_shares() {
-    let quote = no_fak_sweep_quote(
-        [
-            (Decimal::new(45, 2), Decimal::new(2, 0)),
-            (Decimal::new(47, 2), Decimal::new(2, 0)),
-            (Decimal::new(50, 2), Decimal::new(4, 0)),
-        ],
-        Decimal::new(5, 0),
-    )
-    .expect("valid fresh book");
-
-    assert_eq!(quote.limit_price, Decimal::new(45, 2));
-    assert_eq!(quote.visible_shares, Decimal::new(2, 0));
-}
-
-#[test]
-fn no_fak_retry_never_escalates_to_the_last_visible_ask_when_depth_is_short() {
-    let quote = no_fak_sweep_quote(
-        [
-            (Decimal::new(45, 2), Decimal::new(1, 0)),
-            (Decimal::new(48, 2), Decimal::new(2, 0)),
-        ],
-        Decimal::new(5, 0),
-    )
-    .expect("short book still permits a partial FAK");
-
-    assert_eq!(quote.limit_price, Decimal::new(45, 2));
-    assert_eq!(quote.visible_shares, Decimal::new(1, 0));
-}
-
 #[async_trait]
 impl StrictTokenBalanceReader for FixedBalance {
     async fn position_for_token_strict(
@@ -804,19 +775,6 @@ impl EnvelopeFactory for FakeVenue {
             signed_order_json: r#"{"order":{}}"#.to_owned(),
         };
         async move { Ok(envelope) }
-    }
-
-    fn sweep_quote_for_no_fak_retry<'a>(
-        &'a self,
-        _token_id: &'a str,
-        _target_shares: Decimal,
-    ) -> Pin<Box<dyn Future<Output = Result<NoFakSweepQuote, String>> + Send + 'a>> {
-        Box::pin(async {
-            Ok(NoFakSweepQuote {
-                limit_price: Decimal::new(60, 2),
-                visible_shares: Decimal::new(5, 0),
-            })
-        })
     }
 
     fn market_spec_for_gtd<'a>(
@@ -1868,24 +1826,6 @@ fn account_funds_uncertainty_keeps_the_fuse_but_token_scoped_outcomes_do_not() {
     assert!(!gtd_poll_requires_fuse(&OrchestrateOutcome::Blocked(
         "locked"
     )));
-    // Sizing: account cash/allowance reads keep the account domain; token
-    // position and policy snapshots stay token-scoped.
-    assert_eq!(
-        sizing_failure_outcome("strict collateral balance query failed"),
-        OrchestrateOutcome::AccountFundsUncertain("strict collateral balance query failed")
-    );
-    assert_eq!(
-        sizing_failure_outcome("strict collateral allowance query failed"),
-        OrchestrateOutcome::AccountFundsUncertain("strict collateral allowance query failed")
-    );
-    assert_eq!(
-        sizing_failure_outcome("strict token balance query failed"),
-        OrchestrateOutcome::NeedsReconcile("strict token balance query failed")
-    );
-    assert_eq!(
-        sizing_failure_outcome("computed sell quantity is not positive"),
-        OrchestrateOutcome::NeedsReconcile("computed sell quantity is not positive")
-    );
 }
 
 #[tokio::test]
@@ -2060,9 +2000,10 @@ async fn filled_class_gtd_zero_match_is_uncertain_not_expired() {
         let row: (String, String) = sqlx::query_as("SELECT a.status, i.status FROM order_attempts a JOIN copy_intents i ON i.id = a.intent_id WHERE i.id = ?")
             .bind(id).fetch_one(&db.pool).await.unwrap();
         assert_eq!(row, ("uncertain".into(), "needs_reconcile".into()));
-        let cases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND case_type = 'unknown_submission'")
-            .bind(id).fetch_one(&db.pool).await.unwrap();
-        assert_eq!(cases, 1);
+        let details: Vec<(String, String)> = sqlx::query_as("SELECT c.detail, a.failure_detail FROM reconciliation_cases c JOIN order_attempts a ON a.id = c.order_attempt_id WHERE c.intent_id = ? AND c.case_type = 'unknown_submission'")
+            .bind(id).fetch_all(&db.pool).await.unwrap();
+        let detail = "GTD terminal status contradicts zero matched".to_owned();
+        assert_eq!(details, [(detail.clone(), detail)]);
         let state: String = sqlx::query_scalar("SELECT state FROM persistent_budget_reservations WHERE order_attempt_id IN (SELECT id FROM order_attempts WHERE intent_id = ?)")
             .bind(id).fetch_one(&db.pool).await.unwrap();
         assert_eq!(state, "reserved");
@@ -3133,8 +3074,7 @@ async fn maker_only_crossing_retry_reprices_up_after_book_moves_above_previous_m
 }
 
 /// A marker that refuses at the venue boundary exactly like a closed
-/// closed cash-cache admission (the durable submit marker maps ADMISSION_CLOSED
-/// to `PersistentError::AdmissionClosed`).
+/// cash-cache admission.
 struct AdmissionClosedMarker;
 
 impl SubmitAttemptMarker for AdmissionClosedMarker {

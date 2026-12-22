@@ -2586,3 +2586,144 @@ async fn open_local_submission_failure_case_rolls_back_on_intent_not_found() {
         "no reconciliation_cases row must exist after a rolled-back Local-arm helper call"
     );
 }
+
+/// (intent status, attempt status, [(case type, detail, auto-recoverable)])
+async fn case_state(
+    db: &TestDb,
+    intent_id: i64,
+    attempt_id: i64,
+) -> (String, String, Vec<(String, String, bool)>) {
+    let intent = sqlx::query_scalar("SELECT status FROM copy_intents WHERE id = ?")
+        .bind(intent_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let attempt = sqlx::query_scalar("SELECT status FROM order_attempts WHERE id = ?")
+        .bind(attempt_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let cases = sqlx::query_as(
+        "SELECT case_type, detail, auto_recoverable FROM reconciliation_cases \
+         WHERE account_id = 1 AND token_id = '123456' AND intent_id = ? ORDER BY id",
+    )
+    .bind(intent_id)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    (intent, attempt, cases)
+}
+
+/// Every case writer decides for itself which attempts become uncertain,
+/// whether the intent is blocked and whether an open case is repeated.
+#[tokio::test]
+async fn each_case_writer_keeps_its_own_transitions_and_duplicate_rule() {
+    let row = |kind: &str, detail: &str, auto: bool| (kind.to_owned(), detail.to_owned(), auto);
+
+    for (order_type, status, general_after, local_after) in [
+        ("FAK", "submitting", "uncertain", "uncertain"),
+        ("FAK", "accepted", "uncertain", "accepted"),
+        ("GTD", "accepted", "accepted", "accepted"),
+        ("FAK", "rejected", "rejected", "rejected"),
+    ] {
+        for local in [false, true] {
+            let db = TestDb::new().await;
+            let (intent, attempt, _) = prepared_submitting_attempt(&db).await;
+            sqlx::query("UPDATE order_attempts SET status = ?, envelope_json = json_set(envelope_json, '$.order_type', ?) WHERE id = ?")
+                .bind(status).bind(order_type).bind(attempt).execute(&db.pool).await.unwrap();
+            // The first detail wins; repeating the call adds no second case.
+            for detail in ["first", "second"] {
+                if local {
+                    open_local_submission_failure_case(&db, intent, attempt, detail)
+                        .await
+                        .unwrap();
+                } else {
+                    open_reconciliation_case(
+                        &db,
+                        intent,
+                        Some(attempt),
+                        "unknown_submission",
+                        detail,
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+            let (after, kind) = if local {
+                (local_after, "local_submission_failure")
+            } else {
+                (general_after, "unknown_submission")
+            };
+            assert_eq!(
+                case_state(&db, intent, attempt).await,
+                (
+                    "needs_reconcile".to_owned(),
+                    after.to_owned(),
+                    vec![row(kind, "first", false)]
+                ),
+                "{order_type} {status} local={local}"
+            );
+        }
+    }
+
+    // Superseded-attempt cases leave the intent and the attempt alone.
+    let db = TestDb::new().await;
+    let (intent, attempt, _) = prepared_submitting_attempt(&db).await;
+    for detail in ["first", "second"] {
+        open_auto_recoverable_attempt_case(&db, intent, attempt, "strict_query_failure", detail)
+            .await
+            .unwrap();
+        open_superseded_attempt_case(&db, intent, attempt, "unknown_submission", detail)
+            .await
+            .unwrap();
+    }
+    let mut expected = vec![
+        row("strict_query_failure", "first", true),
+        row("unknown_submission", "first", false),
+    ];
+    assert_eq!(
+        case_state(&db, intent, attempt).await,
+        (
+            "pending".to_owned(),
+            "submitting".to_owned(),
+            expected.clone()
+        )
+    );
+
+    // A failed GTD lookup records its own blocking case next to an open
+    // auto-recoverable one, which alone would not block startup.
+    sqlx::query("UPDATE order_attempts SET status = 'accepted', envelope_json = json_set(envelope_json, '$.order_type', 'GTD') WHERE id = ?")
+        .bind(attempt).execute(&db.pool).await.unwrap();
+    assert!(mark_attempt_gtd_lookup_failed(&db, intent, attempt, "404")
+        .await
+        .unwrap());
+    expected.push(row("strict_query_failure", "404", false));
+    assert_eq!(
+        case_state(&db, intent, attempt).await,
+        (
+            "needs_reconcile".to_owned(),
+            "uncertain".to_owned(),
+            expected.clone()
+        )
+    );
+
+    // Pre-submit sizing failures always record another case.
+    let claimed = super::super::execute::ClaimedIntent {
+        intent_id: intent,
+        account_id: 1,
+        leader_id: 1,
+        token_id: "123456".to_owned(),
+        condition_id: "0xcond".to_owned(),
+        leader_price: Decimal::new(5, 1),
+        side: Side::Buy,
+        decision_deadline_at: None,
+        existing_decision: None,
+    };
+    for _ in 0..2 {
+        super::super::execute::open_reconciliation_case(&db, &claimed, "drift")
+            .await
+            .unwrap();
+        expected.push(row("balance_drift", "drift", false));
+    }
+    assert_eq!(case_state(&db, intent, attempt).await.2, expected);
+}

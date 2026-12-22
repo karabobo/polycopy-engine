@@ -96,32 +96,6 @@ impl EnvelopeFactory for crate::venue::intl_clob_exec::IntlClobCopyAdapter {
         }
     }
 
-    fn sweep_quote_for_no_fak_retry<'a>(
-        &'a self,
-        token_id: &'a str,
-        target_shares: Decimal,
-    ) -> Pin<Box<dyn Future<Output = Result<NoFakSweepQuote, String>> + Send + 'a>> {
-        let client = self.client().clone();
-        let token_id = token_id.to_owned();
-        Box::pin(async move {
-            let token_id = token_id
-                .parse::<alloy::primitives::U256>()
-                .map_err(|_| "invalid outcome token ID for no-FAK best-ask retry".to_owned())?;
-            let request =
-                polymarket_client_sdk_v2::clob::types::request::OrderBookSummaryRequest::builder()
-                    .token_id(token_id)
-                    .build();
-            let book = client
-                .order_book(&request)
-                .await
-                .map_err(|error| format!("fresh order-book read failed: {error}"))?;
-            no_fak_sweep_quote(
-                book.asks.into_iter().map(|level| (level.price, level.size)),
-                target_shares,
-            )
-        })
-    }
-
     fn cached_gtd_minimum_order_size(&self, condition_id: &str) -> Option<Decimal> {
         self.cached_market_only(condition_id)
             .map(|market| market.minimum_order_size)

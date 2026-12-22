@@ -336,6 +336,9 @@ pub enum PersistentError {
     /// attempt out and leaves the intent runnable. It is a refusal to act
     /// now, never a failure of the order.
     AdmissionClosed,
+    /// Durable evidence from an earlier order stops this submission. The
+    /// orchestrator turns it into a wait or a reconciliation case.
+    PredecessorBlocked(crate::copytrading::execution_dependencies::PredecessorBlock),
 }
 
 impl PersistentError {
@@ -367,7 +370,8 @@ impl PersistentError {
             | Self::FuseNotOpen
             | Self::InvalidAttemptTransition
             | Self::DecisionExpired
-            | Self::AdmissionClosed => EXIT_FUSE_OPEN,
+            | Self::AdmissionClosed
+            | Self::PredecessorBlocked(_) => EXIT_FUSE_OPEN,
         }
     }
 }
@@ -432,6 +436,7 @@ impl fmt::Display for PersistentError {
             Self::AdmissionClosed => {
                 write!(formatter, "submission admission is closed")
             }
+            Self::PredecessorBlocked(block) => write!(formatter, "{block}"),
         }
     }
 }

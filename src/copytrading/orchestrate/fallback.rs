@@ -1,18 +1,6 @@
 use super::*;
 use crate::copytrading::attempt_eligibility;
 
-pub(super) enum RetryPreparation {
-    Prepared,
-    Expired,
-    Rejected,
-    /// Admission closed before anything was persisted. Nothing is rejected;
-    /// the prepared attempt stays for a later round.
-    NotAdmitted,
-    /// Preparation stopped on a non-error outcome (token/account
-    /// reconciliation) that the runner must classify by fault domain.
-    Outcome(OrchestrateOutcome),
-}
-
 /// Only an explicitly rejected post-only crossing can request an early round.
 /// The next round still reclaims the intent and runs every normal execution gate.
 pub async fn immediate_crossing_retry(
@@ -47,9 +35,10 @@ pub(super) async fn is_explicit_no_fak_rejection(
     let matched: i64 = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM order_attempts \
          WHERE id = ? AND status = 'rejected' \
-           AND failure_detail LIKE '%no orders found to match with FAK order%')",
+           AND failure_detail LIKE '%' || ? || '%')",
     )
     .bind(attempt_id)
+    .bind(FAK_NO_MATCH)
     .fetch_one(pool)
     .await
     .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
@@ -62,9 +51,10 @@ pub(super) async fn no_fak_rejection_count(
 ) -> Result<i64, OrchestrateError> {
     sqlx::query_scalar(
         "SELECT COUNT(*) FROM order_attempts WHERE intent_id = ? AND status = 'rejected' \
-         AND failure_detail LIKE '%no orders found to match with FAK order%'",
+         AND failure_detail LIKE '%' || ? || '%'",
     )
     .bind(intent_id)
+    .bind(FAK_NO_MATCH)
     .fetch_one(pool)
     .await
     .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))
@@ -314,37 +304,9 @@ pub(super) async fn prepare_fallback_gtd<B: StrictAccountBalanceReader, F: Envel
     )
     .await;
     drop(reprice_span);
-    let decision = match repriced? {
-        SizingOutcome::Decision(decision) => decision,
-        SizingOutcome::NeedsReconcile(reason) => {
-            open_execute_case(pool, claimed, reason).await?;
-            return Ok(sizing_failure_outcome(reason));
-        }
-        SizingOutcome::Expired => {
-            cancel_expired_intent(pool, claimed.intent_id).await?;
-            return Ok(OrchestrateOutcome::Expired);
-        }
-        // FUND-10: a cold or stale venue cash cache refuses this order
-        // for now. It is recoverable, it is not a fault, and the intent
-        // stays runnable. The background worker refreshes the cache; the
-        // executor never falls back to a synchronous venue read.
-        SizingOutcome::CashCacheNotReady(reason) => {
-            crate::copytrading::venue_cash_cache::request_refresh(claimed.account_id);
-            let intent_id = claimed.intent_id;
-            eprintln!(
-                "intent {intent_id}: venue cash cache is not ready ({reason}); no order was \
-                 prepared and no venue request was made"
-            );
-            return Ok(OrchestrateOutcome::NotAdmitted);
-        }
-        SizingOutcome::Rejected(reason) => {
-            reject_pre_submit_intent(pool, claimed.intent_id, reason).await?;
-            return Ok(OrchestrateOutcome::Rejected);
-        }
-        SizingOutcome::RejectedDetail(reason) => {
-            reject_pre_submit_intent(pool, claimed.intent_id, &reason).await?;
-            return Ok(OrchestrateOutcome::Rejected);
-        }
+    let decision = match settle_unsized(pool, claimed, repriced?).await? {
+        Ok(decision) => decision,
+        Err(outcome) => return Ok(outcome),
     };
     // Affordability rounding can reduce ratio shares below the venue minimum.
     if decision.qty < market.minimum_order_size {

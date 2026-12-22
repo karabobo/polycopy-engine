@@ -1,5 +1,6 @@
 //! Durable preconditions for reusing an intent's decision or replacing an attempt.
 //! All checks read through the caller's connection, including under its write lock.
+use crate::venue::execution_contract::FAK_NO_MATCH;
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 
@@ -29,13 +30,13 @@ pub(crate) async fn deadline_open(
          EXISTS(SELECT 1 FROM fak_gtd_continuations c WHERE c.intent_id=i.id) OR \
          EXISTS(SELECT 1 FROM order_attempts a WHERE a.intent_id=i.id AND a.status='rejected' \
          AND json_extract(a.envelope_json,'$.order_type')='FAK' AND a.submission_started_at IS NOT NULL \
-         AND a.failure_detail LIKE '%no orders found to match with FAK order%'), \
+         AND a.failure_detail LIKE '%' || ? || '%'), \
          (SELECT a.submission_started_at FROM order_attempts a WHERE a.intent_id=i.id \
           AND json_extract(a.envelope_json,'$.order_type')='FAK' AND a.submission_started_at IS NOT NULL \
           ORDER BY a.attempt_number DESC LIMIT 1), \
          CAST(json_extract(i.config_snapshot_json,'$.gtd_duration_seconds') AS INTEGER) \
          FROM copy_intents i WHERE i.id=?")
-        .bind(intent).fetch_one(conn).await.map_err(|e|e.to_string())?;
+        .bind(FAK_NO_MATCH).bind(intent).fetch_one(conn).await.map_err(|e|e.to_string())?;
     let open_until = |raw: &str| DateTime::parse_from_rfc3339(raw).is_ok_and(|d| now <= d);
     if !followup {
         return Ok(first.as_deref().is_some_and(open_until));

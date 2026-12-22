@@ -1,32 +1,10 @@
-//! Shared sequential runner scheduling and resting-order fuse boundary.
-use super::{
-    orchestrate::{
-        gtd_poll_requires_fuse, poll_accepted_gtd_intent, OrchestrateError, OrchestrateOutcome,
-    },
-    persistent::{pause_fuse, PersistentError},
-    reconcile::CopyExecution,
-};
+//! Shared runner scheduling rules: when to drain, wait and poll.
 
 /// Bound queue-drain skips; crossing retries retain their existing behaviour.
 pub const MAX_IMMEDIATE_ROUNDS: u32 = 20;
 
-pub fn should_skip_wait(
-    executed: Option<i64>,
-    remaining_work: &[i64],
-    immediate_retry: bool,
-    consecutive: u32,
-) -> bool {
-    should_skip_wait_by_count(
-        executed.is_some_and(|id| !remaining_work.contains(&id)),
-        remaining_work.len(),
-        immediate_retry,
-        consecutive,
-    )
-}
-
-/// The same rule as [`should_skip_wait`] for a caller that knows only *how
-/// much* work is left, not which ids. Keeping one definition matters: the
-/// drain behaviour and the loop that drives it must not be able to disagree.
+/// Whether the next round starts at once instead of waiting for a wake-up.
+/// The caller knows only *how much* work is left, not which ids.
 pub fn should_skip_wait_by_count(
     executed_and_no_longer_queued: bool,
     remaining_work: usize,
@@ -54,32 +32,24 @@ pub async fn wait_unless_retry(immediate: bool, wait: impl std::future::Future<O
     }
 }
 
-pub fn hot_then_polls(work: Vec<i64>, polls: Vec<i64>) -> impl Iterator<Item = (bool, i64)> {
-    work.into_iter()
-        .map(|id| (false, id))
-        .chain(polls.into_iter().map(|id| (true, id)))
-}
-
-pub async fn poll_with_fuse<E: CopyExecution>(
-    pool: &sqlx::SqlitePool,
-    venue: &E,
-    account: i64,
-    intent: i64,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<OrchestrateOutcome, OrchestrateError> {
-    let outcome = poll_accepted_gtd_intent(pool, venue, intent, now).await;
-    if outcome.as_ref().map_or(true, gtd_poll_requires_fuse) {
-        let reason = format!("GTD poll intent {intent} requires reconciliation: {outcome:?}");
-        pause_fuse(pool, account, &reason, "copy_persistent").await?;
-        return Err(OrchestrateError::Persistent(PersistentError::FuseOpen));
-    }
-    outcome
-}
-
 #[cfg(test)]
 mod drain_tests {
     use super::*;
     use std::time::Duration;
+
+    fn should_skip_wait(
+        executed: Option<i64>,
+        remaining: &[i64],
+        immediate_retry: bool,
+        consecutive: u32,
+    ) -> bool {
+        should_skip_wait_by_count(
+            executed.is_some_and(|id| !remaining.contains(&id)),
+            remaining.len(),
+            immediate_retry,
+            consecutive,
+        )
+    }
 
     #[test]
     fn unchanged_empty_retry_and_busy_loop_paths() {
