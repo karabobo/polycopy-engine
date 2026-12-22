@@ -399,7 +399,7 @@ where
         reply = &mut submit => {
             // Filled/partial/uncertain orders never need a fallback book and
             // must not wait for this optional read.
-            if matches!(&reply, Err(SubmitError::Rejected(detail)) if detail.contains("no orders found to match with FAK order")) {
+            if matches!(&reply, Err(SubmitError::Rejected(detail)) if detail.contains(FAK_NO_MATCH)) {
                 let _span = crate::copytrading::timing::span(crate::copytrading::timing::Stage::FallbackBookWait);
                 *book = read.await;
             }

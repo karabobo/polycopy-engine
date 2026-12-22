@@ -47,9 +47,10 @@ pub(super) async fn is_explicit_no_fak_rejection(
     let matched: i64 = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM order_attempts \
          WHERE id = ? AND status = 'rejected' \
-           AND failure_detail LIKE '%no orders found to match with FAK order%')",
+           AND failure_detail LIKE '%' || ? || '%')",
     )
     .bind(attempt_id)
+    .bind(FAK_NO_MATCH)
     .fetch_one(pool)
     .await
     .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))?;
@@ -62,9 +63,10 @@ pub(super) async fn no_fak_rejection_count(
 ) -> Result<i64, OrchestrateError> {
     sqlx::query_scalar(
         "SELECT COUNT(*) FROM order_attempts WHERE intent_id = ? AND status = 'rejected' \
-         AND failure_detail LIKE '%no orders found to match with FAK order%'",
+         AND failure_detail LIKE '%' || ? || '%'",
     )
     .bind(intent_id)
+    .bind(FAK_NO_MATCH)
     .fetch_one(pool)
     .await
     .map_err(|error| OrchestrateError::Execute(ExecuteError::Database(error.to_string())))

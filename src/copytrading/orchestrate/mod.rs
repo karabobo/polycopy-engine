@@ -58,6 +58,7 @@ use crate::{
         },
     },
     venue::{
+        execution_contract::FAK_NO_MATCH,
         intl_clob::{StrictAccountBalanceReader, StrictTradeHistoryReader},
         OrderReceipt,
     },
