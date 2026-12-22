@@ -2000,9 +2000,10 @@ async fn filled_class_gtd_zero_match_is_uncertain_not_expired() {
         let row: (String, String) = sqlx::query_as("SELECT a.status, i.status FROM order_attempts a JOIN copy_intents i ON i.id = a.intent_id WHERE i.id = ?")
             .bind(id).fetch_one(&db.pool).await.unwrap();
         assert_eq!(row, ("uncertain".into(), "needs_reconcile".into()));
-        let cases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reconciliation_cases WHERE intent_id = ? AND case_type = 'unknown_submission'")
-            .bind(id).fetch_one(&db.pool).await.unwrap();
-        assert_eq!(cases, 1);
+        let details: Vec<(String, String)> = sqlx::query_as("SELECT c.detail, a.failure_detail FROM reconciliation_cases c JOIN order_attempts a ON a.id = c.order_attempt_id WHERE c.intent_id = ? AND c.case_type = 'unknown_submission'")
+            .bind(id).fetch_all(&db.pool).await.unwrap();
+        let detail = "GTD terminal status contradicts zero matched".to_owned();
+        assert_eq!(details, [(detail.clone(), detail)]);
         let state: String = sqlx::query_scalar("SELECT state FROM persistent_budget_reservations WHERE order_attempt_id IN (SELECT id FROM order_attempts WHERE intent_id = ?)")
             .bind(id).fetch_one(&db.pool).await.unwrap();
         assert_eq!(state, "reserved");
